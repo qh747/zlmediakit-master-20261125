@@ -24,7 +24,7 @@ The interface (`src/Extension/Track.h`) exposing `getTracks()` / `getTrack(type)
 One `m=` section of an SDP: `type`, `mid`, `direction`, codec plans, SSRCs, ICE/DTLS/extmap attributes (`webrtc/Sdp.h`). This is the parsed SDP model, not a live stream.
 
 **mid**
-The `a=mid:` label identifying one `RtcMedia` within a session. Under BUNDLE, all `mid`s share a single transport. In this repo `mid` is the stable key that survives source switching, so it is what conference seat slots are addressed by.
+The `a=mid:` label identifying one `RtcMedia` within a session. Under BUNDLE, all `mid`s share a single transport. In this repo `mid` is the stable key that survives source switching; a conference Seat addresses a pair of `mid`s (one video, one audio).
 
 **MediaTrack**
 The runtime binding between an SDP `RtcMedia` and the packet path (`webrtc/WebRtcTransport.h`). Holds the pointer to `RtcMedia`, answer/offer SSRCs, the send-side `NackList`, and `RtpSwitchCorrector`. One `MediaTrack` per non-application `m=` section.
@@ -40,6 +40,31 @@ The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send),
 
 **WebRtcPluginManager**
 The registry mapping a `type` query parameter (e.g. `play`, `push`) to a transport factory. Registration is additive: a new type can be added without touching existing transport code.
+
+## Conference plane
+
+**Room**
+One conference, addressed by `roomId` (which doubles as the `MediaTuple.app` of every member's `MediaSource`). A Room is destroyed when its last Member leaves.
+_Avoid_: channel, session
+
+**Seat**
+The downlink slot for one remote participant in a Room: a fixed pair of `m=` sections (one video, one audio) addressed by a pair of `mid`s. A Seat is not owned by anyone; it is rebound from one participant to the next without renegotiation.
+_Avoid_: 单条 m-line 当座位, track slot
+
+**Uplink**
+A Member's own pair of `m=` sections (audio + video) carrying their published stream to the server. The Uplink is not a Seat.
+_Avoid_: 上行座位
+
+**Layout**
+The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats, with `mid` assignments fixed up front.
+_Avoid_: offer 模板
+
+**Occupant**
+The Member currently bound to a Seat.
+
+**Member**
+A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
+_Avoid_: 参会者对象, peer
 
 ## Naming notes
 
