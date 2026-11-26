@@ -1,0 +1,92 @@
+/*
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
+#ifndef ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
+#define ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
+
+#include <map>
+#include <mutex>
+#include "WebRtcTransport.h"
+#include "Rtsp/RtspMediaSource.h"
+
+namespace mediakit {
+
+/**
+ * 单 Transport 承载的 SFU 会议 transport（design.md §7）。
+ * 上行与 push 链路完全同构：_uplink_src 是参会者自己的 RtspMediaSource，
+ * 生命周期沿用 WebRtcPusher（含断连续推认领与延迟注销）。
+ * 下行由座位表承担：每个 Seat 是一对 m-line（video+audio），绑定同一颗源，
+ * 换人/解绑不重新协商，由 RtpSwitchCorrector 抹平 seq/ts。
+ */
+class WebRtcSfuTransport : public WebRtcTransportImp, public MediaSourceEvent {
+public:
+    using Ptr = std::shared_ptr<WebRtcSfuTransport>;
+    // 与 WebRtcPusher::create 同签名，以便复用 push_plugin 工厂
+    static Ptr create(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
+                      const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
+                      WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
+
+    // 一个下行座位：video/audio 一对 m-line 绑定同一颗源（design.md §7.3）
+    struct SeatBinding {
+        std::string rtp_id;               // 上游标识，userId
+        std::string video_mid, audio_mid; // 该座位一对 m-line
+        RtspMediaSource::Ptr source;      // 当前绑定源，空表示座位空置
+        RtspMediaSource::RingType::RingReader::Ptr video_reader, audio_reader;
+    };
+
+protected:
+    ///////WebRtcTransportImp override///////
+    void onStartWebRTC() override;
+    void onDestory() override;
+    void onRecvRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp) override;
+    void onShutdown(const toolkit::SockException &ex) override;
+    void onRtcpBye() override;
+    //  dtls相关的回调
+    void OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) override;
+
+protected:
+    ///////MediaSourceEvent override///////
+    // 关闭
+    bool close(MediaSource &sender) override;
+    // 播放总人数
+    int totalReaderCount(MediaSource &sender) override;
+    // 获取媒体源类型
+    MediaOriginType getOriginType(MediaSource &sender) const override;
+    // 获取媒体源url或者文件路径
+    std::string getOriginUrl(MediaSource &sender) const override;
+    // 获取媒体源客户端相关信息
+    std::shared_ptr<toolkit::SockInfo> getOriginSock(MediaSource &sender) const override;
+    // 由于支持断连续推，存在OwnerPoller变更的可能
+    toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
+    // 获取丢包率
+    float getLossRate(MediaSource &sender, TrackType type) override;
+
+private:
+    WebRtcSfuTransport(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
+                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option);
+
+protected:
+    // 下行座位表：seat_id -> 一对 m-line 与当前绑定源
+    std::mutex _seats_mtx;
+    std::map<std::string /*seat_id*/, SeatBinding> _seats;
+
+private:
+    // 断连续推延时
+    uint32_t _continue_push_ms = 0;
+    // 媒体相关元数据
+    MediaInfo _media_info;
+    // 上行的rtsp源（参会者自己的流）
+    RtspMediaSource::Ptr _uplink_src;
+    // 上行推流所有权
+    std::shared_ptr<void> _uplink_src_ownership;
+};
+
+}// namespace mediakit
+#endif //ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H

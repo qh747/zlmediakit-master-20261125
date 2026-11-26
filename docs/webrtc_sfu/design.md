@@ -366,7 +366,7 @@ Uplink 固定占前两条（audio、video），下行 Seat 从 `mid` 2 起成对
 | --- | --- |
 | `webrtc/WebRtcSfuTransport.h` | 继承 `WebRtcTransportImp`，持有座位表 |
 | `webrtc/WebRtcSfuTransport.cpp` | 座位绑定、源 attach、收流写入 |
-| `webrtc/WebRtcSfuPlugin.cpp` | `sfu_plugin` 工厂，注册入口 |
+| `webrtc/WebRtcTransport.cpp` | 夹点：注册 `push_plugin<WebRtcSfuTransport>` 为 `type=sfu`（复用 `push_plugin` 模板，不再另写工厂文件） |
 
 `file(GLOB ...)` 会自动纳入，构建文件不动。
 
@@ -376,13 +376,13 @@ Uplink 固定占前两条（audio、video），下行 Seat 从 `mid` 2 起成对
 
 只有三处，都在既有函数内追加，不改变原行为。
 
-**第一处**，`webrtc/WebRtcTransport.cpp:2237` 的 `registerWebrtcPluginOnce` 内加一行注册：
+**第一处**，`webrtc/WebRtcTransport.cpp` 的 `registerWebrtcPluginOnce` 内加一行注册：
 
 ```cpp
-WebRtcPluginManager::Instance().registerPlugin("sfu", sfu_plugin);
+WebRtcPluginManager::Instance().registerPlugin("sfu", push_plugin<WebRtcSfuTransport>);
 ```
 
-这是唯一注册入口，因此无法纯靠新增文件完成。
+`push_plugin` 模板就是 7.5 说的那套（`kBroadcastMediaPublish` 鉴权、断连续推认领、`RtspMediaSourceImp` 创建），`WebRtcSfuTransport::create` 与 `WebRtcPusher::create` 同签名即可直接复用，不再另写 `sfu_plugin` 工厂文件。这是唯一注册入口，因此无法纯靠新增文件完成。
 
 **第二处**，`server/WebApi.cpp` 的 `#ifdef ENABLE_WEBRTC` 段内新增两个 `api_regist`。
 

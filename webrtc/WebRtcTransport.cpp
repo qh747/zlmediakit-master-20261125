@@ -28,6 +28,7 @@
 #include "WebRtcEchoTest.h"
 #include "WebRtcPlayer.h"
 #include "WebRtcPusher.h"
+#include "WebRtcSfuTransport.h"
 #include "WebRtcTalk.h"
 #include "Rtsp/RtspMediaSourceImp.h"
 
@@ -2245,6 +2246,8 @@ static void registerWebrtcPluginOnce() {
         WebRtcPluginManager::Instance().registerPlugin("push", push_plugin<WebRtcPusher>);
         WebRtcPluginManager::Instance().registerPlugin("play", play_plugin<WebRtcPlayer>);
         WebRtcPluginManager::Instance().registerPlugin("talk", play_plugin<WebRtcTalk>);
+        // SFU 会议：与 push 同工厂（含 kBroadcastMediaPublish 鉴权与断连续推认领）
+        WebRtcPluginManager::Instance().registerPlugin("sfu", push_plugin<WebRtcSfuTransport>);
 
         WebRtcPluginManager::Instance().setListener([](SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const WebRtcInterface &rtc) {
             setWebRtcArgs(args, const_cast<WebRtcInterface &>(rtc));

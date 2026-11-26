@@ -45,7 +45,8 @@ set(GATING_TESTS
   test_hls_cookie_data
   test_media_source_tracks
   test_sortor
-  test_webrtc_regression)
+  test_webrtc_regression
+  test_webrtc_sfu)
 
 foreach(TEST_SRC ${TEST_SRC_LIST})
   get_filename_component(TEST_EXE_NAME ${TEST_SRC} NAME_WE)
@@ -59,7 +60,7 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::WebRTC)
     # 暂时过滤掉依赖 WebRTC 的测试模块
-    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation")
+    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_webrtc_sfu|test_turn_allocation")
       continue()
     endif()
   endif()
