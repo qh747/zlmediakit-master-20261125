@@ -1,17 +1,16 @@
 name: Docker
 
 on:
-  push:
-    # master 已移除：本仓库是 ZLMediaKit 的二次开发 fork，推 master 不应
-    # 触发镜像推送。这两个 workflow 会以 zlmediakit/zlmediakit 名义推送到
-    # 官方 Docker Hub 仓库，fork 上既无 secret 也不应配置。
-    # feature/develop 与 feature/merge_upstream 也移除：它们命中 feature/*，
-    # 会触发必然失败的 Docker Hub 推送。发版在 release/* 上触发。
-    branches:
-      - "feature/*"
-      - "!feature/develop"
-      - "!feature/merge_upstream"
-      - "release/*"
+  # 本仓库是 ZLMediaKit 的二次开发 fork，不会以 zlmediakit/zlmediakit 名义
+  # 发布镜像：那个 namespace 属于上游，且 fork 上没有 secrets.DOCKER_IO_SECRET。
+  # 因此移除全部自动触发，只保留手工 dispatch。保留文件而非删除，是为了让同步
+  # 上游基线的 merge 不产生"我们删了、上游改了"的冲突。
+  # 手工触发前需配 DOCKER_IO_SECRET，并把 IMAGE_NAME 改到自己的 namespace，
+  # 否则登录与推送仍会失败。
+  # This fork never publishes images as zlmediakit/zlmediakit, so all automatic
+  # triggers are removed. The file is kept (not deleted) so merging the upstream
+  # baseline does not conflict on every sync.
+  workflow_dispatch:
 
 env:
   # Use docker.io for Docker Hub if empty
