@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -65,6 +65,7 @@ string makeVideoMline(int mid, const char *direction) {
 }
 
 // 按 design.md §6.1 构造满员 offer
+// Build a full-capacity offer per design.md §6.1
 string makeSfuOffer() {
     string s;
     s += "v=0\r\n";
@@ -78,9 +79,11 @@ string makeSfuOffer() {
     s += bundle + "\r\n";
 
     // Uplink：mid 0 audio、mid 1 video，均为 sendonly
+    // Uplink: mid 0 is audio and mid 1 is video, both sendonly
     s += makeAudioMline(0, "sendonly");
     s += makeVideoMline(1, "sendonly");
     // 下行 Seat：seat n 占 mid 2n(video) 与 2n+1(audio)，均为 recvonly
+    // Downlink seats: seat n owns mid 2n (video) and mid 2n+1 (audio), both recvonly
     for (int seat = 1; seat <= kMaxPeers - 1; ++seat) {
         s += makeVideoMline(2 * seat, "recvonly");
         s += makeAudioMline(2 * seat + 1, "recvonly");
@@ -90,6 +93,9 @@ string makeSfuOffer() {
 
 // answer 必须逐条镜像 offer：m-line 数相同、mid 一一对应、direction 反转，
 // 且 BUNDLE 组包含全部 mid（design.md §12 验收 1）
+// The answer must mirror the offer one-to-one: the same number of m-lines, mids
+// corresponding one-to-one, directions inverted, and the BUNDLE group containing
+// every mid (design.md §12 criterion 1).
 void testSfuAnswerMirrorsOffer() {
     RtcSession offer;
     offer.loadFrom(makeSfuOffer());

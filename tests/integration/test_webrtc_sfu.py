@@ -297,6 +297,22 @@ def check_seat_bind_api(work, http_port, secret):
     rejected_dup = post_json(bind_api, {'id': alice_id, 'seats': duplicate})
     assert rejected_dup['code'] != 0, 'duplicate mid across seats must be rejected: %s' % rejected_dup
 
+    # 5c. 上行 m-line（mid 0/1 是 sendonly 的上行，answer 里是 recvonly）不可作为座位。
+    # 若放过，getSendTrackByMid 取不到 track，回显却会报 bound=true，让调用方误判成功。
+    # Uplink m-lines (mid 0/1 carry the uplink, so the answer makes them recvonly) cannot
+    # back a seat. Accepting one would make getSendTrackByMid return nothing while the echo
+    # still reported bound=true, so the caller would mistake failure for success.
+    uplink_mid = [seat('1', '1', '0', 'bob'), table_bob_carol[1], table_bob_carol[2]]
+    rejected_uplink = post_json(bind_api, {'id': alice_id, 'seats': uplink_mid})
+    assert rejected_uplink['code'] != 0, 'an uplink mid must be rejected: %s' % rejected_uplink
+    # 断言失败原因确实是"不可发送"，而不是碰巧被别的校验挡下
+    # Assert the rejection reason really is "not sendable", not some other check catching it
+    assert 'not a sendable m-line' in rejected_uplink.get('msg', ''), \
+        'rejection must cite the sendable check: %s' % rejected_uplink
+    info = post_json(info_api, {'id': alice_id})
+    assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
+        'rejecting an uplink mid must not change the seat table'
+
     # 6. unbind seat 2
     table_unbound = [table_alice_carol[0], seat('2', '4', '5', None), table_bob_carol[2]]
     unbound = post_json(bind_api, {'id': alice_id, 'seats': table_unbound})

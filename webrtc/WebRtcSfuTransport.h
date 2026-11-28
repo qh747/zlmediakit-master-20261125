@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -25,19 +25,36 @@ namespace mediakit {
  * 下行由座位表承担：每个 Seat 是一对 m-line（video+audio），绑定同一颗源，
  * 换人/解绑不重新协商，由 RtpSwitchCorrector 抹平 seq/ts。
  */
+/*
+ * SFU conference transport carried over a single Transport (design.md §7).
+ * The uplink is structurally identical to the push path: _uplink_src is the
+ * participant's own RtspMediaSource, with the same lifetime as WebRtcPusher
+ * (including publisher-reconnection ownership claiming and delayed deregistration).
+ * The downlink is handled by the seat table: each Seat is a pair of m-lines
+ * (video+audio) bound to one source. Swapping occupants or unbinding never
+ * renegotiates; RtpSwitchCorrector smooths seq/ts across the switch.
+ */
 class WebRtcSfuTransport : public WebRtcTransportImp, public MediaSourceEvent {
 public:
     using Ptr = std::shared_ptr<WebRtcSfuTransport>;
     // 与 WebRtcPusher::create 同签名，以便复用 push_plugin 工厂
+    // Same signature as WebRtcPusher::create, so the push_plugin factory can be reused
     static Ptr create(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
                       WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
 
     // 一个下行座位：video/audio 一对 m-line 绑定同一颗源（design.md §7.3）
+    // One downlink seat: a video/audio pair of m-lines bound to one source (design.md §7.3)
     struct SeatBinding {
-        std::string rtp_id;               // 上游标识，userId
-        std::string video_mid, audio_mid; // 该座位一对 m-line
-        RtspMediaSource::Ptr source;      // 当前绑定源，空表示座位空置
+        // 上游标识，userId
+        // Upstream identity, the userId
+        std::string rtp_id;
+        // 该座位一对 m-line
+        // The m-line pair of this seat
+        std::string video_mid, audio_mid;
+        // 当前绑定源，空表示座位空置
+        // Currently bound source; empty means the seat is vacant
+        RtspMediaSource::Ptr source;
         RtspMediaSource::RingType::RingReader::Ptr video_reader, audio_reader;
     };
 
@@ -51,9 +68,23 @@ public:
      * @param seats 每项含 seat_id、video_mid、audio_mid、rtp_id、stream；rtp_id 为空表示该座位空置
      * @param cb 在 transport 线程回调，参数为每个座位的应用结果（seat_id / rtp_id / bound）
      */
+    /*
+     * Declare the whole seat table; apply it as a diff (design.md §7.4).
+     * Any bound seat absent from `seats` is treated as vacant. If resolving the
+     * source of any seat fails, the entire call takes no effect.
+     *
+     * Note: this method hops to the transport's own poller thread before invoking
+     * cb, because ring->attach may only be called on the source's poller thread
+     * (see the assertion in ZLToolKit RingBuffer.h) and the HTTP thread is not
+     * the transport thread. cb also runs on the transport thread.
+     * @param seats each item carries seat_id, video_mid, audio_mid, rtp_id, stream;
+     *        an empty rtp_id means the seat is vacant
+     * @param cb invoked on the transport thread with per-seat results (seat_id / rtp_id / bound)
+     */
     void bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb);
 
     // 回显当前座位表的绑定与发送统计（design.md §6.4），同样切到 transport 线程后回调
+    // Echo the current seat bindings and send statistics (design.md §6.4); also hops to the transport thread
     void getSeatInfoListAsync(const std::function<void(Json::Value)> &cb);
 
 protected:
@@ -65,23 +96,31 @@ protected:
     void onShutdown(const toolkit::SockException &ex) override;
     void onRtcpBye() override;
     //  dtls相关的回调
+    //  DTLS-related callbacks
     void OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) override;
 
 protected:
     ///////MediaSourceEvent override///////
     // 关闭
+    // Close the source
     bool close(MediaSource &sender) override;
     // 播放总人数
+    // Total reader count
     int totalReaderCount(MediaSource &sender) override;
     // 获取媒体源类型
+    // Get the media origin type
     MediaOriginType getOriginType(MediaSource &sender) const override;
     // 获取媒体源url或者文件路径
+    // Get the media source URL or file path
     std::string getOriginUrl(MediaSource &sender) const override;
     // 获取媒体源客户端相关信息
+    // Get the client information of the media origin
     std::shared_ptr<toolkit::SockInfo> getOriginSock(MediaSource &sender) const override;
     // 由于支持断连续推，存在OwnerPoller变更的可能
+    // The owner poller may change because publisher reconnection is supported
     toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
     // 获取丢包率
+    // Get the packet loss rate
     float getLossRate(MediaSource &sender, TrackType type) override;
 
 private:
@@ -90,28 +129,38 @@ private:
 
 protected:
     // 下行座位表：seat_id -> 一对 m-line 与当前绑定源
+    // Downlink seat table: seat_id -> an m-line pair and its currently bound source
     std::mutex _seats_mtx;
     std::map<std::string /*seat_id*/, SeatBinding> _seats;
 
 private:
     // 断开一个座位的读取并通知校正器换源；调用方须持有 _seats_mtx
+    // Detach a seat's readers and signal the corrector; the caller must hold _seats_mtx
     void detachSeatLocked(SeatBinding &binding);
     // 给一个座位挂上源的 video/audio 读取（源尚无 ring 或无 MediaTrack 时跳过）；调用方须持有 _seats_mtx
+    // Attach the source's video/audio readers to a seat (skipped when the source has no ring
+    // or no MediaTrack yet); the caller must hold _seats_mtx
     void attachReadersLocked(SeatBinding &binding);
     // 源注册时补挂尚未挂上的 reader；由 kBroadcastMediaChanged 监听调用
+    // Attach readers still missing when a source registers; invoked by the kBroadcastMediaChanged listener
     void onRoomSourceRegistered(MediaSource &sender);
     // bindSeatsAsync / getSeatInfoListAsync 在 transport 线程上的实际实现
+    // The actual implementations of bindSeatsAsync / getSeatInfoListAsync on the transport thread
     Json::Value bindSeatsLocked(const Json::Value &seats);
     Json::Value getSeatInfoListLocked();
 
 private:
     // 断连续推延时
+    // Publisher-reconnection grace period, in milliseconds
     uint32_t _continue_push_ms = 0;
     // 媒体相关元数据
+    // Media metadata
     MediaInfo _media_info;
     // 上行的rtsp源（参会者自己的流）
+    // The uplink RTSP source (the participant's own stream)
     RtspMediaSource::Ptr _uplink_src;
     // 上行推流所有权
+    // Ownership of the uplink publisher
     std::shared_ptr<void> _uplink_src_ownership;
 };
 

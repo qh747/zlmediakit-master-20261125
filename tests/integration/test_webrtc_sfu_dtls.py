@@ -12,6 +12,7 @@ getSendTrackByMid() 恒为 nullptr，ring->attach() 从未被执行过。
 import argparse
 import asyncio
 import configparser
+import fractions
 import json
 import secrets
 import socket
@@ -22,7 +23,9 @@ import time
 import urllib.request
 from pathlib import Path
 
+import av
 from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc.mediastreams import AudioStreamTrack
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -111,6 +114,115 @@ async def run(seed, http_port, secret, wait_seconds):
         await pc.close()
 
 
+class ToneTrack(AudioStreamTrack):
+    """最小音频推流实现：不依赖 numpy，按 20ms 节拍产出静音帧。
+
+    用于让一个已协商但尚未开流的成员发出首个 RTP 包，
+    这正是触发 RtspMediaSource 建 ring 并 regist() 的唯一途径。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._pts = 0
+        # 闸门：bind 完成前不发帧，确保 alice 绑定的是"还没有 ring 的源"，
+        # 这样补挂只能由 regist() 触发，也就是跨线程路径。
+        self.gate = asyncio.Event()
+
+    async def recv(self):
+        await self.gate.wait()
+        await asyncio.sleep(0.02)
+        frame = av.AudioFrame(format='s16', layout='mono', samples=960)
+        frame.sample_rate = 48000
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, 48000)
+        frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+        self._pts += frame.samples
+        return frame
+
+
+async def run_late_publisher(http_port, secret, wait_seconds):
+    """alice 先绑定 bob 的源，随后 bob 才发出首个 RTP 包。
+
+    这是唯一能覆盖跨线程补挂的场景：alice 的 transport 在 pool 线程 A 上，
+    bob 的 transport 在 pool 线程 B 上。bob 的首包让 RtspMediaSource 建 ring 并调
+    regist()，kBroadcastMediaChanged 因此在线程 B 触发 alice 的监听器。补挂 reader
+    走 ring->attach，而 RingBuffer 断言只能在 ring 所属 poller（线程 A）调用。
+    若监听器直接在 B 线程上补挂，attach 抛出的异常会穿过 NOTICE_EMIT 打断 bob 的
+    推流链路，alice 座位永远收不到包。判据：alice 座位 packets 必须增长。
+    """
+    # alice：接收方 transport，绑定一个尚未开流的成员
+    alice = RTCPeerConnection()
+    # bob：发布方 transport，稍后才开始发帧
+    bob = RTCPeerConnection()
+    bob_tone = ToneTrack()
+    try:
+        # 两个 peer 都必须协商出上行 m-line（mid 0/1），否则座位 mid 布局不一致。
+        # 但只有 bob 真的挂 track 发帧，alice 的上行保持静默，避免它自己也被当作发布者占用同名源。
+        for pc in (alice, bob):
+            pc.addTransceiver('audio', direction='sendonly')
+            pc.addTransceiver('video', direction='sendonly')
+            for _ in range(2):
+                pc.addTransceiver('video', direction='recvonly')
+                pc.addTransceiver('audio', direction='recvonly')
+        # bob 用真实 track 发包，首包触发其源建 ring 并 regist()
+        bob_sender = bob.addTrack(bob_tone)
+
+        async def negotiate(pc, stream):
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=%s&secret=%s'
+                   % (http_port, stream, secret))
+            resp = post_sdp(api, pc.localDescription.sdp)
+            assert resp.get('code') == 0, 'sfu offer rejected for %s: %s' % (stream, resp)
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=resp['sdp'], type='answer'))
+            deadline = time.time() + 45
+            while pc.connectionState not in ('connected', 'completed'):
+                if time.time() > deadline:
+                    raise AssertionError('%s DTLS did not complete, state=%s' % (stream, pc.connectionState))
+                await asyncio.sleep(0.2)
+            return resp
+
+        alice_resp = await negotiate(alice, 'alice')
+        bob_resp = await negotiate(bob, 'bob')
+
+        # 此刻 bob 的源已登记（transport 构造时登记），但一个 RTP 包都没发，所以没有 ring
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': alice_resp['id'], 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': 'bob', 'stream': 'bob'},
+                         ]})
+        assert bind.get('code') == 0, 'binding a not-yet-published member must be accepted: %s' % bind
+
+        info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                         {'id': alice_resp['id']})
+        seat = next(s for s in info['seats'] if s['seat_id'] == '1')
+        assert seat['bound'] is True, 'declarative bind must echo bound=true before media starts: %s' % seat
+        # bind 已完成，且此刻 bob 一个 RTP 包都还没发（源无 ring）。现在才开闸，
+        # 首包将触发 regist()，从 bob 的线程走跨线程补挂。
+        bob_tone.gate.set()
+
+        # bob 开始发帧：其源建 ring 并 regist()，从 bob 的线程触发 alice 的补挂
+        first = None
+        for _ in range(wait_seconds * 2):
+            await asyncio.sleep(0.5)
+            info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                             {'id': alice_resp['id']})
+            if not info.get('seats'):
+                continue
+            seat = next(s for s in info['seats'] if s['seat_id'] == '1')
+            packets = seat['audio'].get('packets')
+            if packets and first is None:
+                first = packets
+            elif packets and first is not None and packets > first:
+                print('cross-thread attach: packets grew %s -> %s' % (first, packets))
+                print('LATE PUBLISHER PATH OK (cross-thread attach survived)')
+                return
+        raise AssertionError('cross-thread attach failed: bound seat never produced downlink packets')
+    finally:
+        await alice.close()
+        await bob.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=Path, required=True)
@@ -192,6 +304,8 @@ def main():
             print('seed source online')
 
             asyncio.run(run('seed', http_port, secret, args.wait_seconds))
+            print('--- late publisher scenario ---')
+            asyncio.run(run_late_publisher(http_port, secret, args.wait_seconds))
         finally:
             if pusher:
                 pusher.terminate()
