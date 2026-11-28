@@ -47,10 +47,9 @@ static RtspMediaSource::Ptr resolveSeatSource(const MediaTuple &self, const std:
 // cannot be compared directly against the one this transport recorded. The normalization
 // must match the one used when MediaSource is constructed (src/Common/MediaSource.cpp:80-82).
 static bool vhostMatches(const std::string &lhs, const std::string &rhs) {
-    auto normalize = [](const std::string &vhost) -> const std::string & {
-        static const std::string kDefault = DEFAULT_VHOST;
+    auto normalize = [](const std::string &vhost) -> std::string {
         GET_CONFIG(bool, enableVhost, General::kEnableVhost);
-        return (!enableVhost || vhost.empty()) ? kDefault : vhost;
+        return (!enableVhost || vhost.empty()) ? std::string(DEFAULT_VHOST) : vhost;
     };
     return normalize(lhs) == normalize(rhs);
 }
@@ -194,9 +193,6 @@ void WebRtcSfuTransport::onDestory() {
     // 流量统计事件广播
     // Broadcast the flow statistics event
     GET_CONFIG(uint32_t, iFlowThreshold, General::kFlowThreshold);
-    // 注销源注册监听，避免 tag 悬垂
-    // Remove the source-registration listener so the tag cannot dangle
-    NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
 
     if (getSession()) {
         WarnL << "RTC会议传输(" << _media_info.shortUrl() << ")结束,耗时(s):" << duration;
