@@ -235,10 +235,6 @@ void WebRtcSfuTransport::OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTra
     WebRtcTransportImp::OnDtlsTransportClosed(dtlsTransport);
 }
 
-void WebRtcSfuTransport::onRtcpBye() {
-    WebRtcTransportImp::onRtcpBye();
-}
-
 void WebRtcSfuTransport::onShutdown(const SockException &ex) {
     {
         // 连接关闭时解绑全部下行座位：断开 reader 并通知校正器，再清表
@@ -255,6 +251,18 @@ void WebRtcSfuTransport::onShutdown(const SockException &ex) {
     WebRtcTransportImp::onShutdown(ex);
 }
 
+void WebRtcSfuTransport::switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id) {
+    // 一个座位的 video/audio 是一条原子通路：换源须同时重置两条 track 的归属与校正基准
+    // A seat's video/audio m-lines form one atomic path: switching the source must reset
+    // both tracks' ownership and correction baseline together
+    for (auto &mid : {binding.video_mid, binding.audio_mid}) {
+        if (auto track = getSendTrackByMid(mid)) {
+            track->rtp_id = rtp_id;
+            track->switch_corrector.onSourceSwitch();
+        }
+    }
+}
+
 void WebRtcSfuTransport::detachSeatLocked(SeatBinding &binding) {
     // 先断读，再通知校正器：下一次绑定源的首包才会被当作“源切换”
     // Detach the readers first, then notify the corrector, so that the first packet of
@@ -263,12 +271,7 @@ void WebRtcSfuTransport::detachSeatLocked(SeatBinding &binding) {
     binding.audio_reader.reset();
     binding.source = nullptr;
     binding.rtp_id.clear();
-    for (auto &mid : {binding.video_mid, binding.audio_mid}) {
-        if (auto track = getSendTrackByMid(mid)) {
-            track->rtp_id.clear();
-            track->switch_corrector.onSourceSwitch();
-        }
-    }
+    switchSeatTracksLocked(binding, "");
 }
 
 void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
@@ -381,7 +384,7 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
         }
         Json::Value result;
         try {
-            result = strong_self->bindSeatsLocked(seats);
+            result = strong_self->bindSeatsOnTransportThread(seats);
         } catch (std::exception &ex) {
             // 参数校验失败（CHECK 抛 ApiRetException）需要把错误带回 HTTP 调用方
             // Argument validation failed (CHECK throws ApiRetException); propagate the error to the HTTP caller
@@ -401,14 +404,14 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
     weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
     getPoller()->async([weak_self, cb]() {
         if (auto strong_self = weak_self.lock()) {
-            cb(strong_self->getSeatInfoListLocked());
+            cb(strong_self->getSeatInfoListOnTransportThread());
         } else {
             cb(Json::Value(Json::arrayValue));
         }
     }, false);
 }
 
-Json::Value WebRtcSfuTransport::bindSeatsLocked(const Json::Value &seats) {
+Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &seats) {
     // 1. 校验整表：mid 必须存在于本 transport 的 answer，且 video/audio 类型匹配。
     // 校验以 SDP 为准而非运行时 MediaTrack：MediaTrack 要等 DTLS 建连后（onStartWebRTC）
     // 才会建好，而座位绑定可能在协商完成、媒体尚未建连时下发。
@@ -510,29 +513,14 @@ Json::Value WebRtcSfuTransport::bindSeatsLocked(const Json::Value &seats) {
             binding.rtp_id = d.rtp_id;
             binding.video_mid = d.video_mid;
             binding.audio_mid = d.audio_mid;
-            if (new_src) {
-                // 先记 source_switch、置切换信号（源切换在 bind 时刻生效）
-                // Log source_switch and signal the corrector first (the switch takes effect at bind time)
-                WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
-                for (auto &mid : {binding.video_mid, binding.audio_mid}) {
-                    if (auto track = getSendTrackByMid(mid)) {
-                        track->rtp_id = binding.rtp_id;
-                        track->switch_corrector.onSourceSwitch();
-                    }
-                }
-                binding.source = new_src;
-            } else {
-                // 解绑：清 rtp_id 并置切换信号，为下次换源建立新基准；m-line 保持 sendonly 但不再有包
-                // Unbind: clear rtp_id and signal the corrector to establish a new baseline for
-                // the next switch; the m-line stays sendonly but carries no more packets
-                WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=";
-                for (auto &mid : {binding.video_mid, binding.audio_mid}) {
-                    if (auto track = getSendTrackByMid(mid)) {
-                        track->rtp_id.clear();
-                        track->switch_corrector.onSourceSwitch();
-                    }
-                }
-            }
+            // 源切换在 bind 时刻生效，不是等首包到达才生效；解绑同样要重置基准，
+            // 这样下一次绑定源的首包才会被当作一次新的源切换。
+            // The switch takes effect at bind time, not when the first packet arrives.
+            // Unbinding resets the baseline the same way, so the first packet of the next
+            // bound source is treated as a fresh source switch.
+            WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
+            switchSeatTracksLocked(binding, binding.rtp_id);
+            binding.source = new_src;
             // 先入表再挂读：onRoomSourceRegistered 只在表里找座位，
             // 顺序颠倒会让“源注册时补挂”找不到这个刚绑定的座位
             // Insert into the table before attaching readers: onRoomSourceRegistered
@@ -576,7 +564,7 @@ Json::Value WebRtcSfuTransport::bindSeatsLocked(const Json::Value &seats) {
     return result;
 }
 
-Json::Value WebRtcSfuTransport::getSeatInfoListLocked() {
+Json::Value WebRtcSfuTransport::getSeatInfoListOnTransportThread() {
     Json::Value result(Json::arrayValue);
     std::lock_guard<std::mutex> lock(_seats_mtx);
     for (auto &pr : _seats) {

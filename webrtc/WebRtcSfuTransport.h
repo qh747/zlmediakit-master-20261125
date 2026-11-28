@@ -94,7 +94,6 @@ protected:
     void onDestory() override;
     void onRecvRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp) override;
     void onShutdown(const toolkit::SockException &ex) override;
-    void onRtcpBye() override;
     //  dtls相关的回调
     //  DTLS-related callbacks
     void OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) override;
@@ -134,6 +133,10 @@ protected:
     std::map<std::string /*seat_id*/, SeatBinding> _seats;
 
 private:
+    // 置一个座位两条 track 的 rtp_id 并通知校正器建立新基准；调用方须持有 _seats_mtx
+    // Set both tracks' rtp_id for a seat and signal the corrector for a new baseline;
+    // the caller must hold _seats_mtx
+    void switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id);
     // 断开一个座位的读取并通知校正器换源；调用方须持有 _seats_mtx
     // Detach a seat's readers and signal the corrector; the caller must hold _seats_mtx
     void detachSeatLocked(SeatBinding &binding);
@@ -146,8 +149,8 @@ private:
     void onRoomSourceRegistered(MediaSource &sender);
     // bindSeatsAsync / getSeatInfoListAsync 在 transport 线程上的实际实现
     // The actual implementations of bindSeatsAsync / getSeatInfoListAsync on the transport thread
-    Json::Value bindSeatsLocked(const Json::Value &seats);
-    Json::Value getSeatInfoListLocked();
+    Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
+    Json::Value getSeatInfoListOnTransportThread();
 
 private:
     // 断连续推延时

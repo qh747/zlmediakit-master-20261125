@@ -1,0 +1,87 @@
+name: Linux_WebRTC_SFU
+
+# SFU 会议的真实媒体通路无法用 C++ 单元测试覆盖：那些用例不建 DTLS，
+# WebRtcTransportImp::_ssrc_to_track_send 恒为空，getSendTrackByMid 返回 nullptr，
+# ring->attach 从未被执行过。跨线程补挂与迟发流认领这两条路径只在 Python 集成
+# 脚本里才验证得到，因此单独成一条 workflow，用 ctest 之外的门禁兜住它们。
+#
+# The SFU conference's real media path cannot be covered by C++ unit tests: those
+# cases never establish DTLS, so WebRtcTransportImp::_ssrc_to_track_send stays empty,
+# getSendTrackByMid returns nullptr and ring->attach is never executed. The cross-thread
+# attach and the late-publisher claim paths are only reachable from the Python
+# integration scripts, so they get their own workflow as a gate outside ctest.
+
+on:
+  push:
+    # feature/develop 是唯一覆盖真实媒体通路的分支，必须跑；其余分支也跑。
+    # 但不排除 develop，因为这两处缺陷只在手工跑脚本时才暴露过。为省资源用 paths
+    # 精确触发：只有改动落在 SFU/WebRTC/测试/本 workflow 时才重编重跑。
+    # feature/develop must run: it is the only gate covering the real media path, and
+    # both defects so far were only caught by manually running these scripts. develop is
+    # deliberately NOT excluded here; paths keeps the cost down by rebuilding only when a
+    # relevant file changes.
+    branches:
+      - "**"
+    paths:
+      - "webrtc/**"
+      - "tests/**"
+      - "server/WebApi.cpp"
+      - "conf/config.ini"
+      - ".github/workflows/linux_webrtc_sfu.yml"
+  pull_request:
+    # PR 是完整门禁，不加 paths 过滤：漏跑等于没有防线。
+    # A PR is the full gate; no paths filter here, since skipping it means no gate at all.
+    types: [opened, synchronize, reopened]
+
+jobs:
+  sfu-integration:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 submodule 源码
+        run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
+
+      - name: 安装编译与运行依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config ffmpeg \
+            libssl-dev libsrtp2-dev libusrsctp-dev
+
+      - name: 编译 MediaServer
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          # 只看退出码会漏掉链接产物缺失，必须确认二进制真的存在
+          # Checking only the exit code misses a missing link artifact; confirm the binary exists
+          ls release/linux/*/MediaServer >/dev/null
+
+      # 用独立 venv 而非 --break-system-packages：Ubuntu 24.04 的 pip 受 PEP 668
+      # 保护，直接装到系统环境会失败；venv 也避免污染 runner 的 Python。
+      # Use a dedicated venv instead of --break-system-packages: pip on Ubuntu 24.04 is
+      # PEP 668 protected so installing into the system environment fails, and a venv
+      # also keeps the runner's Python untouched.
+      - name: 安装 Python 集成测试依赖
+        run: |
+          python3 -m venv /tmp/sfu-venv
+          /tmp/sfu-venv/bin/pip install --upgrade pip
+          /tmp/sfu-venv/bin/pip install aiortc av
+          echo "/tmp/sfu-venv/bin" >> $GITHUB_PATH
+
+      # 产物目录随 CMAKE_BUILD_TYPE 变化，且 release/ 下可能残留别的构建类型。
+      # 这里锁定本次构建的类型，避免把通配符展开成多个路径传给 --server。
+      # The artifact directory depends on CMAKE_BUILD_TYPE and release/ may hold leftovers
+      # of other build types. Pin this build's type so the glob cannot expand to several
+      # paths and be passed to --server.
+      - name: 定位产物
+        run: echo "SFU_SERVER=$PWD/release/linux/Release/MediaServer" >> $GITHUB_ENV
+
+      - name: 座位绑定接口（API 级）
+        run: |
+          python3 tests/integration/test_webrtc_sfu.py --server "$SFU_SERVER"
+
+      - name: 真实 DTLS 媒体通路
+        run: |
+          python3 tests/integration/test_webrtc_sfu_dtls.py --server "$SFU_SERVER"
