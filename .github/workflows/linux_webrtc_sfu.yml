@@ -13,20 +13,25 @@ name: Linux_WebRTC_SFU
 
 on:
   push:
-    # feature/develop 是唯一覆盖真实媒体通路的分支，必须跑；其余分支也跑。
-    # 但不排除 develop，因为这两处缺陷只在手工跑脚本时才暴露过。为省资源用 paths
-    # 精确触发：只有改动落在 SFU/WebRTC/测试/本 workflow 时才重编重跑。
-    # feature/develop must run: it is the only gate covering the real media path, and
-    # both defects so far were only caught by manually running these scripts. develop is
-    # deliberately NOT excluded here; paths keeps the cost down by rebuilding only when a
-    # relevant file changes.
+    # 必须覆盖 src/**：本套件守的两处缺陷，触发点都不在 webrtc/ 里。
+    #   - C1（跨线程 attach）：广播由 src/Common/MediaSource.cpp:513 发出，
+    #     该行决定监听器跑在哪个线程；改动这里会让 C1 复发。
+    #   - late publisher（空 rtp_id 认领）：RingBuffer 的建立与 regist() 时机
+    #     由 src/Rtsp/RtspMediaSourceImp.cpp 决定，改动这里会改变测试覆盖的路径。
+    # 把这些文件排除在触发范围外，缺陷复发时 CI 根本不会启动，"有 CI"就成了假象。
+    # src/** must be included: neither defect this suite guards has its trigger in
+    # webrtc/. C1's broadcast is emitted at src/Common/MediaSource.cpp:513, and the
+    # RingBuffer/regist() timing is decided in src/Rtsp/RtspMediaSourceImp.cpp.
+    # Filtering those out would let both regress with no CI run at all.
     branches:
       - "**"
     paths:
+      - "src/**"
       - "webrtc/**"
+      - "server/**"
       - "tests/**"
-      - "server/WebApi.cpp"
       - "conf/config.ini"
+      - "CMakeLists.txt"
       - ".github/workflows/linux_webrtc_sfu.yml"
   pull_request:
     # PR 是完整门禁，不加 paths 过滤：漏跑等于没有防线。
