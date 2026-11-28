@@ -245,7 +245,10 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
         }
         reader = ring->attach(getPoller(), true);
         weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
-        // 回调里重新按 mid 取 track，并用 rtp_id 校验座位仍属于本次绑定
+        // 回调里重新按 mid 取 track。这里是双重保险：
+        // 防串流的真正机制是换人/解绑时 detachSeatLocked 里断开了 reader，
+        // 下面这个 rtp_id 比对只是兜住"reader 尚未释放但归属已变"的窗口期，
+        // 不能把它当成唯一防线（改了断读逻辑就必须同时保留或加强这里）。
         reader->setReadCB([weak_self, mid, type, rtp_id](const RtspMediaSource::RingDataType &pkt) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
@@ -286,7 +289,45 @@ void WebRtcSfuTransport::onRoomSourceRegistered(MediaSource &sender) {
     }
 }
 
-Json::Value WebRtcSfuTransport::bindSeats(const Json::Value &seats) {
+void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb) {
+    // HTTP 接口线程与 transport 线程不同。ring->attach 要求待在源所属 poller 线程
+    // （ZLToolKit RingBuffer.h 里 attach 有 isCurrentThread 断言），因此在 transport
+    // 线程上执行绑定，并让 cb 也在该线程回调。
+    weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
+    getPoller()->async([weak_self, seats, cb]() {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            cb(Json::Value(Json::arrayValue));
+            return;
+        }
+        Json::Value result;
+        try {
+            result = strong_self->bindSeatsLocked(seats);
+        } catch (std::exception &ex) {
+            // 参数校验失败（CHECK 抛 ApiRetException）需要把错误带回 HTTP 调用方
+            Json::Value err;
+            // -400 与 server 层 API::Exception 一致；webrtc 层不反向依赖 server 头文件
+            err["code"] = -400;
+            err["msg"] = ex.what();
+            cb(err);
+            return;
+        }
+        cb(result);
+    }, false);
+}
+
+void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Value)> &cb) {
+    weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
+    getPoller()->async([weak_self, cb]() {
+        if (auto strong_self = weak_self.lock()) {
+            cb(strong_self->getSeatInfoListLocked());
+        } else {
+            cb(Json::Value(Json::arrayValue));
+        }
+    }, false);
+}
+
+Json::Value WebRtcSfuTransport::bindSeatsLocked(const Json::Value &seats) {
     // 1. 校验整表：mid 必须存在于本 transport 的 answer，且 video/audio 类型匹配。
     // 校验以 SDP 为准而非运行时 MediaTrack：MediaTrack 要等 DTLS 建连后（onStartWebRTC）
     // 才会建好，而座位绑定可能在协商完成、媒体尚未建连时下发。
@@ -417,7 +458,7 @@ Json::Value WebRtcSfuTransport::bindSeats(const Json::Value &seats) {
     return result;
 }
 
-Json::Value WebRtcSfuTransport::getSeatInfoList() {
+Json::Value WebRtcSfuTransport::getSeatInfoListLocked() {
     Json::Value result(Json::arrayValue);
     std::lock_guard<std::mutex> lock(_seats_mtx);
     for (auto &pr : _seats) {

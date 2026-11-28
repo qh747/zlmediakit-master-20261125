@@ -44,13 +44,17 @@ public:
     /**
      * 整表声明座位绑定，按差量应用（design.md §7.4）。
      * 未出现在 seats 里的已绑定座位视为空置。任一座位取源失败则整次调用不生效。
+     *
+     * 注意：本方法会切到 transport 自己的 poller 线程执行后回调 cb。
+     * 原因是 ring->attach 只能在源所属的 poller 线程调用（见 ZLToolKit RingBuffer.h 的断言），
+     * 而 HTTP 接口线程与 transport 线程不是同一个。 cb 也在 transport 线程执行。
      * @param seats 每项含 seat_id、video_mid、audio_mid、rtp_id、stream；rtp_id 为空表示该座位空置
-     * @return 每个座位的应用结果（seat_id / rtp_id / bound）
+     * @param cb 在 transport 线程回调，参数为每个座位的应用结果（seat_id / rtp_id / bound）
      */
-    Json::Value bindSeats(const Json::Value &seats);
+    void bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb);
 
-    // 回显当前座位表的绑定与发送统计（design.md §6.4）
-    Json::Value getSeatInfoList();
+    // 回显当前座位表的绑定与发送统计（design.md §6.4），同样切到 transport 线程后回调
+    void getSeatInfoListAsync(const std::function<void(Json::Value)> &cb);
 
 protected:
     ///////WebRtcTransportImp override///////
@@ -96,6 +100,9 @@ private:
     void attachReadersLocked(SeatBinding &binding);
     // 源注册时补挂尚未挂上的 reader；由 kBroadcastMediaChanged 监听调用
     void onRoomSourceRegistered(MediaSource &sender);
+    // bindSeatsAsync / getSeatInfoListAsync 在 transport 线程上的实际实现
+    Json::Value bindSeatsLocked(const Json::Value &seats);
+    Json::Value getSeatInfoListLocked();
 
 private:
     // 断连续推延时

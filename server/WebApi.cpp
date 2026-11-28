@@ -2283,6 +2283,7 @@ void installWebApi() {
     });
 
     // 整表声明座位绑定（design.md §6.4）。未出现在 seats 里的已绑定座位视为空置。
+    // 绑定必须在 transport 线程执行（ring->attach 有线程亲和要求），故用异步接口回调。
     api_regist("/index/api/webrtc_sfu_bind", [](API_ARGS_JSON_ASYNC) {
         CHECK_ARGS("id");
         auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
@@ -2290,8 +2291,16 @@ void installWebApi() {
         if (!sfu) {
             throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
         }
-        val["seats"] = sfu->bindSeats(allArgs.args["seats"]);
-        invoker(200, headerOut, val.toStyledString());
+        auto val_ptr = std::make_shared<Json::Value>(val);
+        sfu->bindSeatsAsync(allArgs.args["seats"], [invoker, headerOut, val_ptr](Json::Value result) mutable {
+            if (result.isObject() && result.isMember("code")) {
+                // 绑定过程抛出的参数错误，保留其 code/msg
+                invoker(200, headerOut, result.toStyledString());
+                return;
+            }
+            (*val_ptr)["seats"] = std::move(result);
+            invoker(200, headerOut, val_ptr->toStyledString());
+        });
     });
 
     // 回显当前座位绑定与发送统计（design.md §6.4），供排障与幂等判断
@@ -2302,8 +2311,11 @@ void installWebApi() {
         if (!sfu) {
             throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
         }
-        val["seats"] = sfu->getSeatInfoList();
-        invoker(200, headerOut, val.toStyledString());
+        auto val_ptr = std::make_shared<Json::Value>(val);
+        sfu->getSeatInfoListAsync([invoker, headerOut, val_ptr](Json::Value seats) mutable {
+            (*val_ptr)["seats"] = std::move(seats);
+            invoker(200, headerOut, val_ptr->toStyledString());
+        });
     });
 
     // 获取WebRTCProxyPlayer 连接信息
