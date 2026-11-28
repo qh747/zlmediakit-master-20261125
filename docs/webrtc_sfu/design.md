@@ -341,17 +341,19 @@ Uplink 固定占前两条（audio、video），下行 Seat 从 `mid` 2 起成对
 响应：
 
 ```json
-{"code": 0, "seats": [{"seat_id": "1", "rtp_id": "alice", "bound": true}]}
+{"code": 0, "seats": [{"seat_id": "1", "rtp_id": "alice", "bound": true, "resolved": true, "stream": "alice"}]}
 ```
 
-语义是整表声明。未出现在 `seats` 里的已绑定座位视为空置，会被解绑并触发 `onSourceSwitch`。服务端把整表一次加锁比对后按差量应用，未变化的座位不受影响。该接口幂等，重复调用同一份表结果相同。
+`bound` 表示声明生效（该座位有占用者），`resolved` 表示声明已解析到一颗实际存在的源。两者正交：成员断线后座位保留声明（`bound: true`）而清掉解析缓存（`resolved: false`）。绑定允许在成员首个 RTP 包之前下发，那时 `resolved` 就是 `false`。
+
+语义是整表声明。未出现在 `seats` 里的已绑定座位视为空置，会被解绑并触发 `onSourceSwitch`。服务端把整表一次加锁比对后按差量应用，未变化的座位不受影响。该接口幂等，重复调用同一份表结果相同。取源失败不会让整次调用报错；拼错 `stream` 表现为该座位一直 `resolved: false`，排查靠回显里的 `stream`。
 
 **`POST /index/api/webrtc_sfu_info`**
 
 请求 `{"id": "..."}`，返回当前绑定情况。它包一层已存在的 `getSendTrackInfoList()`。
 
 ```json
-{"code": 0, "seats": [{"seat_id": "1", "rtp_id": "alice", "video": {"mid": "2", "ssrc": 65538, "packets": 1234}, "audio": {"mid": "3", "ssrc": 65539, "packets": 5678}}]}
+{"code": 0, "seats": [{"seat_id": "1", "rtp_id": "alice", "bound": true, "resolved": true, "stream": "alice", "video": {"mid": "2", "ssrc": 65538, "packets": 1234}, "audio": {"mid": "3", "ssrc": 65539, "packets": 5678}}]}
 ```
 
 用途是排障与幂等判断，不做业务逻辑。
@@ -394,13 +396,22 @@ WebRtcPluginManager::Instance().registerPlugin("sfu", push_plugin<WebRtcSfuTrans
 
 ```cpp
 struct SeatBinding {
-    std::string rtp_id;               // 上游标识，userId
-    std::string video_mid, audio_mid; // 该座位一对 m-line
-    RtspMediaSource::Ptr source;      // 当前绑定源，空表示座位空置
+    std::string rtp_id;               // 声明：上游标识，userId
+    std::string video_mid, audio_mid; // 声明：该座位一对 m-line
+    std::string stream;               // 声明：要读的 MediaTuple.stream
+    std::weak_ptr<RtspMediaSource> source; // 解析结果缓存，空表示尚未解析
     RtspMediaSource::RingType::RingReader::Ptr video_reader, audio_reader;
 };
 std::map<std::string /*seat_id*/, SeatBinding> _seats;
 ```
+
+座位拆成两个正交状态：**Seat Declaration**（`rtp_id` + `stream` + 一对 mid，要读什么）
+与 **Seat Resolution**（解析到的那颗 `RtspMediaSource`）。回显里 `bound` 报前者，
+`resolved` 报后者。理由见 `docs/adr/0003-sfu-seat-source-resolution.md`。
+
+`source` 刻意是弱引用：座位不能给一颗已注销的源续命，否则解复用模式下重连的发布者会
+查到旧对象而被判 `already publishing`。`stream` 与 `source` 分离，是因为源可能还没注册，
+而座位必须照样绑定成功。
 
 ### 7.4 绑定流程
 
@@ -409,12 +420,15 @@ std::map<std::string /*seat_id*/, SeatBinding> _seats;
 `bindSeats` 按以下顺序处理。
 
 1. 持锁，把传入的表按 `seat_id` 与当前 `_seats` 做三路比较，得到新增、变化、未变、需解绑四类 `seat_id`。未变的座位不动，直接跳过后续步骤。
-2. 对新增与变化的 `seat_id` 调用 `MediaSource::findAsync` 取源。任一失败则整次调用返回错误，不改动任何座位。这一步在锁外，因为它对内是异步回调。
+2. 校验声明：`rtp_id` 非空时 `stream` 必填。**不校验源是否存在，也不因取源失败而整次调用报错**——源可能还没注册（成员尚未发出首个 RTP 包），绑定必须照样生效，由第 6 步在源注册后补解析。差量比较只看声明，不看源：把源纳入比较会让一次源注销看起来像整表都变了，逐座位重打 `source_switch`。
 3. 持锁，对新增与变化的 `seat_id` 各自单独发换源信号：清该座位一对 `MediaTrack` 的 `rtp_id`，各自调 `switch_corrector.onSourceSwitch()`，然后断开旧 reader，打一条 `[seat=N] source_switch` 日志。注意这里不调 `clearSendRtpMap()`，它对全表生效，粒度不对。
-4. 对新增与变化的 `seat_id` 写 `rtp_id`，对该源的 video/audio `Track` 各自 `attach(getPoller(), true)`，设 `setReadCB`。回调里调 `onSendRtp(rtp, flush, false, track, nullptr, &rtp_id, &mid)`，显式传 `track` 与 `bind_mid`。源缺少某类型 `Track` 时，对应 `mid` 保持空置。
-5. 对需解绑的 `seat_id`，断开两个 reader，清 `rtp_id`，两个 `MediaTrack` 各自 `onSourceSwitch()`。m-line 保持 `sendonly`，只是不再有包。
+4. 对新增与变化的 `seat_id` 写 `rtp_id` / `stream`，按 `(vhost, app, stream)` 查一次 `MediaSource` 全局表，查到了就对 video/audio `Track` 各自 `attach(getPoller(), true)` 并设 `setReadCB`；查不到则留空，等第 6 步。回调里调 `onSendRtp(rtp, flush, false, track, nullptr, &rtp_id, &mid)`，显式传 `track` 与 `bind_mid`。源缺少某类型 `Track` 时，对应 `mid` 保持空置。
+5. 对需解绑的 `seat_id`，断开两个 reader，清 `rtp_id` 与 `stream`，两个 `MediaTrack` 各自 `onSourceSwitch()`。m-line 保持 `sendonly`，只是不再有包。
+6. 监听 `kBroadcastMediaChanged`，按 tuple 对账：`app` 与房间不同则忽略；注册事件把声明匹配、尚未解析或无 ring 的座位重新解析并补挂（解析到不同实例时按一次换源处理，因为新实例的 seq/ts 重新编号）；注销事件断开 reader 并清 `source`，**保留** `rtp_id` / `stream` / mids。回调只按值拷出 tuple 与事件类型，不得携带 `sender` 引用——注销事件在 `~MediaSource` 中发出，那时 `shared_from_this()` 会抛 `bad_weak_ptr`。
 
 第 4 步的显式传参是关键。既有 `onSendRtp` 的自动挑 track 逻辑（`webrtc/WebRtcTransport.cpp:1794-1821`）按「同类型且 `rtp_id` 为空」挑第一个，多人场景下会挑错座位。显式传 `track` 绕过这段逻辑。
+
+**按 tuple 查全局表，而不是自建注册表。** 同一 `(vhost, app, stream)` 在 `[rtsp] directProxy=0`（解复用）时由 muxer 内另一颗 `RtspMediaSource` 承载媒体，`directProxy=1` 时由 push 的 `RtspMediaSourceImp` 自身承载。缓存源对象身份只有一种模式成立；查全局表两种都成立。详见 ADR 0003。
 
 `clearSendRtpMap()` 仍然是收尾手段，只在 transport 关闭或房间清空时调用一次。它原本零调用点，本设计把它用在「整条连接的最后一次解绑」，而不是每次换人。
 

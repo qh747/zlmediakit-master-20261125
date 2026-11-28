@@ -52,9 +52,18 @@ public:
         // 该座位一对 m-line
         // The m-line pair of this seat
         std::string video_mid, audio_mid;
-        // 当前绑定源，空表示座位空置
-        // Currently bound source; empty means the seat is vacant
-        RtspMediaSource::Ptr source;
+        // 声明的目标 stream：座位要读的是 (房间 vhost, app, 这个 stream) 那条流。
+        // 源可能还没注册，所以这里只记声明，重解析与回显都以它为准（ADR 0003）。
+        // Declared target stream: this seat reads the flow at (room vhost, app, this
+        // stream). The source may not be registered yet, so only the declaration is stored
+        // here; re-resolution and echo both key off it (ADR 0003).
+        std::string stream;
+        // 声明解析出来的源（Seat Resolution）。弱引用：源注销后座位不能把它续命，
+        // 否则解复用模式下重连的发布者会查到旧对象而被判 "already publishing"（ADR 0003）。
+        // The source a declaration resolved to (Seat Resolution). Weak on purpose: a seat
+        // must not keep a deregistered source alive, or in the demultiplexing path a
+        // reconnecting publisher would find the old object and be told "already publishing".
+        std::weak_ptr<RtspMediaSource> source;
         RtspMediaSource::RingType::RingReader::Ptr video_reader, audio_reader;
     };
 
@@ -140,17 +149,25 @@ private:
     // 断开一个座位的读取并通知校正器换源；调用方须持有 _seats_mtx
     // Detach a seat's readers and signal the corrector; the caller must hold _seats_mtx
     void detachSeatLocked(SeatBinding &binding);
-    // 给一个座位挂上源的 video/audio 读取（源尚无 ring 或无 MediaTrack 时跳过）；调用方须持有 _seats_mtx
-    // Attach the source's video/audio readers to a seat (skipped when the source has no ring
-    // or no MediaTrack yet); the caller must hold _seats_mtx
+    // 给一个座位挂上源的 video/audio 读取（源尚未解析或无 ring 时跳过）；调用方须持有 _seats_mtx
+    // Attach the source's video/audio readers to a seat (skipped when the source is not
+    // resolved yet or has no ring); the caller must hold _seats_mtx
     void attachReadersLocked(SeatBinding &binding);
-    // 源注册时补挂尚未挂上的 reader；由 kBroadcastMediaChanged 监听调用
-    // Attach readers still missing when a source registers; invoked by the kBroadcastMediaChanged listener
-    void onRoomSourceRegistered(MediaSource &sender);
+    // 源注册/注销时按 tuple 对账：注册则重新解析并补挂，注销则断开并清缓存
+    // Reconcile seats against a source registration/deregistration, matched by tuple:
+    // re-resolve and attach on registration, detach and drop the cache on deregistration.
+    // Invoked by the kBroadcastMediaChanged listener.
+    void onRoomSourceChanged(const MediaTuple &tuple, bool regist);
     // bindSeatsAsync / getSeatInfoListAsync 在 transport 线程上的实际实现
     // The actual implementations of bindSeatsAsync / getSeatInfoListAsync on the transport thread
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
     Json::Value getSeatInfoListOnTransportThread();
+    // 对账单个座位。regist 为 true 表示源刚注册、false 表示源已注销：后者断开并清缓存，
+    // 前者重新解析并在实例变化时按一次换源处理。调用方须持有 _seats_mtx
+    // Reconcile one seat. regist == true means the source just registered and false means it
+    // deregistered: the latter detaches and drops the cache, the former re-resolves and treats
+    // a changed instance as one source switch. The caller must hold _seats_mtx.
+    void reconcileSeatLocked(SeatBinding &binding, bool regist);
 
 private:
     // 断连续推延时

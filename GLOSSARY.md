@@ -62,6 +62,15 @@ _Avoid_: offer 模板
 **Occupant**
 The Member currently bound to a Seat.
 
+**Seat Declaration**
+What a Seat is asked to read, independent of whether that flow exists: an `rtp_id` (the Occupant's `userId`), a `stream`, and the pair of `mid`s. Stored for as long as the Seat is occupied, including across the target member going offline.
+
+**Seat Resolution**
+A Seat Declaration having been resolved to an actual `RtspMediaSource` in the global MediaSource table, keyed by `(vhost, app, stream)`. Resolution is a cache, not an identity: it is dropped when the source deregisters and redone when a source with the same tuple registers again, possibly as a different object.
+_Avoid_: bound, 绑定成功 (both conflate declaration with resolution)
+
+A Seat Declaration and its Resolution are orthogonal: `bound` reports the former, `resolved` the latter.
+
 **Member**
 A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
 _Avoid_: 参会者对象, peer

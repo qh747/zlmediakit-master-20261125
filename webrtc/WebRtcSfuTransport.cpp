@@ -17,51 +17,42 @@ using namespace toolkit;
 
 namespace mediakit {
 
-// 房间成员上行源登记表。
-// 参会者可能还没发出首个 RTP 包就已被别人绑定，此时源尚未注册进 MediaSource 全局表
-// （RtspMediaSource 的 ring 在首包到达时才创建，setSdp 也只在 ring 存在时才 regist）。
-// 因此 SFU 自己按 (app, stream) 维护一份弱引用表，让绑定不依赖媒体是否已开流。
-// Registry of room members' uplink sources.
-// A participant may be bound by someone else before sending a single RTP packet, and at
-// that point the source is not yet registered in the global MediaSource table
-// (RtspMediaSource creates its ring on the first packet, and setSdp only calls regist()
-// when the ring already exists). The SFU therefore keeps its own weak-reference table
-// keyed by (app, stream), so binding does not depend on the media having started.
-static std::mutex s_room_src_mtx;
-static std::map<std::pair<std::string, std::string>, std::weak_ptr<RtspMediaSource>> s_room_src;
-
-static void registerRoomSource(const std::string &app, const std::string &stream, const RtspMediaSource::Ptr &src) {
-    if (app.empty() || stream.empty() || !src) {
-        return;
+// 按房间 tuple 解析座位要读的源。
+// 关键在于不缓存源对象身份：同一 (vhost, app, stream) 在 [rtsp] directProxy=0（解复用）
+// 时由 muxer 内另一颗 RtspMediaSource 承载媒体，在 directProxy=1 时由 push 的
+// RtspMediaSourceImp 自身承载；只有查全局表能同时覆盖两种模式（ADR 0003）。
+// Resolve the source a seat reads, by the room tuple.
+// The point is not to cache source identity: the same (vhost, app, stream) is carried by
+// another RtspMediaSource inside the muxer when [rtsp] directProxy=0 (demultiplexing),
+// and by the pushed RtspMediaSourceImp itself when directProxy=1. Only the global table
+// covers both modes (ADR 0003).
+static RtspMediaSource::Ptr resolveSeatSource(const MediaTuple &self, const std::string &target_stream) {
+    if (self.app.empty() || target_stream.empty()) {
+        return nullptr;
     }
-    std::lock_guard<std::mutex> lock(s_room_src_mtx);
-    s_room_src[{app, stream}] = src;
+    // MediaSource::find 内部会按 enableVhost 自行回落 DEFAULT_VHOST，与 vhostMatches 用的是同一套
+    // 归一化，两处口径必须一致，否则会出现"事件匹配上、解析却查到别的 vhost"。
+    // MediaSource::find falls back to DEFAULT_VHOST by enableVhost itself, the same
+    // normalization vhostMatches applies. The two must agree, or an event can match a seat
+    // while resolution queries a different vhost.
+    return dynamic_pointer_cast<RtspMediaSource>(
+        MediaSource::find(RTSP_SCHEMA, self.vhost, self.app, target_stream));
 }
 
-static void unregisterRoomSource(const std::string &app, const std::string &stream, const RtspMediaSource::Ptr &src) {
-    std::lock_guard<std::mutex> lock(s_room_src_mtx);
-    auto it = s_room_src.find({app, stream});
-    if (it != s_room_src.end()) {
-        auto current = it->second.lock();
-        if (!current || current == src) {
-            s_room_src.erase(it);
-        }
-    }
-}
-
-static RtspMediaSource::Ptr findRoomSource(const std::string &vhost, const std::string &app, const std::string &stream) {
-    {
-        std::lock_guard<std::mutex> lock(s_room_src_mtx);
-        auto it = s_room_src.find({app, stream});
-        if (it != s_room_src.end()) {
-            if (auto src = it->second.lock()) {
-                return src;
-            }
-        }
-    }
-    // 退化为按媒体注册表查找（成员已开流的情形）
-    // Fall back to the media registry lookup (the member has already started publishing)
-    return dynamic_pointer_cast<RtspMediaSource>(MediaSource::find(RTSP_SCHEMA, vhost, app, stream));
+// 两个 vhost 是否指同一颗源表分区。enableVhost=0（默认）时所有 vhost 都并进
+// DEFAULT_VHOST，因此事件里的原值与本 transport 记下的值不能直接比较。
+// 归一化必须与 MediaSource 构造时那一处完全一致（src/Common/MediaSource.cpp:80-82）。
+// Whether two vhosts denote the same source-table partition. With enableVhost=0 (the
+// default) every vhost collapses into DEFAULT_VHOST, so the raw value an event carries
+// cannot be compared directly against the one this transport recorded. The normalization
+// must match the one used when MediaSource is constructed (src/Common/MediaSource.cpp:80-82).
+static bool vhostMatches(const std::string &lhs, const std::string &rhs) {
+    auto normalize = [](const std::string &vhost) -> const std::string & {
+        static const std::string kDefault = DEFAULT_VHOST;
+        GET_CONFIG(bool, enableVhost, General::kEnableVhost);
+        return (!enableVhost || vhost.empty()) ? kDefault : vhost;
+    };
+    return normalize(lhs) == normalize(rhs);
 }
 
 WebRtcSfuTransport::Ptr WebRtcSfuTransport::create(const EventPoller::Ptr &poller,
@@ -93,9 +84,6 @@ WebRtcSfuTransport::WebRtcSfuTransport(const EventPoller::Ptr &poller,
     _uplink_src_ownership = ownership;
     _continue_push_ms = option.continue_push_ms;
     CHECK(_uplink_src);
-    // 登记为房间成员的上行源，供其他成员按 (app, stream) 绑定
-    // Register this participant's uplink source so others can bind it by (app, stream)
-    registerRoomSource(_media_info.app, _media_info.stream, _uplink_src);
 }
 
 void WebRtcSfuTransport::onCreate() {
@@ -111,27 +99,35 @@ void WebRtcSfuTransport::onCreate() {
     weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
     NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastMediaChanged,
         [weak_self](BroadcastMediaChangedArgs) {
-            if (!bRegist) {
-                return;
-            }
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 return;
             }
-            // 本回调在推流端线程触发（MediaSource::regist() 里 NOTICE_EMIT），
-            // 而补挂 reader 会在 ring->attach 上校验线程亲和，跨线程会抛异常并
-            // 穿过 NOTICE_EMIT 落进推流链路。因此把补挂动作派发回 transport 线程。
-            // 用 shared_from_this 保活源对象，避免派发期间源被销毁产生悬垂引用。
+            // 只按值拷出 tuple 与事件类型，绝不把 sender 的引用或 shared_from_this()
+            // 带进异步任务：注销事件是在 ~MediaSource 里发出的，那一刻对象引用计数已归零，
+            // shared_from_this() 会抛 bad_weak_ptr。tuple 是唯一在两种时机都可靠的判据。
+            // Capture only the tuple and the event kind by value; never carry the sender
+            // reference or shared_from_this() into the async task. The deregistration event
+            // is emitted from ~MediaSource, when the object's refcount is already zero and
+            // shared_from_this() throws bad_weak_ptr. The tuple is the only key that holds
+            // at both moments.
+            auto tuple = sender.getMediaTuple();
+            // bRegist 是宏展开出来的引用式形参，按值拷一份再进异步任务，避免引用悬垂
+            // bRegist is a reference-like macro parameter; copy it by value before entering
+            // the async task so the reference cannot dangle
+            bool regist = bRegist;
+            // 本回调在推流端线程触发（MediaSource::regist()/unregist() 里 NOTICE_EMIT），
+            // 而挂/断 reader 会走 ring->attach 与 reader 析构，二者都要求线程亲和，
+            // 跨线程会抛异常并穿过 NOTICE_EMIT 落进推流/销毁链路。因此派发回 transport 线程。
             // This callback fires on the publisher's thread (NOTICE_EMIT inside
-            // MediaSource::regist()), while attaching readers goes through ring->attach,
-            // which asserts thread affinity: a cross-thread call throws and the exception
-            // would propagate through NOTICE_EMIT into the publishing path. So the attach
-            // work is dispatched back onto the transport thread. shared_from_this keeps the
-            // source alive, so it cannot be destroyed mid-dispatch and leave a dangling ref.
-            auto src = sender.shared_from_this();
-            strong_self->getPoller()->async([weak_self, src]() {
+            // MediaSource::regist()/unregist()), while attaching and detaching readers goes
+            // through ring->attach and reader destruction, both of which require thread
+            // affinity: a cross-thread call throws and would propagate through NOTICE_EMIT
+            // into the publishing or teardown path. So the work is dispatched back onto the
+            // transport thread.
+            strong_self->getPoller()->async([weak_self, tuple, regist]() {
                 if (auto self = weak_self.lock()) {
-                    self->onRoomSourceRegistered(*src);
+                    self->onRoomSourceChanged(tuple, regist);
                 }
             }, false);
         });
@@ -198,9 +194,6 @@ void WebRtcSfuTransport::onDestory() {
     // 流量统计事件广播
     // Broadcast the flow statistics event
     GET_CONFIG(uint32_t, iFlowThreshold, General::kFlowThreshold);
-    // 本 transport 不再作为成员源提供者
-    // This transport no longer provides a source for the room
-    unregisterRoomSource(_media_info.app, _media_info.stream, _uplink_src);
     // 注销源注册监听，避免 tag 悬垂
     // Remove the source-registration listener so the tag cannot dangle
     NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
@@ -269,24 +262,28 @@ void WebRtcSfuTransport::detachSeatLocked(SeatBinding &binding) {
     // the next bound source is treated as a source switch
     binding.video_reader.reset();
     binding.audio_reader.reset();
-    binding.source = nullptr;
+    binding.source.reset();
+    // 声明一并清掉：这是"座位空出去"，与源注销时只清缓存不同（见 reconcileSeatLocked）
+    // The declaration goes too: this is "the seat emptied out", unlike a source
+    // deregistration, which only drops the cache (see reconcileSeatLocked)
     binding.rtp_id.clear();
+    binding.stream.clear();
     switchSeatTracksLocked(binding, "");
 }
 
 void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
-    auto src = binding.source;
+    auto src = binding.source.lock();
     if (!src) {
         return;
     }
     auto ring = src->getRing();
     if (!ring) {
         // 源尚无 ring：推流方还没发出首个 RTP 包（RtspMediaSource 的 ring 在首包时才创建，
-        // setSdp 也只在 ring 存在时才 regist）。等它注册后再补挂，见 onRoomSourceRegistered。
+        // setSdp 也只在 ring 存在时才 regist）。等它注册后再补挂，见 onRoomSourceChanged。
         // The source has no ring yet: the publisher has not sent its first RTP packet
         // (RtspMediaSource creates the ring on that first packet, and setSdp only calls
         // regist() when the ring already exists). Attach once it registers; see
-        // onRoomSourceRegistered.
+        // onRoomSourceChanged.
         return;
     }
 
@@ -349,23 +346,87 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
     attach_track(TrackAudio, binding.audio_mid, binding.audio_reader, binding.rtp_id);
 }
 
-void WebRtcSfuTransport::onRoomSourceRegistered(MediaSource &sender) {
+void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, bool regist) {
+    // 房间 ID 就是 app；vhost 也要匹配，否则同名流在另一个 vhost 上的注册/注销会动到本房间的座位。
+    // The room id is the app, and vhost must match too: otherwise a registration or
+    // deregistration of a same-named flow under another vhost would disturb this room's seats.
+    if (tuple.app != _media_info.app || !vhostMatches(tuple.vhost, _media_info.vhost)) {
+        return;
+    }
     // 整条 transport 只注册一个监听（tag==this），避免多座位共用 tag 互相覆盖。
-    // 回调里只补挂 reader，不再记 source_switch、不再置切换信号：
-    // 源切已经在 bindSeats 时刻生效，重复设置会让日志与校正器基准出现两次切换。
-    // Only one listener is registered per transport (tag == this), so multiple seats
-    // cannot overwrite each other's tag. This callback only attaches missing readers and
-    // deliberately does not log source_switch or signal the corrector again: the source
-    // switch already took effect at bindSeats time, and repeating it would log twice and
-    // shift the corrector's baseline twice.
+    // 对账只在"声明存在且这次事件确实能改善/恶化它"时动座位：注册时补解析尚未可用的源，
+    // 注销时断读并清缓存。两者都不重打 source_switch，源切已在 bindSeats 时刻留痕；
+    // 唯一例外是重解析到**另一个源实例**，那属于真的换源，见 reconcileSeatLocked。
+    // Only one listener is registered per transport (tag == this), so multiple seats cannot
+    // overwrite each other's tag. Reconcile only touches a declared seat that this event can
+    // actually improve or spoil: registration resolves a source that was not usable yet,
+    // deregistration detaches the readers and drops the cache. Neither re-logs source_switch,
+    // which already happened at bindSeats time. The one exception is resolving a *different*
+    // source instance, which is a real source switch; see reconcileSeatLocked.
     std::lock_guard<std::mutex> lock(_seats_mtx);
     for (auto &pr : _seats) {
-        auto &binding = pr.second;
-        if (binding.source && binding.source.get() == &sender
-            && (!binding.video_reader || !binding.audio_reader)) {
-            attachReadersLocked(binding);
+        if (pr.second.stream == tuple.stream) {
+            reconcileSeatLocked(pr.second, regist);
         }
     }
+}
+
+void WebRtcSfuTransport::reconcileSeatLocked(SeatBinding &binding, bool regist) {
+    // 空位没有声明，不参与对账。判据必须是 rtp_id：绑定入口对 rtp_id 为空的行只跳过
+    // 声明校验，仍会写入 stream，所以"stream 非空"不代表有占用者。
+    // A vacant seat has no declaration and takes no part in reconciliation. The criterion
+    // must be rtp_id: the bind entry point only skips validation for rows with an empty
+    // rtp_id but still stores their stream, so a non-empty stream does not imply an occupant.
+    if (binding.rtp_id.empty()) {
+        return;
+    }
+    if (!regist) {
+        // 源注销：断 reader、丢掉解析缓存，但保留声明（rtp_id / stream / mids）。
+        // 座位不能继续挂在一颗再也不会被写入的源上，否则画面会永久定格；
+        // 也不能强引用住它，否则重连续推的发布者会查到旧对象而被判 already publishing。
+        // 这里不调 detachSeatLocked：那会清掉 rtp_id 并从校正器视角"解绑"一个仍被
+        // 声明的座位，而声明并没有变。断读即断开媒体通路，等源重新注册后重解析。
+        // Deregistration: drop the readers and the resolution cache, keep the declaration
+        // (rtp_id / stream / mids). A seat must not stay attached to a source that will
+        // never be written again, or the picture freezes forever; it also must not hold a
+        // strong reference, or a reconnecting publisher would find the old object and be
+        // told "already publishing". detachSeatLocked is deliberately not used here: it
+        // also clears rtp_id, which would read as unbinding a seat that is still declared.
+        binding.video_reader.reset();
+        binding.audio_reader.reset();
+        binding.source.reset();
+        return;
+    }
+    // 源注册：重新解析，并在实例变化时按一次换源处理。已经解析到同一实例且 ring 就绪的
+    // 座位不动，避免无谓地重挂 reader（重挂会把当前 GOP 缓存再灌一遍）。
+    // Registration: resolve again, and treat a changed instance as one source switch. A seat
+    // already resolved to the same instance with a ready ring is left alone, so readers are
+    // not needlessly re-attached (re-attaching replays the whole cached GOP).
+    auto current = binding.source.lock();
+    auto src = resolveSeatSource(_media_info, binding.stream);
+    if (!src) {
+        // 注册事件的源解析不到自己：可能是本 transport 的 vhost/app/stream 与事件不完全一致，
+        // 保持现状，不做破坏性改动。
+        // The event's source does not resolve for this seat: the transport's
+        // vhost/app/stream may not line up exactly with the event. Keep the status quo
+        // rather than making a destructive change.
+        return;
+    }
+    if (src.get() == current.get() && current->getRing() && binding.video_reader && binding.audio_reader) {
+        return;
+    }
+    if (src.get() != current.get()) {
+        // 解析到的是另一个实例（重连续推新建的源），它的 seq/ts 重新编号，
+        // 必须当作一次换源，否则接收端 jitter buffer 会把编号回退判成丢包/乱序。
+        // A different instance was resolved (a source recreated by a reconnecting
+        // publisher): its seq/ts restarts, so this must count as a source switch, or the
+        // receiver's jitter buffer reads the renumbering as loss or reordering.
+        switchSeatTracksLocked(binding, binding.rtp_id);
+        binding.video_reader.reset();
+        binding.audio_reader.reset();
+    }
+    binding.source = src;
+    attachReadersLocked(binding);
 }
 
 void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb) {
@@ -409,6 +470,34 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
             cb(Json::Value(Json::arrayValue));
         }
     }, false);
+}
+
+// 座位声明与解析状态的公共回显字段。两个回显接口必须口径一致，否则调用方无法用一个
+// 接口的结果去校验另一个。
+// The echo fields shared by both seat-reporting endpoints. They must agree, or a caller
+// cannot use one endpoint's response to check the other's.
+static void fillSeatState(Json::Value &item, const std::string &seat_id, const std::string &rtp_id,
+                          const std::string &stream, bool resolved) {
+    item["seat_id"] = seat_id;
+    item["rtp_id"] = rtp_id.empty() ? Json::Value(Json::nullValue) : Json::Value(rtp_id);
+    // bound 表示"声明式绑定已生效"（该座位有占用者），不表示源已能解析、更不表示媒体已在流动：
+    // 绑定允许在 DTLS 之前、源首个 RTP 包之前下发。resolved 表示声明已解析到一颗实际存在的
+    // 源（Seat Resolution）。两者正交：成员断线会保留声明(bound=true)而清缓存(resolved=false)。
+    // 见 GLOSSARY.md 与 ADR 0003。
+    // bound means the declarative binding is in effect (the seat has an occupant). It does
+    // not mean the source is resolvable, let alone that media is flowing: a binding may
+    // arrive before DTLS and before the source's first RTP packet. resolved means the
+    // declaration has been resolved to a source that exists (Seat Resolution). They are
+    // orthogonal: a member going offline keeps the declaration (bound=true) while dropping
+    // the cache (resolved=false). See GLOSSARY.md and ADR 0003.
+    item["bound"] = !rtp_id.empty();
+    item["resolved"] = resolved;
+    // 回显声明的 stream，让调用方能核对拼写：源解析失败时这是唯一的排查线索
+    // （ADR 0003：拼错 stream 不再当场报错）。
+    // Echo the declared stream so the caller can verify the spelling: when resolution
+    // fails this is the only clue left (ADR 0003: a misspelled stream is no longer
+    // rejected outright).
+    item["stream"] = stream.empty() ? Json::Value(Json::nullValue) : Json::Value(stream);
 }
 
 Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &seats) {
@@ -465,20 +554,25 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         }
     }
 
-    // 2. 锁外取源：任一失败整表不生效（先取齐再动座位表）
-    // 2. Resolve sources outside the lock: if any fails the whole call has no effect
-    // (resolve everything first, then touch the seat table)
-    std::map<std::string /*seat_id*/, RtspMediaSource::Ptr> resolved;
+    // 2. 声明校验：rtp_id 非空时必须给出 stream。这里不再解析源，也不再因源缺失而
+    //    整表失败：源可能尚未注册（成员还没发首个 RTP 包），绑定必须照样生效，
+    //    由 onRoomSourceChanged 在源注册后补解析（ADR 0003）。
+    // 2. Validate the declaration: a non-empty rtp_id requires a stream. Sources are no
+    //    longer resolved here, and a missing source no longer fails the whole call: the
+    //    source may not be registered yet (the member has not sent its first RTP packet),
+    //    and the binding must take effect anyway; onRoomSourceChanged resolves it once the
+    //    source registers (ADR 0003).
     for (auto &d : desired) {
         if (d.rtp_id.empty()) {
-            // 空置座位
-            // Vacant seat
+            // 空置座位。rtp_id 为空即无声明，此时 stream 一律忽略，避免出现
+            // "bound=false 却 resolved=true" 这种自相矛盾的回显。
+            // A vacant seat: an empty rtp_id means no declaration, so any stream is ignored
+            // outright, which rules out the self-contradictory echo of bound=false with
+            // resolved=true.
+            d.stream.clear();
             continue;
         }
         CHECK(!d.stream.empty(), "stream is required when rtp_id is set");
-        auto rtsp_src = findRoomSource(DEFAULT_VHOST, _media_info.app, d.stream);
-        CHECK(rtsp_src, "media source not found: " + _media_info.app + "/" + d.stream);
-        resolved[d.seat_id] = rtsp_src;
     }
 
     Json::Value result(Json::arrayValue);
@@ -492,13 +586,25 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         for (auto &d : desired) {
             wanted.insert(d.seat_id);
             auto it = _seats.find(d.seat_id);
-            auto new_src = resolved.count(d.seat_id) ? resolved[d.seat_id] : nullptr;
+            // 差量判定只看声明，不看源：源是否已解析由注册事件驱动，与调用方的意图无关。
+            // 若把源纳入比较，一次源注销就会让整张表看起来"变了"，逐座位重打 source_switch。
+            // The diff compares declarations only, never the source: whether a source is
+            // resolved is driven by registration events, not by the caller's intent.
+            // Folding the source into the comparison would make one deregistration look
+            // like a change on every seat and re-log source_switch for each of them.
             bool unchanged = it != _seats.end()
                              && it->second.rtp_id == d.rtp_id
                              && it->second.video_mid == d.video_mid
                              && it->second.audio_mid == d.audio_mid
-                             && it->second.source.get() == new_src.get();
+                             && it->second.stream == d.stream;
             if (unchanged) {
+                // 声明没变，但源可能在此期间注册或重建了。交给与注册事件同一条对账路径，
+                // 免得两处各写一遍"解析 + 挂读"并且规则分叉。
+                // The declaration is unchanged, but the source may have registered or been
+                // recreated meanwhile. Hand it to the same reconciliation path the
+                // registration event uses, so "resolve then attach" is not written twice
+                // with drifting rules.
+                reconcileSeatLocked(it->second, true);
                 continue;
             }
 
@@ -513,6 +619,7 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
             binding.rtp_id = d.rtp_id;
             binding.video_mid = d.video_mid;
             binding.audio_mid = d.audio_mid;
+            binding.stream = d.stream;
             // 源切换在 bind 时刻生效，不是等首包到达才生效；解绑同样要重置基准，
             // 这样下一次绑定源的首包才会被当作一次新的源切换。
             // The switch takes effect at bind time, not when the first packet arrives.
@@ -520,12 +627,12 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
             // bound source is treated as a fresh source switch.
             WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
             switchSeatTracksLocked(binding, binding.rtp_id);
-            binding.source = new_src;
-            // 先入表再挂读：onRoomSourceRegistered 只在表里找座位，
+            binding.source = resolveSeatSource(_media_info, binding.stream);
+            // 先入表再挂读：onRoomSourceChanged 只在表里找座位，
             // 顺序颠倒会让“源注册时补挂”找不到这个刚绑定的座位
-            // Insert into the table before attaching readers: onRoomSourceRegistered
-            // only searches the table, so reversing the order would hide this freshly
-            // bound seat from the late source-registration attach
+            // Insert into the table before attaching readers: onRoomSourceChanged only
+            // searches the table, so reversing the order would hide this freshly bound
+            // seat from the late source-registration attach
             auto &stored = _seats[d.seat_id] = std::move(binding);
             attachReadersLocked(stored);
         }
@@ -546,18 +653,12 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         for (auto &d : desired) {
             auto it = _seats.find(d.seat_id);
             Json::Value item;
-            item["seat_id"] = d.seat_id;
-            item["rtp_id"] = (it != _seats.end() && !it->second.rtp_id.empty())
-                                 ? Json::Value(it->second.rtp_id) : Json::Value(Json::nullValue);
-            // bound 表示"声明式绑定已生效"（座位表里该位有占用者且有源），不表示媒体已在流动：
-            // 绑定允许在 DTLS 之前下发，那时 reader 本来就挂不上。媒体是否真的在发，
-            // 看同一响应里的 packets/bytes。mid 不可发送的情况已在入口校验阶段拒绝。
-            // bound means the declarative binding is in effect (the seat has an occupant and
-            // a source), not that media is flowing: a binding may arrive before DTLS, when no
-            // reader can attach yet. Whether media is actually being sent is shown by the
-            // packets/bytes in this same response. Non-sendable mids are already rejected
-            // during entry validation.
-            item["bound"] = it != _seats.end() && (bool)it->second.source;
+            if (it != _seats.end()) {
+                fillSeatState(item, d.seat_id, it->second.rtp_id, it->second.stream,
+                              (bool)it->second.source.lock());
+            } else {
+                fillSeatState(item, d.seat_id, "", "", false);
+            }
             result.append(std::move(item));
         }
     }
@@ -570,11 +671,7 @@ Json::Value WebRtcSfuTransport::getSeatInfoListOnTransportThread() {
     for (auto &pr : _seats) {
         auto &binding = pr.second;
         Json::Value item;
-        item["seat_id"] = pr.first;
-        item["rtp_id"] = binding.rtp_id.empty() ? Json::Value(Json::nullValue) : Json::Value(binding.rtp_id);
-        item["stream"] = binding.source ? Json::Value(binding.source->getMediaTuple().stream)
-                                        : Json::Value(Json::nullValue);
-        item["bound"] = (bool)binding.source;
+        fillSeatState(item, pr.first, binding.rtp_id, binding.stream, (bool)binding.source.lock());
 
         for (auto &kv : std::vector<std::pair<const char *, std::string>>{
                  {"video", binding.video_mid}, {"audio", binding.audio_mid}}) {

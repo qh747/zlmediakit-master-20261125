@@ -228,6 +228,13 @@ def main():
     parser.add_argument('--server', type=Path, required=True)
     parser.add_argument('--wait-seconds', type=int, default=10)
     parser.add_argument('--dtls-timeout', type=int, default=45)
+    # rtsp.directProxy=0 让源走解复用：真正承载媒体的是 muxer 内那颗 RtspMediaSource，
+    # 而不是 SFU transport 持有的 RtspMediaSourceImp。座位必须按 tuple 找到它。
+    # directProxy=0 makes the source go through demultiplexing: the source that
+    # actually carries media is the RtspMediaSource inside the muxer, not the
+    # RtspMediaSourceImp held by the SFU transport. Seats must resolve it by tuple.
+    parser.add_argument('--rtsp-direct-proxy', type=int, choices=(0, 1), default=1,
+                        help='value of [rtsp] directProxy (0 = demux/transcode path)')
     args = parser.parse_args()
 
     server = args.server.resolve()
@@ -241,13 +248,25 @@ def main():
         rtsp_port = reserve_port()
         rtc_port = reserve_port()
         overrides = {
-            'general': {'listen_ip': '127.0.0.1'},
+            'general': {'listen_ip': '127.0.0.1',
+                        # 解复用模式下，源要等 muxer 内所有 track 就绪才注册；late publisher
+                        # 场景里 bob 只推音频，而 SDP 声明的 video m-line 永远没有帧，于是
+                        # MediaSink 卡满 wait_track_ready_ms（默认 10s）才放行。这不是座位
+                        # 解析的问题，但默认值会把本用例拖到超时边界，故在本场景收窄它。
+                        # In the demultiplexing path a source registers only once every track
+                        # inside the muxer is ready. In the late-publisher scenario bob sends
+                        # audio only, while the video m-line declared in the SDP never carries
+                        # a frame, so MediaSink waits out wait_track_ready_ms (10s by default).
+                        # That is unrelated to seat resolution, but the default drags this case
+                        # to its timeout edge, so narrow it here.
+                        'wait_track_ready_ms': '2000'},
             'rtc': {'port': str(rtc_port), 'tcpPort': str(rtc_port),
                     'externIP': '127.0.0.1'},
             'api': {'secret': secret},
             'http': {'port': str(http_port), 'sslport': '0', 'rootPath': str(work), 'maxReqSize': '131072'},
             'rtmp': {'port': '0', 'sslport': '0'},
-            'rtsp': {'port': str(rtsp_port), 'sslport': '0'},
+            'rtsp': {'port': str(rtsp_port), 'sslport': '0',
+                     'directProxy': str(args.rtsp_direct_proxy)},
             'rtp_proxy': {'port': '0'},
             'srt': {'port': '0'},
             'shell': {'port': '0'},

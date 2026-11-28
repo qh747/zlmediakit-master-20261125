@@ -2288,6 +2288,8 @@ void installWebApi() {
     // 绑定的效果是把某个 transport 的下行源改写成任意流，不鉴权即等于允许任意人劫持
     // 他人画面。入会（type=sfu）已由 kBroadcastMediaPublish 把关，这里补上同一链路的
     // 后续动作，语义与推流/拉流一致：无人监听该事件时默认放行。
+    // 回显里 bound 表示声明生效、resolved 表示声明已解析到实际存在的源，二者正交，
+    // 取源失败不会让整次调用报错（ADR 0003）。
     // Bind the seat table declared wholesale (design.md §6.4); bound seats absent from
     // seats become vacant. Binding must run on the transport thread (ring->attach requires
     // thread affinity), hence the async callback. Authorization precedes binding:
@@ -2296,6 +2298,9 @@ void installWebApi() {
     // hijack another participant's view. Joining (type=sfu) is already gated by
     // kBroadcastMediaPublish; this covers the next step in the same chain, matching the
     // publish/play semantics: no listener means allow.
+    // In the echo, bound reports the declaration being in effect and resolved reports it
+    // having been resolved to a source that exists; they are orthogonal, and failing to
+    // resolve a source never fails the call (ADR 0003).
     api_regist("/index/api/webrtc_sfu_bind", [](API_ARGS_JSON_ASYNC) {
         CHECK_ARGS("id");
         auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);

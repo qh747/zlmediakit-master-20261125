@@ -259,6 +259,32 @@ def check_seat_bind_api(work, http_port, secret):
     assert echoed['1']['rtp_id'] == 'bob' and echoed['1']['bound'], 'seat 1 should be bound to bob'
     assert echoed['2']['rtp_id'] == 'carol' and echoed['2']['bound'], 'seat 2 should be bound to carol'
     assert echoed['3']['rtp_id'] is None and not echoed['3']['bound'], 'seat 3 should stay empty'
+    # bound 与 resolved 正交（ADR 0003）：这三个成员都还没推过流，所以声明生效(bound=true)
+    # 但源一颗都解析不到(resolved=false)。绑定必须在这种状态下成功，这是 late publisher 路径。
+    # bound and resolved are orthogonal (ADR 0003): none of these members has published yet,
+    # so the declarations are in effect (bound=true) while no source resolves
+    # (resolved=false). Binding must succeed in exactly this state; that is the
+    # late-publisher path.
+    assert all(not echo_['resolved'] for echo_ in echoed.values()), \
+        'seats must report resolved=false before any member publishes: %s' % echoed
+    assert echoed['3'].get('stream') is None, 'vacant seat should echo no stream'
+    assert not echoed['3']['resolved'], 'vacant seat must never resolve a source'
+    assert echoed['1']['stream'] == 'bob', 'seat 1 should echo its declared stream'
+
+    # 1b. 空位带上 stream 也必须被当作空位：rtp_id 为空即无声明，否则回显会出现
+    # bound=false 却 resolved=true 这种自相矛盾的状态。
+    # 1b. A vacant seat carrying a stream must still be treated as vacant: an empty rtp_id
+    # means no declaration, otherwise the echo contradicts itself with bound=false and
+    # resolved=true.
+    vacant_with_stream = [table_bob_carol[0], table_bob_carol[1],
+                          {'seat_id': '3', 'video_mid': '6', 'audio_mid': '7',
+                           'rtp_id': None, 'stream': 'bob'}]
+    echo_vacant = post_json(bind_api, {'id': alice_id, 'seats': vacant_with_stream})
+    assert echo_vacant['code'] == 0, 'bind should succeed: %s' % echo_vacant
+    seat3 = next(s for s in echo_vacant['seats'] if s['seat_id'] == '3')
+    assert not seat3['bound'] and not seat3['resolved'] \
+        and seat3.get('stream') is None, \
+        'a seat declared without rtp_id must ignore its stream: %s' % seat3
 
     # 2. info echo matches the bind table
     info = post_json(info_api, {'id': alice_id})
