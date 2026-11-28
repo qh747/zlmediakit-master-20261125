@@ -457,6 +457,14 @@ public:
      */
     Json::Value getSendTrackInfoList() const;
 
+    /**
+     * 按 mid 查找发送方向的 MediaTrack。
+     * 供子类按座位(mid)精确换源：clearSendRtpMap 对全表生效，粒度不足以只动一个座位。
+     * Look up the send-side MediaTrack by mid, so a subclass can rebind one seat precisely
+     * instead of disturbing the whole table the way clearSendRtpMap does.
+     */
+    MediaTrack *getSendTrackByMid(const std::string &mid);
+
 protected:
 
     // // ice相关的回调 ///  [AUTO-TRANSLATED:30abf693]

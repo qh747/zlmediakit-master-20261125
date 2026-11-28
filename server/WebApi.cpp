@@ -61,6 +61,7 @@
 #include "../webrtc/WebRtcSignalingSession.h"
 #include "../webrtc/WebRtcProxyPlayer.h"
 #include "../webrtc/WebRtcProxyPlayerImp.h"
+#include "../webrtc/WebRtcSfuTransport.h"
 #endif
 
 #if defined(ENABLE_VERSION)
@@ -2215,12 +2216,17 @@ void installWebApi() {
 
         auto &session = static_cast<Session&>(sender);
         auto args = std::make_shared<WebRtcArgsImp<std::string>>(allArgs, sender.getIdentifier());
-        WebRtcPluginManager::Instance().negotiateSdp(session, type, *args, [invoker, val, offer, headerOut](const WebRtcInterface &exchanger) mutable {
+        WebRtcPluginManager::Instance().negotiateSdp(session, type, *args, [invoker, val, offer, headerOut, type](const WebRtcInterface &exchanger) mutable {
             auto &handler = const_cast<WebRtcInterface &>(exchanger);
             try {
                 val["sdp"] = handler.getAnswerSdp(offer);
                 val["id"] = exchanger.getIdentifier();
                 val["type"] = "answer";
+                if (type == "sfu") {
+                    // 会议成员离开时需要 DELETE /index/api/delete_webrtc 的 id+token。
+                    // 仅 sfu 暴露 token：不改动既有 push/play 的删除防护强度。
+                    val["token"] = exchanger.deleteRandStr();
+                }
                 invoker(200, headerOut, val.toStyledString());
             } catch (std::exception &ex) {
                 val["code"] = API::Exception;
@@ -2274,6 +2280,30 @@ void installWebApi() {
         }
         obj->safeShutdown(SockException(Err_shutdown, "deleted by http api"));
         invoker(200, headerOut, "");
+    });
+
+    // 整表声明座位绑定（design.md §6.4）。未出现在 seats 里的已绑定座位视为空置。
+    api_regist("/index/api/webrtc_sfu_bind", [](API_ARGS_JSON_ASYNC) {
+        CHECK_ARGS("id");
+        auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
+        auto sfu = dynamic_pointer_cast<WebRtcSfuTransport>(transport);
+        if (!sfu) {
+            throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
+        }
+        val["seats"] = sfu->bindSeats(allArgs.args["seats"]);
+        invoker(200, headerOut, val.toStyledString());
+    });
+
+    // 回显当前座位绑定与发送统计（design.md §6.4），供排障与幂等判断
+    api_regist("/index/api/webrtc_sfu_info", [](API_ARGS_JSON_ASYNC) {
+        CHECK_ARGS("id");
+        auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
+        auto sfu = dynamic_pointer_cast<WebRtcSfuTransport>(transport);
+        if (!sfu) {
+            throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
+        }
+        val["seats"] = sfu->getSeatInfoList();
+        invoker(200, headerOut, val.toStyledString());
     });
 
     // 获取WebRTCProxyPlayer 连接信息

@@ -1,6 +1,6 @@
 # 01 - PR 2 媒体面骨架（type=sfu）
 
-Status: ready-for-agent
+Status: resolved
 
 ## 目标
 

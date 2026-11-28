@@ -1787,6 +1787,16 @@ Json::Value WebRtcTransportImp::getSendTrackInfoList() const {
     return result;
 }
 
+MediaTrack *WebRtcTransportImp::getSendTrackByMid(const std::string &mid) {
+    for (auto &pr : _ssrc_to_track_send) {
+        auto &track = pr.second;
+        if (track->media && track->media->mid == mid) {
+            return track.get();
+        }
+    }
+    return nullptr;
+}
+
 void WebRtcTransportImp::onSendRtp(const RtpPacket::Ptr &rtp_in, bool flush, bool rtx, MediaTrack *track, const RtpExtContext *ext_ctx, const std::string *rtp_id, const std::string *bind_mid) {
     auto rtp = rtp_in;
     if (!track) {

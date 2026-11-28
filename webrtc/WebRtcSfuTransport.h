@@ -41,8 +41,20 @@ public:
         RtspMediaSource::RingType::RingReader::Ptr video_reader, audio_reader;
     };
 
+    /**
+     * 整表声明座位绑定，按差量应用（design.md §7.4）。
+     * 未出现在 seats 里的已绑定座位视为空置。任一座位取源失败则整次调用不生效。
+     * @param seats 每项含 seat_id、video_mid、audio_mid、rtp_id、stream；rtp_id 为空表示该座位空置
+     * @return 每个座位的应用结果（seat_id / rtp_id / bound）
+     */
+    Json::Value bindSeats(const Json::Value &seats);
+
+    // 回显当前座位表的绑定与发送统计（design.md §6.4）
+    Json::Value getSeatInfoList();
+
 protected:
     ///////WebRtcTransportImp override///////
+    void onCreate() override;
     void onStartWebRTC() override;
     void onDestory() override;
     void onRecvRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp) override;
@@ -76,6 +88,14 @@ protected:
     // 下行座位表：seat_id -> 一对 m-line 与当前绑定源
     std::mutex _seats_mtx;
     std::map<std::string /*seat_id*/, SeatBinding> _seats;
+
+private:
+    // 断开一个座位的读取并通知校正器换源；调用方须持有 _seats_mtx
+    void detachSeatLocked(SeatBinding &binding);
+    // 给一个座位挂上源的 video/audio 读取（源尚无 ring 或无 MediaTrack 时跳过）；调用方须持有 _seats_mtx
+    void attachReadersLocked(SeatBinding &binding);
+    // 源注册时补挂尚未挂上的 reader；由 kBroadcastMediaChanged 监听调用
+    void onRoomSourceRegistered(MediaSource &sender);
 
 private:
     // 断连续推延时

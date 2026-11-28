@@ -150,6 +150,45 @@ def post_sdp(api, offer):
         return json.load(response)
 
 
+def post_json(api, payload):
+    request = urllib.request.Request(api, data=json.dumps(payload).encode(), method='POST')
+    request.add_header('Content-Type', 'application/json')
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+
+def request_status(api, method):
+    """Perform a request and return (status, body text). Some APIs answer with an
+    empty body on success (delete_webrtc), so the body is not parsed as JSON."""
+    request = urllib.request.Request(api, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, response.read().decode(errors='replace')
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(errors='replace')
+
+
+def count_log(work, needle):
+    """Count occurrences in the MediaServer log directory only.
+
+    stdout/stderr of the server process is redirected into work/*.log, and the
+    logger writes the same line to both the console and --log-dir, so scanning
+    all of work would count every event twice.
+    """
+    logs_dir = work / 'logs'
+    total = 0
+    if not logs_dir.exists():
+        return total
+    for path in logs_dir.rglob('*'):
+        if not path.is_file():
+            continue
+        try:
+            total += path.read_text(errors='replace').count(needle)
+        except OSError:
+            pass
+    return total
+
+
 def check_sfu_answer(http_port, secret):
     offer = make_sfu_offer()
     api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=alice&secret=%s'
@@ -182,6 +221,99 @@ def check_sfu_answer(http_port, secret):
 
     assert len(ssrcs) == len(set(ssrcs)), 'downlink SSRCs should not collide: %s' % ssrcs
     print('type=sfu answer mirrors the full-occupancy offer (%d m-lines)' % len(offer_records))
+
+
+def check_seat_bind_api(work, http_port, secret):
+    """Seat binding lifecycle (design.md §6.4 / §7.4): bind, info echo, differential
+    replay without source switches, rebind with exactly one switch, invalid mid
+    rejected without touching the table, unbind, and the delete token."""
+    api_base = 'http://127.0.0.1:%d' % http_port
+
+    # three members each get their own sfu transport and delete token
+    members = {}
+    for user in ('alice', 'bob', 'carol'):
+        api = '%s/index/api/webrtc?type=sfu&app=room1&stream=%s&secret=%s' % (api_base, user, secret)
+        resp = post_sdp(api, make_sfu_offer())
+        assert resp['code'] == 0, 'type=sfu should succeed for %s' % user
+        assert resp.get('token'), 'type=sfu response should carry a delete token'
+        members[user] = resp
+
+    bind_api = '%s/index/api/webrtc_sfu_bind?secret=%s' % (api_base, secret)
+    info_api = '%s/index/api/webrtc_sfu_info?secret=%s' % (api_base, secret)
+    alice_id = members['alice']['id']
+
+    def seat(seat_id, video_mid, audio_mid, user):
+        return {'seat_id': seat_id, 'video_mid': video_mid, 'audio_mid': audio_mid,
+                'rtp_id': user, 'stream': user}
+
+    table_bob_carol = [
+        seat('1', '2', '3', 'bob'),
+        seat('2', '4', '5', 'carol'),
+        seat('3', '6', '7', None),
+    ]
+
+    # 1. bind: seat 1 -> bob, seat 2 -> carol, seat 3 stays empty
+    echo = post_json(bind_api, {'id': alice_id, 'seats': table_bob_carol})
+    assert echo['code'] == 0, 'bind should succeed: %s' % echo
+    echoed = {s['seat_id']: s for s in echo['seats']}
+    assert echoed['1']['rtp_id'] == 'bob' and echoed['1']['bound'], 'seat 1 should be bound to bob'
+    assert echoed['2']['rtp_id'] == 'carol' and echoed['2']['bound'], 'seat 2 should be bound to carol'
+    assert echoed['3']['rtp_id'] is None and not echoed['3']['bound'], 'seat 3 should stay empty'
+
+    # 2. info echo matches the bind table
+    info = post_json(info_api, {'id': alice_id})
+    assert info['code'] == 0, 'info should succeed: %s' % info
+    seats = {s['seat_id']: s for s in info['seats']}
+    assert seats['1']['rtp_id'] == 'bob' and seats['1']['video']['mid'] == '2' \
+        and seats['1']['audio']['mid'] == '3', 'info should echo seat 1 as bob: %s' % seats['1']
+    assert seats['2']['rtp_id'] == 'carol', 'info should echo seat 2 as carol'
+    assert seats['3']['rtp_id'] is None, 'info should echo seat 3 as empty'
+    assert count_log(work, '[seat=1] source_switch') == 1, 'initial bind should switch seat 1 once'
+
+    # 3. replaying the same table must not disturb static seats
+    replay = post_json(bind_api, {'id': alice_id, 'seats': table_bob_carol})
+    assert replay['code'] == 0, 'replay should succeed: %s' % replay
+    assert count_log(work, '[seat=1] source_switch') == 1, 'replay must not switch static seats'
+
+    # 4. rebind seat 1 bob -> alice: exactly one more switch for seat 1
+    table_alice_carol = [seat('1', '2', '3', 'alice'), table_bob_carol[1], table_bob_carol[2]]
+    rebound = post_json(bind_api, {'id': alice_id, 'seats': table_alice_carol})
+    assert rebound['code'] == 0, 'rebind should succeed: %s' % rebound
+    assert count_log(work, '[seat=1] source_switch') == 2, 'rebind should switch seat 1 exactly once'
+    info = post_json(info_api, {'id': alice_id})
+    assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
+        'info should echo the rebound occupant'
+
+    # 5. a bind table with a mid that does not exist is rejected and changes nothing
+    bad = [seat('1', '99', '3', 'bob'), table_bob_carol[1], table_bob_carol[2]]
+    rejected = post_json(bind_api, {'id': alice_id, 'seats': bad})
+    assert rejected['code'] != 0, 'a nonexistent mid must be rejected: %s' % rejected
+    info = post_json(info_api, {'id': alice_id})
+    assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
+        'a rejected bind must not change the seat table'
+
+    # 5b. two seats declaring the same mid pair is rejected as an invalid table
+    duplicate = [seat('1', '2', '3', 'bob'), seat('2', '2', '3', 'carol')]
+    rejected_dup = post_json(bind_api, {'id': alice_id, 'seats': duplicate})
+    assert rejected_dup['code'] != 0, 'duplicate mid across seats must be rejected: %s' % rejected_dup
+
+    # 6. unbind seat 2
+    table_unbound = [table_alice_carol[0], seat('2', '4', '5', None), table_bob_carol[2]]
+    unbound = post_json(bind_api, {'id': alice_id, 'seats': table_unbound})
+    assert unbound['code'] == 0, 'unbind should succeed: %s' % unbound
+    info = post_json(info_api, {'id': alice_id})
+    assert {s['seat_id']: s for s in info['seats']}['2']['rtp_id'] is None, 'seat 2 should be empty again'
+
+    # 7. the delete token works with the DELETE method; the response body is empty on success
+    delete_api = '%s/index/api/delete_webrtc?id=%s&token=%s' % (api_base, members['bob']['id'],
+                                                               members['bob']['token'])
+    status, body = request_status(delete_api, 'DELETE')
+    assert status == 200 and body == '', 'DELETE with id+token should succeed: %s %s' % (status, body)
+    # a POST is rejected by method check (design.md §5.2 uses DELETE, not POST)
+    status, body = request_status(delete_api, 'POST')
+    assert status != 200 or 'method' in body.lower(), \
+        'POST to delete_webrtc must be rejected: %s %s' % (status, body)
+    print('seat bind lifecycle ok (bind/info/replay/rebind/invalid/unbind/token)')
 
 
 def main():
@@ -226,6 +358,7 @@ def main():
         try:
             http_port = start_server(server, cfg, work, start)
             check_sfu_answer(http_port, secret)
+            check_seat_bind_api(work, http_port, secret)
         finally:
             for process in processes:
                 if process.poll() is None:

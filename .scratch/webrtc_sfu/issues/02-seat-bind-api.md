@@ -1,6 +1,6 @@
 # 02 - PR 3 座位绑定接口（webrtc_sfu_bind / webrtc_sfu_info）
 
-Status: ready-for-agent
+Status: resolved
 
 ## 目标
 
