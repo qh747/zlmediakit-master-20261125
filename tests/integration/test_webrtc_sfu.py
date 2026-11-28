@@ -332,6 +332,103 @@ def check_seat_bind_api(work, http_port, secret):
     print('seat bind lifecycle ok (bind/info/replay/rebind/invalid/unbind/token)')
 
 
+def run_hook_server(state, hits):
+    """Minimal on_sfu_bind hook endpoint. `state['err']` decides the verdict, so the
+    test can flip deny/allow without restarting the server. Runs in a daemon thread."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length)
+            try:
+                parsed = json.loads(body or b'{}')
+            except ValueError:
+                parsed = {}
+            hits.append(parsed)
+            payload = json.dumps({'code': 0, 'err': state['err']}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def check_sfu_bind_auth(server_binary, cfg_template, work, start):
+    """kBroadcastSfuBindAuth / hook.on_sfu_bind: a denied bind must not touch the
+    seat table, an allowed bind must go through. Without this gate anyone who can
+    reach the HTTP port could repoint another participant's downlink sources."""
+    state = {'err': 'denied by hook'}
+    hits = []
+    hook_srv, hook_port = run_hook_server(state, hits)
+    try:
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.optionxform = str
+        for section in cfg_template.sections():
+            cfg[section] = dict(cfg_template[section])
+        if 'hook' not in cfg:
+            cfg.add_section('hook')
+        cfg['hook']['enable'] = '1'
+        cfg['hook']['on_sfu_bind'] = 'http://127.0.0.1:%d/on_sfu_bind' % hook_port
+        hook_work = work / 'hook'
+        hook_work.mkdir(parents=True, exist_ok=True)
+        http_port = start_server(server_binary, cfg, hook_work, start)
+
+        api_base = 'http://127.0.0.1:%d' % http_port
+        secret = cfg['api']['secret']
+        # bob 必须先入会：bindSeats 绑的是 room1/bob 这条 RtspMediaSource，
+        # 该源由 bob 自己的 type=sfu 创建。只建 alice 会报 media source not found。
+        # bob must join first: bindSeats targets the room1/bob RtspMediaSource that
+        # bob's own type=sfu creates; with only alice the source does not exist.
+        for user in ('alice', 'bob'):
+            api = '%s/index/api/webrtc?type=sfu&app=room1&stream=%s&secret=%s' % (
+                api_base, user, secret)
+            resp = post_sdp(api, make_sfu_offer())
+            assert resp['code'] == 0, 'type=sfu should succeed for %s: %s' % (user, resp)
+            if user == 'alice':
+                alice = resp
+
+        bind_api = '%s/index/api/webrtc_sfu_bind?secret=%s' % (api_base, secret)
+        info_api = '%s/index/api/webrtc_sfu_info?secret=%s' % (api_base, secret)
+        table = [{'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                  'rtp_id': 'bob', 'stream': 'bob'}]
+
+        # 1. hook denies: the bind fails and the seat table stays untouched
+        denied = post_json(bind_api, {'id': alice['id'], 'seats': table})
+        assert denied['code'] != 0, 'a hook-denied bind must fail: %s' % denied
+        assert 'denied by hook' in denied.get('msg', ''), \
+            'the hook message must reach the caller: %s' % denied
+        assert hits, 'the hook must have been called'
+        assert hits[-1].get('id') == alice['id'], \
+            'the hook body must carry the transport id: %s' % hits[-1]
+        echoed = post_json(info_api, {'id': alice['id']})
+        bound = [s for s in echoed.get('seats', []) if s.get('bound')]
+        assert not bound, 'a denied bind must not change the seat table: %s' % bound
+
+        # 2. hook allows: the same request now binds
+        state['err'] = ''
+        hits.clear()
+        allowed = post_json(bind_api, {'id': alice['id'], 'seats': table})
+        assert allowed['code'] == 0, 'a hook-allowed bind must succeed: %s' % allowed
+        assert hits, 'the hook must have been called for the allowed bind'
+        echoed = post_json(info_api, {'id': alice['id']})
+        seat = {s['seat_id']: s for s in echoed.get('seats', [])}.get('1')
+        assert seat and seat['rtp_id'] == 'bob' and seat['bound'], \
+            'an allowed bind must take effect: %s' % seat
+        print('seat bind hook auth ok (deny leaves the table untouched, allow binds)')
+    finally:
+        hook_srv.shutdown()
+        hook_srv.server_close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=Path, required=True)
@@ -375,6 +472,7 @@ def main():
             http_port = start_server(server, cfg, work, start)
             check_sfu_answer(http_port, secret)
             check_seat_bind_api(work, http_port, secret)
+            check_sfu_bind_auth(server, cfg, work, start)
         finally:
             for process in processes:
                 if process.poll() is None:

@@ -67,6 +67,7 @@ const string kBroadcastOnGetRtspRealm = "kBroadcastOnGetRtspRealm";
 const string kBroadcastOnRtspAuth = "kBroadcastOnRtspAuth";
 const string kBroadcastMediaPlayed = "kBroadcastMediaPlayed";
 const string kBroadcastMediaPublish = "kBroadcastMediaPublish";
+const string kBroadcastSfuBindAuth = "kBroadcastSfuBindAuth";
 const string kBroadcastFlowReport = "kBroadcastFlowReport";
 const string kBroadcastReloadConfig = "kBroadcastReloadConfig";
 const string kBroadcastShellLogin = "kBroadcastShellLogin";

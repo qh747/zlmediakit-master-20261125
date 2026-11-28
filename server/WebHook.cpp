@@ -54,6 +54,7 @@ const string kOnServerExited = HOOK_FIELD "on_server_exited";
 const string kOnServerKeepalive = HOOK_FIELD "on_server_keepalive";
 const string kOnSendRtpStopped = HOOK_FIELD "on_send_rtp_stopped";
 const string kOnRtpServerTimeout = HOOK_FIELD "on_rtp_server_timeout";
+const string kOnSfuBind = HOOK_FIELD "on_sfu_bind";
 const string kAliveInterval = HOOK_FIELD "alive_interval";
 const string kRetry = HOOK_FIELD "retry";
 const string kRetryDelay = HOOK_FIELD "retry_delay";
@@ -80,6 +81,7 @@ static onceToken token([]() {
     mINI::Instance()[kOnServerKeepalive] = "";
     mINI::Instance()[kOnSendRtpStopped] = "";
     mINI::Instance()[kOnRtpServerTimeout] = "";
+    mINI::Instance()[kOnSfuBind] = "";
     mINI::Instance()[kAliveInterval] = 30.0;
     mINI::Instance()[kRetry] = 1;
     mINI::Instance()[kRetryDelay] = 3.0;
@@ -851,6 +853,34 @@ void installWebHook() {
         body["re_use_port"] = re_use_port;
         body["ssrc"] = ssrc;
         do_http_hook(rtp_server_timeout, body);
+    });
+
+    NoticeCenter::Instance().addListener(&web_hook_tag, Broadcast::kBroadcastSfuBindAuth, [](BroadcastSfuBindAuthArgs) {
+#if defined(ENABLE_PYTHON)
+        if (PythonInvoker::Instance().on_sfu_bind(transport_id, sender, invoker)) {
+            return;
+        }
+#endif
+        GET_CONFIG(string, hook_sfu_bind, Hook::kOnSfuBind);
+        if (!hook_enable || hook_sfu_bind.empty()) {
+            // 未开启 hook 或未配置地址：默认放行，与 kBroadcastMediaPublish 语义一致
+            // Hook disabled or URL empty: allow by default, same as kBroadcastMediaPublish
+            invoker("");
+            return;
+        }
+        ArgsType body;
+        body["id"] = transport_id;
+        body["ip"] = sender.get_peer_ip();
+        body["port"] = sender.get_peer_port();
+        do_http_hook(hook_sfu_bind, body, [invoker](const Value &obj, const string &err) mutable {
+            if (!err.empty()) {
+                invoker(err);
+                return;
+            }
+            // hook 返回值：err 非空即拒绝，与 on_publish 的约定一致
+            // Hook reply: a non-empty err denies, same convention as on_publish
+            invoker(obj["err"].asString());
+        });
     });
 
     NoticeCenter::Instance().addListener(&web_hook_tag, Broadcast::kBroadcastPlayerProxyFailed, [](BroadcastPlayerProxyFailedArgs) {
