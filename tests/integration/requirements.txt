@@ -1,0 +1,14 @@
+# Linux_WebRTC_SFU workflow 与本地调试共用的依赖清单。
+# Shared by the Linux_WebRTC_SFU workflow and local runs.
+#
+# 精确锁定：aiortc 的 SDP 生成、ICE 时序与 DTLS 行为随版本变化，不锁会让这条
+# 门禁在我们没改一行代码时随机变红。
+# Pinned exactly: aiortc's SDP generation, ICE timing and DTLS behaviour shift
+# between releases, which would turn the gate red with no code change.
+#
+# 只有 test_webrtc_sfu_dtls.py 需要这两个包；test_webrtc_sfu.py 只用标准库。
+# av 19.x 要求 Python >= 3.12，workflow 的 ubuntu-24.04 runner 自带 3.12。
+# Only test_webrtc_sfu_dtls.py needs these; test_webrtc_sfu.py is stdlib-only.
+# av 19.x requires Python >= 3.12, which the ubuntu-24.04 runner provides.
+aiortc==1.17.0
+av==19.0.2

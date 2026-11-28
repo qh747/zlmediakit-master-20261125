@@ -159,19 +159,24 @@ ls release/linux/*/MediaServer >/dev/null
 
 #### CI 触发矩阵
 
-推 `feature/develop` 只跑 `linux`。其余平台在 PR 时跑。矩阵由
-`.github/workflows/*.yml` 的 `on.push.branches` 直接决定。
+推 `feature/develop` 跑 `linux` 与 `linux_webrtc_sfu`。其余平台在 PR 时跑。矩阵由
+`.github/workflows/*.yml` 的 `on.push.branches` 直接决定；`linux_webrtc_sfu`
+另有 `on.push.paths`，只在改到 `src/**` `webrtc/**` `server/**` `tests/**`
+`cmake/**` `conf/config.ini` `CMakeLists.txt` 或它自己时才跑。
 
 | workflow | master | feature/develop | feature/merge_upstream | release/* |
 | --- | --- | --- | --- | --- |
 | `linux` | 触发 | **触发** | 触发 | 触发 |
+| `linux_webrtc_sfu` | 触发 | **触发**（仅命中 `paths` 时） | 触发 | 触发 |
 | `android` `codeql` `linux_arm64` `linux_py` `macos` `macos_py` `windows` `windows_py` | 触发 | 跳过 | 触发 | 触发 |
-| `docker` `docker_py` | 跳过 | 跳过 | 跳过 | 触发 |
+| `docker` `docker_py` | 不触发 | 不触发 | 不触发 | 不触发 |
 | `style` | 跳过 | 跳过 | 跳过 | 跳过 |
 
-`docker` 与 `docker_py` 排除 `feature/*` 下的两个长期分支。它们命中
-`feature/*` 时会以 `zlmediakit/zlmediakit` 名义往官方 Docker Hub 推送，fork
-上没有 `secrets.DOCKER_IO_SECRET`，必然失败。
+`docker` 与 `docker_py` 的 `on:` 只有 `workflow_dispatch`，任何事件都不自动触发。
+它们会以 `zlmediakit/zlmediakit` 名义往官方 Docker Hub 推送，fork 上既无
+`secrets.DOCKER_IO_SECRET` 也不属于该 namespace，必然失败。GitHub 设置页里这两个
+workflow 同时也是 Disabled 状态，两层分别独立生效；但设置不随仓库传播，代码里的
+`on:` 才是可传播的那份。
 
 `style` 只在 `pull_request` 上跑。PR 是所有平台的完整门禁。
 
@@ -279,8 +284,7 @@ PATCH 号，或者显式 `-f` 覆盖并说明原因。
 ### 推送前
 
 - 确认 `git remote -v` 里 `origin` 是你自己的仓库。
-- 推 `feature/develop` 只跑 `linux`。全平台门禁在 PR 上。
-- `docker.yml` 与 `docker_py.yml` 已排除 `master`、`feature/develop`、
-  `feature/merge_upstream`。这三个分支推送不会再触发必然失败的 Docker Hub
-  推送，不要把它们加回去。
+- 推 `feature/develop` 跑 `linux` 与 `linux_webrtc_sfu`。全平台门禁在 PR 上。
+- `docker.yml` 与 `docker_py.yml` 的 `on:` 只有 `workflow_dispatch`，任何
+  事件都不自动触发。不要加回 `push`/`pull_request`。
 

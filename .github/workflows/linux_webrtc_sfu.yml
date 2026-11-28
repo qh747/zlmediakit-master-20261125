@@ -30,6 +30,7 @@ on:
       - "webrtc/**"
       - "server/**"
       - "tests/**"
+      - "cmake/**"
       - "conf/config.ini"
       - "CMakeLists.txt"
       - ".github/workflows/linux_webrtc_sfu.yml"
@@ -41,6 +42,16 @@ on:
 jobs:
   sfu-integration:
     runs-on: ubuntu-24.04
+    # 真实进程 + DTLS 握手 + ICE 等待，一旦卡在不回应 signal 的子进程上，
+    # 没有这个上限就要等 GitHub 默认的 360 分钟。正常耗时约 6 分钟。
+    # A stuck child process would otherwise burn GitHub's default 360-minute
+    # limit; a healthy run takes about six minutes.
+    timeout-minutes: 30
+    # 连推时新的一轮取代旧的一轮，省掉已经过时的运行。
+    # A newer push supersedes the running one instead of queueing behind it.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
 
     steps:
       - uses: actions/checkout@v4
@@ -65,14 +76,16 @@ jobs:
 
       # 用独立 venv 而非 --break-system-packages：Ubuntu 24.04 的 pip 受 PEP 668
       # 保护，直接装到系统环境会失败；venv 也避免污染 runner 的 Python。
+      # 版本锁在 requirements.txt 里，本地调同一套脚本也复用它。
       # Use a dedicated venv instead of --break-system-packages: pip on Ubuntu 24.04 is
       # PEP 668 protected so installing into the system environment fails, and a venv
-      # also keeps the runner's Python untouched.
+      # also keeps the runner's Python untouched. Versions live in requirements.txt so
+      # local runs of the same scripts reuse them.
       - name: 安装 Python 集成测试依赖
         run: |
           python3 -m venv /tmp/sfu-venv
           /tmp/sfu-venv/bin/pip install --upgrade pip
-          /tmp/sfu-venv/bin/pip install aiortc av
+          /tmp/sfu-venv/bin/pip install -r tests/integration/requirements.txt
           echo "/tmp/sfu-venv/bin" >> $GITHUB_PATH
 
       # 产物目录随 CMAKE_BUILD_TYPE 变化，且 release/ 下可能残留别的构建类型。
