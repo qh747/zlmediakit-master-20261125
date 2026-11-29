@@ -1,0 +1,104 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// mediaClient talks to the media plane's HTTP API: negotiation, whole-table
+// binding, transport deletion, and the getServerConfig read that ice_servers
+// is assembled from. One http.Client serves every call.
+//
+// API errors arrive as HTTP 200 with a non-zero "code" and a "msg"; only
+// delete_webrtc answers with bare status codes (200 empty body on success,
+// 404/401 plain text otherwise). Ids and tokens contain URL-reserved
+// characters, so every query value goes through url.Values.
+type mediaClient struct {
+	base   *url.URL
+	secret string
+	client *http.Client
+
+	mu       sync.Mutex
+	iceCache []ICEServer
+	iceAt    time.Time
+}
+
+// newMediaClient builds a client for the media plane at baseURL (an absolute
+// http(s) URL with an IP or localhost host; Config.Validate enforces that).
+func newMediaClient(baseURL, secret string) *mediaClient {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		// Unreachable: Config.Validate rejects unparseable URLs at startup.
+		base = &url.URL{Scheme: "http", Host: "127.0.0.1"}
+	}
+	return &mediaClient{base: base, secret: secret, client: &http.Client{}}
+}
+
+// apiError is a media-plane failure. Its message is what ZLM_ERROR carries to
+// the client: for API rejections it is the media plane's own msg verbatim.
+type apiError struct{ msg string }
+
+func (e *apiError) Error() string { return e.msg }
+
+// webrtcResponse is the /index/api/webrtc envelope. Success carries the
+// answer SDP and the transport's delete credentials (id + token, sfu only).
+type webrtcResponse struct {
+	Code  int    `json:"code"`
+	Msg   string `json:"msg"`
+	SDP   string `json:"sdp"`
+	ID    string `json:"id"`
+	Token string `json:"token"`
+}
+
+// negotiateResult is a successful negotiation: the answer SDP plus the
+// transport's delete credentials, retained on the Member for later use.
+type negotiateResult struct {
+	SDP         string
+	TransportID string
+	Token       string
+}
+
+// negotiate posts the raw offer SDP to /index/api/webrtc?type=sfu and returns
+// the answer. The app is the Room id and the stream is the user id: the
+// service never produces any other stream name.
+func (c *mediaClient) negotiate(app, stream, offerSDP string) (*negotiateResult, error) {
+	query := url.Values{}
+	query.Set("type", "sfu")
+	query.Set("app", app)
+	query.Set("stream", stream)
+	query.Set("secret", c.secret)
+
+	resp, err := c.client.Post(c.endpoint("/index/api/webrtc", query), "application/sdp", strings.NewReader(offerSDP))
+	if err != nil {
+		return nil, &apiError{msg: fmt.Sprintf("negotiate: %v", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &apiError{msg: fmt.Sprintf("negotiate: media plane answered HTTP %d", resp.StatusCode)}
+	}
+
+	var body webrtcResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, &apiError{msg: fmt.Sprintf("negotiate: response is not valid JSON: %v", err)}
+	}
+	if body.Code != 0 {
+		return nil, &apiError{msg: body.Msg}
+	}
+	if body.SDP == "" || body.ID == "" || body.Token == "" {
+		return nil, &apiError{msg: "negotiate: response is missing sdp, id or token"}
+	}
+	return &negotiateResult{SDP: body.SDP, TransportID: body.ID, Token: body.Token}, nil
+}
+
+// endpoint joins a path onto the media-plane base URL with an encoded query.
+func (c *mediaClient) endpoint(path string, query url.Values) string {
+	u := *c.base
+	u.Path = strings.TrimSuffix(u.Path, "/") + path
+	u.RawQuery = query.Encode()
+	return u.String()
+}
