@@ -111,6 +111,25 @@ func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
 	hookOK(w)
 }
 
+// setResolved flips one Member's Seat Resolution state (ADR-0003): true when
+// the Occupant's MediaSource has registered, false when it deregisters. A
+// stream that matches no Seat in any Room — or an unknown Room — is ignored:
+// the event is about media this process never declared. The stream name is
+// the user id; the app is the Room id.
+func (reg *RoomRegistry) setResolved(app, stream string, resolved bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[app]
+	if room == nil {
+		return
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	if me := room.members[stream]; me != nil {
+		me.Resolved = resolved
+	}
+}
+
 // handleHookStreamChanged receives source register/deregister events and
 // drives the Member's Seat Resolution state.
 func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request) {
@@ -123,6 +142,7 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 		hookOK(w)
 		return
 	}
+	s.rooms.setResolved(body.App, body.Stream, *body.Regist)
 	hookOK(w)
 }
 

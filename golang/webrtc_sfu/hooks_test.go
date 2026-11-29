@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The five media-plane hook endpoints (ticket 05). Every one of them answers
@@ -71,6 +72,27 @@ func hookErr(fields map[string]json.RawMessage) string {
 	var s string
 	json.Unmarshal(raw, &s)
 	return s
+}
+
+// newTestServerWith is newTestServer plus the server handle, for hook tests
+// that assert Room state transitions.
+func newTestServerWith(t *testing.T, mutate func(*Config)) (*server, *httptest.Server) {
+	t.Helper()
+	cfg := Config{
+		Addr:        "ignored-in-tests",
+		ZLMURL:      "http://127.0.0.1:80",
+		Secret:      "test-secret",
+		MaxPeers:    3,
+		WWW:         t.TempDir(),
+		ReadTimeout: 5 * time.Second,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	s := newServer(cfg)
+	ts := httptest.NewServer(s.handler())
+	t.Cleanup(ts.Close)
+	return s, ts
 }
 
 // joinOne joins one Member over WS and returns their join_accept, which is
@@ -282,6 +304,77 @@ func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
 	state := fake.hookState()
 	if state.app != "room-a" || state.stream != "alice" || !state.allowed {
 		t.Fatalf("publish hook was asked %+v, want room-a/alice allowed", state)
+	}
+}
+
+// TestStreamChangedRegistrationMarksSeatResolved: a source registration for a
+// Room Member marks that Member's Seat resolved. The handler answers code
+// zero — this is state only; the seat_update re-push is ticket 06's seam.
+func TestStreamChangedRegistrationMarksSeatResolved(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	joinOne(t, ts, "room-a", "alice")
+
+	fields := postHook(t, ts, "/hook/on_stream_changed", `{"regist":true,"app":"room-a","stream":"alice","schema":"rtsp"}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_stream_changed code = %d, want 0", code)
+	}
+	assertResolved(t, s, "room-a", "alice", true)
+}
+
+// TestStreamChangedDeregistrationMarksSeatUnresolved: a source deregistration
+// marks it unresolved again — the documented late-publisher state, not a
+// failure.
+func TestStreamChangedDeregistrationMarksSeatUnresolved(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	joinOne(t, ts, "room-a", "alice")
+	postHook(t, ts, "/hook/on_stream_changed", `{"regist":true,"app":"room-a","stream":"alice"}`)
+
+	fields := postHook(t, ts, "/hook/on_stream_changed", `{"regist":false,"app":"room-a","stream":"alice"}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_stream_changed code = %d, want 0", code)
+	}
+	assertResolved(t, s, "room-a", "alice", false)
+}
+
+// TestStreamChangedUnknownStreamIsIgnored: source events for streams that
+// match no Seat in any Room are ignored without error, and events for an
+// unknown Room likewise. Existing state is untouched.
+func TestStreamChangedUnknownStreamIsIgnored(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	joinOne(t, ts, "room-a", "alice")
+	postHook(t, ts, "/hook/on_stream_changed", `{"regist":true,"app":"room-a","stream":"alice"}`)
+
+	for _, body := range []string{
+		`{"regist":true,"app":"room-a","stream":"mallory"}`,
+		`{"regist":true,"app":"ghost","stream":"alice"}`,
+		`{"regist":false,"app":"room-a","stream":"mallory"}`,
+		`{"regist":false,"app":"ghost","stream":"alice"}`,
+	} {
+		fields := postHook(t, ts, "/hook/on_stream_changed", body)
+		if code := hookCode(t, fields); code != 0 {
+			t.Errorf("POST body %q: code = %d, want 0", body, code)
+		}
+	}
+	assertResolved(t, s, "room-a", "alice", true) // untouched by the noise
+}
+
+// assertResolved checks one Member's Seat Resolution state.
+func assertResolved(t *testing.T, s *server, roomID, userID string, want bool) {
+	t.Helper()
+	s.rooms.mu.Lock()
+	defer s.rooms.mu.Unlock()
+	room := s.rooms.rooms[roomID]
+	if room == nil {
+		t.Fatalf("room %q missing", roomID)
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	me := room.members[userID]
+	if me == nil {
+		t.Fatalf("member %q missing from room %q", userID, roomID)
+	}
+	if me.Resolved != want {
+		t.Fatalf("member %q/%q resolved = %v, want %v", roomID, userID, me.Resolved, want)
 	}
 }
 
