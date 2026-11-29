@@ -174,12 +174,10 @@ func (s *session) handleJoin(msg clientMessage) {
 }
 
 func (s *session) handleLeave() {
-	// Eager leave: the Seat is freed immediately. Repeated leaves are
-	// ignored rather than freeing a Seat twice. There is no leave response.
-	if s.joined {
-		s.joined = false
-		s.srv.rooms.Leave(s.roomID, s.userID)
-	}
+	// Eager leave: the transport is deleted, the Seat is freed immediately,
+	// and the remaining Members are updated. Repeated leaves are ignored
+	// rather than freeing a Seat twice. There is no leave response.
+	s.leave()
 }
 
 func (s *session) sendError(txn, code, reason string) {

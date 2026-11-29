@@ -54,6 +54,7 @@ type Member struct {
 	// the leave path's deletion) need the id and delete token.
 	TransportID string
 	Token       string
+	Resolved    bool // Seat Resolution: true once the Occupant's MediaSource has registered (hook-written; default false)
 }
 
 // Room is one conference: a pool of maxPeers Seats numbered from 1. The last
@@ -118,22 +119,40 @@ func (reg *RoomRegistry) Join(roomID, userID string) (string, Layout, error) {
 
 // Leave removes userID from their Room, freeing their Seat immediately. The
 // Room is destroyed when its last Member leaves. Leaving a Room or user that
-// is not there is a no-op, so a repeated leave cannot free a Seat twice.
-func (reg *RoomRegistry) Leave(roomID, userID string) {
+// is not there is a no-op returning nil, so a repeated leave cannot free a
+// Seat twice or delete a transport twice. The returned leaveEvent is the
+// departure's fan-out plan: the deleted transport's credentials plus the
+// post-leave Room state every fan-out is computed from.
+func (reg *RoomRegistry) Leave(roomID, userID string) *leaveEvent {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
 	room := reg.rooms[roomID]
 	if room == nil {
-		return
+		return nil
 	}
 	room.mu.Lock()
-	delete(room.members, userID)
-	empty := len(room.members) == 0
-	room.mu.Unlock()
-	if empty {
-		delete(reg.rooms, roomID)
+	defer room.mu.Unlock()
+	me := room.members[userID]
+	if me == nil {
+		return nil
 	}
+	ev := &leaveEvent{
+		transportID: me.TransportID,
+		token:       me.Token,
+		maxPeers:    room.maxPeers,
+		seats:       make(map[int]seatState, len(room.members)),
+	}
+	delete(room.members, userID)
+	for _, m := range room.membersBySeatLocked() {
+		ev.seats[m.Seat] = seatState{userID: m.UserID, resolved: m.Resolved}
+		ev.members = append(ev.members, memberState{userID: m.UserID, seat: m.Seat, transportID: m.TransportID})
+	}
+	if len(room.members) == 0 {
+		delete(reg.rooms, roomID)
+		ev.roomGone = true
+	}
+	return ev
 }
 
 func (r *Room) joinLocked(userID string) (int, error) {
