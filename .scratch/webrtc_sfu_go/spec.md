@@ -113,7 +113,9 @@ client with no answer at all, rather than a live connection pointing at a half-a
 
 **Rollback is narrow.** Only these trigger a rollback: the HTTP call itself failed, a non-200
 status, a structural failure in the returned body (unknown `mid`, duplicate `mid`), or a hook
-denial surfaced as an error. `resolved=false` is **not** a failure — it is the documented state of
+denial surfaced as an error. The negotiated answer is checked too: an m-line count that differs
+from the offer's — how a codec mismatch manifests — is a structural failure and rolls back with
+`ZLM_ERROR`. `resolved=false` is **not** a failure — it is the documented state of
 a Seat whose publisher has not registered yet (ADR-0003). Rollback restores the pre-join snapshot
 and returns `ZLM_ERROR`; it must be idempotent because the media plane may have partially applied
 the table.

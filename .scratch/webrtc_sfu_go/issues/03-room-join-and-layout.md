@@ -1,6 +1,6 @@
 # 03: A Room can be joined and its Layout issued
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **What to build:** The smallest end-to-end conference path that needs no media plane: a browser
 connects over WebSocket, joins a Room by `room_id` and `user_id`, and receives a Layout it can build
@@ -29,3 +29,17 @@ from the same origin as the WebSocket.
 - [ ] A `max_peers` value outside `[2, 9]`, an unparseable media-plane URL, a non-literal host on that URL, or an empty API secret each prevent startup with a message naming the offending value.
 
 **Blocked by:** None (can start immediately).
+
+## Comments
+
+- 2026-11-29 resolved：`c3f56b49`→`21c7c4ea` 五切片 + `0b46d334`（合回集成 tip）经 `4a485229`
+  合入 `feature/webrtc_sfu_go`。12/12 验收通过（表驱动 + httptest WS 级，`go vet`/`go test`/`-race`/
+  `-count=10` 全绿，启动校验经真实二进制冒烟）。
+- 落地决策：`INVALID_ARGUMENT` 为 §6.3 之外新增的错误码（字符集拒绝场景）；`DUPLICATE_USER`
+  保留为票 08 接管的接缝；环境变量**优先于**同名 flag；根 `.gitignore` 加注释 + `!go.mod`
+  （`*.mod` 是 Fortran 规则会吞 go.mod），另加 `golang/webrtc_sfu/.gitignore` 忽略 `.tmp/`。
+- 留给后续票的接缝：`session.handle()` default 分支是 `offer` 落点（04）；`/hook/` 子树占位（05）；
+  `seat_update` 出站与有界发送队列待加，`handleLeave`/`cleanup` 共用 `registry.Leave`（06/07）；
+  `room.joinLocked` 的 `DUPLICATE_USER` 分支即 takeover 接缝（08）。
+- 测试坑（后续票作者注意）：`json.Unmarshal` 向复用结构体解码是**合并**语义；跨连接顺序不可假设，
+  用同连接 `leave`+`ping`/`pong` 做同步点。

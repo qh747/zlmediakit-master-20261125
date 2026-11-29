@@ -28,5 +28,12 @@ Resolution are different concepts.
 - [ ] Transport ids and tokens that contain URL-reserved characters survive being placed in a query string.
 - [ ] `ice_servers` is populated from the media plane's own ICE configuration when ICE is enabled, and is an empty array when it is disabled.
 - [ ] When the ICE configuration names no external address, the media-plane URL's host is used rather than the Signaling Service's own address.
+- [ ] An answer whose m-line count differs from the offer's — how a codec mismatch manifests, since the media plane silently drops the unsupported m-line — triggers rollback and `ZLM_ERROR` instead of being handed to the client.
 
 **Blocked by:** 03 — a Member must be able to join and receive a Layout before anything can be negotiated.
+
+## Comments
+
+- 2026-11-29 验收补充第 15 条（编排者追加）：源自代码地图发现——媒体面遇 codec 不匹配会**静默丢
+  m-line**（answer 比 offer 少一条），Go 侧必须在协商后做结构校验（m-line 数对齐）并按缩窄回滚
+  处理，否则客户端拿到残缺 answer。spec 的 Rollback 段已同步补一句。
