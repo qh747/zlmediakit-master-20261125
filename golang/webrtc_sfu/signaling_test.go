@@ -341,9 +341,9 @@ func TestWSEnvelopeErrors(t *testing.T) {
 		t.Fatalf("got %+v, want error %s", em, ErrCodeInvalidArgument)
 	}
 
-	// An unknown method is answered the same way. `offer` is a later
-	// ticket's method and must not be implemented here.
-	writeMsg(t, conn, map[string]any{"method": "offer", "transaction_id": "tx1", "sdp": "v=0"})
+	// An unknown method is answered the same way. `offer` is implemented
+	// (ticket 04), so the unknown method here is anything else.
+	writeMsg(t, conn, map[string]any{"method": "bogus", "transaction_id": "tx1", "sdp": "v=0"})
 	readMsg(t, conn, &em)
 	if em.Method != "error" || em.Code != ErrCodeInvalidArgument {
 		t.Fatalf("got %+v, want error %s", em, ErrCodeInvalidArgument)

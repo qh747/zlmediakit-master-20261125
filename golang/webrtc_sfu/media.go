@@ -1,0 +1,291 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// mediaClient talks to the media plane's HTTP API: negotiation, whole-table
+// binding, transport deletion, and the getServerConfig read that ice_servers
+// is assembled from. One http.Client serves every call.
+//
+// API errors arrive as HTTP 200 with a non-zero "code" and a "msg"; only
+// delete_webrtc answers with bare status codes (200 empty body on success,
+// 404/401 plain text otherwise). Ids and tokens contain URL-reserved
+// characters, so every query value goes through url.Values.
+type mediaClient struct {
+	base   *url.URL
+	secret string
+	client *http.Client
+
+	mu       sync.Mutex
+	iceCache []ICEServer
+	iceAt    time.Time
+}
+
+// newMediaClient builds a client for the media plane at baseURL (an absolute
+// http(s) URL with an IP or localhost host; Config.Validate enforces that).
+func newMediaClient(baseURL, secret string) *mediaClient {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		// Unreachable: Config.Validate rejects unparseable URLs at startup.
+		base = &url.URL{Scheme: "http", Host: "127.0.0.1"}
+	}
+	return &mediaClient{base: base, secret: secret, client: &http.Client{}}
+}
+
+// apiError is a media-plane failure. Its message is what ZLM_ERROR carries to
+// the client: for API rejections it is the media plane's own msg verbatim.
+type apiError struct{ msg string }
+
+func (e *apiError) Error() string { return e.msg }
+
+// webrtcResponse is the /index/api/webrtc envelope. Success carries the
+// answer SDP and the transport's delete credentials (id + token, sfu only).
+type webrtcResponse struct {
+	Code  int    `json:"code"`
+	Msg   string `json:"msg"`
+	SDP   string `json:"sdp"`
+	ID    string `json:"id"`
+	Token string `json:"token"`
+}
+
+// negotiateResult is a successful negotiation: the answer SDP plus the
+// transport's delete credentials, retained on the Member for later use.
+type negotiateResult struct {
+	SDP         string
+	TransportID string
+	Token       string
+}
+
+// negotiate posts the raw offer SDP to /index/api/webrtc?type=sfu and returns
+// the answer. The app is the Room id and the stream is the user id: the
+// service never produces any other stream name.
+func (c *mediaClient) negotiate(app, stream, offerSDP string) (*negotiateResult, error) {
+	query := url.Values{}
+	query.Set("type", "sfu")
+	query.Set("app", app)
+	query.Set("stream", stream)
+	query.Set("secret", c.secret)
+
+	resp, err := c.client.Post(c.endpoint("/index/api/webrtc", query), "application/sdp", strings.NewReader(offerSDP))
+	if err != nil {
+		return nil, &apiError{msg: fmt.Sprintf("negotiate: %v", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &apiError{msg: fmt.Sprintf("negotiate: media plane answered HTTP %d", resp.StatusCode)}
+	}
+
+	var body webrtcResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, &apiError{msg: fmt.Sprintf("negotiate: response is not valid JSON: %v", err)}
+	}
+	if body.Code != 0 {
+		return nil, &apiError{msg: body.Msg}
+	}
+	if body.SDP == "" || body.ID == "" || body.Token == "" {
+		return nil, &apiError{msg: "negotiate: response is missing sdp, id or token"}
+	}
+	return &negotiateResult{SDP: body.SDP, TransportID: body.ID, Token: body.Token}, nil
+}
+
+// endpoint joins a path onto the media-plane base URL with an encoded query.
+func (c *mediaClient) endpoint(path string, query url.Values) string {
+	u := *c.base
+	u.Path = strings.TrimSuffix(u.Path, "/") + path
+	u.RawQuery = query.Encode()
+	return u.String()
+}
+
+// bindSeat is one row of a whole-table bind declaration: the Seat's fixed mid
+// pair plus its Declaration. rtp_id and stream are the Occupant's user id
+// (the service never produces any other stream name); both are null for a
+// vacant Seat, which is carried as an empty declaration rather than omitted.
+type bindSeat struct {
+	SeatID   string  `json:"seat_id"`
+	VideoMid string  `json:"video_mid"`
+	AudioMid string  `json:"audio_mid"`
+	RTPID    *string `json:"rtp_id"`
+	Stream   *string `json:"stream"`
+}
+
+// bindRequest is the webrtc_sfu_bind body: one whole table per transport,
+// idempotent by design so a retry needs no knowledge of a previous attempt.
+type bindRequest struct {
+	ID    string     `json:"id"`
+	Seats []bindSeat `json:"seats"`
+}
+
+// bindResponse is the webrtc_sfu_bind envelope. The success echo repeats one
+// entry per declared Seat (fillSeatState on the media plane).
+type bindResponse struct {
+	Code  int        `json:"code"`
+	Msg   string     `json:"msg"`
+	Seats []bindEcho `json:"seats"`
+}
+
+// bindEcho is one echoed Seat of a successful bind.
+type bindEcho struct {
+	SeatID   string  `json:"seat_id"`
+	RTPID    *string `json:"rtp_id"`
+	Bound    bool    `json:"bound"`
+	Resolved bool    `json:"resolved"`
+	Stream   *string `json:"stream"`
+}
+
+// bind pushes one Member's whole Seat table to their transport. Failure
+// shapes: the call itself failing, a non-200 status, an API rejection (a body
+// naming an unknown or duplicated mid, or a hook denial surfaced as msg), or
+// a success body naming an unknown or duplicated Seat. resolved=false is the
+// documented late-publisher state and is not a failure.
+func (c *mediaClient) bind(transportID string, seats []bindSeat) error {
+	payload, err := json.Marshal(bindRequest{ID: transportID, Seats: seats})
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("bind: %v", err)}
+	}
+	resp, err := c.client.Post(c.endpoint("/index/api/webrtc_sfu_bind", nil), "application/json", strings.NewReader(string(payload)))
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("bind: %v", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &apiError{msg: fmt.Sprintf("bind: media plane answered HTTP %d", resp.StatusCode)}
+	}
+
+	var body bindResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return &apiError{msg: fmt.Sprintf("bind: response is not valid JSON: %v", err)}
+	}
+	if body.Code != 0 {
+		return &apiError{msg: body.Msg}
+	}
+
+	// Structural check on the success body: every echoed Seat must be one
+	// that was declared, and none may appear twice.
+	declared := make(map[string]bool, len(seats))
+	for _, s := range seats {
+		declared[s.SeatID] = true
+	}
+	seen := make(map[string]bool, len(body.Seats))
+	for _, echo := range body.Seats {
+		if !declared[echo.SeatID] {
+			return &apiError{msg: fmt.Sprintf("bind: response names an unknown seat %q", echo.SeatID)}
+		}
+		if seen[echo.SeatID] {
+			return &apiError{msg: fmt.Sprintf("bind: response names seat %q more than once", echo.SeatID)}
+		}
+		seen[echo.SeatID] = true
+	}
+	return nil
+}
+
+// deleteTransport destroys a transport via DELETE /index/api/delete_webrtc.
+// The id and token contain URL-reserved characters, so they go through
+// url.Values. The endpoint answers with bare status codes — 200 and an empty
+// body on success, 404/401 plain text on failure — not the JSON envelope.
+// Callers decide whether a failure matters: rollback and leave treat "already
+// gone" as success.
+func (c *mediaClient) deleteTransport(id, token string) error {
+	query := url.Values{}
+	query.Set("id", id)
+	query.Set("token", token)
+
+	req, err := http.NewRequest(http.MethodDelete, c.endpoint("/index/api/delete_webrtc", query), nil)
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("delete: %v", err)}
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("delete: %v", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return &apiError{msg: fmt.Sprintf("delete: media plane answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+	}
+	return nil
+}
+
+// iceCacheTTL is how long an assembled ice_servers set is reused before the
+// media plane's config is read again.
+const iceCacheTTL = 60 * time.Second
+
+// serverConfigResponse is the getServerConfig envelope: data is a
+// single-element array of flat "section.key" string pairs (api.secret is
+// stripped by the media plane).
+type serverConfigResponse struct {
+	Code int                 `json:"code"`
+	Msg  string              `json:"msg"`
+	Data []map[string]string `json:"data"`
+}
+
+// iceServers assembles join_accept's ice_servers from the media plane's own
+// rtc.* configuration, cached for about a minute. When rtc.icePort is 0 (ICE
+// disabled) the result is an empty array, never a broken entry. When
+// rtc.externIP is empty the media-plane URL's host is used — not this
+// service's own address. An unreachable media plane also yields an empty
+// array (uncached): a join must not fail over a config read.
+func (c *mediaClient) iceServers() []ICEServer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.iceCache != nil && time.Since(c.iceAt) < iceCacheTTL {
+		return c.iceCache
+	}
+
+	query := url.Values{}
+	query.Set("secret", c.secret)
+	resp, err := c.client.Get(c.endpoint("/index/api/getServerConfig", query))
+	if err != nil {
+		return []ICEServer{}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return []ICEServer{}
+	}
+	var body serverConfigResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Code != 0 {
+		return []ICEServer{}
+	}
+	cfg := map[string]string{}
+	if len(body.Data) > 0 {
+		cfg = body.Data[0]
+	}
+
+	port, err := strconv.Atoi(strings.TrimSpace(cfg["rtc.icePort"]))
+	if err != nil || port == 0 {
+		// ICE disabled (or a broken value): an empty array, never a broken
+		// entry.
+		c.iceCache = []ICEServer{}
+		c.iceAt = time.Now()
+		return c.iceCache
+	}
+
+	host := strings.TrimSpace(cfg["rtc.externIP"])
+	if i := strings.IndexByte(host, ','); i >= 0 {
+		host = strings.TrimSpace(host[:i]) // externIP is a comma-separated list; take the first
+	}
+	if host == "" {
+		host = c.base.Hostname()
+	}
+	scheme := "stun"
+	if turn, err := strconv.ParseBool(cfg["rtc.enableTurn"]); err != nil || turn {
+		// The media plane's own assembly precedent (WebRtcSignalingSession)
+		// enables TURN unless explicitly disabled.
+		scheme = "turn"
+	}
+	// Shape mirrors the media plane's precedent: both URIs carry
+	// ?transport=udp.
+	url := fmt.Sprintf("%s:%s:%d?transport=udp", scheme, host, port)
+
+	c.iceCache = []ICEServer{{URLs: []string{url}}}
+	c.iceAt = time.Now()
+	return c.iceCache
+}
