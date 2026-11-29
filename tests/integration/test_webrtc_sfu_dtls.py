@@ -62,6 +62,60 @@ def build_offer(pc, seat_count):
         pc.addTransceiver('audio', direction='recvonly')
 
 
+def count_log(log_file, needle):
+    """Count occurrences of `needle` in one MediaServer log copy.
+
+    The logger writes every line to both the console and its own log
+    directory, so only the console copy (work/server.log) is counted and a
+    single event is never counted twice.
+    """
+    try:
+        return log_file.read_text(errors='replace').count(needle)
+    except OSError:
+        return 0
+
+
+def start_pusher(rtsp_port, stream, work):
+    """Start ffmpeg pushing real audio+video into /room1/<stream>.
+
+    Every call creates a fresh publisher and therefore a fresh MediaSource
+    instance for the same MediaTuple — the "source replacement" unit for the
+    reconcile source_switch log scenario.
+    """
+    return subprocess.Popen(
+        ['ffmpeg', '-re', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15',
+         '-f', 'lavfi', '-i', 'sine=frequency=800', '-t', '120',
+         '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30',
+         '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+         '-f', 'rtsp', '-rtsp_transport', 'tcp',
+         'rtsp://127.0.0.1:%d/room1/%s' % (rtsp_port, stream)],
+        cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stop_pusher(pusher):
+    pusher.terminate()
+    try:
+        pusher.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pusher.kill()
+        pusher.wait()
+
+
+def wait_media_state(http_port, secret, stream, present, timeout):
+    """Poll getMediaList until `stream` is registered (present=True) or gone."""
+    deadline = time.time() + timeout
+    while True:
+        media = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+            timeout=5).read())
+        if any(d['stream'] == stream for d in media.get('data', [])) == present:
+            return
+        if time.time() > deadline:
+            raise AssertionError('stream %r did not become %s in time'
+                                 % (stream, 'registered' if present else 'deregistered'))
+        time.sleep(0.5)
+
+
 async def run(seed, http_port, secret, wait_seconds):
     pc = RTCPeerConnection()
     try:
@@ -223,6 +277,99 @@ async def run_late_publisher(http_port, secret, wait_seconds):
         await bob.close()
 
 
+async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_seconds):
+    """Reconcile-time source replacement must be logged exactly once (ticket 01).
+
+    A Takeover necessarily replaces a Seat's MediaSource instance — the old
+    transport's destruction destroys the old object, and the rejoining member
+    registers a fresh one for the same MediaTuple — but reconcileSeatLocked
+    used to do that substitution silently. This scenario replaces seat 2's
+    source the same way (the old publisher dies, a new one appears) and locks
+    down the log contract:
+
+      - the replacement emits exactly one `[seat=N] reconcile source_switch`
+        line, and the line names the Seat;
+      - re-resolution to the same instance emits no such line;
+      - a bare deregistration with no replacement emits no such line.
+
+    Seat 2 is used so this scenario cannot collide with the seat-1 log lines
+    the other scenarios in this file may produce.
+    """
+    log_file = work / 'server.log'
+    needle = '[seat=2] reconcile source_switch'
+    pusher = start_pusher(rtsp_port, 'repl', work)
+    pc = RTCPeerConnection()
+    try:
+        # The publisher must be registered before the bind, so the bind
+        # resolves the seat right away and the replacement below is the only
+        # reconcile-time resolution change this scenario produces.
+        wait_media_state(http_port, secret, 'repl', True, 30)
+
+        build_offer(pc, 2)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=viewer&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+
+        table = [{'seat_id': '2', 'video_mid': '4', 'audio_mid': '5',
+                  'rtp_id': 'repl', 'stream': 'repl'}]
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': answer['id'], 'seats': table})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+        seat = next(s for s in bind['seats'] if s['seat_id'] == '2')
+        assert seat['resolved'] is True, 'seat 2 must resolve the live source at bind: %s' % seat
+        assert count_log(log_file, needle) == 0, \
+            'bind-time resolution must not log a reconcile source_switch'
+
+        # (c) Deregistration alone: the seat drops its resolution cache, which
+        # is not a source switch and must stay silent.
+        stop_pusher(pusher)
+        pusher = None
+        wait_media_state(http_port, secret, 'repl', False, 30)
+        await asyncio.sleep(2)  # let the queued deregistration event be handled
+        assert count_log(log_file, needle) == 0, \
+            'a bare source deregistration must not log a reconcile source_switch'
+
+        # (a) Replacement: a fresh publisher registers a fresh instance for
+        # the same tuple. Exactly one line, naming seat 2.
+        pusher = start_pusher(rtsp_port, 'repl', work)
+        wait_media_state(http_port, secret, 'repl', True, 30)
+        deadline = time.time() + wait_seconds * 3
+        while count_log(log_file, needle) < 1:
+            if time.time() > deadline:
+                raise AssertionError('no reconcile source_switch line for the replaced source')
+            await asyncio.sleep(0.5)
+        await asyncio.sleep(2)  # catch spurious extra lines
+        assert count_log(log_file, needle) == 1, \
+            'a replaced source must log exactly one reconcile source_switch, got %d' \
+            % count_log(log_file, needle)
+        assert count_log(log_file, 'reconcile source_switch rtp_id=repl') == 1, \
+            'the line must name the seat and its rtp_id exactly once'
+
+        # (b) Re-resolution to the same instance: the unchanged branch of a
+        # whole-table rebind goes through reconcileSeatLocked again and must
+        # stay silent.
+        replay = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                           {'id': answer['id'], 'seats': table})
+        assert replay.get('code') == 0, 'replay should succeed: %s' % replay
+        await asyncio.sleep(1)
+        assert count_log(log_file, needle) == 1, \
+            're-resolving the same instance must not log a reconcile source_switch'
+        print('RECONCILE SOURCE SWITCH LOG OK (one line on replacement, none otherwise)')
+    finally:
+        await pc.close()
+        if pusher:
+            stop_pusher(pusher)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=Path, required=True)
@@ -325,6 +472,8 @@ def main():
             asyncio.run(run('seed', http_port, secret, args.wait_seconds))
             print('--- late publisher scenario ---')
             asyncio.run(run_late_publisher(http_port, secret, args.wait_seconds))
+            print('--- reconcile source-switch log scenario ---')
+            asyncio.run(run_reconcile_source_switch(http_port, secret, rtsp_port, work, args.wait_seconds))
         finally:
             if pusher:
                 pusher.terminate()
