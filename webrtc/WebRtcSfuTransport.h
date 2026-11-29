@@ -167,7 +167,8 @@ private:
     // Reconcile one seat. regist == true means the source just registered and false means it
     // deregistered: the latter detaches and drops the cache, the former re-resolves and treats
     // a changed instance as one source switch. The caller must hold _seats_mtx.
-    void reconcileSeatLocked(SeatBinding &binding, bool regist);
+    // seat_id only names the seat in the reconcile source_switch log line.
+    void reconcileSeatLocked(const std::string &seat_id, SeatBinding &binding, bool regist);
 
 private:
     // 断连续推延时

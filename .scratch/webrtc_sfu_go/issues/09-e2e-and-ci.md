@@ -28,3 +28,9 @@ difference is the entire subject of the seat-resolution decision, and it cannot 
 - [ ] The workflow triggers on changes to the Go sources and to the served front-end assets, and still has no path filter on pull requests.
 
 **Blocked by:** 08 — the end-to-end assertions include the takeover behaviour, and 01 for the log line it asserts on.
+
+## Comments
+
+- 2026-11-29 票 01 已合入，日志字符串定稿：`[seat=<N>] reconcile source_switch rtp_id=<rtp_id>`
+  （grep 用 `[seat=N] reconcile source_switch`）。计数注意：首次解析（late-publisher）也会打一条，
+  接管断言要用差分或独立座位计数，见票 01 Comments 的语义边界。
