@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 )
 
@@ -41,8 +42,13 @@ func hookOK(w http.ResponseWriter) {
 }
 
 // hookDenyPublish answers an on_publish rejection. The reason rides in both
-// err and msg: err is the business-rejection convention shared with
-// on_sfu_bind, msg is what the media plane's "[auth failed]" log line shows.
+// err and msg: msg is what the media plane's "[auth failed]" log line shows,
+// err is the business-rejection field shared with on_sfu_bind. The code is a
+// non-zero integer on purpose: the media plane's on_publish handler (unlike
+// on_sfu_bind) only honours the outer code, so code zero would ALLOW the
+// publish whatever err says. A non-zero integer code is not a
+// retry-triggering envelope: the retry flag is cleared the moment the code
+// parses as an integer (WebHook.cpp parse_http_response).
 func hookDenyPublish(w http.ResponseWriter, reason string) {
 	writeHookJSON(w, hookEnvelope{Code: -400, Msg: reason, Err: reason})
 }
@@ -61,6 +67,32 @@ func decodeHookBody(r *http.Request, dst any) bool {
 	return json.NewDecoder(r.Body).Decode(dst) == nil
 }
 
+// publishGate is the on_publish verdict for one (app, stream) pair: an empty
+// verdict allows the publish, a non-empty one is the rejection reason. The
+// stream name is the user id — the service never produces another. A publish
+// is allowed exactly when its stream is the user id of a declared Member of
+// that Room; anything else is rejected: an unknown Room, a user the Room never
+// declared, or — when the Room has no Seat that could ever fit the publisher —
+// a Room at capacity. The verdict is computed from Room state alone, so the
+// gate answers fast and never touches the media plane.
+func (reg *RoomRegistry) publishGate(app, stream string) string {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[app]
+	if room == nil {
+		return fmt.Sprintf("unknown room %q", app)
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	if room.members[stream] != nil {
+		return "" // the Room's declared Member publishing their own stream
+	}
+	if len(room.members) >= room.maxPeers {
+		return fmt.Sprintf("room %q is at capacity", app)
+	}
+	return fmt.Sprintf("user %q is not a declared member of room %q", stream, app)
+}
+
 // handleHookPublish is the publish gate: the media plane consults it before
 // creating a transport, so a rejection costs nothing to undo.
 func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +104,10 @@ func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
 		hookOK(w) // unexpected body shape: code zero, no retry
 		return
 	}
-	// Gate verdicts land with their tests in the next slice.
+	if reason := s.rooms.publishGate(body.App, body.Stream); reason != "" {
+		hookDenyPublish(w, reason)
+		return
+	}
 	hookOK(w)
 }
 
