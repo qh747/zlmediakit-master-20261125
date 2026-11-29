@@ -6,6 +6,14 @@
 
 Issues and specs live as markdown files under `.scratch/<feature>/` in this repo. See `docs/agents/issue-tracker.md`.
 
+### Review intake
+
+外部评审报告（OCR 产物、人工评审、其他 agent 的结论）接入流程前必须逐条核实（verified / partially-verified / refuted），核实后才立票。See `docs/agents/review-intake.md`.
+
+### Worktrees
+
+子代理在 `git worktree` 里并行工作前先读 `docs/agents/worktrees.md`：子模块为空要 `cp -a` 从主工作区补、子模块 `.git` 的相对 gitdir 失效要改绝对路径，修法都在那份文档里。
+
 ### Triage labels
 
 Five canonical triage roles, label strings identical to their names. See `docs/agents/triage-labels.md`.
@@ -13,6 +21,10 @@ Five canonical triage roles, label strings identical to their names. See `docs/a
 ### Domain docs
 
 Single-context: one `GLOSSARY.md` plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Coding standards
+
+`CODING_STANDARDS.md`（仓库根）是评审 agent 的判断题规则，评审时读。写代码的 agent 只在要写"与 X 常量对齐"这类注释时查它。
 
 ## Git remotes
 
