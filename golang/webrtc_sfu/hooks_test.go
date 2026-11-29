@@ -307,6 +307,43 @@ func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
 	}
 }
 
+// TestServerStartedClearsEveryRoom: a media-plane restart event clears every
+// Room, so no Room survives claiming transports that no longer exist. A
+// malformed body is answered code zero and touches nothing.
+func TestServerStartedClearsEveryRoom(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	joinOne(t, ts, "room-a", "alice")
+	joinOne(t, ts, "room-b", "bob")
+
+	// A malformed body: code zero, and no state is wiped by it.
+	fields := postHook(t, ts, "/hook/on_server_started", `{not json`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_server_started code = %d for a malformed body, want 0", code)
+	}
+	if remaining := roomCount(s); remaining != 2 {
+		t.Fatalf("a malformed on_server_started body left %d rooms, want the untouched 2", remaining)
+	}
+
+	// The real restart event carries the media plane's config table.
+	fields = postHook(t, ts, "/hook/on_server_started", `{"mediaServerId":"id-1","hook_index":3,"general.mediaServerId":"id-1"}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_server_started code = %d, want 0", code)
+	}
+	if remaining := roomCount(s); remaining != 0 {
+		t.Fatalf("%d rooms survived a media-plane restart, want 0", remaining)
+	}
+	// No Room survives claiming a transport: the old Member's publish is an
+	// unknown-room rejection again.
+	assertGateRejection(t, postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"alice"}`))
+}
+
+// roomCount reports how many Rooms the registry holds.
+func roomCount(s *server) int {
+	s.rooms.mu.Lock()
+	defer s.rooms.mu.Unlock()
+	return len(s.rooms.rooms)
+}
+
 // TestStreamChangedRegistrationMarksSeatResolved: a source registration for a
 // Room Member marks that Member's Seat resolved. The handler answers code
 // zero — this is state only; the seat_update re-push is ticket 06's seam.

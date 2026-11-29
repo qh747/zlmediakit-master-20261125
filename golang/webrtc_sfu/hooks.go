@@ -165,9 +165,23 @@ func (s *server) handleHookSfuBind(w http.ResponseWriter, r *http.Request) {
 	hookOK(w)
 }
 
+// clear drops every Room: a media-plane restart destroyed every transport the
+// Rooms were claiming.
+func (reg *RoomRegistry) clear() {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	reg.rooms = make(map[string]*Room)
+}
+
 // handleHookServerStarted learns that the media plane restarted: every Room
-// it knew about is gone with its transports.
+// it knew about is gone with its transports. The body is the media plane's
+// whole config table — any JSON object is the expected shape; a malformed
+// body is answered code zero without touching state.
 func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request) {
+	var body map[string]json.RawMessage
+	if decodeHookBody(r, &body) {
+		s.rooms.clear()
+	}
 	hookOK(w)
 }
 
