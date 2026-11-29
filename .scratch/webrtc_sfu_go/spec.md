@@ -86,7 +86,8 @@ always occupies Layout Slot `(2k, 2k+1)`, so a Member's own Slot is a hole: the 
 offer are `0, 1` plus every `2k, 2k+1` except their own pair. The total m-line count is
 `2 * max_peers` — two Uplink plus `2 * (max_peers - 1)` downlink — but the `mid` values are
 non-contiguous whenever the Member does not occupy the last Seat. Lowest-free allocation means the
-hole only disappears for the Member holding the highest numbered Seat in the Room.
+hole only disappears for the Member holding Seat #max_peers; occupancy is irrelevant, since every
+Seat keeps its Layout Slot whether or not anyone sits in it.
 
 **Seat allocation.** Lowest free `seat_id`. Explicitly not round-robin, so that a small Room always
 has a contiguous prefix of Slots and the sparse-mid case only appears at the seat a Member occupies.

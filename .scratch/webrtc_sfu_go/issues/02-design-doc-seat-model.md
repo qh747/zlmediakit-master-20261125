@@ -1,6 +1,6 @@
 # 02: Design document matches the Seat model being built
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **What to build:** The design document currently describes a Seat model that cannot work, and a join
 sequence in an order that cannot happen. Anyone reading it before the implementation lands will
@@ -32,3 +32,11 @@ The worked example in the layout section needs the updated `mid` list for a Memb
 - [ ] Every domain term used is one that exists in the glossary.
 
 **Blocked by:** None (can start immediately).
+
+## Comments
+
+- 2026-11-29 resolved：`d964d763`（`docs(sfu): 座位模型三处修订，与信令 spec 对齐`）经 `2cab25e6` 合入
+  `feature/webrtc_sfu_go`。全部 7 条验收通过。顺带修正两处工单未点名的内部矛盾：§7.6「9 条
+  recvonly」（旧模型残留）与 §5.2「8 次绑定调用」（应为 `max_peers` 次）。§6.1 措辞「只有本人占
+  `max_peers` 号座位时 mid 才连续」与 spec 的 "highest numbered Seat" 同义且更精确——布局槽位
+  与占位无关，永远是本人占 `max_peers` 号时 mid 才连续。
