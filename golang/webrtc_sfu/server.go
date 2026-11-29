@@ -14,6 +14,7 @@ type server struct {
 	rooms *RoomRegistry
 	media *mediaClient
 	binds *bindGate
+	live  *liveness
 
 	// sessionsMu guards sessions: the registered WS delivery targets for
 	// seat_update fan-out, keyed by room_id + user_id.
@@ -27,6 +28,7 @@ func newServer(cfg Config) *server {
 		rooms:    newRoomRegistry(cfg.MaxPeers),
 		media:    newMediaClient(cfg.ZLMURL, cfg.Secret),
 		binds:    newBindGate(),
+		live:     newLiveness(),
 		sessions: make(map[string]*session),
 	}
 }

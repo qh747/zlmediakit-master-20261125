@@ -307,6 +307,45 @@ func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
 	}
 }
 
+// TestKeepaliveThreeMissesMarkMediaPlaneUnavailableThenRestore: three
+// consecutive missed keepalives — three checker intervals pass with no report
+// — mark the media plane unavailable, at the third and not before. A
+// subsequent keepalive restores it and resets the miss count.
+func TestKeepaliveThreeMissesMarkMediaPlaneUnavailableThenRestore(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	if !s.live.Available() {
+		t.Fatal("media plane starts unavailable, want available until misses are observed")
+	}
+
+	// The media plane stops reporting: each checker interval without a
+	// keepalive is one missed keepalive.
+	s.live.check() // miss 1
+	s.live.check() // miss 2
+	if !s.live.Available() {
+		t.Fatal("media plane unavailable after two misses, want available")
+	}
+	s.live.check() // miss 3
+	if s.live.Available() {
+		t.Fatal("media plane available after three misses, want unavailable")
+	}
+
+	// A subsequent keepalive restores it.
+	fields := postHook(t, ts, "/hook/on_server_keepalive", `{"data":{"bufReaderCount":0},"mediaServerId":"id-1","hook_index":7}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_server_keepalive code = %d, want 0", code)
+	}
+	if !s.live.Available() {
+		t.Fatal("a keepalive did not restore the media plane")
+	}
+
+	// The restore resets the miss count: two further misses are not enough.
+	s.live.check()
+	s.live.check()
+	if !s.live.Available() {
+		t.Fatal("media plane unavailable two intervals after a keepalive, want the miss count reset")
+	}
+}
+
 // TestServerStartedClearsEveryRoom: a media-plane restart event clears every
 // Room, so no Room survives claiming transports that no longer exist. A
 // malformed body is answered code zero and touches nothing.

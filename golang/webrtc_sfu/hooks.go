@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
+	"time"
 )
 
 // The five media-plane hook endpoints. The media plane's response parser
@@ -185,7 +187,72 @@ func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request)
 	hookOK(w)
 }
 
-// handleHookServerKeepalive reports media-plane liveness.
+// keepaliveMissLimit is the number of consecutive missed keepalives after
+// which the media plane is marked unavailable (spec story 30).
+const keepaliveMissLimit = 3
+
+// keepaliveInterval is how often the checker expects an on_server_keepalive:
+// the shipped media-plane config reports every alive_interval (10.0 seconds).
+const keepaliveInterval = 10 * time.Second
+
+// liveness is the media-plane availability state driven by
+// on_server_keepalive. Every checker interval without a report is one missed
+// keepalive; three consecutive misses mark the media plane unavailable. A
+// subsequent keepalive restores availability and resets the miss count. The
+// checker runs once per interval in production (run); tests drive check
+// directly, one call per interval.
+type liveness struct {
+	mu        sync.Mutex
+	misses    int
+	available bool
+}
+
+func newLiveness() *liveness { return &liveness{available: true} }
+
+// note records an on_server_keepalive: the media plane is alive again.
+func (l *liveness) note() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.misses = 0
+	l.available = true
+}
+
+// check advances one checker interval. An interval with no keepalive is a
+// missed keepalive; three consecutive misses mark the media plane
+// unavailable.
+func (l *liveness) check() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.misses++
+	if l.misses >= keepaliveMissLimit {
+		l.available = false
+	}
+}
+
+// Available reports whether the media plane is currently considered alive.
+func (l *liveness) Available() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.available
+}
+
+// run is the production checker loop: one check per keepaliveInterval, for
+// the process lifetime. Tests never start it; they drive check directly.
+func (l *liveness) run() {
+	ticker := time.NewTicker(keepaliveInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		l.check()
+	}
+}
+
+// handleHookServerKeepalive reports media-plane liveness. The body is the
+// media plane's statistics object; any JSON object is the expected shape. A
+// malformed body is answered code zero without counting as a report.
 func (s *server) handleHookServerKeepalive(w http.ResponseWriter, r *http.Request) {
+	var body map[string]json.RawMessage
+	if decodeHookBody(r, &body) {
+		s.live.note()
+	}
 	hookOK(w)
 }
