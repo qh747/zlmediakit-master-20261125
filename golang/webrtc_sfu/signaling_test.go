@@ -75,6 +75,47 @@ func leaveAndSync(t *testing.T, conn *websocket.Conn) {
 	}
 }
 
+// collectUntilPong syncs on a ping and returns every message received before
+// the pong, so a test can assert exactly what was delivered — and that
+// nothing else was.
+func collectUntilPong(t *testing.T, conn *websocket.Conn, txn string) []json.RawMessage {
+	t.Helper()
+	writeMsg(t, conn, map[string]any{"method": "ping", "transaction_id": txn})
+	var out []json.RawMessage
+	for {
+		var raw json.RawMessage
+		readMsg(t, conn, &raw)
+		var env struct {
+			Method        string `json:"method"`
+			TransactionID string `json:"transaction_id"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("message %s is not JSON: %v", raw, err)
+		}
+		if env.Method == methodPong && env.TransactionID == txn {
+			return out
+		}
+		out = append(out, raw)
+	}
+}
+
+// jsonEqual fails unless the raw message is JSON equal to want.
+func jsonEqual(t *testing.T, got []byte, want string) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("message %s is not JSON: %v", got, err)
+	}
+	if err := json.Unmarshal([]byte(want), &w); err != nil {
+		t.Fatalf("want %q is not JSON: %v", want, err)
+	}
+	gj, _ := json.Marshal(g)
+	wj, _ := json.Marshal(w)
+	if string(gj) != string(wj) {
+		t.Fatalf("message = %s, want %s", gj, wj)
+	}
+}
+
 func joinMsg(txn, roomID, userID string) map[string]any {
 	m := map[string]any{"method": "join", "user_id": userID}
 	if txn != "" {

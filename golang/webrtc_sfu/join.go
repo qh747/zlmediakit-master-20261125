@@ -180,5 +180,6 @@ func (s *session) failJoin(neg *negotiateResult, touched []string, txn string, c
 	// join again on this connection.
 	s.joined = false
 	s.negotiated = false
+	s.srv.unregisterSession(s.roomID, s.userID, s)
 	s.sendError(txn, ErrCodeZLMError, cause.Error())
 }

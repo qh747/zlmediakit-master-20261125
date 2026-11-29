@@ -77,3 +77,42 @@ func TestLeaveDeletesTransportAndClearsFreedSeatDeclaration(t *testing.T) {
 		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"}
 	]}`)
 }
+
+func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	carol, _ := joinAndNegotiate(t, ts, "room-a", "carol")
+
+	leaveAndSync(t, alice)
+
+	// bob holds Seat 2: his table covers Seats 1 and 3 — never his own Slot.
+	// alice's freed Seat 1 is vacant and unresolved; carol still holds 3.
+	bobMsgs := collectUntilPong(t, bob, "sync-bob")
+	if len(bobMsgs) != 1 {
+		t.Fatalf("bob got %d messages before the pong, want exactly 1 seat_update: %s", len(bobMsgs), bobMsgs)
+	}
+	jsonEqual(t, bobMsgs[0], `{"method":"seat_update","seats":[
+		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
+		{"seat_id":"3","user_id":"carol","stream":"carol","resolved":false}
+	]}`)
+
+	// carol holds Seat 3: her table covers Seats 1 and 2, bob on 2.
+	carolMsgs := collectUntilPong(t, carol, "sync-carol")
+	if len(carolMsgs) != 1 {
+		t.Fatalf("carol got %d messages before the pong, want exactly 1 seat_update: %s", len(carolMsgs), carolMsgs)
+	}
+	jsonEqual(t, carolMsgs[0], `{"method":"seat_update","seats":[
+		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
+		{"seat_id":"2","user_id":"bob","stream":"bob","resolved":false}
+	]}`)
+
+	// The departing Member gets no leave response and no table.
+	if msgs := collectUntilPong(t, alice, "sync-alice"); len(msgs) != 0 {
+		t.Fatalf("alice got %s after leaving, want nothing", msgs)
+	}
+}

@@ -59,6 +59,7 @@ func (s *session) leave() {
 	}
 	s.joined = false
 	s.negotiated = false
+	s.srv.unregisterSession(s.roomID, s.userID, s)
 	ev := s.srv.rooms.Leave(s.roomID, s.userID)
 	if ev == nil {
 		return
@@ -91,6 +92,9 @@ func (srv *server) leaveFanOut(roomID, userID string, ev *leaveEvent) {
 			log.Printf("webrtc_sfu: leave %s/%s: rebind for %s failed (continuing): %v", roomID, userID, m.userID, err)
 		}
 	}
+	// Only after the media plane has been updated: the remaining Members
+	// get the same updated table over WS, freed Seat vacant and unresolved.
+	srv.broadcastSeatUpdate(roomID, ev.maxPeers, ev.seats, ev.members)
 }
 
 // occupantsOf flattens the post-leave Seat states into the occupancy map
