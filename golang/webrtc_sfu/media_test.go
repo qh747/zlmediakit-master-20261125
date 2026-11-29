@@ -76,3 +76,93 @@ func TestNegotiateNon200AndTransportFailure(t *testing.T) {
 		}
 	})
 }
+
+// strPtr is the vacant-seat sentinel's opposite: a declared occupant.
+func strPtr(s string) *string { return &s }
+
+// The bind contract (notes section 1.2): one whole-table declarative request
+// per transport, JSON body, vacant Seats carried as empty declarations
+// (rtp_id/stream null) rather than omitted. A body naming an unknown or
+// duplicated Seat is a structural failure.
+
+func TestBindSendsWholeTableDeclaration(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	media := newMediaClient(fake.URL(), "test-secret")
+
+	seats := []bindSeat{
+		{SeatID: "1", VideoMid: "2", AudioMid: "3", RTPID: strPtr("bob"), Stream: strPtr("bob")},
+		{SeatID: "3", VideoMid: "6", AudioMid: "7"}, // vacant: empty declaration
+	}
+	if err := media.bind("transport-1", seats); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+
+	reqs := fake.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("media plane got %d requests, want 1", len(reqs))
+	}
+	assertRequest(t, reqs[0], "POST", "/index/api/webrtc_sfu_bind")
+	bodyIsJSON(t, reqs[0], `{"id":"transport-1","seats":[
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
+		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+	]}`)
+}
+
+func TestBindAPIErrorsCarryMsg(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+		want string
+	}{
+		{name: "unknown mid", mode: "unknown_mid", want: "unknown video_mid"},
+		{name: "duplicated mid", mode: "duplicate_mid", want: "video_mid used by more than one seat"},
+		{name: "hook denial", mode: "hook_denied", want: "denied by on_sfu_bind hook"},
+		{name: "echo names an unknown seat", mode: "echo_unknown_seat", want: ""},
+		{name: "echo names a duplicated seat", mode: "echo_duplicate_seat", want: ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake := newFakeMediaPlane(t)
+			fake.bindFailures = []string{c.mode}
+			media := newMediaClient(fake.URL(), "test-secret")
+			err := media.bind("transport-1", []bindSeat{{SeatID: "1", VideoMid: "2", AudioMid: "3"}})
+			if err == nil {
+				t.Fatal("bind = nil, want a structural failure")
+			}
+			if c.want != "" && !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error = %q, want it to carry %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestBindNon200AndTransportFailure(t *testing.T) {
+	t.Run("non-200 status", func(t *testing.T) {
+		fake := newFakeMediaPlane(t)
+		fake.bindFailures = []string{"status"}
+		media := newMediaClient(fake.URL(), "test-secret")
+		if err := media.bind("transport-1", nil); err == nil {
+			t.Fatal("bind = nil, want an error on a non-200 status")
+		}
+	})
+	t.Run("transport failure", func(t *testing.T) {
+		fake := newFakeMediaPlane(t)
+		fake.bindFailures = []string{"drop"}
+		media := newMediaClient(fake.URL(), "test-secret")
+		if err := media.bind("transport-1", nil); err == nil {
+			t.Fatal("bind = nil, want an error on a dropped connection")
+		}
+	})
+}
+
+func TestBindUnresolvedEchoSucceeds(t *testing.T) {
+	// resolved=false is the documented late-publisher state (ADR-0003),
+	// not a failure: all-declared-but-unresolved binds must succeed.
+	fake := newFakeMediaPlane(t)
+	media := newMediaClient(fake.URL(), "test-secret")
+	if err := media.bind("transport-1", []bindSeat{
+		{SeatID: "1", VideoMid: "2", AudioMid: "3", RTPID: strPtr("bob"), Stream: strPtr("bob")},
+	}); err != nil {
+		t.Fatalf("bind = %v, want success despite resolved=false", err)
+	}
+}

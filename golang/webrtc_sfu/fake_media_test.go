@@ -145,14 +145,8 @@ func (f *fakeMediaPlane) handleNegotiate(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// bindEcho is one echoed seat of a successful bind response.
-type bindEcho struct {
-	SeatID   string  `json:"seat_id"`
-	RTPID    *string `json:"rtp_id"`
-	Bound    bool    `json:"bound"`
-	Resolved bool    `json:"resolved"`
-	Stream   *string `json:"stream"`
-}
+// bindEcho rows are built from the production bindEcho type (media.go): the
+// fake answers the same envelope shape as the real media plane.
 
 func (f *fakeMediaPlane) handleBind(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)

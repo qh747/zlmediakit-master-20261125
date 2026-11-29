@@ -102,3 +102,85 @@ func (c *mediaClient) endpoint(path string, query url.Values) string {
 	u.RawQuery = query.Encode()
 	return u.String()
 }
+
+// bindSeat is one row of a whole-table bind declaration: the Seat's fixed mid
+// pair plus its Declaration. rtp_id and stream are the Occupant's user id
+// (the service never produces any other stream name); both are null for a
+// vacant Seat, which is carried as an empty declaration rather than omitted.
+type bindSeat struct {
+	SeatID   string  `json:"seat_id"`
+	VideoMid string  `json:"video_mid"`
+	AudioMid string  `json:"audio_mid"`
+	RTPID    *string `json:"rtp_id"`
+	Stream   *string `json:"stream"`
+}
+
+// bindRequest is the webrtc_sfu_bind body: one whole table per transport,
+// idempotent by design so a retry needs no knowledge of a previous attempt.
+type bindRequest struct {
+	ID    string     `json:"id"`
+	Seats []bindSeat `json:"seats"`
+}
+
+// bindResponse is the webrtc_sfu_bind envelope. The success echo repeats one
+// entry per declared Seat (fillSeatState on the media plane).
+type bindResponse struct {
+	Code  int        `json:"code"`
+	Msg   string     `json:"msg"`
+	Seats []bindEcho `json:"seats"`
+}
+
+// bindEcho is one echoed Seat of a successful bind.
+type bindEcho struct {
+	SeatID   string  `json:"seat_id"`
+	RTPID    *string `json:"rtp_id"`
+	Bound    bool    `json:"bound"`
+	Resolved bool    `json:"resolved"`
+	Stream   *string `json:"stream"`
+}
+
+// bind pushes one Member's whole Seat table to their transport. Failure
+// shapes: the call itself failing, a non-200 status, an API rejection (a body
+// naming an unknown or duplicated mid, or a hook denial surfaced as msg), or
+// a success body naming an unknown or duplicated Seat. resolved=false is the
+// documented late-publisher state and is not a failure.
+func (c *mediaClient) bind(transportID string, seats []bindSeat) error {
+	payload, err := json.Marshal(bindRequest{ID: transportID, Seats: seats})
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("bind: %v", err)}
+	}
+	resp, err := c.client.Post(c.endpoint("/index/api/webrtc_sfu_bind", nil), "application/json", strings.NewReader(string(payload)))
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("bind: %v", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &apiError{msg: fmt.Sprintf("bind: media plane answered HTTP %d", resp.StatusCode)}
+	}
+
+	var body bindResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return &apiError{msg: fmt.Sprintf("bind: response is not valid JSON: %v", err)}
+	}
+	if body.Code != 0 {
+		return &apiError{msg: body.Msg}
+	}
+
+	// Structural check on the success body: every echoed Seat must be one
+	// that was declared, and none may appear twice.
+	declared := make(map[string]bool, len(seats))
+	for _, s := range seats {
+		declared[s.SeatID] = true
+	}
+	seen := make(map[string]bool, len(body.Seats))
+	for _, echo := range body.Seats {
+		if !declared[echo.SeatID] {
+			return &apiError{msg: fmt.Sprintf("bind: response names an unknown seat %q", echo.SeatID)}
+		}
+		if seen[echo.SeatID] {
+			return &apiError{msg: fmt.Sprintf("bind: response names seat %q more than once", echo.SeatID)}
+		}
+		seen[echo.SeatID] = true
+	}
+	return nil
+}
