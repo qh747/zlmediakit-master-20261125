@@ -1,6 +1,6 @@
 # 04: A joining Member negotiates and everyone's Seat table is bound
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **What to build:** The join path completed against the media plane. A Member's offer is structurally
 validated against their Layout before anything else happens; a valid offer is negotiated into an
@@ -37,3 +37,15 @@ Resolution are different concepts.
 - 2026-11-29 验收补充第 15 条（编排者追加）：源自代码地图发现——媒体面遇 codec 不匹配会**静默丢
   m-line**（answer 比 offer 少一条），Go 侧必须在协商后做结构校验（m-line 数对齐）并按缩窄回滚
   处理，否则客户端拿到残缺 answer。spec 的 Rollback 段已同步补一句。
+- 2026-11-29 resolved：`137f7266`→`9c93da28` 八切片经 `759f675e` 合入 `feature/webrtc_sfu_go`
+  （11 文件 +1904/−17）。15/15 验收通过（含追加条），`go vet`/`go test`/`-race` 全绿；变异验证三处
+  （lint 置空 / 摘 DELETE / 恢复推空表）确认测试咬合。
+- 实现决策（后续票注意）：
+  1. 「预加入快照」= WS-join 之前语义：回滚整体移除新成员、释放座位、会话退回未加入态，
+     重试需重新 `join`（与「座位释放可复用」一致）。
+  2. 绑定回显的 unknown/duplicate mid 以媒体面 `{"code":-400,"msg":...}` 拒绝信封映射
+     （`WebApi.cpp:2314-2319` 契约），另对成功体做未知/重复 seat 结构校验，双保险。
+  3. 窄回滚的 touched 集在发起绑定前记录：新人自身绑定即败时零恢复推送；中段失败整表重推。
+- 留缝：`bindGate.InFlight(transportID)` 供 05 的 `on_sfu_bind` 鉴权；`Member.TransportID/Token`
+  供 07 删除 transport；`already publishing` 以 `ZLM_ERROR` 透传（08 负责重试）；`fakeMediaPlane`
+  测试缝可复用（09）。

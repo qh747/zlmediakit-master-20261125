@@ -25,4 +25,4 @@ message cannot leave a client's view permanently wrong.
 - [ ] A slow or stalled client cannot block another Member's update: fan-out goes through a per-Member bounded queue, and a client that overflows it is disconnected rather than allowed to grow without bound.
 - [ ] A Member disconnected for overflow is treated as having left, so their Seat is freed and the remaining Members are told.
 
-**Blocked by:** 04, 05 — the table shape comes from the binding path, and the resolved transitions come from the source events.
+**Blocked by:** 04, 05, 07 — the table shape comes from the binding path, the resolved transitions come from the source events, and the overflow-disconnect criterion needs 07's leave path.
