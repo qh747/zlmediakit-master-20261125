@@ -473,7 +473,19 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
     getPoller()->async([weak_self, seats, cb]() {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
-            cb(Json::Value(Json::arrayValue));
+            // transport 已析构（HTTP 请求在析构后到达的竞态窗口）。这里不能回空数组：
+            // 空数组是"座位没人坐"的合法成功语义，回它等于把故障伪装成成功。
+            // -404 表示 transport 已销毁，与 server 层 API::NotFound 语义一致；
+            // webrtc 层不反向依赖 server 头文件，只对齐数值。
+            // The transport has been destroyed (the request raced with teardown). An empty
+            // array is not acceptable here: it is the legitimate success shape for "nobody
+            // is seated", so returning it would disguise the failure as success. -404
+            // means the transport is gone, matching API::NotFound in the server layer; the
+            // webrtc layer does not depend on server headers, it only aligns the value.
+            Json::Value err;
+            err["code"] = -404;
+            err["msg"] = "webrtc sfu transport destroyed";
+            cb(err);
             return;
         }
         Json::Value result;
@@ -500,7 +512,19 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
         if (auto strong_self = weak_self.lock()) {
             cb(strong_self->getSeatInfoListOnTransportThread());
         } else {
-            cb(Json::Value(Json::arrayValue));
+            // transport 已析构（HTTP 请求在析构后到达的竞态窗口）。空座位表是合法的成功
+            // 语义，不能拿它充当错误；与 bindSeatsAsync 一致回带 code 的错误对象。
+            // -404 表示 transport 已销毁，与 server 层 API::NotFound 语义一致；
+            // webrtc 层不反向依赖 server 头文件，只对齐数值。
+            // The transport has been destroyed (the request raced with teardown). An empty
+            // seat list is a legitimate success shape, so it must not stand in for an error;
+            // return an error object with a code, consistent with bindSeatsAsync. -404 means
+            // the transport is gone, matching API::NotFound in the server layer; the webrtc
+            // layer does not depend on server headers, it only aligns the value.
+            Json::Value err;
+            err["code"] = -404;
+            err["msg"] = "webrtc sfu transport destroyed";
+            cb(err);
         }
     }, false);
 }
