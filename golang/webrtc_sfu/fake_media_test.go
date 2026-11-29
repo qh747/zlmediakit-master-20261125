@@ -38,6 +38,11 @@ type fakeMediaPlane struct {
 	// "" (or exhausted) answers a successful whole-table echo.
 	bindFailures []string
 
+	// dropAnsMLine strips one m-line from the negotiated answer, the codec
+	// mismatch shape: the media plane silently drops an m-line and the
+	// answer no longer matches the offer's count.
+	dropAnsMLine bool
+
 	// Delete knobs: the bare status shape of delete_webrtc.
 	deleteStatus int // default 0 → 200 with an empty body
 	deleteBody   string
@@ -141,6 +146,16 @@ func (f *fakeMediaPlane) handleNegotiate(w http.ResponseWriter, r *http.Request)
 	answer := f.answerSDP
 	if answer == "" {
 		answer = req.Body // mirror the offer: same m-line count
+	}
+	if f.dropAnsMLine {
+		lines := strings.Split(answer, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			if strings.HasPrefix(lines[i], "m=") {
+				lines = append(lines[:i], lines[i+1:]...)
+				break
+			}
+		}
+		answer = strings.Join(lines, "\n")
 	}
 	f.mu.Lock()
 	f.negotiateSeq++
