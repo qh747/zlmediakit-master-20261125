@@ -285,6 +285,58 @@ func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
 	}
 }
 
+// TestBindGateDeniesEnumeratedTransportIdWithErrInCodeZeroEnvelope: a bind
+// request for a transport not in the in-flight set is denied — an enumerated
+// transport id cannot rewrite someone else's Seat. The denial is the
+// on_sfu_bind convention: the outer envelope stays code zero and the business
+// rejection travels in the err field, which is what the media plane's hook
+// handler reads (WebHook.cpp:876-884).
+func TestBindGateDeniesEnumeratedTransportIdWithErrInCodeZeroEnvelope(t *testing.T) {
+	ts := newTestServer(t, nil)
+
+	fields := postHook(t, ts, "/hook/on_sfu_bind", `{"id":"transport-1","ip":"192.0.2.1","port":40000}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("bind gate code = %d, want 0 (the rejection rides in err)", code)
+	}
+	if reason := hookErr(fields); reason == "" {
+		t.Fatalf("bind gate denial %v has an empty err field", fields)
+	}
+}
+
+// TestBindGateAllowsExactlyTheJoinsInFlightBindings: the media plane asks the
+// bind gate while applying a bind, and exactly the ids of an in-flight join
+// transaction are allowed. Once the transaction has settled, the same
+// transport id is denied like any other.
+func TestBindGateAllowsExactlyTheJoinsInFlightBindings(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	ts := newTestServer(t, func(c *Config) { c.ZLMURL = fake.URL() })
+	fake.bindHookBaseURL = ts.URL
+
+	alice := dialWS(t, ts)
+	writeMsg(t, alice, joinMsg("tx-join", "room-a", "alice"))
+	var acc joinAccept
+	readMsg(t, alice, &acc)
+	writeMsg(t, alice, offerMsg("tx-offer", offerFor(acc.Layout)))
+	var ans answerMessage
+	readMsg(t, alice, &ans)
+	if ans.Method != methodAnswer {
+		t.Fatalf("alice got %+v, want answer — the in-flight bind must be authorized", ans)
+	}
+	state := fake.bindHookState()
+	if !state.consulted || !state.allowed || state.id != ans.TransportID {
+		t.Fatalf("bind hook was asked %+v, want %s allowed mid-transaction", state, ans.TransportID)
+	}
+
+	// Settled: the same transport id is no longer authorized.
+	fields := postHook(t, ts, "/hook/on_sfu_bind", `{"id":"`+ans.TransportID+`","ip":"192.0.2.1","port":40000}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("bind gate code = %d after settle, want 0 with err", code)
+	}
+	if reason := hookErr(fields); reason == "" {
+		t.Fatalf("bind gate denial %v after settle has an empty err field", fields)
+	}
+}
+
 // TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies: an unexpected body shape
 // is answered with code zero rather than an error, so the media plane does not
 // retry. The code must be a JSON integer on every endpoint, whatever the body.

@@ -127,13 +127,19 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 }
 
 // handleHookSfuBind authorizes a whole-table bind against the set of binds
-// this process currently has in flight.
+// this process currently has in flight. The verdict rides in the err field
+// with the outer envelope at code zero: that is the field the media plane's
+// hook handler reads (WebHook.cpp:876-884).
 func (s *server) handleHookSfuBind(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
 	}
 	if !decodeHookBody(r, &body) || body.ID == "" {
 		hookOK(w)
+		return
+	}
+	if !s.binds.InFlight(body.ID) {
+		hookDenyBind(w, fmt.Sprintf("bind for transport %q is not in flight", body.ID))
 		return
 	}
 	hookOK(w)
