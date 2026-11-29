@@ -59,6 +59,10 @@ _Avoid_: 上行座位
 The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats, with `mid` assignments fixed up front.
 _Avoid_: offer 模板
 
+**Layout Slot**
+The fixed position Seat *k* occupies in every Member's Layout: the `mid` pair `(2k, 2k+1)`. A Slot exists in every Layout whether or not the Seat is currently occupied, so a Member's own Seat shows up as a Slot with no `m=` section in their own offer, and `mid`s therefore run non-contiguously.
+_Avoid_: 座位号, mid 索引
+
 **Occupant**
 The Member currently bound to a Seat.
 
@@ -74,6 +78,14 @@ A Seat Declaration and its Resolution are orthogonal: `bound` reports the former
 **Member**
 A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
 _Avoid_: 参会者对象, peer
+
+**Takeover**
+A Member reconnecting with a `userId` that is still recorded in the Room: their previous transport is deleted, and they are re-joined into the same Seat rather than refused. Takeover is what makes a dropped connection recoverable without leaking a Seat.
+_Avoid_: 重连, DUPLICATE_USER
+
+**Signaling Service**
+The Go process that owns Room, Seat, and Layout state, and drives the media plane through HTTP. The media plane holds no Room semantics: it only knows which `MediaSource` a `mid` should read from.
+_Avoid_: 信令层, 服务端 (both too broad — the media plane is also a server)
 
 ## Naming notes
 
