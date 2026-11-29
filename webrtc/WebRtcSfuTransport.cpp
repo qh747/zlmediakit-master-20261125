@@ -331,9 +331,46 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                     // A seat's video/audio readers share one source, so filter by track type
                     return;
                 }
+                // 剥离上游会话协商的 RTP header extensions（transport-cc / audio-level /
+                // abs-send-time 等）：SFU 上下游是两个独立会话，extmap 编号互不相干，
+                // 直接转发会让下游按本会话编号解析时错位读进负载。与 play 路径的
+                // ext id 重映射不同，directProxy=0 解复用模式下源 SDP 不带 extmap，
+                // 重映射的映射关系在上游侧无从取得（源 SDP 不带 extmap），因此这里选择剥离——它是模式无关的。
+                // mid 扩展无需处理：收包侧（WebRtcTransport.cpp onRtp）发现原始 mid 与
+                // 目标 mid 不一致时已就地剥离，此处不要重蹈"重映射 mid"的无效功。
+                // Strip the RTP header extensions negotiated by the upstream session
+                // (transport-cc / audio-level / abs-send-time etc.): the SFU's upstream and
+                // downstream are two independent sessions whose extmap ids are unrelated,
+                // so forwarding as-is would make the receiver parse shifted ids into the
+                // payload. Unlike the play path's ext id remapping, under directProxy=0
+                // (demux mode) the source SDP carries no extmap, so there is nothing to
+                // remap from; stripping is the mode-independent choice. The mid extension
+                // needs no handling here: the receive side (WebRtcTransport.cpp onRtp)
+                // already strips it in place when the original mid differs from the target.
+                RtpPacket::Ptr out = rtp;
+                auto header = rtp->getHeader();
+                if (header->ext) {
+                    // 环形缓存扇出的是共享包，必须克隆后再改，不得污染其他座位与其他 transport
+                    // The ring fans out shared packets; clone before modifying so other
+                    // seats and other transports are unaffected
+                    auto copy = RtpPacket::create();
+                    copy->clone(*rtp);
+                    out = std::move(copy);
+                    header = out->getHeader();
+                    // 按 RFC 8285 把扩展数据区整体清零：清零后每个元素 id=0 即 padding，
+                    // 接收端解析时全部跳过。保留 reserved/ext_len 字段与包布局，不搬移负载，
+                    // 避免移动 payload 引入边界 bug。
+                    // Zero the whole extension data area per RFC 8285: with every element
+                    // id cleared to 0 the block reads as padding and receivers skip it
+                    // entirely. Keep the reserved/ext_len fields and the packet layout;
+                    // never move the payload, to avoid boundary bugs.
+                    memset(header->getExtData(), 0, header->getExtSize());
+                }
+                // 无扩展位则直接转发原包，零开销快路径
+                // Packets without the ext bit are forwarded as-is: zero-overhead fast path
                 // 显式传 track 与 mid，绕过 onSendRtp 按类型自动挑 track 的逻辑
                 // Pass track and mid explicitly to bypass onSendRtp's automatic track selection by type
-                strong_self->onSendRtp(rtp, ++i == pkt->size(), false, track, nullptr, &rtp_id, &mid);
+                strong_self->onSendRtp(out, ++i == pkt->size(), false, track, nullptr, &rtp_id, &mid);
             });
         });
     };
