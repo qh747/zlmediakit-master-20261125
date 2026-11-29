@@ -257,3 +257,84 @@ func TestWebSocketDeathGoesThroughTheSameLeavePath(t *testing.T) {
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
 	]}`)
 }
+
+func TestLastLeaveDestroysRoomAndDeletesTransport(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 2
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+
+	fake.ResetRequests()
+	leaveAndSync(t, alice)
+
+	// The last Member's transport is deleted like any other — and nobody is
+	// re-bound or updated, because the Room is gone.
+	reqs := fake.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("media plane got %d requests, want 1 (just the delete): %+v", len(reqs), reqs)
+	}
+	assertRequest(t, reqs[0], "DELETE", "/index/api/delete_webrtc")
+	if q := reqs[0].Query; q.Get("id") != "transport-1" || q.Get("token") != "token-1" {
+		t.Errorf("delete query = %v, want the retained transport-1/token-1", q)
+	}
+
+	// The Room is destroyed: a later join to the same room_id starts a
+	// fresh Room at the lowest Seat.
+	bob := dialWS(t, ts)
+	writeMsg(t, bob, joinMsg("", "room-a", "bob"))
+	var bobAcc joinAccept
+	readMsg(t, bob, &bobAcc)
+	if bobAcc.Method != methodJoinAccept {
+		t.Fatalf("bob got %+v, want join_accept in a fresh room", bobAcc)
+	}
+	if got := seatFromLayout(t, bobAcc.Layout); got != 1 {
+		t.Errorf("bob seat = %d, want 1 (fresh room)", got)
+	}
+}
+
+func TestFreedSeatReusedBeforeHigherFreeSeat(t *testing.T) {
+	ts := newTestServer(t, func(c *Config) { c.MaxPeers = 3 })
+
+	// joinSeat joins one Member and reports the Seat their Layout reveals.
+	joinSeat := func(userID string) (*websocket.Conn, int) {
+		conn := dialWS(t, ts)
+		writeMsg(t, conn, joinMsg("", "room-a", userID))
+		var acc joinAccept
+		readMsg(t, conn, &acc)
+		if acc.Method != methodJoinAccept {
+			t.Fatalf("%s got %+v, want join_accept", userID, acc)
+		}
+		return conn, seatFromLayout(t, acc.Layout)
+	}
+
+	if _, got := joinSeat("alice"); got != 1 {
+		t.Fatalf("alice seat = %d, want 1", got)
+	}
+	bob, got := joinSeat("bob")
+	if got != 2 {
+		t.Fatalf("bob seat = %d, want 2", got)
+	}
+	carol, got := joinSeat("carol")
+	if got != 3 {
+		t.Fatalf("carol seat = %d, want 3", got)
+	}
+
+	// Leave Seats 3 and then 2, so two Seats are free and the next join
+	// must take the lower one — not the first freed, not the highest.
+	leaveAndSync(t, carol)
+	// carol's departure left one seat_update pending on bob; drain it (and
+	// assert it) before bob's own leave syncs on its pong.
+	if msgs := collectUntilPong(t, bob, "drain-bob"); len(msgs) != 1 {
+		t.Fatalf("bob got %d messages from carol's leave, want 1: %s", len(msgs), msgs)
+	}
+	leaveAndSync(t, bob)
+
+	if _, got := joinSeat("dave"); got != 2 {
+		t.Errorf("dave seat = %d, want 2 (the lower of two free Seats)", got)
+	}
+	if _, got := joinSeat("eve"); got != 3 {
+		t.Errorf("eve seat = %d, want 3", got)
+	}
+}
