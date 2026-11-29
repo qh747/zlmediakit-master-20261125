@@ -137,3 +137,75 @@ func TestJoinCompletesWithUnresolvedBinds(t *testing.T) {
 		t.Fatalf("got %+v, want answer despite unresolved binds", ans)
 	}
 }
+
+// The lint contract (ticket 04 criteria 1-3): a structurally wrong offer is
+// rejected as BAD_LAYOUT or BAD_DIRECTION and the media plane receives ZERO
+// requests — no transport is created that would then need deleting. The
+// Member stays joined and may retry with a corrected offer.
+
+func TestOfferLintRejectsWithoutTouchingMediaPlane(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	fake.answerSDP = answerFor(buildLayout(3, 1))
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+
+	conn := dialWS(t, ts)
+	writeMsg(t, conn, joinMsg("", "room-a", "alice"))
+	var acc joinAccept
+	readMsg(t, conn, &acc)
+	offer := offerFor(acc.Layout)
+	sections := sectionsOf(offer)
+
+	unknownMid := func(in []sdpSection) []sdpSection {
+		out := append([]sdpSection(nil), in...)
+		out[len(out)-1].mid = "99"
+		return out
+	}
+	wrongDirection := func(in []sdpSection) []sdpSection {
+		out := append([]sdpSection(nil), in...)
+		out[0].direction = directionRecvonly // uplink must be sendonly
+		return out
+	}
+
+	cases := []struct {
+		name   string
+		code   string
+		mutate func([]sdpSection) []sdpSection
+	}{
+		{name: "m-line count differs", code: ErrCodeBadLayout, mutate: dropLastOf},
+		{name: "mid set differs", code: ErrCodeBadLayout, mutate: unknownMid},
+		{name: "direction differs", code: ErrCodeBadDirection, mutate: wrongDirection},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake.ResetRequests()
+			writeMsg(t, conn, offerMsg("tx-bad", makeSDP(c.mutate(sections))))
+			var em errorMessage
+			readMsg(t, conn, &em)
+			if em.Method != methodError || em.Code != c.code {
+				t.Fatalf("got %+v, want error %s", em, c.code)
+			}
+			if em.TransactionID != "tx-bad" {
+				t.Errorf("transaction_id = %q, want tx-bad", em.TransactionID)
+			}
+			if n := len(fake.Requests()); n != 0 {
+				t.Fatalf("media plane got %d requests, want 0: %+v", n, fake.Requests())
+			}
+		})
+	}
+
+	// The rejected offers changed nothing: the Member is still joined and a
+	// conforming offer completes the transaction.
+	fake.ResetRequests()
+	writeMsg(t, conn, offerMsg("tx-ok", offer))
+	var ans answerMessage
+	readMsg(t, conn, &ans)
+	if ans.Method != methodAnswer {
+		t.Fatalf("got %+v, want answer after a corrected offer", ans)
+	}
+	if len(fake.Requests()) == 0 {
+		t.Fatal("a corrected offer produced no media-plane requests")
+	}
+}
