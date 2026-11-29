@@ -90,8 +90,19 @@ func (s *session) drainOutbox() {
 // broadcastSeatUpdate delivers each remaining Member their whole-Room
 // snapshot. Every remaining Member is updated, negotiated or not: the table
 // is what the client renders from.
+// broadcastSeatUpdate pushes the same table to every Member in recipients.
 func (srv *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]seatState, recipients []memberState) {
+	srv.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, "")
+}
+
+// broadcastSeatUpdateExcept pushes the table to every Member in recipients but
+// exclude, who already has it. The exclusion is what keeps a post-entry fan-out
+// from sending the entering Member the same table twice.
+func (srv *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats map[int]seatState, recipients []memberState, exclude string) {
 	for _, m := range recipients {
+		if m.userID == exclude {
+			continue
+		}
 		if sess := srv.sessionFor(roomID, m.userID); sess != nil {
 			sess.sendSeatUpdate(buildSeatUpdate(maxPeers, m.seat, seats))
 		}
@@ -101,9 +112,10 @@ func (srv *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[in
 // publishSeatTables delivers the post-entry table: the Member's own snapshot
 // right after their answer, then every other Member's updated table, so an
 // entering Member appears on the others' screens without them doing anything
-// (spec stories 9 and 10). The entering Member is excluded from the broadcast
-// so nobody receives the same table twice — which is also what makes a
-// takeover's return exactly one update per Member (story 19).
+// (spec stories 9 and 10). The entering Member gets their own table first and
+// is then excluded from the broadcast, so nobody receives the same table twice
+// — which is also what makes a takeover's return exactly one update per Member
+// (story 19).
 func (srv *server) publishSeatTables(roomID, userID string) {
 	snap := srv.rooms.RoomState(roomID)
 	if snap == nil {
@@ -116,14 +128,7 @@ func (srv *server) publishSeatTables(roomID, userID string) {
 	if sess := srv.sessionFor(roomID, userID); sess != nil {
 		sess.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, me.seat, snap.seats))
 	}
-	for _, m := range snap.members {
-		if m.userID == userID {
-			continue
-		}
-		if sess := srv.sessionFor(roomID, m.userID); sess != nil {
-			sess.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, m.seat, snap.seats))
-		}
-	}
+	srv.broadcastSeatUpdateExcept(roomID, snap.maxPeers, snap.seats, snap.members, userID)
 }
 
 // sessionKey addresses one Member's registered session.

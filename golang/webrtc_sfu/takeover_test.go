@@ -157,6 +157,63 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 	again.Close()
 }
 
+// TestTakeoverAfterExhaustedBudgetRecovers: a takeover that spent its retry
+// budget left the Member still declared but with no transport (Depose is
+// irreversible: the credentials were handed to the caller and the old transport
+// was already deleted). The Member must be able to take the Seat over again
+// once the media plane releases the source. Without that, a single slow release
+// would evict a Member for the rest of the Room's life, because nobody else can
+// claim the Seat and the Member's own retry is the only way back.
+func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	joinAndNegotiate(t, ts, "room-a", "alice")
+	joinAndNegotiate(t, ts, "room-a", "bob")
+
+	fake.mu.Lock()
+	fake.alreadyPublishingTimes = 1000000
+	fake.mu.Unlock()
+
+	// First attempt spends the whole budget and fails.
+	failed := dialWS(t, ts)
+	writeMsg(t, failed, joinMsg("tx-1", "room-a", "bob"))
+	var firstAcc joinAccept
+	readMsg(t, failed, &firstAcc)
+	writeMsg(t, failed, offerMsg("tx-offer-1", offerFor(firstAcc.Layout)))
+	var em errorMessage
+	readMsg(t, failed, &em)
+	if em.Code != ErrCodeZLMError {
+		t.Fatalf("first takeover got %+v, want %s", em, ErrCodeZLMError)
+	}
+	failed.Close()
+
+	// The media plane releases the source; the Member retries on a new socket.
+	fake.mu.Lock()
+	fake.alreadyPublishingTimes = 0
+	fake.mu.Unlock()
+
+	recovered := dialWS(t, ts)
+	writeMsg(t, recovered, joinMsg("tx-2", "room-a", "bob"))
+	var acc joinAccept
+	readMsg(t, recovered, &acc)
+	if acc.Method != methodJoinAccept {
+		t.Fatalf("retry after a spent budget got %+v, want join_accept", acc)
+	}
+	if got := seatFromLayout(t, acc.Layout); got != 2 {
+		t.Errorf("recovered bob seat = %d, want 2 (the Seat was never released)", got)
+	}
+	writeMsg(t, recovered, offerMsg("tx-offer-2", offerFor(acc.Layout)))
+	var ans answerMessage
+	readMsg(t, recovered, &ans)
+	if ans.Method != methodAnswer {
+		t.Fatalf("recovered takeover got %+v, want answer", ans)
+	}
+	recovered.Close()
+}
+
 // TestTakeoverOfNeverPublishedMemberDoesNotWait: a Member who published
 // nothing has no deregistration event to wait for, so the takeover must not
 // wait on one. The join completes promptly.
