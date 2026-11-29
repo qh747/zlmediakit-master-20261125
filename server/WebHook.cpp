@@ -877,8 +877,16 @@ void installWebHook() {
                 invoker(err);
                 return;
             }
-            // hook 返回值：err 非空即拒绝，与 on_publish 的约定一致
-            // Hook reply: a non-empty err denies, same convention as on_publish
+            // hook 返回值：code != 0 拒绝（HTTP 交互层判定），且 code == 0 时 err 非空亦拒绝。
+            // err 约定是 on_sfu_bind 自己的（见 docs/adr/0002-sfu-auth-boundary.md），
+            // 与 on_publish 不同：on_publish 只认 code != 0、从不读 err，两套约定并存。
+            // 按 on_publish 约定实现的 hook 服务若在 code:0 响应里附带 err 信息，会被误判为拒绝。
+            // Hook reply: code != 0 denies (judged by the HTTP interaction layer),
+            // and when code == 0, a non-empty err also denies.
+            // The err convention is on_sfu_bind's own (see docs/adr/0002-sfu-auth-boundary.md).
+            // It differs from on_publish, which only checks code != 0 and never reads err;
+            // both conventions coexist. A hook service implemented per the on_publish
+            // convention will be wrongly denied if it attaches err info in a code:0 reply.
             invoker(obj["err"].asString());
         });
     });

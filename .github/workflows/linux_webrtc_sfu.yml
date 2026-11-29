@@ -39,6 +39,14 @@ on:
     # A PR is the full gate; no paths filter here, since skipping it means no gate at all.
     types: [opened, synchronize, reopened]
 
+# 本 workflow 只读代码、编译、跑测试，GITHUB_TOKEN 无需任何写权限；
+# 固定为最小权限，不随仓库默认设置浮动，收窄被篡改时的攻击面。
+# This workflow only reads code, builds, and runs tests, so the GITHUB_TOKEN
+# needs no write access; pin it to the minimum instead of inheriting the
+# repository default, shrinking the blast radius of a compromised run.
+permissions:
+  contents: read
+
 jobs:
   sfu-integration:
     runs-on: ubuntu-24.04

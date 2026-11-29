@@ -1351,16 +1351,21 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
                         _ssrc_to_track_recv.erase(it);
                     }
                 }
-                {
-                    auto it = _ssrc_to_track_send.find(*ssrc);
-                    if (it != _ssrc_to_track_send.end()) {
-                        _ssrc_to_track_send.erase(it);
-                    }
-                }
             }
             onRtcpBye();
-            // bye 会在 sender audio track mute 时出现, 因此不能作为 shutdown 的依据  [AUTO-TRANSLATED:d9fdfaac]
-            // Bye will appear when the sender audio track is muted, so it cannot be used as the basis for shutdown
+            // bye 会在 sender audio track mute 时出现, 因此不能作为 shutdown 的依据;
+            // 同时, 远端 bye 只能终结对端自己发送的流(uplink/recv方向), 无权拆除服务端发送方向的 track 映射
+            // Bye will appear when the sender audio track is muted, so it cannot be used as the basis for shutdown.
+            // Besides, a remote bye is only entitled to terminate the stream sent by the remote itself (the uplink/recv
+            // direction) and has no right to remove the send-direction track mapping managed by the server.
+            // send 侧映射的 ssrc 全部是服务端在 answer sdp 中分配的 answer ssrc, 只在 answer sdp 解析时建立,
+            // 无收包重建路径, 一旦被远端 bye 删除即永久失联(Seat 查不到 MediaTrack, 转发冻结, 重绑也无法恢复);
+            // recv 侧映射被清后会在 onRtp 收包时自动重建, 不受影响, 故此处只清 recv 侧
+            // The ssrcs in the send mapping are all answer ssrcs allocated by the server in its answer sdp; the mapping
+            // is only established while parsing the answer sdp and has no rebuild-on-rtp path. Once removed by a remote
+            // bye, it is lost forever (the Seat can no longer find the MediaTrack, forwarding freezes, and rebinding
+            // cannot recover). The recv mapping, once cleared, is rebuilt automatically on incoming rtp in onRtp, so
+            // only the recv side is erased here.
             break;
         }
         case RtcpType::RTCP_PSFB:
