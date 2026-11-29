@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -211,4 +212,80 @@ func (c *mediaClient) deleteTransport(id, token string) error {
 		return &apiError{msg: fmt.Sprintf("delete: media plane answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
 	}
 	return nil
+}
+
+// iceCacheTTL is how long an assembled ice_servers set is reused before the
+// media plane's config is read again.
+const iceCacheTTL = 60 * time.Second
+
+// serverConfigResponse is the getServerConfig envelope: data is a
+// single-element array of flat "section.key" string pairs (api.secret is
+// stripped by the media plane).
+type serverConfigResponse struct {
+	Code int                 `json:"code"`
+	Msg  string              `json:"msg"`
+	Data []map[string]string `json:"data"`
+}
+
+// iceServers assembles join_accept's ice_servers from the media plane's own
+// rtc.* configuration, cached for about a minute. When rtc.icePort is 0 (ICE
+// disabled) the result is an empty array, never a broken entry. When
+// rtc.externIP is empty the media-plane URL's host is used — not this
+// service's own address. An unreachable media plane also yields an empty
+// array (uncached): a join must not fail over a config read.
+func (c *mediaClient) iceServers() []ICEServer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.iceCache != nil && time.Since(c.iceAt) < iceCacheTTL {
+		return c.iceCache
+	}
+
+	query := url.Values{}
+	query.Set("secret", c.secret)
+	resp, err := c.client.Get(c.endpoint("/index/api/getServerConfig", query))
+	if err != nil {
+		return []ICEServer{}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return []ICEServer{}
+	}
+	var body serverConfigResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Code != 0 {
+		return []ICEServer{}
+	}
+	cfg := map[string]string{}
+	if len(body.Data) > 0 {
+		cfg = body.Data[0]
+	}
+
+	port, err := strconv.Atoi(strings.TrimSpace(cfg["rtc.icePort"]))
+	if err != nil || port == 0 {
+		// ICE disabled (or a broken value): an empty array, never a broken
+		// entry.
+		c.iceCache = []ICEServer{}
+		c.iceAt = time.Now()
+		return c.iceCache
+	}
+
+	host := strings.TrimSpace(cfg["rtc.externIP"])
+	if i := strings.IndexByte(host, ','); i >= 0 {
+		host = strings.TrimSpace(host[:i]) // externIP is a comma-separated list; take the first
+	}
+	if host == "" {
+		host = c.base.Hostname()
+	}
+	scheme := "stun"
+	if turn, err := strconv.ParseBool(cfg["rtc.enableTurn"]); err != nil || turn {
+		// The media plane's own assembly precedent (WebRtcSignalingSession)
+		// enables TURN unless explicitly disabled.
+		scheme = "turn"
+	}
+	// Shape mirrors the media plane's precedent: both URIs carry
+	// ?transport=udp.
+	url := fmt.Sprintf("%s:%s:%d?transport=udp", scheme, host, port)
+
+	c.iceCache = []ICEServer{{URLs: []string{url}}}
+	c.iceAt = time.Now()
+	return c.iceCache
 }

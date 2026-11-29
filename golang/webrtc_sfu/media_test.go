@@ -219,3 +219,77 @@ func TestDeleteBareStatusShape(t *testing.T) {
 		})
 	}
 }
+
+// The ice_servers contract (spec Implementation Decisions): assembled from
+// the media plane's own rtc.* config, empty when rtc.icePort is 0 (never a
+// broken entry), and when rtc.externIP is empty the media-plane URL's host is
+// used — not the Signaling Service's own address.
+
+func TestIceServersAssembledFromMediaPlaneConfig(t *testing.T) {
+	cases := []struct {
+		name       string
+		icePort    string
+		externIP   string
+		enableTurn string
+		want       []string
+	}{
+		{name: "turn with extern ip", icePort: "3478", externIP: "1.2.3.4", enableTurn: "1",
+			want: []string{"turn:1.2.3.4:3478?transport=udp"}},
+		{name: "stun when turn is disabled", icePort: "3478", externIP: "1.2.3.4", enableTurn: "0",
+			want: []string{"stun:1.2.3.4:3478?transport=udp"}},
+		{name: "empty extern ip falls back to the media-plane URL host", icePort: "3478", externIP: "", enableTurn: "1",
+			want: []string{"turn:127.0.0.1:3478?transport=udp"}},
+		{name: "ice disabled is an empty array", icePort: "0", externIP: "1.2.3.4", enableTurn: "1", want: nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake := newFakeMediaPlane(t)
+			fake.icePort = c.icePort
+			fake.externIP = c.externIP
+			fake.enableTurn = c.enableTurn
+			media := newMediaClient(fake.URL(), "test-secret")
+
+			got := media.iceServers()
+			if len(got) != len(c.want) {
+				t.Fatalf("ice_servers = %+v, want %v", got, c.want)
+			}
+			for i, w := range c.want {
+				if len(got[i].URLs) != 1 || got[i].URLs[0] != w {
+					t.Errorf("ice_servers[%d] = %+v, want %s", i, got[i], w)
+				}
+			}
+
+			// getServerConfig requires the secret and nothing else leaks in.
+			reqs := fake.Requests()
+			if len(reqs) != 1 {
+				t.Fatalf("media plane got %d requests, want 1", len(reqs))
+			}
+			assertRequest(t, reqs[0], "GET", "/index/api/getServerConfig")
+			if q := reqs[0].Query; q.Get("secret") != "test-secret" {
+				t.Errorf("secret = %q, want test-secret", q.Get("secret"))
+			}
+		})
+	}
+}
+
+func TestIceServersCached(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	fake.icePort = "3478"
+	fake.externIP = "1.2.3.4"
+	media := newMediaClient(fake.URL(), "test-secret")
+
+	media.iceServers()
+	media.iceServers()
+	if n := len(fake.Requests()); n != 1 {
+		t.Fatalf("getServerConfig was fetched %d times, want 1 (cached for ~60s)", n)
+	}
+}
+
+func TestIceServersEmptyWhenConfigUnreachable(t *testing.T) {
+	// A dead media plane must not break the join: ice_servers comes back
+	// empty rather than erroring the join acceptance.
+	media := newMediaClient("http://127.0.0.1:1", "test-secret")
+	if got := media.iceServers(); len(got) != 0 {
+		t.Fatalf("ice_servers = %+v, want empty", got)
+	}
+}
