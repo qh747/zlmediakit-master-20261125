@@ -2,13 +2,17 @@ package main
 
 import "strconv"
 
-// The seat_update broadcast primitive (design doc section 6.2): each Member
-// receives the whole Room — Seats 1..max_peers except their own Slot, in Seat
-// order — never a delta, so a dropped or reordered message cannot leave a
-// client's view permanently wrong. Delivery is one direct send path per
-// Member, no queue yet: ticket 06 grows this primitive with the post-answer
-// initial send, the resolved re-pushes, and the bounded per-Member queue with
-// its overflow policy.
+// The seat_update broadcast (design doc section 6.2): each Member receives the
+// whole Room — Seats 1..max_peers except their own Slot, in Seat order — never
+// a delta, so a dropped or reordered message cannot leave a client's view
+// permanently wrong. It is sent when a Member's join completes (right after
+// their answer), whenever a Seat's Resolution changes, and whenever a Seat is
+// freed or taken over.
+//
+// Fan-out goes through a per-Member bounded queue (outbox): a Member whose
+// client stops reading is disconnected instead of being allowed to grow the
+// queue without bound, and that disconnect runs the eager-leave path so their
+// Seat is freed and the remaining Members are told.
 
 // seatUpdateEntry is one Seat of a seat_update snapshot: the Occupant's
 // user_id and stream (always equal — the service never produces another
@@ -49,11 +53,38 @@ func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]seatState) []seatUpdat
 	return out
 }
 
-// sendSeatUpdate delivers one seat_update frame to the Member's connection.
-// Every seat_update goes through this single send path; ticket 06 grows it
-// into the bounded per-Member queue.
+// sendSeatUpdate queues one seat_update frame on the Member's bounded outbox.
+// The frame is written by the session's drain goroutine, never by the caller,
+// so fan-out cannot block on a slow peer. A full queue means the Member is not
+// keeping up: the session is disconnected, which runs the eager-leave path.
 func (s *session) sendSeatUpdate(seats []seatUpdateEntry) {
-	s.writeJSON(seatUpdateMessage{serverHeader: serverHeader{Method: methodSeatUpdate}, Seats: seats})
+	msg := seatUpdateMessage{serverHeader: serverHeader{Method: methodSeatUpdate}, Seats: seats}
+	if s.outbox.push(msg) {
+		return
+	}
+	// The Member is more than outboxLimit frames behind (or already shutting
+	// down): disconnect rather than queue without bound. Closing the
+	// connection makes the session's read loop return, which funnels into the
+	// same leave path as any other disconnect.
+	s.conn.Close()
+}
+
+// drainOutbox is the session's single seat_update write path: it pops queued
+// frames in order and writes them. It exits when the outbox is shut, which
+// cleanup does on every departure.
+func (s *session) drainOutbox() {
+	for {
+		v, ok := s.outbox.pop()
+		if !ok {
+			return
+		}
+		if err := s.writeJSON(v); err != nil {
+			// A write failure is a dead peer: close the connection so the
+			// read loop returns and the normal cleanup runs.
+			s.conn.Close()
+			return
+		}
+	}
 }
 
 // broadcastSeatUpdate delivers each remaining Member their whole-Room

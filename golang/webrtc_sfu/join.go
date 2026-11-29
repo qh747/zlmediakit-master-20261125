@@ -158,6 +158,26 @@ func (s *session) handleOffer(msg clientMessage) {
 		SDP:         neg.SDP,
 		TransportID: neg.TransportID,
 	})
+
+	// Then the table the client renders from: the whole Room except their own
+	// Seat, sent once, so the client never has to ask for it. Every Seat is
+	// included whether occupied or not, so placeholders come from one message.
+	if snap := s.srv.rooms.RoomState(s.roomID); snap != nil {
+		if m := memberOf(snap.members, s.userID); m != nil {
+			s.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, m.seat, snap.seats))
+		}
+	}
+}
+
+// memberOf finds one Member's fan-out coordinates in a snapshot, or nil when
+// the Member is gone (a departure raced the join).
+func memberOf(members []memberState, userID string) *memberState {
+	for i := range members {
+		if members[i].userID == userID {
+			return &members[i]
+		}
+	}
+	return nil
 }
 
 // failJoin runs the narrow rollback and reports ZLM_ERROR. The trigger is a

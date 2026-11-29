@@ -210,6 +210,80 @@ func (r *Room) membersBySeatLocked() []*Member {
 	return out
 }
 
+// seatStatesLocked snapshots every occupied Seat for a seat_update fan-out.
+// A freed Seat is simply absent, which buildSeatUpdate carries as a vacant
+// row.
+func (r *Room) seatStatesLocked() map[int]seatState {
+	out := make(map[int]seatState, len(r.members))
+	for _, m := range r.members {
+		out[m.Seat] = seatState{userID: m.UserID, resolved: m.Resolved}
+	}
+	return out
+}
+
+// memberStatesLocked lists the Members' fan-out coordinates in Seat order.
+func (r *Room) memberStatesLocked() []memberState {
+	ms := r.membersBySeatLocked()
+	out := make([]memberState, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, memberState{userID: m.UserID, seat: m.Seat, transportID: m.TransportID})
+	}
+	return out
+}
+
+// roomSnapshot is one Room's post-transition state, the input every
+// seat_update fan-out is computed from.
+type roomSnapshot struct {
+	maxPeers int
+	seats    map[int]seatState
+	members  []memberState
+}
+
+// RoomState returns the Room's current table state for a fan-out, or nil when
+// the Room no longer exists. The snapshot is taken under the Room lock, so a
+// fan-out never mixes two states.
+func (reg *RoomRegistry) RoomState(roomID string) *roomSnapshot {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[roomID]
+	if room == nil {
+		return nil
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	return &roomSnapshot{
+		maxPeers: room.maxPeers,
+		seats:    room.seatStatesLocked(),
+		members:  room.memberStatesLocked(),
+	}
+}
+
+// SetResolution flips one Member's Seat Resolution state and returns the Room's
+// post-transition snapshot when the state actually changed (nil when the
+// event matched no Member, or flipped nothing). The fan-out is driven off the
+// returned snapshot so the pushed table is exactly the state the flip
+// produced.
+func (reg *RoomRegistry) SetResolution(roomID, userID string, resolved bool) *roomSnapshot {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[roomID]
+	if room == nil {
+		return nil
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	m := room.members[userID]
+	if m == nil || m.Resolved == resolved {
+		return nil
+	}
+	m.Resolved = resolved
+	return &roomSnapshot{
+		maxPeers: room.maxPeers,
+		seats:    room.seatStatesLocked(),
+		members:  room.memberStatesLocked(),
+	}
+}
+
 // plannedBind is one Member's whole Seat table in the bind plan.
 type plannedBind struct {
 	userID      string

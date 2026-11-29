@@ -98,6 +98,11 @@ type session struct {
 	// package allows only one concurrent writer.
 	writeMu sync.Mutex
 
+	// outbox is the bounded per-Member queue seat_update fan-out goes
+	// through. It is created by handleWS before the read loop starts and shut
+	// by cleanup on every exit path.
+	outbox *outbox
+
 	joined     bool
 	negotiated bool // an answer has been delivered: a second offer would leak a transport
 	roomID     string
@@ -125,6 +130,7 @@ func (s *session) run() {
 func (s *session) cleanup() {
 	s.leave()
 	s.srv.unregisterSession(s.roomID, s.userID, s)
+	s.outbox.close()
 	s.conn.Close()
 }
 

@@ -113,27 +113,14 @@ func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
 	hookOK(w)
 }
 
-// setResolved flips one Member's Seat Resolution state (ADR-0003): true when
-// the Occupant's MediaSource has registered, false when it deregisters. A
-// stream that matches no Seat in any Room — or an unknown Room — is ignored:
-// the event is about media this process never declared. The stream name is
-// the user id; the app is the Room id.
-func (reg *RoomRegistry) setResolved(app, stream string, resolved bool) {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	room := reg.rooms[app]
-	if room == nil {
-		return
-	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	if me := room.members[stream]; me != nil {
-		me.Resolved = resolved
-	}
-}
-
 // handleHookStreamChanged receives source register/deregister events and
-// drives the Member's Seat Resolution state.
+// drives the Member's Seat Resolution state. A state that actually flipped
+// pushes the updated table to every Member of that Room: the resolved flag is
+// what a client renders a placeholder from, so it must not have to poll for
+// it. An event that matches no Seat, an unknown Room, or a flip to the state
+// the Seat already had pushes nothing. The flip and the fan-out snapshot are
+// taken under one lock, so the pushed table is exactly the state the flip
+// produced.
 func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Regist *bool  `json:"regist"`
@@ -144,7 +131,9 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 		hookOK(w)
 		return
 	}
-	s.rooms.setResolved(body.App, body.Stream, *body.Regist)
+	if snap := s.rooms.SetResolution(body.App, body.Stream, *body.Regist); snap != nil {
+		s.broadcastSeatUpdate(body.App, snap.maxPeers, snap.seats, snap.members)
+	}
 	hookOK(w)
 }
 

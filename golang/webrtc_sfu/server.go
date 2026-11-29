@@ -69,6 +69,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		// Upgrade has already answered the HTTP request on failure.
 		return
 	}
-	sess := &session{conn: conn, srv: s}
+	sess := &session{conn: conn, srv: s, outbox: newOutbox(outboxLimit)}
+	go sess.drainOutbox()
 	sess.run()
 }

@@ -19,8 +19,17 @@ import (
 // joinAndNegotiate drives one Member through join + offer to a delivered
 // answer, so their transport credentials are retained and their table bound.
 // The fake auto-numbers transports per negotiate call, so the Nth Member to
-// negotiate holds transport-N.
+// negotiate holds transport-N. The post-answer seat_update (ticket 06: the
+// table the client renders from) is consumed here so callers can sync on the
+// next frame they care about; joinAndNegotiateWithTable returns it.
 func joinAndNegotiate(t *testing.T, ts *httptest.Server, roomID, userID string) (*websocket.Conn, joinAccept) {
+	conn, acc, _ := joinAndNegotiateWithTable(t, ts, roomID, userID)
+	return conn, acc
+}
+
+// joinAndNegotiateWithTable is joinAndNegotiate plus the post-answer
+// seat_update frame the Member received.
+func joinAndNegotiateWithTable(t *testing.T, ts *httptest.Server, roomID, userID string) (*websocket.Conn, joinAccept, json.RawMessage) {
 	t.Helper()
 	conn := dialWS(t, ts)
 	writeMsg(t, conn, joinMsg("", roomID, userID))
@@ -35,7 +44,24 @@ func joinAndNegotiate(t *testing.T, ts *httptest.Server, roomID, userID string) 
 	if ans.Method != methodAnswer {
 		t.Fatalf("%s got %+v, want answer", userID, ans)
 	}
-	return conn, acc
+	var table json.RawMessage
+	readMsg(t, conn, &table)
+	assertSeatUpdateMethod(t, table)
+	return conn, acc, table
+}
+
+// assertSeatUpdateMethod fails unless the frame is a seat_update.
+func assertSeatUpdateMethod(t *testing.T, raw json.RawMessage) {
+	t.Helper()
+	var env struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("frame %s is not JSON: %v", raw, err)
+	}
+	if env.Method != methodSeatUpdate {
+		t.Fatalf("frame %s is not a seat_update", raw)
+	}
 }
 
 func TestLeaveDeletesTransportAndClearsFreedSeatDeclaration(t *testing.T) {
