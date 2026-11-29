@@ -1,0 +1,103 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestStaticHostingSameOrigin: the front-end directory is served on the same
+// origin as the WebSocket endpoint, so the page needs no CORS and no second
+// static host.
+func TestStaticHostingSameOrigin(t *testing.T) {
+	www := t.TempDir()
+	if err := os.WriteFile(filepath.Join(www, "index.html"), []byte("<h1>sfu</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := newTestServer(t, func(c *Config) { c.WWW = www })
+
+	// Static file on the server's origin.
+	resp, err := http.Get(ts.URL + "/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "sfu") {
+		t.Fatalf("GET /index.html = %d %q, want 200 with the front-end content", resp.StatusCode, body)
+	}
+
+	// The WebSocket endpoint answers on the very same origin.
+	conn := dialWS(t, ts)
+	writeMsg(t, conn, joinMsg("", "room-a", "alice"))
+	var acc joinAccept
+	readMsg(t, conn, &acc)
+	if acc.Method != "join_accept" {
+		t.Fatalf("got %+v, want join_accept", acc)
+	}
+}
+
+// TestRoutesDoNotShadowEachOther: the reserved /ws and /hook/* routes win over
+// the static file handler even when files with those names exist. The five
+// hook endpoints answer the media plane's JSON envelope (ticket 05), and the
+// rest of the /hook/ subtree stays reserved so a later ticket cannot collide
+// with either.
+func TestRoutesDoNotShadowEachOther(t *testing.T) {
+	www := t.TempDir()
+	if err := os.WriteFile(filepath.Join(www, "ws"), []byte("static-ws"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(www, "hook"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(www, "hook", "on_publish"), []byte("static-hook"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := newTestServer(t, func(c *Config) { c.WWW = www })
+
+	// /ws is the WebSocket endpoint, not the static file named ws.
+	resp, err := http.Get(ts.URL + "/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), "static-ws") {
+		t.Errorf("GET /ws served the static file: %q", body)
+	}
+
+	// /hook/on_publish is the hook endpoint, not the static file of the same
+	// name: it answers the media plane's envelope.
+	resp, err = http.Get(ts.URL + "/hook/on_publish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), "static-hook") {
+		t.Errorf("GET /hook/on_publish served the static file: %q", body)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /hook/on_publish = %d, want 200 (the hook endpoint)", resp.StatusCode)
+	}
+
+	// The rest of the /hook/ subtree stays reserved, not served from the
+	// static tree.
+	for _, path := range []string{"/hook/", "/hook/anything"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if strings.Contains(string(body), "static-hook") {
+			t.Errorf("GET %s served the static file: %q", path, body)
+		}
+		if resp.StatusCode == http.StatusOK {
+			t.Errorf("GET %s = 200, want the reserved placeholder to refuse", path)
+		}
+	}
+}

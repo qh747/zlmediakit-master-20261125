@@ -1,0 +1,5 @@
+# Scratch directory for test temp files (TMPDIR).
+.tmp/
+
+# The service binary built by `go build` in this directory.
+/webrtc_sfu

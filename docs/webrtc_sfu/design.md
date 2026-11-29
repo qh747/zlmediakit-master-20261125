@@ -74,7 +74,7 @@ bind_mid 参数          声明 webrtc/WebRtcTransport.h:441       调用方 0
     }
 ```
 
-按 `webrtc/offer.sdp` 实测：session 级 118 字节，一条 audio m-line 1371 字节，一条 video m-line 3974 字节。每人 offer 共 `2 * max_peers` 条 m-line（上行 audio+video 两条，下行每个座位一对），9 人满员时 9 条 audio 加 9 条 video 约 48 KB，远超 40960 上限。
+按 `webrtc/offer.sdp` 实测：session 级 118 字节，一条 audio m-line 1371 字节，一条 video m-line 3974 字节。每人 offer 共 `2 * max_peers` 条 m-line（上行 audio+video 两条，下行每个他人座位一对），9 人满员时 9 条 audio 加 9 条 video 约 48 KB，远超 40960 上限。
 
 这是必须处理的约束，不是理论风险。处理方式见 6.4 与 10.2。
 
@@ -103,9 +103,9 @@ bind_mid 参数          声明 webrtc/WebRtcTransport.h:441       调用方 0
 | 术语 | 定义 |
 | --- | --- |
 | Room | 一场会议。由 Go 信令服务持有，`roomId` 同时用作 `MediaTuple.app`。最后一人离开即销毁。 |
-| Seat | 一个下行参会者槽位：一对 m-line（video + audio），由一对 `mid` 标识。座位不绑人。人走后座位腾空，可被新参会者复用。换人是给这一对 `MediaTrack` 换绑同一颗 `MediaSource`，原子生效。 |
+| Seat | 一个下行参会者槽位：一对 m-line（video + audio），由一对 `mid` 标识。房间共 `max_peers` 个，编号 1 到 `max_peers`。座位不绑人。人走后座位腾空，可被新参会者复用。换人是给这一对 `MediaTrack` 换绑同一颗 `MediaSource`，原子生效。 |
 | Uplink | 参会者自己的一对 m-line（audio + video），把本人流推给服务器。Uplink 不是 Seat。 |
-| Layout | 一次入会时确定的整张 m-line 表：本人 Uplink 加全部下行 Seat，`mid` 分配一次定死，会中不变。由 Go 分配并下发前端。 |
+| Layout | 一次入会时确定的整张 m-line 表：本人 Uplink 加不属于自己的下行 Seat（`max_peers - 1` 个），`mid` 分配一次定死，会中不变。由 Go 分配并下发前端。 |
 | Occupant | 当前占据某个 Seat 的参会者。 |
 | Member | 一个参会者。有 `userId`、`roomId`、`transportId` 与当前占用的 Seat。 |
 
@@ -166,26 +166,26 @@ sequenceDiagram
         G-->>B: join_reject {code, reason}
     else accepted
         G->>G: allocate seat -> Layout
-        G-->>B: join_accept {transportId, layout, iceServers}
+        G-->>B: join_accept {layout, iceServers}
         B->>B: createOffer 依据 layout
         B->>G: offer {sdp}
         G->>Z: POST /index/api/webrtc?type=sfu&app=roomId&stream=userId
         Z-->>G: {sdp, id, type:"answer"}
-        G-->>B: answer {sdp}
-        B->>B: setRemoteDescription
-        Note over B,Z: ICE + DTLS + SRTP 建立，此后再不协商
         loop 新入会者 B 与每个既有参会者
             G->>Z: POST /index/api/webrtc_sfu_bind?id=<该参会者 transport>&seats=[full table]
             Z-->>G: {code:0}
         end
+        G-->>B: answer {sdp, transport_id}
+        B->>B: setRemoteDescription
+        Note over B,Z: ICE + DTLS + SRTP 建立，此后再不协商
         G-->>B: seat_update {occupied seats}
         Note over B: 各 mid 的远端 track 开始有包
     end
 ```
 
-`join_accept` 先于 `offer` 下发，因为前端必须知道要写几条 m-line、每条是收还是发、用哪个 `mid`。
+`join_accept` 先于 `offer` 下发，因为前端必须知道要写几条 m-line、每条是收还是发、用哪个 `mid`。它不带 `transport_id`：transport 要等 offer 到达媒体面才创建，id 由 `/index/api/webrtc` 的响应带回（见 6.4），随 `answer` 一起下发。
 
-绑定必须在 `answer` 之后，因为绑定接口要用 transport id。入会者自己的绑定与既有参会者的重绑都在这一刻完成，因此新人入会会让房间里所有人各自收到一次 `seat_update` 与一次整表绑定。
+绑定在 `answer` 下发之前完成。绑定接口要用 transport id，而 id 在 offer 的协商响应里已经拿到。提前绑定是安全的：绑定按 `mid` 索引，媒体面在 DTLS 完成前不挂 reader，绑定失败时客户端拿不到 answer，而不是拿到 answer 后连着一个只生效了一半的座位表。入会者自己的绑定与既有参会者的重绑都在这一刻完成，因此新人入会会让房间里所有人各自收到一次 `seat_update` 与一次整表绑定。
 
 ### 5.2 有人进出
 
@@ -221,9 +221,9 @@ sequenceDiagram
 
 座位换人时 `mid` 不变。`C` 的 `RTCPeerConnection` 不重新协商，只是同一 `mid` 的接收流换了一颗源。这正是 `RtpSwitchCorrector` 存在的理由。
 
-绑定是每个参会者各自一份整表。新人入会要为所有既有参会者各下发一次，不是只下发给一个人。9 人满员时一次入会触发 8 次绑定调用，每次带 8 条座位。整表声明的代价是调用次数随人数线性增长，换来的是每次调用幂等、Go 侧无需记录上次状态。
+绑定是每个参会者各自一份整表。新人入会要为房间里每个人各下发一次（含新人自己），不是只下发给一个人。9 人满员时一次入会触发 9 次绑定调用（新人自己加 8 位既有成员），每次带 8 条座位。整表声明的代价是调用次数随人数线性增长，换来的是每次调用幂等、Go 侧无需记录上次状态。
 
-`D` 自己的 transport 也要绑定，内容是其他 8 人的座位表。绑定发生在 `answer` 下发之后，因为此时才有 `transport id`。
+`D` 自己的 transport 也要绑定，内容是其他 8 人的座位表。绑定发生在 `answer` 下发之前，transport id 在 offer 的协商响应里已经拿到（见 6.4），安全性理由见 5.1。
 
 ### 5.3 协议报文
 
@@ -242,7 +242,7 @@ WebSocket 文本帧，JSON。字段名沿用 `webrtc/WebRtcSignalingMsg.h` 的�
 
 | method | 字段 | 说明 |
 | --- | --- | --- |
-| `join_accept` | `room_id`, `user_id`, `transport_id`, `layout`, `ice_servers` | `layout` 见 6.1 |
+| `join_accept` | `room_id`, `user_id`, `layout`, `ice_servers` | `layout` 见 6.1；`transport_id` 随 `answer` 下发 |
 | `join_reject` | `code`, `reason` | `code` 取值见 6.3 |
 | `answer` | `sdp`, `transport_id` | 逐字节回传 ZLMediaKit 的 answer |
 | `seat_update` | `seats` | 座位表变化，见 6.2 |
@@ -255,6 +255,8 @@ WebSocket 文本帧，JSON。字段名沿用 `webrtc/WebRtcSignalingMsg.h` 的�
 
 ### 6.1 Layout 结构
 
+下例是 `max_peers` 为 3、本人占 Seat 2 的 Layout：
+
 ```json
 {
   "mids": [
@@ -262,8 +264,8 @@ WebSocket 文本帧，JSON。字段名沿用 `webrtc/WebRtcSignalingMsg.h` 的�
     {"mid": "1", "kind": "uplink",   "seat_id": null, "type": "video", "direction": "sendonly"},
     {"mid": "2", "kind": "downlink", "seat_id": "1",  "type": "video", "direction": "recvonly"},
     {"mid": "3", "kind": "downlink", "seat_id": "1",  "type": "audio", "direction": "recvonly"},
-    {"mid": "4", "kind": "downlink", "seat_id": "2",  "type": "video", "direction": "recvonly"},
-    {"mid": "5", "kind": "downlink", "seat_id": "2",  "type": "audio", "direction": "recvonly"}
+    {"mid": "6", "kind": "downlink", "seat_id": "3",  "type": "video", "direction": "recvonly"},
+    {"mid": "7", "kind": "downlink", "seat_id": "3",  "type": "audio", "direction": "recvonly"}
   ],
   "max_peers": 3
 }
@@ -271,7 +273,7 @@ WebSocket 文本帧，JSON。字段名沿用 `webrtc/WebRtcSignalingMsg.h` 的�
 
 `mid` 用十进制字符串，与 `RtcMedia::mid` 一致。`kind` 区分上行与下行；`seat_id` 把一个 Seat 的 video/audio 一对 m-line 归为一组，Uplink 为 null。前端按顺序写 offer，`mid` 由服务端指定，前端只填充不自造。
 
-Uplink 固定占前两条（audio、video），下行 Seat 从 `mid` 2 起成对分配，每对先 video 后 audio。下行座位数等于 `max_peers - 1`，总 m-line 数为 `2 * max_peers`。
+Uplink 固定占前两条（audio、video）。房间共有 `max_peers` 个 Seat，编号 1 到 `max_peers`；Seat k 在每个成员的 Layout 里固定占 Layout Slot `(2k, 2k+1)`，每对先 video 后 audio。每个成员的 Layout 是本人 Uplink 加上不属于自己的 `max_peers - 1` 个 Seat，自己座位的 Slot 是洞：上例本人占 Seat 2，offer 的 `mid` 是 0、1、2、3、6、7，4、5 缺失。总 m-line 数为 `2 * max_peers`（上行 2 条加下行 `2 * (max_peers - 1)` 条）；只有本人占 `max_peers` 号座位时 `mid` 才连续。
 
 ### 6.2 seat_update 结构
 
@@ -286,6 +288,8 @@ Uplink 固定占前两条（audio、video），下行 Seat 从 `mid` 2 起成对
 ```
 
 `user_id` 为 null 表示座位空置。`stream` 是该座位当前绑定的 `MediaTuple.stream`，仅用于诊断与排障。前端不据此另行拉流，媒体由服务端在同一条 transport 的该座位一对 `mid` 上推送。
+
+`seats` 是整房快照：覆盖编号 1 到 `max_peers` 的全部 Seat，不是增量。
 
 前端只用 `user_id` 决定是否渲染 video 元素与是否显示占位。
 
@@ -451,7 +455,7 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const std::string &rid, Rt
 
 ### 7.6 为什么不需要改 onRtcConfigure
 
-基类已经是 `sendrecv`（见 2.2）。`WebRtcSfuTransport` 不覆写方向配置，answer 自然把 offer 的 9 条 `recvonly` 应答成 `sendonly`、1 条 `sendonly` 应答成 `recvonly`。
+基类已经是 `sendrecv`（见 2.2）。`WebRtcSfuTransport` 不覆写方向配置，answer 自然把 offer 每种类型 8 条下行 `recvonly` 应答成 `sendonly`、1 条上行 `sendonly` 应答成 `recvonly`。
 
 需要覆写 `onRtcConfigure` 的只有一点：`configure.video_mline_count` 与 `audio_mline_count` 对 answer 无影响，不必设。若日后要支持服务端主动生成 offer（例如服务端发起重协商），才需要设置这两个字段。
 
@@ -618,7 +622,7 @@ MediaSource::for_each_media(cb, "", vhost, room_id, "");
 
 **API 级**
 
-1. 构造满员 offer（`2 * max_peers` 条 m-line：上行 audio+video 各一条 `sendonly`，每个下行座位 video+audio 各一条 `recvonly`），POST `/index/api/webrtc?type=sfu`。断言 answer 的 m-line 数等于 offer，direction 逐条镜像，`a=group:BUNDLE` 包含全部 `mid`。
+1. 构造满员 offer（`2 * max_peers` 条 m-line：上行 audio+video 各一条 `sendonly`，每个他人座位 video+audio 各一条 `recvonly`），POST `/index/api/webrtc?type=sfu`。断言 answer 的 m-line 数等于 offer，direction 逐条镜像，`a=group:BUNDLE` 包含全部 `mid`。
 2. 断言下行 m-line 的 SSRC 互不冲突（`webrtc/WebRtcTransport.cpp:1078-1082` 的 `mline_index * 4` 错开）。
 3. 断言 `type=sfu` 响应含可用 `token`：`DELETE /index/api/delete_webrtc` 携带 id+token 返回 200，同样参数的 POST 被拒（只接受 DELETE）。
 4. `webrtc_sfu_bind` 绑定全部座位后，`webrtc_sfu_info` 回显与传入一致。
@@ -641,7 +645,7 @@ MediaSource::for_each_media(cb, "", vhost, room_id, "");
 3. 9 人是本次硬上限，不做人数扩张，因此不需要「一条 m-line 承载多路」的合并模型。
 4. `roomId` 与 `userId` 字符集限制为字母、数字、短横线、下划线。中文与任意 UTF-8 不支持。
 5. 一次协商固定到会议结束，不做服务端主动重协商。
-6. m-line 清单补全：每人 `2 * max_peers` 条（上行 audio+video，下行每 Seat 一对），9 人满员约 48 KB。初稿漏了上行 video 与下行 audio。
-7. Seat 是一对 m-line（video+audio）的下行槽位，绑定/换人/解绑以 Seat 为原子单位；下行座位数 = `max_peers - 1`，自己画面本地预览。
+6. m-line 清单补全：每人 `2 * max_peers` 条（上行 audio+video，下行每个他人 Seat 一对），9 人满员约 48 KB。初稿漏了上行 video 与下行 audio。
+7. Seat 是一对 m-line（video+audio）的下行槽位，绑定/换人/解绑以 Seat 为原子单位；房间共 `max_peers` 个 Seat（编号 1 到 `max_peers`），Seat k 固定占 Layout Slot `(2k, 2k+1)`，每个成员的 Layout 只含不属于自己的 `max_peers - 1` 个 Seat，自己的 Slot 是洞，自己画面本地预览。
 8. `type=sfu` 的 `/index/api/webrtc` 响应附加 `token`（其余 `type` 不变），供 Go 调用 `DELETE /index/api/delete_webrtc`；该接口只接受 DELETE 方法。
 9. PR 2 验收只验 answer 结构，媒体流验证延至 PR 3。

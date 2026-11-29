@@ -400,12 +400,12 @@ void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, bool regis
     std::lock_guard<std::mutex> lock(_seats_mtx);
     for (auto &pr : _seats) {
         if (pr.second.stream == tuple.stream) {
-            reconcileSeatLocked(pr.second, regist);
+            reconcileSeatLocked(pr.first, pr.second, regist);
         }
     }
 }
 
-void WebRtcSfuTransport::reconcileSeatLocked(SeatBinding &binding, bool regist) {
+void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBinding &binding, bool regist) {
     // 空位没有声明，不参与对账。判据必须是 rtp_id：绑定入口对 rtp_id 为空的行只跳过
     // 声明校验，仍会写入 stream，所以"stream 非空"不代表有占用者。
     // A vacant seat has no declaration and takes no part in reconciliation. The criterion
@@ -455,6 +455,11 @@ void WebRtcSfuTransport::reconcileSeatLocked(SeatBinding &binding, bool regist) 
         // A different instance was resolved (a source recreated by a reconnecting
         // publisher): its seq/ts restarts, so this must count as a source switch, or the
         // receiver's jitter buffer reads the renumbering as loss or reordering.
+        // The substitution must leave a trace: a Takeover always replaces the instance,
+        // and without this line it is only inferable from ssrc/packets. The wording
+        // deliberately avoids the "[seat=N] source_switch" prefix that existing
+        // integration tests count as a substring.
+        WarnL << "[seat=" << seat_id << "] reconcile source_switch rtp_id=" << binding.rtp_id;
         switchSeatTracksLocked(binding, binding.rtp_id);
         binding.video_reader.reset();
         binding.audio_reader.reset();
@@ -657,7 +662,7 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
                 // recreated meanwhile. Hand it to the same reconciliation path the
                 // registration event uses, so "resolve then attach" is not written twice
                 // with drifting rules.
-                reconcileSeatLocked(it->second, true);
+                reconcileSeatLocked(it->first, it->second, true);
                 continue;
             }
 

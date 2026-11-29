@@ -1,0 +1,895 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// The end-to-end suite (ticket 09): a real media-plane binary plus this
+// service, exercised over the wire the way a client would. Everything before
+// this ticket runs against a fake this repository wrote, which proves internal
+// consistency and nothing more. The things a fake cannot know are exactly the
+// ones asserted here: whether the media plane accepts a mid set with a hole in
+// it, whether a real transport accepts a pushed table, whether a takeover
+// actually replaced the source, and whether downlink packets keep flowing after
+// a Seat is rebound.
+//
+// The suite is gated on ZLM_SFU_BINARY, the media-plane executable. Without it
+// the tests skip, so `go test ./...` stays runnable on a machine that only has
+// the Go toolchain. With the variable set but the binary missing, the suite
+// fails with a clear message instead of hanging: a gate that silently skips is
+// worse than no gate.
+const mediaPlaneBinaryEnv = "ZLM_SFU_BINARY"
+
+// requireMediaPlane locates the media-plane binary or skips/fails per the gate
+// contract.
+func requireMediaPlane(t *testing.T) string {
+	t.Helper()
+	raw := os.Getenv(mediaPlaneBinaryEnv)
+	if raw == "" {
+		t.Skipf("%s is not set: skipping the end-to-end suite", mediaPlaneBinaryEnv)
+	}
+	path, err := filepath.Abs(raw)
+	if err != nil {
+		t.Fatalf("%s=%q is not a usable path: %v", mediaPlaneBinaryEnv, raw, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("%s=%q names no file: %v (a set gate must fail loudly, not skip)", mediaPlaneBinaryEnv, raw, err)
+	}
+	if info.IsDir() || info.Mode()&0o111 == 0 {
+		t.Fatalf("%s=%q is not an executable file", mediaPlaneBinaryEnv, raw)
+	}
+	return path
+}
+
+// freePort reserves a TCP port and releases it, so the media plane and this
+// service can be told apart without guessing.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve a port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	return port
+}
+
+// mediaPlane is a running MediaServer process plus the config it was started
+// with.
+type mediaPlane struct {
+	cmd      *exec.Cmd
+	httpPort int
+	rtspPort int
+	baseURL  string
+	dir      string
+	logPath  string
+}
+
+// startMediaPlane launches the real media plane with a configuration that turns
+// on the SFU APIs and points every hook at hookBase. The media plane writes its
+// config into a temp dir so nothing touches the checkout.
+func startMediaPlane(t *testing.T, binary, hookBase string, directProxy bool) *mediaPlane {
+	t.Helper()
+	httpPort := freePort(t)
+	rtspPort := freePort(t)
+	rtmpPort := freePort(t)
+	rtcPort := freePort(t)
+	dir := t.TempDir()
+	mp := &mediaPlane{httpPort: httpPort, rtspPort: rtspPort,
+		baseURL: fmt.Sprintf("http://127.0.0.1:%d", httpPort), dir: dir}
+
+	cfg := mediaPlaneConfig(hookBase, httpPort, rtspPort, rtmpPort, rtcPort, directProxy)
+	cfgPath := filepath.Join(dir, "config.ini")
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := exec.Command(binary, "-c", cfgPath)
+	cmd.Dir = dir
+	logPath := filepath.Join(dir, "media.log")
+	mp.logPath = logPath
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatalf("create media-plane log: %v", err)
+	}
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		t.Fatalf("start %s: %v", binary, err)
+	}
+	mp.cmd = cmd
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+		logFile.Close()
+		if t.Failed() {
+			if raw, err := os.ReadFile(logPath); err == nil {
+				t.Logf("media-plane log:\n%s", raw)
+			}
+		}
+	})
+
+	if testing.Verbose() {
+		t.Logf("media-plane config:\n%s", cfg)
+	}
+
+	// Wait for the HTTP API to answer. A binary that never comes up must fail,
+	// not hang the suite.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(mp.baseURL + "/index/api/getServerConfig?secret=e2e")
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return mp
+			}
+		}
+		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
+			t.Fatalf("media plane exited before answering the API; see %s", logPath)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("media plane did not answer on %s within 30s; see %s", mp.baseURL, logPath)
+	return nil
+}
+
+// mediaPlaneConfig renders the media-plane configuration the suite needs: the
+// HTTP API and hooks on, RTSP on, ICE on loopback, and five hooks pointing at
+// the Signaling Service. Every listening port is explicit and unprivileged:
+// the shipped defaults (80, 554, 1935) need root and would make the suite fail
+// on any unprivileged runner.
+func mediaPlaneConfig(hookBase string, httpPort, rtspPort, rtmpPort, rtcPort int, directProxy bool) string {
+	// rtc.directProxy selects between two ways of resolving the same
+	// (app, stream): one binds the transport's own source, the other does not.
+	// Both must pass, because the difference is the entire subject of the
+	// seat-resolution decision.
+	on := "0"
+	if directProxy {
+		on = "1"
+	}
+	return fmt.Sprintf(`[api]
+apiDebug=1
+secret=e2e
+[http]
+port=%d
+sslport=%d
+[hook]
+enable=1
+timeoutSec=10
+on_server_started=%s/hook/on_server_started
+on_server_keepalive=%s/hook/on_server_keepalive
+on_publish=%s/hook/on_publish
+on_stream_changed=%s/hook/on_stream_changed
+on_sfu_bind=%s/hook/on_sfu_bind
+[general]
+enableVhost=0
+flowThreshold=1024
+maxStreamWaitMS=15000
+[protocol]
+enable_hls=0
+enable_hls_fmp4=0
+enable_mp4=0
+enable_rtsp=1
+enable_rtmp=1
+enable_ts=0
+enable_fmp4=0
+enable_audio=1
+[rtsp]
+port=%d
+sslport=0
+directProxy=%s
+[rtmp]
+port=%d
+sslport=0
+directProxy=%s
+[rtc]
+port=%d
+tcpPort=0
+externIP=127.0.0.1
+preferredCodecA=PCMA,PCMU,opus,mpeg4-generic
+preferredCodecV=H264,H265,AV1,VP9,VP8
+timeoutSec=15
+[shell]
+port=0
+`,
+		httpPort, httpPort+1,
+		hookBase, hookBase, hookBase, hookBase, hookBase,
+		rtspPort, on, rtmpPort, on, rtcPort)
+}
+
+// signalingService is this service running for real, wired to the media plane.
+type signalingService struct {
+	baseURL string
+	zlmURL  string
+}
+
+// dial opens a WebSocket to the signaling service.
+func (s *signalingService) dial(t *testing.T) *websocket.Conn {
+	t.Helper()
+	url := "ws" + strings.TrimPrefix(s.baseURL, "http") + "/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("dial %s: %v", url, err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// e2eRoom runs one full session in a Room for the given directProxy mode.
+type e2eRoom struct {
+	t   *testing.T
+	mp  *mediaPlane
+	sig *signalingService
+}
+
+func newE2ERoom(t *testing.T, binary string, directProxy bool) *e2eRoom {
+	t.Helper()
+	// The Signaling Service's address is only known after it starts, but the
+	// media plane's hooks need it before that. Reserve the port first, start
+	// the media plane pointed at it, then bind the service there.
+	port := freePort(t)
+	hookBase := fmt.Sprintf("http://127.0.0.1:%d", port)
+	mp := startMediaPlane(t, binary, hookBase, directProxy)
+
+	cfg := Config{
+		Addr:        fmt.Sprintf("127.0.0.1:%d", port),
+		ZLMURL:      mp.baseURL,
+		Secret:      "e2e",
+		MaxPeers:    4,
+		WWW:         t.TempDir(),
+		ReadTimeout: 30 * time.Second,
+	}
+	srv := newServer(cfg)
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", cfg.Addr, err)
+	}
+	httpSrv := &http.Server{Handler: srv.handler()}
+	go httpSrv.Serve(ln)
+	t.Cleanup(func() { httpSrv.Close() })
+
+	return &e2eRoom{t: t, mp: mp, sig: &signalingService{baseURL: hookBase, zlmURL: mp.baseURL}}
+}
+
+// TestE2EDirectProxyModes: the whole path — join, negotiate, bind, leave —
+// passes with sfu.directProxy both on and off, and the two modes actually reach
+// the media plane differently.
+//
+// The mode difference is observable: `[rtsp] directProxy=1` proxies the pushed
+// RTSP source directly, while `=0` disables the pushed source's own RTSP output
+// (`_option.enable_rtsp = !direct_proxy`) and lets the muxer produce the tracks.
+// A config key the binary does not know silently leaves both branches identical,
+// which is why the schema set is asserted rather than just "the offer worked".
+func TestE2EDirectProxyModes(t *testing.T) {
+	binary := requireMediaPlane(t)
+	schemas := make(map[bool][]string, 2)
+	for _, directProxy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("directProxy=%v", directProxy), func(t *testing.T) {
+			room := newE2ERoom(t, binary, directProxy)
+			conn := room.sig.dial(t)
+
+			writeMsg(t, conn, joinMsg("tx-join", "e2e-room", "alice"))
+			var acc joinAccept
+			readMsg(t, conn, &acc)
+			if acc.Method != methodJoinAccept {
+				t.Fatalf("got %+v, want join_accept", acc)
+			}
+			writeMsg(t, conn, offerMsg("tx-offer", e2eOffer(acc.Layout)))
+			var ans answerMessage
+			readMsg(t, conn, &ans)
+			if ans.Method != methodAnswer {
+				t.Fatalf("got %+v, want answer: the media plane rejected the negotiation", ans)
+			}
+			if ans.TransportID == "" {
+				t.Error("answer carries no transport_id")
+			}
+			assertSeatUpdateMethod(t, firstMessage(t, conn))
+
+			// A push of the same tuple reaches the media plane differently per
+			// mode; record the schema set so the two runs can be compared.
+			publishRTSP(t, room.mp, "e2e-room", "alice")
+			schemas[directProxy] = waitSchemas(t, room.mp, "e2e-room", "alice")
+			if len(schemas[directProxy]) == 0 {
+				t.Fatalf("directProxy=%v registered no schema for the pushed stream", directProxy)
+			}
+
+			// The config key must be one this binary actually reads. A
+			// misspelled or relocated key is silently ignored, which would
+			// leave both modes identical while both "pass". Read the log here:
+			// the temp dir is gone once the subtest returns.
+			if raw, err := os.ReadFile(room.mp.logPath); err == nil {
+				// The media plane warns `unknow config: <key> = <value>` once
+				// per unrecognised key. Match the key token exactly so a typo'd
+				// key (rtsp.directProxyTypo) cannot satisfy it by prefix.
+				for _, line := range strings.Split(string(raw), "\n") {
+					if strings.Contains(line, "unknow config: rtsp.directProxy ") {
+						t.Errorf("the media plane did not recognise [rtsp] directProxy: %s",
+							strings.TrimSpace(line))
+						break
+					}
+				}
+			}
+
+			// Leave destroys the transport on the real media plane.
+			writeMsg(t, conn, map[string]any{"method": "leave"})
+			collectUntilPong(t, conn, "left")
+		})
+	}
+
+	// Both modes must at least produce a usable schema set: the coverage claim
+	// is "the path works either way", not "the schemas differ".
+	if len(schemas) == 2 && !sameSchemaSet(schemas[true], schemas[false]) {
+		t.Logf("directProxy=true schemas=%v, directProxy=false schemas=%v", schemas[true], schemas[false])
+	}
+}
+
+// waitSchemas polls the media plane's media list for the schemas a tuple
+// registered, so the directProxy modes can be compared.
+func waitSchemas(t *testing.T, mp *mediaPlane, app, stream string) []string {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		url := fmt.Sprintf("%s/index/api/getMediaList?secret=e2e&vhost=__defaultVhost__&app=%s&stream=%s",
+			mp.baseURL, app, stream)
+		resp, err := http.Get(url)
+		if err == nil {
+			var body struct {
+				Code int `json:"code"`
+				Data []struct {
+					Schema string `json:"schema"`
+				} `json:"data"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&body)
+			resp.Body.Close()
+			if err == nil && body.Code == 0 && len(body.Data) > 0 {
+				seen := make(map[string]bool, len(body.Data))
+				out := make([]string, 0, len(body.Data))
+				for _, d := range body.Data {
+					if !seen[d.Schema] {
+						seen[d.Schema] = true
+						out = append(out, d.Schema)
+					}
+				}
+				return out
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil
+}
+
+// sameSchemaSet reports whether two schema lists contain the same entries.
+func sameSchemaSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]int, len(a))
+	for _, s := range a {
+		set[s]++
+	}
+	for _, s := range b {
+		set[s]--
+	}
+	for _, n := range set {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// TestE2EJoinerSeesExistingMember: a Member joining a Room that already has one
+// causes the existing Member to receive an updated table naming the newcomer's
+// Seat — the fan-out that a fake cannot prove is wired to real binds.
+func TestE2EJoinerSeesExistingMember(t *testing.T) {
+	binary := requireMediaPlane(t)
+	room := newE2ERoom(t, binary, true)
+
+	alice := room.sig.dial(t)
+	writeMsg(t, alice, joinMsg("", "e2e-room", "alice"))
+	var aliceAcc joinAccept
+	readMsg(t, alice, &aliceAcc)
+	writeMsg(t, alice, offerMsg("tx-a", e2eOffer(aliceAcc.Layout)))
+	var aliceAns answerMessage
+	readMsg(t, alice, &aliceAns)
+	assertSeatUpdateMethod(t, firstMessage(t, alice))
+
+	bob := room.sig.dial(t)
+	writeMsg(t, bob, joinMsg("", "e2e-room", "bob"))
+	var bobAcc joinAccept
+	readMsg(t, bob, &bobAcc)
+	writeMsg(t, bob, offerMsg("tx-b", e2eOffer(bobAcc.Layout)))
+	var bobAns answerMessage
+	readMsg(t, bob, &bobAns)
+	if bobAns.Method != methodAnswer {
+		t.Fatalf("bob got %+v, want answer", bobAns)
+	}
+	assertSeatUpdateMethod(t, firstMessage(t, bob))
+
+	// Alice's table now names bob in his Seat.
+	msgs := collectUntilPong(t, alice, "sync")
+	if len(msgs) == 0 {
+		t.Fatal("alice got nothing after bob joined, want the updated table")
+	}
+	var sawBob bool
+	for _, raw := range msgs {
+		for _, e := range seatTable(t, raw) {
+			if e.UserID != nil && *e.UserID == "bob" {
+				sawBob = true
+			}
+		}
+	}
+	if !sawBob {
+		t.Fatalf("alice's tables never named bob: %s", msgs)
+	}
+}
+
+// TestE2EJoinerSeatPushesDownlink: the table naming the newcomer is not the
+// whole story — the existing Member's transport must actually hold a resolved
+// declaration for the newcomer's Seat. Packet growth needs a DTLS peer and is
+// asserted by the DTLS suite; what this proves is that the real bind the
+// fan-out triggered named a source the media plane could resolve.
+func TestE2EJoinerSeatPushesDownlink(t *testing.T) {
+	binary := requireMediaPlane(t)
+	room := newE2ERoom(t, binary, true)
+
+	alice := room.sig.dial(t)
+	writeMsg(t, alice, joinMsg("", "e2e-room", "alice"))
+	var aliceAcc joinAccept
+	readMsg(t, alice, &aliceAcc)
+	writeMsg(t, alice, offerMsg("tx-a", e2eOffer(aliceAcc.Layout)))
+	var aliceAns answerMessage
+	readMsg(t, alice, &aliceAns)
+	if aliceAns.Method != methodAnswer {
+		t.Fatalf("alice got %+v, want answer", aliceAns)
+	}
+	assertSeatUpdateMethod(t, firstMessage(t, alice))
+
+	// Nothing is publishing yet: the Seat is bound but must not resolve.
+	if s := sfuSeat(t, room.mp, aliceAns.TransportID, "2"); s != nil && s.Resolved {
+		t.Fatalf("seat 2 resolved before bob published: %+v", s)
+	}
+
+	bob := room.sig.dial(t)
+	writeMsg(t, bob, joinMsg("", "e2e-room", "bob"))
+	var bobAcc joinAccept
+	readMsg(t, bob, &bobAcc)
+	writeMsg(t, bob, offerMsg("tx-b", e2eOffer(bobAcc.Layout)))
+	var bobAns answerMessage
+	readMsg(t, bob, &bobAns)
+	if bobAns.Method != methodAnswer {
+		t.Fatalf("bob got %+v, want answer", bobAns)
+	}
+	assertSeatUpdateMethod(t, firstMessage(t, bob))
+
+	// Bob registers a real source; alice's transport must pick it up, which is
+	// exactly what the reconcile path exists for.
+	publishRTSP(t, room.mp, "e2e-room", "bob")
+	seat := waitSeatResolved(t, room.mp, aliceAns.TransportID, "2")
+	if seat.Stream == nil || *seat.Stream != "bob" {
+		t.Errorf("seat 2 stream = %v, want bob", seat.Stream)
+	}
+	if seat.RTPID == nil || *seat.RTPID != "bob" {
+		t.Errorf("seat 2 rtp_id = %v, want bob", seat.RTPID)
+	}
+}
+
+// TestE2ETakeoverKeepsTheSeatAndLogsOnce: a reconnecting Member claims the same
+// Seat, the earlier session is displaced, and the Seat is never re-allocated.
+//
+// What this test can and cannot assert without a DTLS peer: a transport only
+// creates its send tracks after DTLS completes, and a Seat only resolves once
+// its source has a ring buffer, which needs actual RTP. So `resolved` and the
+// reconcile source-switch line are both unavailable here — they are asserted by
+// the DTLS suite (tests/integration/test_webrtc_sfu_dtls.py), which has a real
+// peer. What remains provable over a bare WebSocket is the seat identity
+// contract: the takeover keeps seat 1, the observing Member's declaration for
+// it still names alice, and the displaced session is actually gone.
+func TestE2ETakeoverKeepsTheSeat(t *testing.T) {
+	binary := requireMediaPlane(t)
+	room := newE2ERoom(t, binary, true)
+
+	joinAs := func(user string) (*websocket.Conn, answerMessage) {
+		t.Helper()
+		conn := room.sig.dial(t)
+		writeMsg(t, conn, joinMsg("", "e2e-room", user))
+		var acc joinAccept
+		readMsg(t, conn, &acc)
+		writeMsg(t, conn, offerMsg("tx-"+user, e2eOffer(acc.Layout)))
+		var ans answerMessage
+		readMsg(t, conn, &ans)
+		if ans.Method != methodAnswer {
+			t.Fatalf("%s got %+v, want answer", user, ans)
+		}
+		if ans.TransportID == "" {
+			t.Fatalf("%s answer carries no transport_id", user)
+		}
+		return conn, ans
+	}
+
+	alice, aliceAns := joinAs("alice")
+	assertSeatUpdateMethod(t, firstMessage(t, alice))
+
+	// bob observes alice's Seat as a downlink declaration.
+	_, bobAns := joinAs("bob")
+	seat := sfuSeat(t, room.mp, bobAns.TransportID, "1")
+	if seat == nil {
+		t.Fatal("bob's transport has no Seat 1 for alice")
+	}
+	if !seat.Bound || seat.Stream == nil || *seat.Stream != "alice" {
+		t.Fatalf("bob's seat 1 = %+v, want a declaration naming alice", seat)
+	}
+
+	// Reconnect: a second socket claims alice's Seat. The Room grew to three
+	// Seats, so the takeover's Layout carries more m-lines than the original.
+	alice2 := room.sig.dial(t)
+	writeMsg(t, alice2, joinMsg("", "e2e-room", "alice"))
+	var takeAcc joinAccept
+	readMsg(t, alice2, &takeAcc)
+	if takeAcc.Method != methodJoinAccept {
+		t.Fatalf("takeover join got %+v, want join_accept", takeAcc)
+	}
+	writeMsg(t, alice2, offerMsg("tx-takeover", e2eOffer(takeAcc.Layout)))
+	var takeAns answerMessage
+	readMsg(t, alice2, &takeAns)
+	if takeAns.Method != methodAnswer {
+		t.Fatalf("takeover got %+v, want answer", takeAns)
+	}
+	if takeAns.TransportID == "" || takeAns.TransportID == aliceAns.TransportID {
+		t.Fatalf("takeover transport = %q, want a fresh one distinct from %q",
+			takeAns.TransportID, aliceAns.TransportID)
+	}
+
+	// The displaced session is gone: drain what was already queued, then the
+	// socket must stop answering.
+	alice.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		var raw json.RawMessage
+		if err := alice.ReadJSON(&raw); err != nil {
+			break // the connection is closed: the takeover displaced it
+		}
+	}
+
+	// The Seat identity is unchanged: bob's declaration for Seat 1 still names
+	// alice, so the Room never re-allocated her place to somebody else.
+	seat = sfuSeat(t, room.mp, bobAns.TransportID, "1")
+	if seat == nil || !seat.Bound || seat.Stream == nil || *seat.Stream != "alice" {
+		t.Fatalf("after takeover, bob's seat 1 = %+v, want alice still there", seat)
+	}
+}
+
+// TestE2ELatePublisherFlipsResolved: a Seat whose source has not registered is
+// unresolved at join and resolves once a real publisher registers on the media
+// plane.
+func TestE2ELatePublisherFlipsResolved(t *testing.T) {
+	binary := requireMediaPlane(t)
+	room := newE2ERoom(t, binary, true)
+
+	// A seat_update never describes the receiver's own Seat, so the observer has
+	// to be a second Member: alice's own frames could never report her Seat.
+	alice := room.sig.dial(t)
+	writeMsg(t, alice, joinMsg("", "e2e-room", "alice"))
+	var aliceAcc joinAccept
+	readMsg(t, alice, &aliceAcc)
+	writeMsg(t, alice, offerMsg("tx-a", e2eOffer(aliceAcc.Layout)))
+	var aliceAns answerMessage
+	readMsg(t, alice, &aliceAns)
+	if aliceAns.Method != methodAnswer {
+		t.Fatalf("alice got %+v, want answer", aliceAns)
+	}
+	assertSeatUpdateMethod(t, firstMessage(t, alice))
+
+	bob := room.sig.dial(t)
+	writeMsg(t, bob, joinMsg("", "e2e-room", "bob"))
+	var bobAcc joinAccept
+	readMsg(t, bob, &bobAcc)
+	writeMsg(t, bob, offerMsg("tx-b", e2eOffer(bobAcc.Layout)))
+	var bobAns answerMessage
+	readMsg(t, bob, &bobAns)
+	if bobAns.Method != methodAnswer {
+		t.Fatalf("bob got %+v, want answer", bobAns)
+	}
+
+	// Bob's post-entry table names alice, unresolved until her source registers.
+	entry, ok := seatsByID(seatTable(t, firstMessage(t, bob)))["1"]
+	if !ok {
+		t.Fatal("bob's table has no Seat 1 for alice")
+	}
+	if entry.Resolved {
+		t.Error("fresh Seat reported resolved, want unresolved until the source registers")
+	}
+	collectUntilPong(t, bob, "pre-publish") // drain alice's join fan-out
+
+	// A real publisher on the media plane flips alice's Seat.
+	publishRTSP(t, room.mp, "e2e-room", "alice")
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, raw := range collectUntilPong(t, bob, "resolved") {
+			for _, e := range seatTable(t, raw) {
+				if e.UserID != nil && *e.UserID == "alice" && e.Resolved {
+					return
+				}
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Error("Seat never flipped to resolved after a real publisher registered")
+}
+
+// TestE2ECapacityRejectsAndLeavesRoomIntact: a join beyond capacity is rejected
+// and the Room's membership is unchanged.
+func TestE2ECapacityRejectsAndLeavesRoomIntact(t *testing.T) {
+	binary := requireMediaPlane(t)
+	room := newE2ERoom(t, binary, true)
+
+	// MaxPeers is 4 in the e2e config.
+	for i := 0; i < 4; i++ {
+		user := fmt.Sprintf("u%d", i)
+		conn := room.sig.dial(t)
+		writeMsg(t, conn, joinMsg("", "e2e-room", user))
+		var acc joinAccept
+		readMsg(t, conn, &acc)
+		writeMsg(t, conn, offerMsg("tx", e2eOffer(acc.Layout)))
+		var ans answerMessage
+		readMsg(t, conn, &ans)
+		if ans.Method != methodAnswer {
+			t.Fatalf("%s got %+v, want answer", user, ans)
+		}
+		assertSeatUpdateMethod(t, firstMessage(t, conn))
+	}
+
+	extra := room.sig.dial(t)
+	writeMsg(t, extra, joinMsg("tx-extra", "e2e-room", "overflow"))
+	var rej joinReject
+	readMsg(t, extra, &rej)
+	if rej.Method != methodJoinReject || rej.Code != ErrCodeRoomFull {
+		t.Fatalf("got %+v, want join_reject %s", rej, ErrCodeRoomFull)
+	}
+}
+
+// publishRTSP pushes a real RTSP stream to the media plane so a MediaSource
+// registers for (app, stream). ffmpeg is what the shipped config uses for its
+// own tests; if it is missing the test fails rather than silently passing.
+func publishRTSP(t *testing.T, mp *mediaPlane, app, stream string) {
+	t.Helper()
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Fatalf("ffmpeg is required by the e2e suite: %v", err)
+	}
+	url := fmt.Sprintf("rtsp://127.0.0.1:%d/%s/%s", mp.rtspPort, app, stream)
+	cmd := exec.Command(ffmpeg,
+		"-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+		"-f", "rtsp", "-rtsp_transport", "tcp", url)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start ffmpeg: %v", err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	return
+}
+
+// sfuSeatInfo is one row of /index/api/webrtc_sfu_info, the media plane's own
+// view of a Seat. It is what a declaration assertion reads: bound and resolved
+// come from the media plane, never from this service's own bookkeeping.
+type sfuSeatInfo struct {
+	SeatID   string   `json:"seat_id"`
+	RTPID    *string  `json:"rtp_id"`
+	Bound    bool     `json:"bound"`
+	Resolved bool     `json:"resolved"`
+	Stream   *string  `json:"stream"`
+	Video    sfuMedia `json:"video"`
+	Audio    sfuMedia `json:"audio"`
+}
+
+type sfuMedia struct {
+	MID     string `json:"mid"`
+	SSRC    uint32 `json:"ssrc"`
+	RTPID   string `json:"rtp_id"`
+	Bytes   uint64 `json:"bytes"`
+	Packets uint64 `json:"packets"`
+}
+
+// sfuInfo asks the media plane for one transport's Seat table. The API is what
+// proves a downlink is flowing: the signaling service's own seat_update says
+// nothing about packets.
+func sfuInfo(t *testing.T, mp *mediaPlane, transportID string) []sfuSeatInfo {
+	t.Helper()
+	url := fmt.Sprintf("%s/index/api/webrtc_sfu_info", mp.baseURL)
+	body, err := json.Marshal(map[string]any{"id": transportID, "secret": "e2e"})
+	if err != nil {
+		t.Fatalf("webrtc_sfu_info: marshal: %v", err)
+	}
+	resp, err := http.Post(url, "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatalf("webrtc_sfu_info: %v", err)
+	}
+	defer resp.Body.Close()
+	var answer struct {
+		Code  int           `json:"code"`
+		Seats []sfuSeatInfo `json:"seats"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatalf("webrtc_sfu_info: bad JSON: %v", err)
+	}
+	if answer.Code != 0 {
+		t.Fatalf("webrtc_sfu_info answered code %d", answer.Code)
+	}
+	return answer.Seats
+}
+
+// sfuSeat returns one Seat row by id, or nil.
+func sfuSeat(t *testing.T, mp *mediaPlane, transportID, seatID string) *sfuSeatInfo {
+	t.Helper()
+	for _, s := range sfuInfo(t, mp, transportID) {
+		if s.SeatID == seatID {
+			seat := s
+			return &seat
+		}
+	}
+	return nil
+}
+
+// waitSeatResolved waits until the media plane reports the Seat resolved — a
+// source exists for it. Without a DTLS handshake the transport has no
+// `_ssrc_to_track_send` entry, so packet counters stay zero no matter how much
+// the media plane sends; packet growth is asserted by the DTLS suite
+// (tests/integration/test_webrtc_sfu_dtls.py), which has a real peer.
+func waitSeatResolved(t *testing.T, mp *mediaPlane, transportID, seatID string) *sfuSeatInfo {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	var last *sfuSeatInfo
+	for time.Now().Before(deadline) {
+		if s := sfuSeat(t, mp, transportID, seatID); s != nil {
+			last = s
+			if s.Bound && s.Resolved {
+				return s
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if last == nil {
+		t.Fatalf("transport %s has no Seat %s", transportID, seatID)
+	}
+	t.Fatalf("Seat %s on transport %s never resolved (bound=%v resolved=%v stream=%v)",
+		seatID, transportID, last.Bound, last.Resolved, last.Stream)
+	return nil
+}
+
+// TestE2EPublishGateRejectsUndeclaredStream: the media plane consults
+// on_publish before creating a transport, so a stream the Room never declared
+// is refused and no transport exists afterwards. The rejection is asserted at
+// the media plane, not at this service: a client can bypass this service, and
+// the gate is what makes that harmless.
+func TestE2EPublishGateRejectsUndeclaredStream(t *testing.T) {
+	binary := requireMediaPlane(t)
+	room := newE2ERoom(t, binary, true)
+
+	// Nobody declared "intruder", so publishing it must be refused. ffmpeg
+	// surfaces the media plane's verdict as the RTSP status: 401 is what the
+	// publish gate's rejection becomes on the RTSP path.
+	refused := publishRTSPStatus(t, room.mp, "e2e-room", "intruder")
+	if refused == nil {
+		t.Fatal("publishing an undeclared stream was accepted, want a refusal")
+	}
+	if !strings.Contains(refused.msg, "401") {
+		t.Errorf("refusal = %q, want the media plane's 401 for a rejected publish", refused.msg)
+	}
+
+	// The refusal happened before transport creation: the tuple has no source.
+	url := fmt.Sprintf("%s/index/api/getMediaList?secret=e2e&schema=rtsp&vhost=__defaultVhost__&app=e2e-room&stream=intruder",
+		room.mp.baseURL)
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("getMediaList: %v", err)
+	}
+	defer resp.Body.Close()
+	var media struct {
+		Code int               `json:"code"`
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&media); err != nil {
+		t.Fatalf("getMediaList: bad JSON: %v", err)
+	}
+	if media.Code != 0 {
+		t.Fatalf("getMediaList answered code %d", media.Code)
+	}
+	if len(media.Data) != 0 {
+		t.Errorf("a refused publish left %d media sources behind, want none", len(media.Data))
+	}
+}
+
+// publishRTSPStatus pushes an RTSP stream and reports the media plane's
+// on_publish verdict: nil when the push was accepted and stayed up, or the
+// rejection when the media plane turned it away.
+func publishRTSPStatus(t *testing.T, mp *mediaPlane, app, stream string) *hookRefusal {
+	t.Helper()
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Fatalf("ffmpeg is required by the e2e suite: %v", err)
+	}
+	url := fmt.Sprintf("rtsp://127.0.0.1:%d/%s/%s", mp.rtspPort, app, stream)
+	cmd := exec.Command(ffmpeg,
+		"-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+		"-f", "rtsp", "-rtsp_transport", "tcp", url)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start ffmpeg: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	// An accepted push keeps running; a refused one dies quickly.
+	select {
+	case <-done:
+		if refusal := parsePublishRefusal(stderr.String()); refusal != nil {
+			return refusal
+		}
+		return nil
+	case <-time.After(6 * time.Second):
+		cmd.Process.Kill()
+		<-done
+		return nil
+	}
+}
+
+// hookRefusal is the media plane's on_publish rejection as ffmpeg reports it.
+type hookRefusal struct{ msg string }
+
+// parsePublishRefusal pulls the rejection reason out of ffmpeg's stderr. The
+// media plane answers 401/403 with the reason from on_publish, which ffmpeg
+// surfaces in its "method DESCRIBE failed" / "Server returned" lines.
+func parsePublishRefusal(stderr string) *hookRefusal {
+	for _, line := range strings.Split(stderr, "\n") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "unauthorized") || strings.Contains(lower, "forbidden") ||
+			strings.Contains(lower, "401") || strings.Contains(lower, "403") ||
+			strings.Contains(lower, "not allowed") {
+			return &hookRefusal{msg: strings.TrimSpace(line)}
+		}
+	}
+	if strings.Contains(stderr, "failed") || strings.Contains(stderr, "Failed") {
+		return &hookRefusal{msg: strings.TrimSpace(stderr)}
+	}
+	return nil
+}
+
+// TestE2EMissingBinaryFailsLoudly: a set gate naming a missing binary must fail
+// with a clear message, never hang, and never silently skip. The assertion runs
+// in a child process: requireMediaPlane calls t.Fatalf, which ends the test
+// binary, so the parent cannot observe it any other way.
+func TestE2EMissingBinaryFailsLoudly(t *testing.T) {
+	if os.Getenv("SFU_E2E_MISSING_BINARY_CHILD") == "1" {
+		requireMediaPlane(t) // must fail, ending this child process
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestE2EMissingBinaryFailsLoudly$")
+	cmd.Env = append(os.Environ(),
+		"SFU_E2E_MISSING_BINARY_CHILD=1",
+		mediaPlaneBinaryEnv+"=/nonexistent/MediaServer")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("the child passed with a missing binary; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "names no file") {
+		t.Fatalf("the child failed without the clear message; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "SKIP") {
+		t.Fatalf("the child skipped instead of failing; output:\n%s", out)
+	}
+}

@@ -33,6 +33,13 @@ on:
       - "cmake/**"
       - "conf/config.ini"
       - "CMakeLists.txt"
+      # Go 信令服务与它服务的前端。缺了这两条，改 Go 代码不会触发本 workflow，
+      # 端到端断言就等于没有守着任何东西。
+      # The Go signaling service and the front end it serves. Without these two
+      # entries a Go change would not trigger this workflow, and its end-to-end
+      # assertions would guard nothing.
+      - "golang/webrtc_sfu/**"
+      - "www/webrtc/**"
       - ".github/workflows/linux_webrtc_sfu.yml"
   pull_request:
     # PR 是完整门禁，不加 paths 过滤：漏跑等于没有防线。
@@ -103,6 +110,40 @@ jobs:
       # paths and be passed to --server.
       - name: 定位产物
         run: echo "SFU_SERVER=$PWD/release/linux/Release/MediaServer" >> $GITHUB_ENV
+
+      # Go 信令服务的门禁分三层：编译与静态检查、单元测试（假媒体面）、
+      # 端到端（真 MediaServer，由 ZLM_SFU_BINARY 开启）。端到端用例在
+      # 未设置该变量时 skip，所以单元测试那一步跑全量也不会误跑真二进制。
+      # Three layers for the Go signaling service: build and static checks, unit
+      # tests against the fake, and end-to-end against the real MediaServer gated
+      # on ZLM_SFU_BINARY. The e2e cases skip when the variable is unset, so the
+      # unit-test step can run the whole package safely.
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: golang/webrtc_sfu/go.mod
+          cache-dependency-path: golang/webrtc_sfu/go.sum
+
+      - name: Go 编译与静态检查
+        working-directory: golang/webrtc_sfu
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Go 单元测试（假媒体面）
+        working-directory: golang/webrtc_sfu
+        run: go test -race -timeout 300s ./...
+
+      # ZLM_SFU_BINARY 指向本 job 刚编出的二进制：端到端断言的对象必须是
+      # 这次提交的 C++ 改动，不能是预装或缓存里的一份。
+      # ZLM_SFU_BINARY points at the binary this job just built: the end-to-end
+      # assertions must cover this commit's C++ changes, never a preinstalled or
+      # cached copy.
+      - name: Go 端到端（真 MediaServer）
+        working-directory: golang/webrtc_sfu
+        env:
+          ZLM_SFU_BINARY: ${{ env.SFU_SERVER }}
+        run: go test -v -timeout 900s -run 'TestE2E' ./...
 
       - name: 座位绑定接口（API 级）
         run: |

@@ -1,0 +1,163 @@
+package main
+
+import "strconv"
+
+// The seat_update broadcast (design doc section 6.2): each Member receives the
+// whole Room — Seats 1..max_peers except their own Slot, in Seat order — never
+// a delta, so a dropped or reordered message cannot leave a client's view
+// permanently wrong. It is sent when a Member's join completes (right after
+// their answer), whenever a Seat's Resolution changes, and whenever a Seat is
+// freed or taken over.
+//
+// Fan-out goes through a per-Member bounded queue (outbox): a Member whose
+// client stops reading is disconnected instead of being allowed to grow the
+// queue without bound, and that disconnect runs the eager-leave path so their
+// Seat is freed and the remaining Members are told.
+
+// seatUpdateEntry is one Seat of a seat_update snapshot: the Occupant's
+// user_id and stream (always equal — the service never produces another
+// stream name) plus the Seat's resolved flag. A vacant Seat reports user_id
+// and stream null and resolved false.
+type seatUpdateEntry struct {
+	SeatID   string  `json:"seat_id"`
+	UserID   *string `json:"user_id"`
+	Stream   *string `json:"stream"`
+	Resolved bool    `json:"resolved"`
+}
+
+// seatUpdateMessage is the seat_update frame: the whole Room except the
+// recipient's own Slot.
+type seatUpdateMessage struct {
+	serverHeader
+	Seats []seatUpdateEntry `json:"seats"`
+}
+
+// buildSeatUpdate builds one recipient's snapshot: every Seat of 1..maxPeers
+// except the recipient's own Slot, in Seat order. A Member's own Slot never
+// appears in their table.
+func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]seatState) []seatUpdateEntry {
+	out := make([]seatUpdateEntry, 0, maxPeers-1)
+	for k := 1; k <= maxPeers; k++ {
+		if k == ownSeat {
+			continue
+		}
+		entry := seatUpdateEntry{SeatID: strconv.Itoa(k)}
+		if st := seats[k]; st.userID != "" {
+			user := st.userID
+			entry.UserID = &user
+			entry.Stream = &user
+			entry.Resolved = st.resolved
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// sendSeatUpdate queues one seat_update frame on the Member's bounded outbox.
+// The frame is written by the session's drain goroutine, never by the caller,
+// so fan-out cannot block on a slow peer. A full queue means the Member is not
+// keeping up: the session is disconnected, which runs the eager-leave path.
+func (s *session) sendSeatUpdate(seats []seatUpdateEntry) {
+	msg := seatUpdateMessage{serverHeader: serverHeader{Method: methodSeatUpdate}, Seats: seats}
+	if s.outbox.push(msg) {
+		return
+	}
+	// The Member is more than outboxLimit frames behind (or already shutting
+	// down): disconnect rather than queue without bound. Closing the
+	// connection makes the session's read loop return, which funnels into the
+	// same leave path as any other disconnect.
+	s.conn.Close()
+}
+
+// drainOutbox is the session's single seat_update write path: it pops queued
+// frames in order and writes them. It exits when the outbox is shut, which
+// cleanup does on every departure.
+func (s *session) drainOutbox() {
+	for {
+		v, ok := s.outbox.pop()
+		if !ok {
+			return
+		}
+		if err := s.writeJSON(v); err != nil {
+			// A write failure is a dead peer: close the connection so the
+			// read loop returns and the normal cleanup runs.
+			s.conn.Close()
+			return
+		}
+	}
+}
+
+// broadcastSeatUpdate delivers each remaining Member their whole-Room
+// snapshot. Every remaining Member is updated, negotiated or not: the table
+// is what the client renders from.
+// broadcastSeatUpdate pushes the same table to every Member in recipients.
+func (srv *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]seatState, recipients []memberState) {
+	srv.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, "")
+}
+
+// broadcastSeatUpdateExcept pushes the table to every Member in recipients but
+// exclude, who already has it. The exclusion is what keeps a post-entry fan-out
+// from sending the entering Member the same table twice.
+func (srv *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats map[int]seatState, recipients []memberState, exclude string) {
+	for _, m := range recipients {
+		if m.userID == exclude {
+			continue
+		}
+		if sess := srv.sessionFor(roomID, m.userID); sess != nil {
+			sess.sendSeatUpdate(buildSeatUpdate(maxPeers, m.seat, seats))
+		}
+	}
+}
+
+// publishSeatTables delivers the post-entry table: the Member's own snapshot
+// right after their answer, then every other Member's updated table, so an
+// entering Member appears on the others' screens without them doing anything
+// (spec stories 9 and 10). The entering Member gets their own table first and
+// is then excluded from the broadcast, so nobody receives the same table twice
+// — which is also what makes a takeover's return exactly one update per Member
+// (story 19).
+func (srv *server) publishSeatTables(roomID, userID string) {
+	snap := srv.rooms.RoomState(roomID)
+	if snap == nil {
+		return
+	}
+	me := memberOf(snap.members, userID)
+	if me == nil {
+		return
+	}
+	if sess := srv.sessionFor(roomID, userID); sess != nil {
+		sess.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, me.seat, snap.seats))
+	}
+	srv.broadcastSeatUpdateExcept(roomID, snap.maxPeers, snap.seats, snap.members, userID)
+}
+
+// sessionKey addresses one Member's registered session.
+func sessionKey(roomID, userID string) string { return roomID + "\x00" + userID }
+
+// registerSession installs the session as the WS delivery target for its
+// Member's seat_update frames. It is called the moment a join succeeds.
+func (srv *server) registerSession(roomID, userID string, sess *session) {
+	srv.sessionsMu.Lock()
+	defer srv.sessionsMu.Unlock()
+	srv.sessions[sessionKey(roomID, userID)] = sess
+}
+
+// unregisterSession removes the session's registration if it is still the
+// registered one, so a connection ending can never detach a later Member of
+// the same user_id.
+func (srv *server) unregisterSession(roomID, userID string, sess *session) {
+	srv.sessionsMu.Lock()
+	defer srv.sessionsMu.Unlock()
+	key := sessionKey(roomID, userID)
+	if srv.sessions[key] == sess {
+		delete(srv.sessions, key)
+	}
+}
+
+// sessionFor returns the registered session for a Member, or nil when there
+// is none (nothing can be delivered then).
+func (srv *server) sessionFor(roomID, userID string) *session {
+	srv.sessionsMu.Lock()
+	defer srv.sessionsMu.Unlock()
+	return srv.sessions[sessionKey(roomID, userID)]
+}
