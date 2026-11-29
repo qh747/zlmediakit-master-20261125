@@ -21,6 +21,16 @@ const (
 	// It extends the design doc's code table, which has no invalid-argument
 	// entry.
 	ErrCodeInvalidArgument = "INVALID_ARGUMENT"
+	// ErrCodeBadLayout rejects an offer whose m-line count or mid set differs
+	// from the Member's Layout. The media plane is never called.
+	ErrCodeBadLayout = "BAD_LAYOUT"
+	// ErrCodeBadDirection rejects an offer whose per-m-line direction differs
+	// from the Member's Layout. The media plane is never called.
+	ErrCodeBadDirection = "BAD_DIRECTION"
+	// ErrCodeZLMError reports a media-plane failure in the join transaction
+	// (negotiation, binding, or a structurally wrong answer). The reason
+	// carries the media plane's message when there is one.
+	ErrCodeZLMError = "ZLM_ERROR"
 )
 
 // JoinError is a rejection carrying its wire error code.
