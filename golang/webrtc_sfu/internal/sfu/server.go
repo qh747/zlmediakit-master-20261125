@@ -1,4 +1,4 @@
-package main
+package sfu
 
 import (
 	"net/http"
@@ -72,4 +72,20 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	sess := &session{conn: conn, srv: s, outbox: newOutbox(outboxLimit)}
 	go sess.drainOutbox()
 	sess.run()
+}
+
+// Serve 启动服务并阻塞。它把原先 main.go 里的三步——起存活检测、装 handler、
+// 监听——收进库内，让 liveness 与 handler 保持私有。
+// Serve starts the service and blocks, keeping liveness and handler private.
+func Serve(cfg Config) error {
+	s := newServer(cfg)
+	go s.live.run()
+	return http.ListenAndServe(cfg.Addr, s.handler())
+}
+
+// NewHandler 返回服务的 http.Handler，供需要在已绑定 listener 上起服务的调用方
+// 使用（E2E 测试要拿到真实端口）。它不暴露 server 结构体本身。
+// NewHandler exposes the handler without exposing the server struct.
+func NewHandler(cfg Config) http.Handler {
+	return newServer(cfg).handler()
 }
