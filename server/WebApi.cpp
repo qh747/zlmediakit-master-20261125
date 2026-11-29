@@ -2282,6 +2282,16 @@ void installWebApi() {
         invoker(200, headerOut, "");
     });
 
+    // SFU 异步回调结果的错误判定。异步路径正常成功时回数组（座位表），只有错误才是带
+    // code 的对象；据此把 code/msg 原样透传给调用方，不塞进 seats 回假成功。
+    // Error predicate for the SFU async callbacks. A success returns an array (the seat
+    // table); only an error is an object carrying a code. When it is one, propagate the
+    // code/msg to the caller as-is instead of stuffing the error into seats and echoing
+    // a fake success.
+    static auto isSfuAsyncError = [](const Json::Value &result) {
+        return result.isObject() && result.isMember("code");
+    };
+
     // 整表声明座位绑定（design.md §6.4）。未出现在 seats 里的已绑定座位视为空置。
     // 绑定必须在 transport 线程执行（ring->attach 有线程亲和要求），故用异步接口回调。
     // 鉴权先于绑定：触发 kBroadcastSfuBindAuth，由 hook（on_sfu_bind）判定是否放行。
@@ -2329,7 +2339,7 @@ void installWebApi() {
                 return;
             }
             sfu->bindSeatsAsync(*seats, [invoker, headerOut, val_ptr](Json::Value result) mutable {
-                if (result.isObject() && result.isMember("code")) {
+                if (isSfuAsyncError(result)) {
                     // 绑定过程抛出的参数错误，保留其 code/msg
                     invoker(200, headerOut, result.toStyledString());
                     return;
@@ -2364,7 +2374,7 @@ void installWebApi() {
             // an array; only an error is an object carrying a code. When the transport is
             // destroyed while the async work is in flight, propagate the code/msg to the
             // caller instead of stuffing the error object into seats and echoing success.
-            if (seats.isObject() && seats.isMember("code")) {
+            if (isSfuAsyncError(seats)) {
                 invoker(200, headerOut, seats.toStyledString());
                 return;
             }

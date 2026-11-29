@@ -54,6 +54,41 @@ static bool vhostMatches(const std::string &lhs, const std::string &rhs) {
     return normalize(lhs) == normalize(rhs);
 }
 
+// 剥离上游会话协商的 RTP header extensions（transport-cc / audio-level /
+// abs-send-time 等）：SFU 上下游是两个独立会话，extmap 编号互不相干，直接转发会让
+// 下游按本会话编号解析时错位读进负载。与 play 路径的 ext id 重映射不同，
+// directProxy=0 解复用模式下重映射的映射关系在上游侧无从取得，因此选择剥离——它是
+// 模式无关的。mid 扩展无需处理：收包侧（WebRtcTransport.cpp onRtp）发现原始 mid 与
+// 目标 mid 不一致时已就地剥离，此处不要重蹈"重映射 mid"的无效功。
+// 无扩展位的包直接原样返回，零开销快路径；有扩展位时才克隆后清零，环形缓存扇出的
+// 是共享包，克隆后修改不会污染其他座位与其他 transport。按 RFC 8285 把扩展数据区
+// 整体清零：清零后每个元素 id=0 即 padding，接收端解析时全部跳过。保留
+// reserved/ext_len 字段与包布局，不搬移负载，避免移动 payload 引入边界 bug。
+// Strip the RTP header extensions negotiated by the upstream session
+// (transport-cc / audio-level / abs-send-time etc.): the SFU's upstream and downstream
+// are two independent sessions whose extmap ids are unrelated, so forwarding as-is
+// would make the receiver parse shifted ids into the payload. Unlike the play path's
+// ext id remapping, under directProxy=0 (demux mode) the upstream side offers nothing
+// to remap from, so stripping is the mode-independent choice. The mid extension needs
+// no handling here: the receive side (WebRtcTransport.cpp onRtp) already strips it in
+// place when the original mid differs from the target.
+// Packets without the ext bit are returned as-is: zero-overhead fast path. Packets
+// carrying extensions are cloned first — the ring fans out shared packets, so the
+// clone keeps other seats and other transports unaffected — then the whole extension
+// data area is zeroed per RFC 8285: with every element id cleared to 0 the block reads
+// as padding and receivers skip it entirely. Keep the reserved/ext_len fields and the
+// packet layout; never move the payload, to avoid boundary bugs.
+static RtpPacket::Ptr stripUpstreamRtpExt(const RtpPacket::Ptr &rtp) {
+    auto header = rtp->getHeader();
+    if (!header->ext) {
+        return rtp;
+    }
+    auto copy = RtpPacket::create();
+    copy->clone(*rtp);
+    memset(copy->getHeader()->getExtData(), 0, copy->getHeader()->getExtSize());
+    return copy;
+}
+
 WebRtcSfuTransport::Ptr WebRtcSfuTransport::create(const EventPoller::Ptr &poller,
                                                    const RtspMediaSource::Ptr &src,
                                                    const std::shared_ptr<void> &ownership,
@@ -331,43 +366,9 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                     // A seat's video/audio readers share one source, so filter by track type
                     return;
                 }
-                // 剥离上游会话协商的 RTP header extensions（transport-cc / audio-level /
-                // abs-send-time 等）：SFU 上下游是两个独立会话，extmap 编号互不相干，
-                // 直接转发会让下游按本会话编号解析时错位读进负载。与 play 路径的
-                // ext id 重映射不同，directProxy=0 解复用模式下源 SDP 不带 extmap，
-                // 重映射的映射关系在上游侧无从取得（源 SDP 不带 extmap），因此这里选择剥离——它是模式无关的。
-                // mid 扩展无需处理：收包侧（WebRtcTransport.cpp onRtp）发现原始 mid 与
-                // 目标 mid 不一致时已就地剥离，此处不要重蹈"重映射 mid"的无效功。
-                // Strip the RTP header extensions negotiated by the upstream session
-                // (transport-cc / audio-level / abs-send-time etc.): the SFU's upstream and
-                // downstream are two independent sessions whose extmap ids are unrelated,
-                // so forwarding as-is would make the receiver parse shifted ids into the
-                // payload. Unlike the play path's ext id remapping, under directProxy=0
-                // (demux mode) the source SDP carries no extmap, so there is nothing to
-                // remap from; stripping is the mode-independent choice. The mid extension
-                // needs no handling here: the receive side (WebRtcTransport.cpp onRtp)
-                // already strips it in place when the original mid differs from the target.
-                RtpPacket::Ptr out = rtp;
-                auto header = rtp->getHeader();
-                if (header->ext) {
-                    // 环形缓存扇出的是共享包，必须克隆后再改，不得污染其他座位与其他 transport
-                    // The ring fans out shared packets; clone before modifying so other
-                    // seats and other transports are unaffected
-                    auto copy = RtpPacket::create();
-                    copy->clone(*rtp);
-                    out = std::move(copy);
-                    header = out->getHeader();
-                    // 按 RFC 8285 把扩展数据区整体清零：清零后每个元素 id=0 即 padding，
-                    // 接收端解析时全部跳过。保留 reserved/ext_len 字段与包布局，不搬移负载，
-                    // 避免移动 payload 引入边界 bug。
-                    // Zero the whole extension data area per RFC 8285: with every element
-                    // id cleared to 0 the block reads as padding and receivers skip it
-                    // entirely. Keep the reserved/ext_len fields and the packet layout;
-                    // never move the payload, to avoid boundary bugs.
-                    memset(header->getExtData(), 0, header->getExtSize());
-                }
-                // 无扩展位则直接转发原包，零开销快路径
-                // Packets without the ext bit are forwarded as-is: zero-overhead fast path
+                // 剥离上游扩展（含共享包克隆决策），细节见 stripUpstreamRtpExt
+                // Strip the upstream extensions (incl. the shared-packet clone decision); see stripUpstreamRtpExt
+                RtpPacket::Ptr out = stripUpstreamRtpExt(rtp);
                 // 显式传 track 与 mid，绕过 onSendRtp 按类型自动挑 track 的逻辑
                 // Pass track and mid explicitly to bypass onSendRtp's automatic track selection by type
                 strong_self->onSendRtp(out, ++i == pkt->size(), false, track, nullptr, &rtp_id, &mid);
@@ -462,6 +463,21 @@ void WebRtcSfuTransport::reconcileSeatLocked(SeatBinding &binding, bool regist) 
     attachReadersLocked(binding);
 }
 
+// transport 已析构（HTTP 请求在析构后到达的竞态窗口）时的统一错误对象。
+// 这里不能回空数组/空座位表：那两者都是合法的成功语义，回它等于把故障伪装成成功。
+// -500 与 server 层 API::NotFound 对应；webrtc 层不反向依赖 server 头文件，只对齐数值。
+// The uniform error object for the race window where the transport is already destroyed
+// when an HTTP request arrives. An empty array / empty seat list is not acceptable here:
+// both are legitimate success shapes, so returning one would disguise the failure as
+// success. -500 corresponds to API::NotFound in the server layer; the webrtc layer does
+// not depend on server headers, it only aligns the value.
+static Json::Value makeTransportGoneError() {
+    Json::Value err;
+    err["code"] = -500;
+    err["msg"] = "webrtc sfu transport destroyed";
+    return err;
+}
+
 void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb) {
     // HTTP 接口线程与 transport 线程不同。ring->attach 要求待在源所属 poller 线程
     // （ZLToolKit RingBuffer.h 里 attach 有 isCurrentThread 断言），因此在 transport
@@ -473,19 +489,9 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
     getPoller()->async([weak_self, seats, cb]() {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
-            // transport 已析构（HTTP 请求在析构后到达的竞态窗口）。这里不能回空数组：
-            // 空数组是"座位没人坐"的合法成功语义，回它等于把故障伪装成成功。
-            // -404 表示 transport 已销毁，与 server 层 API::NotFound 语义一致；
-            // webrtc 层不反向依赖 server 头文件，只对齐数值。
-            // The transport has been destroyed (the request raced with teardown). An empty
-            // array is not acceptable here: it is the legitimate success shape for "nobody
-            // is seated", so returning it would disguise the failure as success. -404
-            // means the transport is gone, matching API::NotFound in the server layer; the
-            // webrtc layer does not depend on server headers, it only aligns the value.
-            Json::Value err;
-            err["code"] = -404;
-            err["msg"] = "webrtc sfu transport destroyed";
-            cb(err);
+            // transport 已析构，错误对象由 makeTransportGoneError 统一构造
+            // The transport is gone; the error object is built uniformly by makeTransportGoneError
+            cb(makeTransportGoneError());
             return;
         }
         Json::Value result;
@@ -512,19 +518,9 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
         if (auto strong_self = weak_self.lock()) {
             cb(strong_self->getSeatInfoListOnTransportThread());
         } else {
-            // transport 已析构（HTTP 请求在析构后到达的竞态窗口）。空座位表是合法的成功
-            // 语义，不能拿它充当错误；与 bindSeatsAsync 一致回带 code 的错误对象。
-            // -404 表示 transport 已销毁，与 server 层 API::NotFound 语义一致；
-            // webrtc 层不反向依赖 server 头文件，只对齐数值。
-            // The transport has been destroyed (the request raced with teardown). An empty
-            // seat list is a legitimate success shape, so it must not stand in for an error;
-            // return an error object with a code, consistent with bindSeatsAsync. -404 means
-            // the transport is gone, matching API::NotFound in the server layer; the webrtc
-            // layer does not depend on server headers, it only aligns the value.
-            Json::Value err;
-            err["code"] = -404;
-            err["msg"] = "webrtc sfu transport destroyed";
-            cb(err);
+            // transport 已析构，错误对象由 makeTransportGoneError 统一构造
+            // The transport is gone; the error object is built uniformly by makeTransportGoneError
+            cb(makeTransportGoneError());
         }
     }, false);
 }
