@@ -694,7 +694,11 @@ git -c protocol.file.allow=always \
    answer 少 m-line 且 `checkValid` 会因 BUNDLE 组不齐抛错——lint 里把 codec 也算进 BAD_LAYOUT。
 6. **maxReqSize**：默认 40960 装不下 9 人全满 offer（测试用 131072）。部署文档/启动校验要考虑。
 7. **hook 响应形状是硬契约**：非 `{"code":0}`（且 code 必须是**整数**）会被记 auth failure 并按
-   `retry` 重试刷日志；hook 语义错误（如 on_sfu_bind 拒绝）应放在 `err` 字段、外层仍是 `code:0`。
+   `retry` 重试刷日志；**拒绝信封按事件分两种**——`on_sfu_bind` 拒绝走 `err` 字段、外层仍 `code:0`
+   （C++ 显式读 `obj["err"]`，`WebHook.cpp:876-884`）；`on_publish` 的回调**不读 `err`**
+   （`WebHook.cpp:402-411` 只认 `parse_http_response` 装配的 err），同步闸门必须用整数非零 code
+   （如 `{"code":-400,"msg":...}`）拒绝——这是唯一能阻断 transport 创建的形状，且整数非零 code 不
+   触发重试（整数解析即清重试位）。
 8. **vhost 归一化三处必须一致**：`MediaSource` 构造（MediaSource.cpp:81-84）、`vhostMatches`
    （WebRtcSfuTransport.cpp:48-56）、`MediaInfo::parse`（602-632）。Go 侧 `-zlm` 用 IP/localhost，
    否则全体座位 resolved=false 且查不出原因。

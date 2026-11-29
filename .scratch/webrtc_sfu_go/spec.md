@@ -58,7 +58,7 @@ Layout、在成员进出时改绑别人的座位表。所以今天一个人可�
 22. As an operator, I want `room_id` and `user_id` restricted to a safe character set, so that they remain valid URL path segments and, if recording is ever enabled, valid directory names.
 23. As an operator, I want the service to refuse to start when the media plane URL host is not an IP or `localhost`, so that a hostname never silently makes every Seat unresolved.
 24. As an operator, I want the five hook events to be served by this process, so that publishing, source registration, seat binding, and media-plane restarts all feed back into the Room state.
-25. As an operator, I want every hook endpoint to answer `{"code":0}`, so that the media plane does not treat a success as an auth failure and flood the log with retries.
+25. As an operator, I want every hook endpoint to answer `{"code":0}` on success, so that the media plane does not treat a success as an auth failure and flood the log with retries.
 26. As an operator, I want `on_publish` to be a synchronous gate before transport creation, so that a rejected join costs zero rollback work.
 27. As an operator, I want `on_sfu_bind` to only allow transports this process is currently binding, so that an enumerated transport id cannot be used to rewrite someone else's Seat.
 28. As an operator, I want `on_stream_changed` to drive `resolved` transitions, so that late publishers and reconnects become visible to clients without polling.
@@ -160,9 +160,15 @@ in `[2, 9]`, the media plane base URL parses, its host is an IP literal or `loca
 would never match the media plane's normalized vhost, making every Seat unresolved), and the API
 secret is non-empty.
 
-**Five hooks, all answering `{"code":0}`.** The response shape is not cosmetic: the media plane's
-response parser requires an integer `code` equal to 0, and anything else is logged as an auth
-failure and retried. The five events are `on_publish` (synchronous gate, before transport
+**Five hooks: success is always `{"code":0}`, but the rejection shape differs per event.** The
+response shape is not cosmetic. The media plane's response parser retries on network errors, non-200
+statuses, malformed JSON and a non-integer `code`; an integer `code != 0` is a definitive auth failure
+and is **not** retried. Two rejection shapes exist, matching the two C++ handlers: `on_publish` never
+reads the body's `err` field, so its synchronous gate rejects with an integer non-zero `code` (e.g.
+`{"code":-400,"msg":"room not found"}`) — the only shape that stops transport creation — while
+`on_sfu_bind` rejects with `{"code":0,"err":"..."}`, which its handler reads after `code:0`
+(ADR-0002). Every other response, including malformed bodies, answers `{"code":0}` so the media
+plane never retries. The five events are `on_publish` (synchronous gate, before transport
 creation), `on_stream_changed` (source register/deregister, drives `resolved`), `on_sfu_bind`
 (authorization for a bind, checked against the in-flight bind set), `on_server_started` (clear the
 Room table), and `on_server_keepalive` (liveness; three consecutive misses mark the media plane
