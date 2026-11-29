@@ -2346,6 +2346,17 @@ void installWebApi() {
         }
         auto val_ptr = std::make_shared<Json::Value>(val);
         sfu->getSeatInfoListAsync([invoker, headerOut, val_ptr](Json::Value seats) mutable {
+            // 与 bind 路径同一口径：getSeatInfoListAsync 正常成功回数组，错误才是带 code
+            // 的对象。transport 在异步执行期间析构时，不再把错误对象塞进 seats 回假成功，
+            // 而是把 code/msg 原样透传给调用方。
+            // Same convention as the bind path: a successful getSeatInfoListAsync returns
+            // an array; only an error is an object carrying a code. When the transport is
+            // destroyed while the async work is in flight, propagate the code/msg to the
+            // caller instead of stuffing the error object into seats and echoing success.
+            if (seats.isObject() && seats.isMember("code")) {
+                invoker(200, headerOut, seats.toStyledString());
+                return;
+            }
             (*val_ptr)["seats"] = std::move(seats);
             invoker(200, headerOut, val_ptr->toStyledString());
         });
