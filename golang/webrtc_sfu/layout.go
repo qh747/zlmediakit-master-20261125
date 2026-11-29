@@ -20,7 +20,7 @@ type LayoutMid struct {
 	Kind      string  `json:"kind"`
 	SeatID    *string `json:"seat_id"`
 	Type      string  `json:"type"`
-	Direction string `json:"direction"`
+	Direction string  `json:"direction"`
 }
 
 // Wire values for LayoutMid. The Uplink pair is asymmetric with the downlink
