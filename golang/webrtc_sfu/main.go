@@ -12,7 +12,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "webrtc_sfu:", err)
 		os.Exit(1)
 	}
-	if err := http.ListenAndServe(cfg.Addr, newServer(cfg).handler()); err != nil {
+	s := newServer(cfg)
+	// The liveness checker turns missed on_server_keepalive reports into the
+	// unavailable state; hook handlers stay non-blocking.
+	go s.live.run()
+	if err := http.ListenAndServe(cfg.Addr, s.handler()); err != nil {
 		fmt.Fprintln(os.Stderr, "webrtc_sfu:", err)
 		os.Exit(1)
 	}

@@ -41,8 +41,10 @@ func TestStaticHostingSameOrigin(t *testing.T) {
 }
 
 // TestRoutesDoNotShadowEachOther: the reserved /ws and /hook/* routes win over
-// the static file handler even when files with those names exist, and the hook
-// subtree is reserved so a later ticket cannot collide with either.
+// the static file handler even when files with those names exist. The five
+// hook endpoints answer the media plane's JSON envelope (ticket 05), and the
+// rest of the /hook/ subtree stays reserved so a later ticket cannot collide
+// with either.
 func TestRoutesDoNotShadowEachOther(t *testing.T) {
 	www := t.TempDir()
 	if err := os.WriteFile(filepath.Join(www, "ws"), []byte("static-ws"), 0o644); err != nil {
@@ -67,8 +69,24 @@ func TestRoutesDoNotShadowEachOther(t *testing.T) {
 		t.Errorf("GET /ws served the static file: %q", body)
 	}
 
-	// /hook/* is reserved, not served from the static tree.
-	for _, path := range []string{"/hook/on_publish", "/hook/", "/hook/anything"} {
+	// /hook/on_publish is the hook endpoint, not the static file of the same
+	// name: it answers the media plane's envelope.
+	resp, err = http.Get(ts.URL + "/hook/on_publish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), "static-hook") {
+		t.Errorf("GET /hook/on_publish served the static file: %q", body)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /hook/on_publish = %d, want 200 (the hook endpoint)", resp.StatusCode)
+	}
+
+	// The rest of the /hook/ subtree stays reserved, not served from the
+	// static tree.
+	for _, path := range []string{"/hook/", "/hook/anything"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)

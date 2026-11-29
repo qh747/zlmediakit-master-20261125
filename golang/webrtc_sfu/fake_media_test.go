@@ -51,6 +51,38 @@ type fakeMediaPlane struct {
 	icePort    string // default "0" (ICE disabled)
 	externIP   string
 	enableTurn string // default "1"
+
+	// Hook-firing knobs (ticket 05). When hookBaseURL is set, handleNegotiate
+	// consults the Signaling Service's on_publish gate mid-request the way the
+	// real media plane does inside push_plugin, before the transport exists,
+	// and refuses to create the transport when the gate denies.
+	// hookStreamOverride asks about a different stream than the negotiated
+	// one, modelling a publish no Room declares.
+	hookBaseURL        string
+	hookStreamOverride string
+	hookCall           publishHookCall
+
+	// When bindHookBaseURL is set, handleBind consults the Signaling
+	// Service's on_sfu_bind gate mid-request the way the real media plane
+	// does (WebApi.cpp dispatches the bind with that authorization) and
+	// refuses the bind when the gate denies.
+	bindHookBaseURL string
+	bindHookCall    bindHookCall
+}
+
+// publishHookCall records the last on_publish consultation.
+type publishHookCall struct {
+	app       string
+	stream    string
+	consulted bool
+	allowed   bool
+}
+
+// bindHookCall records the last on_sfu_bind consultation.
+type bindHookCall struct {
+	id        string
+	consulted bool
+	allowed   bool
 }
 
 // fakeRequest is one recorded media-plane call. Query is the parsed query
@@ -129,8 +161,60 @@ func (f *fakeMediaPlane) handler() http.Handler {
 	return mux
 }
 
+// hookState returns a copy of the recorded publish-hook consultation.
+func (f *fakeMediaPlane) hookState() publishHookCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hookCall
+}
+
+// firePublishHook consults the Signaling Service's on_publish gate the way the
+// real media plane does during negotiation (WebHook.cpp fires the hook inside
+// push_plugin before the transport is created). The response is parsed per
+// parse_http_response: only HTTP 200 with a JSON body whose code is the
+// integer 0 allows the transport; anything else is a rejection.
+func (f *fakeMediaPlane) firePublishHook(app, stream string) (allow bool, reason string) {
+	body := fmt.Sprintf(`{"app":%q,"stream":%q,"id":"transport-pending","ip":"192.0.2.1","port":40000}`, app, stream)
+	resp, err := http.Post(f.hookBaseURL+"/hook/on_publish", "application/json", strings.NewReader(body))
+	if err != nil {
+		f.t.Errorf("publish hook POST: %v", err)
+		return false, "hook unreachable"
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var env struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Err  string `json:"err"`
+	}
+	allow = resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &env) == nil && env.Code == 0
+	if !allow {
+		reason = env.Err
+		if reason == "" {
+			reason = env.Msg
+		}
+	}
+	f.mu.Lock()
+	f.hookCall = publishHookCall{app: app, stream: stream, consulted: true, allowed: allow}
+	f.mu.Unlock()
+	return allow, reason
+}
+
 func (f *fakeMediaPlane) handleNegotiate(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
+	if f.hookBaseURL != "" {
+		app, stream := req.Query.Get("app"), req.Query.Get("stream")
+		if f.hookStreamOverride != "" {
+			stream = f.hookStreamOverride
+		}
+		if allow, reason := f.firePublishHook(app, stream); !allow {
+			// The real media plane turns a hook rejection into the invoker's
+			// err and answers the API with {"code":-400,"msg":<err>} — no
+			// transport was created.
+			writeJSON(f, w, map[string]any{"code": -400, "msg": "[auth failed]: code:-400 msg:" + reason})
+			return
+		}
+	}
 	if f.dropNegotiate {
 		f.drop(w)
 		return
@@ -179,8 +263,53 @@ func (f *fakeMediaPlane) handleNegotiate(w http.ResponseWriter, r *http.Request)
 // bindEcho rows are built from the production bindEcho type (media.go): the
 // fake answers the same envelope shape as the real media plane.
 
+// bindHookState returns a copy of the recorded bind-hook consultation.
+func (f *fakeMediaPlane) bindHookState() bindHookCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bindHookCall
+}
+
+// fireBindHook consults the Signaling Service's on_sfu_bind gate the way the
+// real media plane does while applying a bind (WebHook.cpp:858-885). The gate
+// answers code zero with the verdict in the err field: a non-empty err denies.
+func (f *fakeMediaPlane) fireBindHook(id string) (allow bool, reason string) {
+	body := fmt.Sprintf(`{"id":%q,"ip":"192.0.2.1","port":40000}`, id)
+	resp, err := http.Post(f.bindHookBaseURL+"/hook/on_sfu_bind", "application/json", strings.NewReader(body))
+	if err != nil {
+		f.t.Errorf("bind hook POST: %v", err)
+		return false, "hook unreachable"
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var env struct {
+		Code int    `json:"code"`
+		Err  string `json:"err"`
+	}
+	allow = resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &env) == nil && env.Code == 0 && env.Err == ""
+	if !allow {
+		reason = env.Err
+	}
+	f.mu.Lock()
+	f.bindHookCall = bindHookCall{id: id, consulted: true, allowed: allow}
+	f.mu.Unlock()
+	return allow, reason
+}
+
 func (f *fakeMediaPlane) handleBind(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
+	if f.bindHookBaseURL != "" {
+		var head struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal([]byte(req.Body), &head)
+		if allow, reason := f.fireBindHook(head.ID); !allow {
+			// The real media plane answers a hook denial as
+			// {"code":-400,"msg":<err>} (WebApi.cpp:2314-2319).
+			writeJSON(f, w, map[string]any{"code": -400, "msg": reason})
+			return
+		}
+	}
 	f.mu.Lock()
 	mode := ""
 	if len(f.bindFailures) > 0 {

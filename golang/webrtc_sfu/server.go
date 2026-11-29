@@ -14,6 +14,7 @@ type server struct {
 	rooms *RoomRegistry
 	media *mediaClient
 	binds *bindGate
+	live  *liveness
 
 	// sessionsMu guards sessions: the registered WS delivery targets for
 	// seat_update fan-out, keyed by room_id + user_id.
@@ -27,28 +28,35 @@ func newServer(cfg Config) *server {
 		rooms:    newRoomRegistry(cfg.MaxPeers),
 		media:    newMediaClient(cfg.ZLMURL, cfg.Secret),
 		binds:    newBindGate(),
+		live:     newLiveness(),
 		sessions: make(map[string]*session),
 	}
 }
 
 // handler assembles the routes:
 //
-//   - /ws:     the WebSocket endpoint
-//   - /hook/*: reserved for the media-plane hook endpoints (ticket 05)
-//   - /:       the front-end directory
+//   - /ws:          the WebSocket endpoint
+//   - /hook/on_*:   the five media-plane hook endpoints (ticket 05)
+//   - /hook/:       reserved subtree, refuses anything else
+//   - /:            the front-end directory
 //
 // /ws and /hook/* are registered explicitly so they can never be shadowed by,
 // or shadow, static files of the same name.
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.handleWS)
+	mux.HandleFunc("/hook/on_publish", s.handleHookPublish)
+	mux.HandleFunc("/hook/on_stream_changed", s.handleHookStreamChanged)
+	mux.HandleFunc("/hook/on_sfu_bind", s.handleHookSfuBind)
+	mux.HandleFunc("/hook/on_server_started", s.handleHookServerStarted)
+	mux.HandleFunc("/hook/on_server_keepalive", s.handleHookServerKeepalive)
 	mux.HandleFunc("/hook/", handleHookPlaceholder)
 	mux.Handle("/", http.FileServer(http.Dir(s.cfg.WWW)))
 	return mux
 }
 
-// handleHookPlaceholder keeps the /hook/ subtree reserved. Ticket 05 registers
-// the real hook endpoints on more specific patterns under it.
+// handleHookPlaceholder keeps the rest of the /hook/ subtree reserved: only
+// the five real hook endpoints answer there.
 func handleHookPlaceholder(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
