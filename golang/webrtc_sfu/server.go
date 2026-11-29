@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/gorilla/websocket"
 )
@@ -13,14 +14,20 @@ type server struct {
 	rooms *RoomRegistry
 	media *mediaClient
 	binds *bindGate
+
+	// sessionsMu guards sessions: the registered WS delivery targets for
+	// seat_update fan-out, keyed by room_id + user_id.
+	sessionsMu sync.Mutex
+	sessions   map[string]*session
 }
 
 func newServer(cfg Config) *server {
 	return &server{
-		cfg:   cfg,
-		rooms: newRoomRegistry(cfg.MaxPeers),
-		media: newMediaClient(cfg.ZLMURL, cfg.Secret),
-		binds: newBindGate(),
+		cfg:      cfg,
+		rooms:    newRoomRegistry(cfg.MaxPeers),
+		media:    newMediaClient(cfg.ZLMURL, cfg.Secret),
+		binds:    newBindGate(),
+		sessions: make(map[string]*session),
 	}
 }
 

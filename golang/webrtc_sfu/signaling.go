@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -12,9 +13,8 @@ import (
 // optional `transaction_id` echoed back in the response, snake_case fields.
 //
 // Client to server: join, offer, leave, ping. Server to client: join_accept,
-// join_reject, answer, seat_update, error, pong. `seat_update` (ticket 06)
-// extends this envelope; its outbound struct and dispatch case plug in beside
-// the ones below.
+// join_reject, answer, seat_update, error, pong. The seat_update payload
+// (seat_update.go) is the broadcast primitive; ticket 06 grows its send path.
 const (
 	methodJoin       = "join"
 	methodOffer      = "offer"
@@ -23,6 +23,7 @@ const (
 	methodJoinAccept = "join_accept"
 	methodJoinReject = "join_reject"
 	methodAnswer     = "answer"
+	methodSeatUpdate = "seat_update"
 	methodError      = "error"
 	methodPong       = "pong"
 )
@@ -91,6 +92,12 @@ type session struct {
 	conn *websocket.Conn
 	srv  *server
 
+	// writeMu serializes writes to the connection: the leave fan-out sends
+	// seat_update frames from the departing Member's goroutine while each
+	// session's own read loop answers pings and errors. The websocket
+	// package allows only one concurrent writer.
+	writeMu sync.Mutex
+
 	joined     bool
 	negotiated bool // an answer has been delivered: a second offer would leak a transport
 	roomID     string
@@ -111,13 +118,13 @@ func (s *session) run() {
 	}
 }
 
-// cleanup runs when the connection dies for any reason, so a Seat is never
-// held by a Member that can no longer be reached.
+// cleanup runs when the connection dies for any reason. The departure goes
+// through the very same leave path as an explicit leave message — a Member
+// whose WebSocket dies without a leave is not held until a read deadline
+// expires unnoticed — and then the connection itself is torn down.
 func (s *session) cleanup() {
-	if s.joined {
-		s.joined = false
-		s.srv.rooms.Leave(s.roomID, s.userID)
-	}
+	s.leave()
+	s.srv.unregisterSession(s.roomID, s.userID, s)
 	s.conn.Close()
 }
 
@@ -165,6 +172,7 @@ func (s *session) handleJoin(msg clientMessage) {
 	s.joined = true
 	s.roomID = roomID
 	s.userID = msg.UserID
+	s.srv.registerSession(roomID, msg.UserID, s)
 	s.writeJSON(joinAccept{serverHeader: serverHeader{Method: methodJoinAccept, TransactionID: msg.TransactionID},
 		RoomID:     roomID,
 		UserID:     msg.UserID,
@@ -174,12 +182,10 @@ func (s *session) handleJoin(msg clientMessage) {
 }
 
 func (s *session) handleLeave() {
-	// Eager leave: the Seat is freed immediately. Repeated leaves are
-	// ignored rather than freeing a Seat twice. There is no leave response.
-	if s.joined {
-		s.joined = false
-		s.srv.rooms.Leave(s.roomID, s.userID)
-	}
+	// Eager leave: the transport is deleted, the Seat is freed immediately,
+	// and the remaining Members are updated. Repeated leaves are ignored
+	// rather than freeing a Seat twice. There is no leave response.
+	s.leave()
 }
 
 func (s *session) sendError(txn, code, reason string) {
@@ -190,6 +196,8 @@ func (s *session) sendError(txn, code, reason string) {
 }
 
 func (s *session) writeJSON(v any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return s.conn.WriteJSON(v)
 }

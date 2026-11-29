@@ -276,18 +276,7 @@ func assertRequest(t *testing.T, req fakeRequest, method, path string) {
 // bodyIsJSON fails unless the request body is JSON equal to want.
 func bodyIsJSON(t *testing.T, req fakeRequest, want string) {
 	t.Helper()
-	var got, w any
-	if err := json.Unmarshal([]byte(req.Body), &got); err != nil {
-		t.Fatalf("body %q is not JSON: %v", req.Body, err)
-	}
-	if err := json.Unmarshal([]byte(want), &w); err != nil {
-		t.Fatalf("want %q is not JSON: %v", want, err)
-	}
-	g, _ := json.Marshal(got)
-	wj, _ := json.Marshal(w)
-	if string(g) != string(wj) {
-		t.Fatalf("body = %s, want %s", g, wj)
-	}
+	jsonEqual(t, []byte(req.Body), want)
 }
 
 // trimForCompare removes whitespace differences for raw-body comparisons.
