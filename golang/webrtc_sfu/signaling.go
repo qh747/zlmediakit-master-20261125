@@ -118,13 +118,12 @@ func (s *session) run() {
 	}
 }
 
-// cleanup runs when the connection dies for any reason, so a Seat is never
-// held by a Member that can no longer be reached.
+// cleanup runs when the connection dies for any reason. The departure goes
+// through the very same leave path as an explicit leave message — a Member
+// whose WebSocket dies without a leave is not held until a read deadline
+// expires unnoticed — and then the connection itself is torn down.
 func (s *session) cleanup() {
-	if s.joined {
-		s.joined = false
-		s.srv.rooms.Leave(s.roomID, s.userID)
-	}
+	s.leave()
 	s.srv.unregisterSession(s.roomID, s.userID, s)
 	s.conn.Close()
 }

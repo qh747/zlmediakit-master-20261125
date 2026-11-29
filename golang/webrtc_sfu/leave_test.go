@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"testing"
 
@@ -170,4 +171,89 @@ func TestLeaveDeleteFailureStillFreesSeatAndUpdatesMembers(t *testing.T) {
 	if got := seatFromLayout(t, daveAcc.Layout); got != 1 {
 		t.Errorf("dave seat = %d, want 1 (freed despite the failed deletion)", got)
 	}
+}
+
+func TestSecondLeaveIsNoOp(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	carol, _ := joinAndNegotiate(t, ts, "room-a", "carol")
+
+	leaveAndSync(t, alice)
+	fake.ResetRequests()
+
+	// A second leave for the same Member is ignored: no deletion, no
+	// re-bind, no second update to anyone.
+	leaveAndSync(t, alice)
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("a repeated leave hit the media plane, want a no-op: %+v", reqs)
+	}
+	for name, conn := range map[string]*websocket.Conn{"bob": bob, "carol": carol} {
+		msgs := collectUntilPong(t, conn, "sync-"+name+"-2")
+		if len(msgs) != 1 {
+			t.Fatalf("%s got %d messages, want exactly the one seat_update from the first leave: %s", name, len(msgs), msgs)
+		}
+	}
+
+	// The Seat was freed exactly once: one more Member fits, one more does
+	// not.
+	dave := dialWS(t, ts)
+	writeMsg(t, dave, joinMsg("", "room-a", "dave"))
+	var daveAcc joinAccept
+	readMsg(t, dave, &daveAcc)
+	if got := seatFromLayout(t, daveAcc.Layout); got != 1 {
+		t.Fatalf("dave seat = %d, want 1", got)
+	}
+	eve := dialWS(t, ts)
+	writeMsg(t, eve, joinMsg("", "room-a", "eve"))
+	var eveRej joinReject
+	readMsg(t, eve, &eveRej)
+	if eveRej.Method != methodJoinReject || eveRej.Code != ErrCodeRoomFull {
+		t.Fatalf("eve got %+v, want join_reject %s (only one Seat was freed)", eveRej, ErrCodeRoomFull)
+	}
+}
+
+func TestWebSocketDeathGoesThroughTheSameLeavePath(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 2
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+
+	fake.ResetRequests()
+	// The connection dies without a leave message: that is all the server
+	// sees. The departure must go through the very same path — same
+	// deletion, same cleared table, same seat_update.
+	alice.Close()
+
+	// The departure surfaces at bob as the same seat_update an explicit
+	// leave produces (the server notices the dead connection asynchronously;
+	// the read blocks until the update arrives).
+	var raw json.RawMessage
+	readMsg(t, bob, &raw)
+	jsonEqual(t, raw, `{"method":"seat_update","seats":[
+		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
+	]}`)
+	if msgs := collectUntilPong(t, bob, "sync-bob"); len(msgs) != 0 {
+		t.Fatalf("bob got %s after the seat_update, want nothing else", msgs)
+	}
+
+	reqs := fake.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("media plane got %d requests, want 2 (1 delete + 1 rebind): %+v", len(reqs), reqs)
+	}
+	assertRequest(t, reqs[0], "DELETE", "/index/api/delete_webrtc")
+	if q := reqs[0].Query; q.Get("id") != "transport-1" || q.Get("token") != "token-1" {
+		t.Errorf("delete query = %v, want the retained transport-1/token-1", q)
+	}
+	assertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
+	bodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
+	]}`)
 }
