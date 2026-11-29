@@ -116,3 +116,58 @@ func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
 		t.Fatalf("alice got %s after leaving, want nothing", msgs)
 	}
 }
+
+func TestLeaveDeleteFailureStillFreesSeatAndUpdatesMembers(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	fake.deleteStatus = 500 // a delete_webrtc failure must not block the departure
+	ts := newTestServer(t, func(c *Config) {
+		c.MaxPeers = 2
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+
+	fake.ResetRequests()
+	leaveAndSync(t, alice)
+
+	// The deletion was attempted with the retained credentials; its failure
+	// changes nothing about the departure.
+	reqs := fake.Requests()
+	deletes := filterMethodPath(reqs, "DELETE", "/index/api/delete_webrtc")
+	if len(deletes) != 1 {
+		t.Fatalf("got %d deletes, want exactly 1 attempt: %+v", len(deletes), deletes)
+	}
+	if q := deletes[0].Query; q.Get("id") != "transport-1" || q.Get("token") != "token-1" {
+		t.Errorf("delete query = %v, want the retained transport-1/token-1", q)
+	}
+
+	// The remaining Member is still updated: the media plane still gets the
+	// cleared whole table ...
+	binds := filterMethodPath(reqs, "POST", "/index/api/webrtc_sfu_bind")
+	if len(binds) != 1 {
+		t.Fatalf("got %d binds, want 1 (the delete failure must not skip it): %+v", len(binds), binds)
+	}
+	bodyIsJSON(t, binds[0], `{"id":"transport-2","seats":[
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
+	]}`)
+	// ... and the client still gets the updated table.
+	bobMsgs := collectUntilPong(t, bob, "sync-bob")
+	if len(bobMsgs) != 1 {
+		t.Fatalf("bob got %d messages, want exactly 1 seat_update: %s", len(bobMsgs), bobMsgs)
+	}
+	jsonEqual(t, bobMsgs[0], `{"method":"seat_update","seats":[
+		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
+	]}`)
+
+	// And the Seat was freed: the next join lands in it.
+	dave := dialWS(t, ts)
+	writeMsg(t, dave, joinMsg("", "room-a", "dave"))
+	var daveAcc joinAccept
+	readMsg(t, dave, &daveAcc)
+	if daveAcc.Method != methodJoinAccept {
+		t.Fatalf("dave got %+v, want join_accept despite the delete failure", daveAcc)
+	}
+	if got := seatFromLayout(t, daveAcc.Layout); got != 1 {
+		t.Errorf("dave seat = %d, want 1 (freed despite the failed deletion)", got)
+	}
+}
