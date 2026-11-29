@@ -35,6 +35,10 @@ type fakeMediaPlane struct {
 	// "" (or exhausted) answers a successful whole-table echo.
 	bindFailures []string
 
+	// Delete knobs: the bare status shape of delete_webrtc.
+	deleteStatus int // default 0 → 200 with an empty body
+	deleteBody   string
+
 	// getServerConfig knobs, all string values like the media plane's.
 	icePort    string // default "0" (ICE disabled)
 	externIP   string
@@ -215,6 +219,10 @@ func (f *fakeMediaPlane) handleDelete(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
 	// The real endpoint answers bare status codes with plain-text bodies:
 	// 200 with an empty body on success.
+	if f.deleteStatus != 0 {
+		w.WriteHeader(f.deleteStatus)
+	}
+	io.WriteString(w, f.deleteBody)
 }
 
 func (f *fakeMediaPlane) handleServerConfig(w http.ResponseWriter, r *http.Request) {

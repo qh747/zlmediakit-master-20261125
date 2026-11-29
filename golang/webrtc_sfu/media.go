@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -181,6 +182,33 @@ func (c *mediaClient) bind(transportID string, seats []bindSeat) error {
 			return &apiError{msg: fmt.Sprintf("bind: response names seat %q more than once", echo.SeatID)}
 		}
 		seen[echo.SeatID] = true
+	}
+	return nil
+}
+
+// deleteTransport destroys a transport via DELETE /index/api/delete_webrtc.
+// The id and token contain URL-reserved characters, so they go through
+// url.Values. The endpoint answers with bare status codes — 200 and an empty
+// body on success, 404/401 plain text on failure — not the JSON envelope.
+// Callers decide whether a failure matters: rollback and leave treat "already
+// gone" as success.
+func (c *mediaClient) deleteTransport(id, token string) error {
+	query := url.Values{}
+	query.Set("id", id)
+	query.Set("token", token)
+
+	req, err := http.NewRequest(http.MethodDelete, c.endpoint("/index/api/delete_webrtc", query), nil)
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("delete: %v", err)}
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return &apiError{msg: fmt.Sprintf("delete: %v", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return &apiError{msg: fmt.Sprintf("delete: media plane answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
 	}
 	return nil
 }

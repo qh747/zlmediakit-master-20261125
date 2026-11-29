@@ -166,3 +166,56 @@ func TestBindUnresolvedEchoSucceeds(t *testing.T) {
 		t.Fatalf("bind = %v, want success despite resolved=false", err)
 	}
 }
+
+// The delete contract (notes section 1.4): DELETE-only, id and token in the
+// query string where they must survive URL-reserved characters (base64
+// includes '+' and '/'), and bare status codes rather than the JSON envelope.
+
+func TestDeleteEncodesReservedCharacters(t *testing.T) {
+	fake := newFakeMediaPlane(t)
+	media := newMediaClient(fake.URL(), "test-secret")
+	if err := media.deleteTransport("id+with/slash", "to+ken/xy"); err != nil {
+		t.Fatalf("deleteTransport: %v", err)
+	}
+
+	reqs := fake.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("media plane got %d requests, want 1", len(reqs))
+	}
+	assertRequest(t, reqs[0], "DELETE", "/index/api/delete_webrtc")
+	// The fake sees the parsed query: '+' and '/' must round-trip.
+	if got := reqs[0].Query.Get("id"); got != "id+with/slash" {
+		t.Errorf("id = %q, want id+with/slash (URL escaping lost characters)", got)
+	}
+	if got := reqs[0].Query.Get("token"); got != "to+ken/xy" {
+		t.Errorf("token = %q, want to+ken/xy (URL escaping lost characters)", got)
+	}
+}
+
+func TestDeleteBareStatusShape(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		wantOK bool
+	}{
+		{name: "success is 200 with an empty body", status: 200, body: "", wantOK: true},
+		{name: "404 plain text is an error", status: 404, body: "id not found"},
+		{name: "401 plain text is an error", status: 401, body: "token incorrect"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake := newFakeMediaPlane(t)
+			fake.deleteStatus = c.status
+			fake.deleteBody = c.body
+			media := newMediaClient(fake.URL(), "test-secret")
+			err := media.deleteTransport("transport-1", "token-1")
+			if c.wantOK && err != nil {
+				t.Fatalf("deleteTransport = %v, want nil", err)
+			}
+			if !c.wantOK && err == nil {
+				t.Fatal("deleteTransport = nil, want an error on a bare failure status")
+			}
+		})
+	}
+}
