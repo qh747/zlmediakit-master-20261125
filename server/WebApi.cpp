@@ -2303,6 +2303,17 @@ void installWebApi() {
     // resolve a source never fails the call (ADR 0003).
     api_regist("/index/api/webrtc_sfu_bind", [](API_ARGS_JSON_ASYNC) {
         CHECK_ARGS("id");
+        // 整表声明语义下，漏传或拼错 seats 会把座位表当空表静默清空后返回成功；
+        // 因此 seats 必须显式为数组才放行，显式传 [] 仍是合法的清场操作，不能用
+        // CHECK_ARGS("seats")（其 empty() 判定会误杀空数组）。
+        // Under wholesale-declaration semantics, a missing or misspelled seats field
+        // would silently wipe the whole seat table as if it were an explicit clear;
+        // seats must therefore be an array to pass. An explicit [] remains a
+        // legitimate clear-all operation, so CHECK_ARGS("seats") is not an option
+        // (its empty() check would reject the empty array too).
+        if (!allArgs.args["seats"].isArray()) {
+            throw InvalidArgsException("seats array is required");
+        }
         auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
         auto sfu = dynamic_pointer_cast<WebRtcSfuTransport>(transport);
         if (!sfu) {
