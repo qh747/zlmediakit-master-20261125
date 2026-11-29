@@ -38,6 +38,12 @@ type fakeMediaPlane struct {
 	// "" (or exhausted) answers a successful whole-table echo.
 	bindFailures []string
 
+	// alreadyPublishingTimes makes the next N negotiates answer the takeover
+	// window's rejection — the previous transport of that (app, stream) is
+	// still publishing — after which negotiation succeeds.
+	alreadyPublishingTimes int
+	alreadyPublishingMsg   string
+
 	// dropAnsMLine strips one m-line from the negotiated answer, the codec
 	// mismatch shape: the media plane silently drops an m-line and the
 	// answer no longer matches the offer's count.
@@ -217,6 +223,20 @@ func (f *fakeMediaPlane) handleNegotiate(w http.ResponseWriter, r *http.Request)
 	}
 	if f.dropNegotiate {
 		f.drop(w)
+		return
+	}
+	f.mu.Lock()
+	alreadyPublishing := f.alreadyPublishingTimes > 0
+	if alreadyPublishing {
+		f.alreadyPublishingTimes--
+	}
+	msg := f.alreadyPublishingMsg
+	f.mu.Unlock()
+	if alreadyPublishing {
+		if msg == "" {
+			msg = "the stream is already publishing"
+		}
+		writeJSON(f, w, map[string]any{"code": -400, "msg": msg})
 		return
 	}
 	if f.negotiateStatus != 0 {

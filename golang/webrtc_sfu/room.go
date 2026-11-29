@@ -117,6 +117,66 @@ func (reg *RoomRegistry) Join(roomID, userID string) (string, Layout, error) {
 	return id, buildLayout(room.maxPeers, seat), nil
 }
 
+// Depose is the takeover counterpart of Leave: it keeps userID's Seat and
+// declaration in the Room but clears the transport credentials, returning them
+// to the caller for DELETE /index/api/delete_webrtc. The Seat and its
+// declaration outlive the disconnect because the reconnecting Member is about
+// to claim them again — a leave would free the Seat and the reconnect would
+// become a new entry at the lowest free Seat instead of a takeover.
+//
+// It reports false when the Room or Member is gone, in which case there is
+// nothing to depose and the caller stops.
+func (reg *RoomRegistry) Depose(roomID, userID string) (transportID, token string, ok bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[roomID]
+	if room == nil {
+		return "", "", false
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	m := room.members[userID]
+	if m == nil {
+		return "", "", false
+	}
+	transportID, token = m.TransportID, m.Token
+	m.TransportID, m.Token = "", ""
+	// The source is being destroyed, so the Seat is unresolved again until
+	// the reconnecting Member's own source registers.
+	m.Resolved = false
+	return transportID, token, true
+}
+
+// IsMember reports whether the Room declares userID: the probe that decides
+// whether a join is a takeover or a first entry.
+func (reg *RoomRegistry) IsMember(roomID, userID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[roomID]
+	if room == nil {
+		return false
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	return room.members[userID] != nil
+}
+
+// SeatOf reports the Seat userID currently holds in roomID.
+func (reg *RoomRegistry) SeatOf(roomID, userID string) (int, bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[roomID]
+	if room == nil {
+		return 0, false
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	if m := room.members[userID]; m != nil {
+		return m.Seat, true
+	}
+	return 0, false
+}
+
 // Leave removes userID from their Room, freeing their Seat immediately. The
 // Room is destroyed when its last Member leaves. Leaving a Room or user that
 // is not there is a no-op returning nil, so a repeated leave cannot free a

@@ -43,9 +43,23 @@ func newMediaClient(baseURL, secret string) *mediaClient {
 
 // apiError is a media-plane failure. Its message is what ZLM_ERROR carries to
 // the client: for API rejections it is the media plane's own msg verbatim.
-type apiError struct{ msg string }
+type apiError struct {
+	msg string
+	// alreadyPublishing marks the takeover window: the transport was
+	// destroyed but the media plane still owns the source, so a negotiate is
+	// rejected as a duplicate publish until the destruction lands.
+	alreadyPublishing bool
+}
 
 func (e *apiError) Error() string { return e.msg }
+
+// isAlreadyPublishing reports whether the media plane rejected a negotiate
+// because the previous transport of that (app, stream) is still publishing.
+// The message is matched rather than a code: the media plane reports this as
+// an ordinary -400 API rejection.
+func isAlreadyPublishing(msg string) bool {
+	return strings.Contains(msg, "already publishing")
+}
 
 // webrtcResponse is the /index/api/webrtc envelope. Success carries the
 // answer SDP and the transport's delete credentials (id + token, sfu only).
@@ -89,7 +103,7 @@ func (c *mediaClient) negotiate(app, stream, offerSDP string) (*negotiateResult,
 		return nil, &apiError{msg: fmt.Sprintf("negotiate: response is not valid JSON: %v", err)}
 	}
 	if body.Code != 0 {
-		return nil, &apiError{msg: body.Msg}
+		return nil, &apiError{msg: body.Msg, alreadyPublishing: isAlreadyPublishing(body.Msg)}
 	}
 	if body.SDP == "" || body.ID == "" || body.Token == "" {
 		return nil, &apiError{msg: "negotiate: response is missing sdp, id or token"}

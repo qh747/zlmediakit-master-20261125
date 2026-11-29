@@ -105,8 +105,11 @@ type session struct {
 
 	joined     bool
 	negotiated bool // an answer has been delivered: a second offer would leak a transport
-	roomID     string
-	userID     string
+	// takeover marks a session that reclaimed an existing Seat: a failed
+	// negotiation must not free the Seat the previous Member still holds.
+	takeover bool
+	roomID   string
+	userID   string
 }
 
 func (s *session) run() {
@@ -163,6 +166,15 @@ func (s *session) handleJoin(msg clientMessage) {
 		})
 		return
 	}
+	// Takeover first: a reconnecting member with a user_id the Room already
+	// declares keeps their Seat rather than being rejected or given a new
+	// one. The membership count does not change, so a Room at capacity still
+	// accepts them.
+	if s.srv.rooms.IsMember(msg.RoomID, msg.UserID) {
+		s.adoptTakeover(msg)
+		return
+	}
+
 	roomID, layout, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
 	if err != nil {
 		code, reason := ErrCodeInvalidArgument, err.Error()
@@ -175,6 +187,25 @@ func (s *session) handleJoin(msg clientMessage) {
 		})
 		return
 	}
+	s.acceptJoin(msg, roomID, layout)
+}
+
+// rejectJoin answers a rejected join, mapping a JoinError to its wire code.
+func (s *session) rejectJoin(msg clientMessage, err error) {
+	code, reason := ErrCodeInvalidArgument, err.Error()
+	if je, ok := err.(*JoinError); ok {
+		code, reason = je.Code, je.Reason
+	}
+	s.writeJSON(joinReject{serverHeader: serverHeader{Method: methodJoinReject, TransactionID: msg.TransactionID},
+		Code:   code,
+		Reason: reason,
+	})
+}
+
+// acceptJoin records a successful admission on the session and answers
+// join_accept. Both the fresh-join and takeover paths end here, so the two
+// cannot drift in what the client is told.
+func (s *session) acceptJoin(msg clientMessage, roomID string, layout Layout) {
 	s.joined = true
 	s.roomID = roomID
 	s.userID = msg.UserID

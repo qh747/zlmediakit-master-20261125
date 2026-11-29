@@ -1,6 +1,6 @@
 # 06: Clients learn which Seats have a source behind them
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **What to build:** The Seat table broadcast that clients render from, including the flag that
 distinguishes "this Seat is empty" from "this Seat has someone in it whose stream has not arrived
@@ -15,14 +15,14 @@ the media-plane event rather than by polling.
 The broadcast is deliberately the whole table, never a delta, so that a dropped or reordered
 message cannot leave a client's view permanently wrong.
 
-- [ ] Every Member receives a Seat table immediately after their answer, describing every Seat in the Room other than their own.
-- [ ] A Seat's occupant field is null for an empty Seat, and the Seat's stream name is null with it.
-- [ ] A Seat whose Occupant is declared but whose source has not registered is reported as occupied and unresolved.
-- [ ] A source registration for that Occupant flips the Seat to resolved and pushes an updated table to every Member.
-- [ ] A source deregistration flips the Seat back to unresolved while keeping the Occupant, and pushes an updated table.
-- [ ] A Member's own Seat never appears in the table sent to them.
-- [ ] The table sent to a Member contains every other Seat whether occupied or not, so the client can render placeholders from one message.
-- [ ] A slow or stalled client cannot block another Member's update: fan-out goes through a per-Member bounded queue, and a client that overflows it is disconnected rather than allowed to grow without bound.
-- [ ] A Member disconnected for overflow is treated as having left, so their Seat is freed and the remaining Members are told.
+- [x] Every Member receives a Seat table immediately after their answer, describing every Seat in the Room other than their own.
+- [x] A Seat's occupant field is null for an empty Seat, and the Seat's stream name is null with it.
+- [x] A Seat whose Occupant is declared but whose source has not registered is reported as occupied and unresolved.
+- [x] A source registration for that Occupant flips the Seat to resolved and pushes an updated table to every Member.
+- [x] A source deregistration flips the Seat back to unresolved while keeping the Occupant, and pushes an updated table.
+- [x] A Member's own Seat never appears in the table sent to them.
+- [x] The table sent to a Member contains every other Seat whether occupied or not, so the client can render placeholders from one message.
+- [x] A slow or stalled client cannot block another Member's update: fan-out goes through a per-Member bounded queue, and a client that overflows it is disconnected rather than allowed to grow without bound.
+- [x] A Member disconnected for overflow is treated as having left, so their Seat is freed and the remaining Members are told.
 
 **Blocked by:** 04, 05, 07 — the table shape comes from the binding path, the resolved transitions come from the source events, and the overflow-disconnect criterion needs 07's leave path.

@@ -74,6 +74,8 @@ func TestLeaveDeletesTransportAndClearsFreedSeatDeclaration(t *testing.T) {
 	joinAndNegotiate(t, ts, "room-a", "bob")
 	joinAndNegotiate(t, ts, "room-a", "carol")
 
+	// Drain what earlier joins pushed to alice before syncing on her leave.
+	collectUntilPong(t, alice, "pre-leave")
 	fake.ResetRequests()
 	leaveAndSync(t, alice)
 
@@ -115,6 +117,11 @@ func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
 	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 	carol, _ := joinAndNegotiate(t, ts, "room-a", "carol")
 
+	collectUntilPong(t, alice, "pre-leave")
+	// Every earlier join pushed a table to the Members already in the Room;
+	// drain those first so the assertions below see only the leave's fan-out.
+	collectUntilPong(t, bob, "pre-bob")
+	collectUntilPong(t, carol, "pre-carol")
 	leaveAndSync(t, alice)
 
 	// bob holds Seat 2: his table covers Seats 1 and 3 — never his own Slot.
@@ -154,6 +161,8 @@ func TestLeaveDeleteFailureStillFreesSeatAndUpdatesMembers(t *testing.T) {
 	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
 	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 
+	// Drain what earlier joins pushed to alice before syncing on her leave.
+	collectUntilPong(t, alice, "pre-leave")
 	fake.ResetRequests()
 	leaveAndSync(t, alice)
 
@@ -209,6 +218,10 @@ func TestSecondLeaveIsNoOp(t *testing.T) {
 	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 	carol, _ := joinAndNegotiate(t, ts, "room-a", "carol")
 
+	for name, conn := range map[string]*websocket.Conn{"bob": bob, "carol": carol} {
+		collectUntilPong(t, conn, "pre-"+name)
+	}
+	collectUntilPong(t, alice, "pre-alice")
 	leaveAndSync(t, alice)
 	fake.ResetRequests()
 
@@ -292,6 +305,8 @@ func TestLastLeaveDestroysRoomAndDeletesTransport(t *testing.T) {
 	})
 	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
 
+	// Drain what earlier joins pushed to alice before syncing on her leave.
+	collectUntilPong(t, alice, "pre-leave")
 	fake.ResetRequests()
 	leaveAndSync(t, alice)
 

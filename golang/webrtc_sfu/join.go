@@ -116,7 +116,7 @@ func (s *session) handleOffer(msg clientMessage) {
 		return
 	}
 
-	neg, err := s.srv.media.negotiate(s.roomID, s.userID, msg.SDP)
+	neg, err := s.negotiateForOffer(msg.SDP)
 	if err != nil {
 		s.failJoin(nil, nil, msg.TransactionID, err)
 		return
@@ -162,11 +162,21 @@ func (s *session) handleOffer(msg clientMessage) {
 	// Then the table the client renders from: the whole Room except their own
 	// Seat, sent once, so the client never has to ask for it. Every Seat is
 	// included whether occupied or not, so placeholders come from one message.
-	if snap := s.srv.rooms.RoomState(s.roomID); snap != nil {
-		if m := memberOf(snap.members, s.userID); m != nil {
-			s.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, m.seat, snap.seats))
-		}
+	// The other Members get the same table for their own Seat hole, so the
+	// newcomer shows up on their screens immediately.
+	s.srv.publishSeatTables(s.roomID, s.userID)
+}
+
+// negotiateForOffer negotiates the Member's offer. Only a takeover retries: the
+// already-publishing rejection is the takeover window's signature (a previous
+// transport the media plane has not finished destroying), and a fresh entry
+// has no previous transport of its own to race. Retrying every join would let
+// one wedged stream stall unrelated clients for the whole budget.
+func (s *session) negotiateForOffer(offerSDP string) (*negotiateResult, error) {
+	if s.takeover {
+		return s.negotiateRetrying(offerSDP)
 	}
+	return s.srv.media.negotiate(s.roomID, s.userID, offerSDP)
 }
 
 // memberOf finds one Member's fan-out coordinates in a snapshot, or nil when
@@ -190,6 +200,19 @@ func memberOf(members []memberState, userID string) *memberState {
 func (s *session) failJoin(neg *negotiateResult, touched []string, txn string, cause error) {
 	if neg != nil {
 		s.srv.media.deleteTransport(neg.TransportID, neg.Token)
+	}
+	if s.takeover {
+		// The Seat was never released, so the ordinary rollback (which frees
+		// the newcomer's Seat) would destroy the previous Member's place. The
+		// Room is already at its pre-takeover state — the takeover changed no
+		// membership — so the rollback is a no-op and the only thing to undo
+		// is the displaced session, which is left for its own cleanup.
+		s.joined = false
+		s.negotiated = false
+		s.takeover = false
+		s.srv.unregisterSession(s.roomID, s.userID, s)
+		s.sendError(txn, ErrCodeZLMError, cause.Error())
+		return
 	}
 	for _, restore := range s.srv.rooms.RollbackJoin(s.roomID, s.userID, touched) {
 		s.srv.binds.begin(restore.transportID)

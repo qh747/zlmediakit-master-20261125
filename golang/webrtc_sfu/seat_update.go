@@ -98,6 +98,34 @@ func (srv *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[in
 	}
 }
 
+// publishSeatTables delivers the post-entry table: the Member's own snapshot
+// right after their answer, then every other Member's updated table, so an
+// entering Member appears on the others' screens without them doing anything
+// (spec stories 9 and 10). The entering Member is excluded from the broadcast
+// so nobody receives the same table twice — which is also what makes a
+// takeover's return exactly one update per Member (story 19).
+func (srv *server) publishSeatTables(roomID, userID string) {
+	snap := srv.rooms.RoomState(roomID)
+	if snap == nil {
+		return
+	}
+	me := memberOf(snap.members, userID)
+	if me == nil {
+		return
+	}
+	if sess := srv.sessionFor(roomID, userID); sess != nil {
+		sess.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, me.seat, snap.seats))
+	}
+	for _, m := range snap.members {
+		if m.userID == userID {
+			continue
+		}
+		if sess := srv.sessionFor(roomID, m.userID); sess != nil {
+			sess.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, m.seat, snap.seats))
+		}
+	}
+}
+
 // sessionKey addresses one Member's registered session.
 func sessionKey(roomID, userID string) string { return roomID + "\x00" + userID }
 
