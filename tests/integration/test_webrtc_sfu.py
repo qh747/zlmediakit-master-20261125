@@ -339,6 +339,39 @@ def check_seat_bind_api(work, http_port, secret):
     assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
         'rejecting an uplink mid must not change the seat table'
 
+    # 5d. 缺失 seats 或 seats 非数组必须整体拒绝：整表声明语义下，放行会被当成
+    # 空表清场静默清掉所有座位。显式 [] 不在此列，它是合法清场，由 5e 直接验证。
+    # A missing or non-array seats must be rejected wholesale: under wholesale-
+    # declaration semantics, letting it through would silently wipe every seat as
+    # if an explicit empty clear. An explicit [] is not in this category: it is a
+    # legitimate clear-all and is verified directly in 5e.
+    rejected_missing = post_json(bind_api, {'id': alice_id})
+    assert rejected_missing['code'] != 0, 'a missing seats field must be rejected: %s' % rejected_missing
+    assert 'seats array is required' in rejected_missing.get('msg', ''), \
+        'rejection must cite the seats requirement: %s' % rejected_missing
+    rejected_scalar = post_json(bind_api, {'id': alice_id, 'seats': 'nope'})
+    assert rejected_scalar['code'] != 0, 'a non-array seats must be rejected: %s' % rejected_scalar
+    info = post_json(info_api, {'id': alice_id})
+    assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
+        'rejecting a bad seats field must not change the seat table'
+
+    # 5e. 显式空数组是合法清场：所有座位解绑为空置且正常回显，与 5d 的拒绝路径
+    # 形成对照，证明校验收紧的只是"必须是数组"。
+    # An explicit empty array is a legitimate clear-all: every seat unbinds to
+    # vacant and the echo stays normal. This is the counterpart to 5d, proving the
+    # tightened validation checks only "must be an array".
+    cleared = post_json(bind_api, {'id': alice_id, 'seats': []})
+    assert cleared['code'] == 0, 'an explicit empty seats must clear the table: %s' % cleared
+    assert not any(s.get('bound') or s.get('rtp_id') for s in cleared['seats']), \
+        'after an explicit clear every seat must be vacant: %s' % cleared['seats']
+    info = post_json(info_api, {'id': alice_id})
+    assert not any(s.get('rtp_id') for s in info['seats']), \
+        'the info view must show every seat vacant after the clear: %s' % info['seats']
+    # 恢复 6 的前置状态，后续用例继续基于 alice/carol 的表操作
+    # Restore the precondition for step 6, so later cases keep operating on the alice/carol table
+    rebound = post_json(bind_api, {'id': alice_id, 'seats': table_alice_carol})
+    assert rebound['code'] == 0, 'rebinding after the clear must succeed: %s' % rebound
+
     # 6. unbind seat 2
     table_unbound = [table_alice_carol[0], seat('2', '4', '5', None), table_bob_carol[2]]
     unbound = post_json(bind_api, {'id': alice_id, 'seats': table_unbound})
