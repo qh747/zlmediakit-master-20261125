@@ -11,10 +11,17 @@ import (
 type server struct {
 	cfg   Config
 	rooms *RoomRegistry
+	media *mediaClient
+	binds *bindGate
 }
 
 func newServer(cfg Config) *server {
-	return &server{cfg: cfg, rooms: newRoomRegistry(cfg.MaxPeers)}
+	return &server{
+		cfg:   cfg,
+		rooms: newRoomRegistry(cfg.MaxPeers),
+		media: newMediaClient(cfg.ZLMURL, cfg.Secret),
+		binds: newBindGate(),
+	}
 }
 
 // handler assembles the routes:

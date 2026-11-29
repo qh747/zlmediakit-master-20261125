@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -48,7 +49,11 @@ func (e *JoinError) Error() string {
 type Member struct {
 	UserID string
 	Seat   int
-	// Transport state (id, delete token) arrives with the negotiation path.
+	// Transport state retained by the join transaction once the answer is
+	// delivered: later media-plane calls (table restoration on rollback, and
+	// the leave path's deletion) need the id and delete token.
+	TransportID string
+	Token       string
 }
 
 // Room is one conference: a pool of maxPeers Seats numbered from 1. The last
@@ -163,6 +168,135 @@ func (r *Room) lowestFreeSeatLocked() int {
 	}
 	// Unreachable: joinLocked rejects at max_peers first.
 	return 0
+}
+
+// occupantsLocked maps each occupied Seat to its Occupant's user_id. The join
+// transaction turns this into the per-Member whole-table declarations.
+func (r *Room) occupantsLocked() map[int]string {
+	occ := make(map[int]string, len(r.members))
+	for _, m := range r.members {
+		occ[m.Seat] = m.UserID
+	}
+	return occ
+}
+
+// membersBySeatLocked lists the Members in Seat order, which is the
+// deterministic order the whole-table binds are issued in.
+func (r *Room) membersBySeatLocked() []*Member {
+	out := make([]*Member, 0, len(r.members))
+	for _, m := range r.members {
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Seat < out[j].Seat })
+	return out
+}
+
+// plannedBind is one Member's whole Seat table in the bind plan.
+type plannedBind struct {
+	userID      string
+	transportID string // empty for the newcomer: filled from the negotiation
+	seats       []bindSeat
+}
+
+// joinPlan is what the join transaction needs from the Room: the newcomer's
+// Layout and the whole-table bind plan for every bindable Member. It is the
+// pre-join snapshot the rollback restores to.
+type joinPlan struct {
+	layout Layout
+	binds  []plannedBind
+}
+
+// PlanJoin captures the bind plan for userID's entry transaction: the
+// newcomer's own table first, then every existing Member holding a transport,
+// in Seat order. Members that have not negotiated yet hold no transport and
+// cannot be bound; their tables are pushed when their own transaction runs.
+func (reg *RoomRegistry) PlanJoin(roomID, userID string) (*joinPlan, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	room := reg.rooms[roomID]
+	if room == nil {
+		return nil, &JoinError{Code: ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	me := room.members[userID]
+	if me == nil {
+		return nil, &JoinError{Code: ErrCodeInvalidArgument, Reason: fmt.Sprintf("user %q is not in room %q", userID, roomID)}
+	}
+
+	occupants := room.occupantsLocked()
+	plan := &joinPlan{layout: buildLayout(room.maxPeers, me.Seat)}
+	plan.binds = append(plan.binds, plannedBind{
+		userID: userID,
+		seats:  buildSeatTable(plan.layout, occupants),
+	})
+	for _, m := range room.membersBySeatLocked() {
+		if m.UserID == userID || m.TransportID == "" {
+			continue
+		}
+		plan.binds = append(plan.binds, plannedBind{
+			userID:      m.UserID,
+			transportID: m.TransportID,
+			seats:       buildSeatTable(buildLayout(room.maxPeers, m.Seat), occupants),
+		})
+	}
+	return plan, nil
+}
+
+// CommitTransport retains the negotiated transport credentials on the Member
+// after every binding has succeeded.
+func (reg *RoomRegistry) CommitTransport(roomID, userID, transportID, token string) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	room := reg.rooms[roomID]
+	if room == nil {
+		return
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	if m := room.members[userID]; m != nil {
+		m.TransportID = transportID
+		m.Token = token
+	}
+}
+
+// RollbackJoin restores the pre-join snapshot after a failed join
+// transaction: the newcomer's Seat is freed (the Room is destroyed if they
+// were its only Member), and the touched Members' whole-table declarations are
+// recomputed from the restored state, ready to be re-pushed to the media
+// plane. It is idempotent: the removal of an absent Member is a no-op and the
+// declarations are whole-table, so partially applied tables are simply
+// overwritten.
+func (reg *RoomRegistry) RollbackJoin(roomID, userID string, touched []string) []plannedBind {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	room := reg.rooms[roomID]
+	if room == nil {
+		return nil
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	delete(room.members, userID)
+	if len(room.members) == 0 {
+		delete(reg.rooms, roomID)
+		return nil
+	}
+
+	var restores []plannedBind
+	for _, user := range touched {
+		m := room.members[user]
+		if m == nil || m.TransportID == "" {
+			continue // left meanwhile, or never negotiated: nothing to restore
+		}
+		restores = append(restores, plannedBind{
+			userID:      user,
+			transportID: m.TransportID,
+			seats:       buildSeatTable(buildLayout(room.maxPeers, m.Seat), room.occupantsLocked()),
+		})
+	}
+	return restores
 }
 
 func (reg *RoomRegistry) generateRoomIDLocked() string {

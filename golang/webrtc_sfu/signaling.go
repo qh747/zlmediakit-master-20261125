@@ -11,27 +11,30 @@ import (
 // The WebSocket protocol: JSON text frames with a flat `method` plus an
 // optional `transaction_id` echoed back in the response, snake_case fields.
 //
-// Client to server: join, leave, ping. Server to client: join_accept,
-// join_reject, error, pong. The `answer` / `offer` pair (ticket 04) and
-// `seat_update` (ticket 06) extend this envelope; their outbound structs and
-// dispatch cases plug in beside the ones below.
+// Client to server: join, offer, leave, ping. Server to client: join_accept,
+// join_reject, answer, seat_update, error, pong. `seat_update` (ticket 06)
+// extends this envelope; its outbound struct and dispatch case plug in beside
+// the ones below.
 const (
 	methodJoin       = "join"
+	methodOffer      = "offer"
 	methodLeave      = "leave"
 	methodPing       = "ping"
 	methodJoinAccept = "join_accept"
 	methodJoinReject = "join_reject"
+	methodAnswer     = "answer"
 	methodError      = "error"
 	methodPong       = "pong"
 )
 
 // clientMessage is the inbound envelope: method-specific fields are read from
-// the flat message (join carries room_id and user_id).
+// the flat message (join carries room_id and user_id, offer carries the SDP).
 type clientMessage struct {
 	Method        string `json:"method"`
 	TransactionID string `json:"transaction_id,omitempty"`
 	RoomID        string `json:"room_id,omitempty"`
 	UserID        string `json:"user_id,omitempty"`
+	SDP           string `json:"sdp,omitempty"`
 }
 
 // serverHeader is shared by every outbound message and carries the
@@ -68,20 +71,30 @@ type errorMessage struct {
 	Reason string `json:"reason"`
 }
 
+// answerMessage delivers the negotiated SDP and the transport id. It is sent
+// only after every Seat table has been bound, so a rolled-back join leaves the
+// client with no answer at all.
+type answerMessage struct {
+	serverHeader
+	SDP         string `json:"sdp"`
+	TransportID string `json:"transport_id"`
+}
+
 type pongMessage struct {
 	serverHeader
 }
 
 // session is one WebSocket connection. It holds at most one membership; the
-// session's own read loop is the only writer in this ticket, and leaving frees
-// the Seat eagerly (the departing Member's media-plane cleanup is ticket 07).
+// session's own read loop is the only writer, and leaving frees the Seat
+// eagerly (the departing Member's media-plane cleanup is ticket 07).
 type session struct {
 	conn *websocket.Conn
 	srv  *server
 
-	joined bool
-	roomID string
-	userID string
+	joined     bool
+	negotiated bool // an answer has been delivered: a second offer would leak a transport
+	roomID     string
+	userID     string
 }
 
 func (s *session) run() {
@@ -117,12 +130,14 @@ func (s *session) handle(payload []byte) {
 	switch msg.Method {
 	case methodJoin:
 		s.handleJoin(msg)
+	case methodOffer:
+		s.handleOffer(msg)
 	case methodLeave:
 		s.handleLeave()
 	case methodPing:
 		s.writeJSON(pongMessage{serverHeader{Method: methodPong, TransactionID: msg.TransactionID}})
 	default:
-		// Unknown method. `offer` lands here until ticket 04 implements it.
+		// Unknown method.
 		s.sendError(msg.TransactionID, ErrCodeInvalidArgument, fmt.Sprintf("unknown method %q", msg.Method))
 	}
 }
@@ -154,7 +169,7 @@ func (s *session) handleJoin(msg clientMessage) {
 		RoomID:     roomID,
 		UserID:     msg.UserID,
 		Layout:     layout,
-		ICEServers: []ICEServer{},
+		ICEServers: s.srv.media.iceServers(),
 	})
 }
 

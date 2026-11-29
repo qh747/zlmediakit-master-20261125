@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,11 +23,13 @@ type fakeMediaPlane struct {
 	mu       sync.Mutex
 	requests []fakeRequest
 
-	// Negotiate knobs.
+	// Negotiate knobs. An empty negotiateID/negotiateToken auto-numbers per
+	// call ("transport-N"/"token-N"), so a test can negotiate more than once.
 	answerSDP       string // returned verbatim as the answer; empty mirrors the offer body
-	negotiateID     string // default "transport-1"
-	negotiateToken  string // default "token-1"
-	negotiateCode   int    // non-zero answers {"code":N,"msg":...} instead of a success
+	negotiateID     string
+	negotiateToken  string
+	negotiateSeq    int
+	negotiateCode   int // non-zero answers {"code":N,"msg":...} instead of a success
 	negotiateMsg    string
 	negotiateStatus int  // non-zero answers with this bare HTTP status
 	dropNegotiate   bool // close the connection without answering (transport failure)
@@ -57,11 +60,10 @@ type fakeRequest struct {
 func newFakeMediaPlane(t *testing.T) *fakeMediaPlane {
 	t.Helper()
 	f := &fakeMediaPlane{
-		t:              t,
-		negotiateID:    "transport-1",
-		negotiateToken: "token-1",
-		icePort:        "0",
-		enableTurn:     "1",
+		t:           t,
+		icePort:     "0",
+		enableTurn:  "1",
+		negotiateID: "", // auto-numbered per call
 	}
 	f.ts = httptest.NewServer(f.handler())
 	t.Cleanup(f.ts.Close)
@@ -140,12 +142,22 @@ func (f *fakeMediaPlane) handleNegotiate(w http.ResponseWriter, r *http.Request)
 	if answer == "" {
 		answer = req.Body // mirror the offer: same m-line count
 	}
+	f.mu.Lock()
+	f.negotiateSeq++
+	id, token := f.negotiateID, f.negotiateToken
+	if id == "" {
+		id = fmt.Sprintf("transport-%d", f.negotiateSeq)
+	}
+	if token == "" {
+		token = fmt.Sprintf("token-%d", f.negotiateSeq)
+	}
+	f.mu.Unlock()
 	writeJSON(f, w, map[string]any{
 		"code":  0,
 		"sdp":   answer,
-		"id":    f.negotiateID,
+		"id":    id,
 		"type":  "answer",
-		"token": f.negotiateToken,
+		"token": token,
 	})
 }
 
