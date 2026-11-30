@@ -197,112 +197,6 @@ void testTokenBucketClockRegression() {
     expect(!bucket.tryConsume(100.0), "returning to the original instant minted tokens");
 }
 
-// 收集某个成员的投递
-// Collects what one member receives
-struct Collector {
-    vector<string> received;
-    RoomRelayRegistry::RelayFn fn() {
-        auto *self = this;
-        return [self](const string &payload) { self->received.push_back(payload); };
-    }
-};
-
-void testBroadcastExcludesSender() {
-    RoomRelayRegistry registry;
-    Collector a, b, c;
-
-    // 注册顺序决定 sender 是第一个
-    // Registration order decides who the sender is: the first
-    auto ma = registry.join("room-1", a.fn());
-    auto mb = registry.join("room-1", b.fn());
-    auto mc = registry.join("room-1", c.fn());
-    (void)mb;
-    (void)mc;
-
-    size_t delivered = registry.broadcast("room-1", ma.id(), "hi");
-    expect(delivered == 2, "broadcast delivered to " + to_string(delivered) + " members, want 2");
-    expect(a.received.empty(), "the sender received its own message");
-    expect(b.received.size() == 1 && b.received[0] == "hi", "member b did not get exactly one copy");
-    expect(c.received.size() == 1 && c.received[0] == "hi", "member c did not get exactly one copy");
-}
-
-void testBroadcastEmptyRoom() {
-    RoomRelayRegistry registry;
-    expect(registry.broadcast("nobody-home", nullptr, "x") == 0, "a broadcast to an empty Room delivered somewhere");
-    expect(registry.memberCount("nobody-home") == 0, "an unknown Room reports members");
-}
-
-void testBroadcastSingleMember() {
-    RoomRelayRegistry registry;
-    Collector a;
-    auto ma = registry.join("solo", a.fn());
-    expect(registry.broadcast("solo", ma.id(), "x") == 0,
-           "a sole member's broadcast was delivered to someone");
-    expect(a.received.empty(), "the sole member received its own message");
-}
-
-void testRoomsAreIsolated() {
-    RoomRelayRegistry registry;
-    Collector a1, a2, b1;
-    auto ma = registry.join("room-1", a1.fn());
-    auto mb = registry.join("room-2", b1.fn());
-    (void)ma;
-    (void)mb;
-    auto ma2 = registry.join("room-1", a2.fn());
-    (void)ma2;
-
-    registry.broadcast("room-1", nullptr, "to-one");
-    expect(b1.received.empty(), "a message in room-1 leaked into room-2");
-    expect(a1.received.size() == 1 && a2.received.size() == 1, "room-1 members did not both receive");
-}
-
-void testMembershipAutoDeregisters() {
-    RoomRelayRegistry registry;
-    Collector a, b;
-    auto ma = registry.join("room-1", a.fn());
-    {
-        auto mb = registry.join("room-1", b.fn());
-        expect(registry.memberCount("room-1") == 2, "two members were not counted");
-        // mb 在这里析构
-        // mb is destroyed here
-    }
-    expect(registry.memberCount("room-1") == 1, "a destroyed Membership stayed in the Room");
-    registry.broadcast("room-1", nullptr, "x");
-    expect(b.received.empty(), "a destroyed member still received a message");
-    expect(a.received.size() == 1, "the surviving member stopped receiving");
-}
-
-void testMembershipReset() {
-    RoomRelayRegistry registry;
-    Collector a;
-    auto ma = registry.join("room-1", a.fn());
-    expect(registry.memberCount("room-1") == 1, "join did not register");
-    ma.reset();
-    expect(registry.memberCount("room-1") == 0, "reset did not deregister");
-    // 重复 reset 必须安全（幂等）
-    // A second reset must be safe (idempotent)
-    ma.reset();
-    expect(registry.memberCount("room-1") == 0, "a repeated reset corrupted the count");
-}
-
-void testRelayRunningOutsideLock() {
-    // 回调里再进注册表，若 broadcast 持锁调用会自锁死；能跑完就说明回调在锁外。
-    // The callback re-enters the registry; if broadcast called it under the lock
-    // this would deadlock. Completing proves callbacks run outside the lock.
-    RoomRelayRegistry registry;
-    Collector b;
-    size_t nested = 0;
-    auto a = registry.join("room-1", [&registry, &nested](const string &) {
-        nested = registry.memberCount("room-1");
-    });
-    auto mb = registry.join("room-1", b.fn());
-    (void)a;
-    (void)mb;
-    auto delivered = registry.broadcast("room-1", nullptr, "x");
-    expect(delivered == 2, "broadcast did not reach both members");
-    expect(nested == 2, "the relay could not re-enter the registry (callbacks run under the lock)");
-}
-
 }// namespace
 
 int main() {
@@ -317,13 +211,6 @@ int main() {
         testTokenBucketBoundary();
         testTokenBucketDoesNotOverfill();
         testTokenBucketClockRegression();
-        testBroadcastExcludesSender();
-        testBroadcastEmptyRoom();
-        testBroadcastSingleMember();
-        testRoomsAreIsolated();
-        testMembershipAutoDeregisters();
-        testMembershipReset();
-        testRelayRunningOutsideLock();
         cout << "test_datachannel_relay passed" << endl;
         return 0;
     } catch (const exception &ex) {

@@ -120,15 +120,6 @@ WebRtcSfuTransport::WebRtcSfuTransport(const EventPoller::Ptr &poller,
     CHECK(_uplink_src);
 }
 
-RoomRelayRegistry &WebRtcSfuTransport::relayRegistry() {
-    // 函数内静态变量：C++11 起初始化是线程安全的，且首次用到时才构造，不依赖
-    // 静态初始化顺序。
-    // A function-local static: initialization is thread-safe since C++11 and it is
-    // constructed on first use, which does not depend on static init order.
-    static RoomRelayRegistry registry;
-    return registry;
-}
-
 void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation,
                                                           uint16_t streamId, uint32_t ppid,
                                                           const uint8_t *msg, size_t len) {
@@ -171,7 +162,41 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *
     }
 
     auto wire = encodeDatachannelEnvelope(envelope);
-    relayRegistry().broadcast(_media_info.app, _relay_membership.id(), wire);
+    // 投递给房间里其他成员：广播自己的上行源，其他成员的座位 reader 就会收到
+    // （RingBuffer::sendMessage 遍历每个 poller 上的每个 reader）。不需要房间
+    // 成员表——谁在看我的流，谁就是房间里的其他人。
+    //
+    // 必须先判 ring 存在。RtspMediaSource::broadcastMessage 里是 assert(_ring)，
+    // 而 ZLM 的 assert 是会抛 AssertFailedException 的宏，release 下也生效，
+    // 未捕获就 terminate。ring 只在首个 RTP 包到达时才创建（RtspMediaSourceImp
+    // 的 onWrite），所以「不发任何媒体、只发文字」的客户端会走到这里且 ring 为空。
+    // 实测过：ring 为空时直接调用会让进程以 exit 134 终止。
+    //
+    // Deliver to the other Room members: broadcast on our own uplink source and their
+    // seat readers receive it (RingBuffer::sendMessage walks every reader on every
+    // poller). No Room member table is needed — whoever watches my stream is the rest
+    // of the Room.
+    //
+    // The ring must be checked first. RtspMediaSource::broadcastMessage is
+    // assert(_ring), and ZLM's assert is a macro that throws AssertFailedException
+    // even in release builds, so an uncaught one terminates the process. The ring is
+    // only created when the first RTP packet arrives (RtspMediaSourceImp::onWrite), so
+    // a client that publishes no media but sends text reaches this point with no ring.
+    // Verified: calling with a null ring exits the process with code 134.
+    if (_uplink_src && _uplink_src->getRing()) {
+        Buffer::Ptr buffer = std::make_shared<BufferLikeString>(wire);
+        Any any;
+        any.set(std::move(buffer));
+        _uplink_src->broadcastMessage(any);
+    } else {
+        // 没有上行流就没有房间里的其他人能收到这条消息。这是设计约束而非崩溃点：
+        // 会议成员本来就该发布媒体。记一行日志，让「文字发不出去」可排查。
+        // No uplink means nobody in the Room can receive this message. It is a design
+        // constraint, not a crash site: a conference member is expected to publish
+        // media. Log one line so "my text does not arrive" is diagnosable.
+        WarnL << "datachannel from " << _media_info.shortUrl()
+              << " dropped: no uplink ring yet (publish media first)";
+    }
 
     try {
         NOTICE_EMIT(BroadcastRtcSctpReceivedArgs, Broadcast::kBroadcastRtcSctpReceived, *this, streamId, ppid, msg, len);
@@ -182,26 +207,6 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *
 
 void WebRtcSfuTransport::onCreate() {
     WebRtcTransportImp::onCreate();
-    // 加入会议房间的 datachannel 中继注册表。发送人固定为 _media_info.stream
-    // （user_id），房间为 _media_info.app；这两个值在本 transport 生命周期内不变。
-    // 转发的落地动作是 SendSctpMessage，必须在本 transport 的 poller 线程上执行，
-    // 而 broadcast 可能从别的 transport 线程回调进来，因此这里再切一次线程。
-    // Join the Room's datachannel relay registry. The sender is fixed to
-    // _media_info.stream (the user_id) and the Room to _media_info.app; both are
-    // constant for this transport's lifetime. The actual forwarding calls
-    // SendSctpMessage, which must run on this transport's poller thread, while
-    // broadcast may call back from another transport's thread, hence the second hop.
-    weak_ptr<WebRtcSfuTransport> weak_relay = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
-    _relay_membership = relayRegistry().join(_media_info.app, [weak_relay](const std::string &payload) {
-        auto strong = weak_relay.lock();
-        if (!strong) {
-            return;
-        }
-        strong->getPoller()->async([strong, payload]() {
-            strong->sendDatachannel(0, kDatachannelPpidString, payload.data(), payload.size());
-            return true;
-        });
-    });
 
     // 整条 transport 只挂一个源注册监听（tag==this）。多个座位共用同一 tag 会互相覆盖，
     // 导致后绑定座位的 reader 永远挂不上。必须在 onCreate 里注册：构造函数中
@@ -304,12 +309,6 @@ void WebRtcSfuTransport::onStartWebRTC() {
 }
 
 void WebRtcSfuTransport::onDestory() {
-    // 先离开房间：房间成员集合必须在 transport 还能发消息时就更新，否则别人
-    // 转发时会尝试往一个正在析构的连接上发。
-    // Leave the Room first: the member set must be updated while this transport can
-    // still be addressed, or somebody else's forward would target a dying connection.
-    _relay_membership.reset();
-
     auto duration = getDuration();
     auto bytes_usage = getBytesUsage();
     // 流量统计事件广播
@@ -460,6 +459,26 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 // Pass track and mid explicitly to bypass onSendRtp's automatic track selection by type
                 strong_self->onSendRtp(out, ++i == pkt->size(), false, track, nullptr, &rtp_id, &mid);
             });
+        });
+        // 会议 datachannel：这个人发来的消息就出现在这颗源的 ring 上（design.md
+        // §7.6.1）。与 setReadCB 并排挂同一个 reader，两者互不影响——ring 的 RTP
+        // 与消息走同一套 dispatcher 分发。
+        // Conference datachannel: a message from this person appears on this source's
+        // ring (design.md §7.6.1). Attached alongside setReadCB on the same reader; the
+        // two do not interfere because the ring dispatches RTP and messages through the
+        // same dispatcher.
+        reader->setMessageCB([weak_self](const toolkit::Any &data) {
+            auto strong_self = weak_self.lock();
+            if (!strong_self) {
+                return;
+            }
+            if (!data.is<toolkit::Buffer>()) {
+                WarnL << "datachannel from " << strong_self->_media_info.shortUrl()
+                      << " dropped: unexpected payload type " << data.type_name();
+                return;
+            }
+            auto &buffer = data.get<toolkit::Buffer>();
+            strong_self->sendDatachannel(0, kDatachannelPpidString, buffer.data(), buffer.size());
         });
     };
 

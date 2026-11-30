@@ -378,7 +378,7 @@ takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，
 | --- | --- |
 | `webrtc/WebRtcSfuTransport.h` | 继承 `WebRtcTransportImp`，持有座位表 |
 | `webrtc/WebRtcSfuTransport.cpp` | 座位绑定、源 attach、收流写入 |
-| `webrtc/DatachannelRelay.h` | 会议 datachannel 的信封、令牌桶、房间注册表（纯逻辑，含单测） |
+| `webrtc/DatachannelRelay.h` | 会议 datachannel 的信封与令牌桶（纯逻辑，含单测） |
 | `webrtc/DatachannelRelay.cpp` | 上述纯逻辑的实现 |
 | `webrtc/WebRtcTransport.cpp` | 夹点：注册 `push_plugin<WebRtcSfuTransport>` 为 `type=sfu`（复用 `push_plugin` 模板，不再另写工厂文件） |
 
@@ -474,26 +474,38 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const std::string &rid, Rt
 把自己发的话当成别人的收一遍——又没有任何跨连接能力。`WebRtcSfuTransport` 覆写它且**不调用
 基类实现**，因此回显对本 transport 不再生效。
 
-转发规则落在 `webrtc/DatachannelRelay.h/.cpp`，与 SCTP、poller、transport 全部解耦，可在
-普通单测里跑：
+**分发用既有的 RingBuffer 广播，不建房间成员表。** 房间的每一路流各有一颗 ring，其 reader
+集合就是「谁在看这一路」——也就是会议里除自己外的人。因此：
+
+| 方向 | 做法 |
+| --- | --- |
+| 发送 | 对自己那颗 `_uplink_src` 调 `broadcastMessage`，房间里其他成员的座位 reader 就会收到 |
+| 接收 | 在座位 reader 上 `setMessageCB`，与已有的 `setReadCB` 并排挂同一个 reader |
+
+`RingBuffer::sendMessage` 会遍历每个 poller 上的每个 reader
+（`3rdpart/ZLToolKit/src/Util/RingBuffer.h:406`），而 `_RingStorage` 用 `weak_ptr` 管理
+reader 并自动清理死条目。所以「谁在房间里」「成员断开后不再投递」这两件事**已经实现了**，
+本次不需要重复造。`WebRtcTalk.cpp:116` 与 `WebRtcPlayer.cpp:258` 用的是同一套。
+
+用 `broadcastMessage` 前**必须先判 `getRing()` 非空**。`RtspMediaSource::broadcastMessage`
+是 `assert(_ring)`，而 ZLM 的 `assert` 是抛 `AssertFailedException` 的宏，release 下也生效；
+`_ring` 又只在首个 RTP 包到达时才创建（`RtspMediaSourceImp::onWrite`）。实测确认：ring 为空
+时直接调用会让进程以 exit 134 终止。所以「不发媒体只发文字」的客户端会命中这条路径，此时记
+一行日志并丢弃——没有上行流，本来就没人能收到。
+
+信封规则落在 `webrtc/DatachannelRelay.h/.cpp`，与 SCTP、poller、transport 解耦，可在普通单测
+里跑：
 
 | 项 | 规则 | 理由 |
 | --- | --- | --- |
-| 房间键 | `_media_info.app` | transport 已经知道，不需要新协议字段 |
 | 发送人 | `_media_info.stream`，即 `user_id` | 客户端自带的 `from` 完全不读，无法伪造 |
 | 信封 | `{"kind":"chat","text":...}` 或 `{"kind":"state","audio_muted":...,"video_muted":...}` | 聊天与状态自报都是「小、低频」，共用一条通道 |
 | 长度 | 超过 4096 字节直接丢弃 | 检查在 JSON 解析之前，超限消息不进入解析器 |
 | 限流 | 每 transport 10 条/秒，桶容量等于速率 | 允许一次十连发，不许持续超速；超限只丢自己的，不影响他人 |
 | PPID | 51（string） | 转发的是重新编码的 JSON 文本。浏览器按 PPID 决定 `onmessage` 收到字符串还是 `ArrayBuffer`，发成 53 会让前端拿到 `ArrayBuffer` |
 
-**成员集合用弱引用而非显式注销。** transport 的析构路径有多条（正常关闭、异常析构、poller
-上的延迟清理），显式注销漏掉任何一条都会让房间永久留着一个死成员；弱引用对每条路径都成立。
-`onDestory` 里仍然显式 `reset()` 一次，因为那里是唯一能保证「别人转发时不会打到一个正在析构
-的连接上」的时机。
-
-**转发回调在注册表的锁外执行。** 回调要发 SCTP，如果在锁内，一个慢接收方会阻塞所有房间的
-加入与离开。回调自身再切到目标 transport 的 poller 线程，因为 `SendSctpMessage` 必须在该
-线程上调用。
+`setMessageCB` 的投递发生在目标 transport 的 poller 线程上（`RingBuffer` 按 poller 派发），
+因此回调里直接调 `sendDatachannel` 是安全的，不需要再切线程。
 
 ### 7.7 已知缺陷与规避
 
