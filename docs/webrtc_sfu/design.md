@@ -618,6 +618,42 @@ MediaSource::for_each_media(cb, "", vhost, room_id, "");
 
 `srcObject` 绑定按 `mid` 索引，不按参会者顺序。这是座位可换人的前提：换人时只换 `srcObject`，DOM 不重建。
 
+### 9.1 一次协商的计数器
+
+`client.js` 在 `window.__sfuNegotiationCount` 上累加 `createOffer` 的次数，整个会议期间必须
+是 1。这个值只用于测试与排障，不参与任何业务判断。
+
+它存在是因为「一次协商固定到会议结束」是本设计的地基，而退化的表现形式恰恰是这个数字变成
+2、3、4：只要有人把换人写成重新协商、把切档位写成 `setLocalDescription`，连接表面上还好，
+但座位换人与 `RtpSwitchCorrector` 这两条机制同时失效。服务端看到的只是同一条 WebSocket 上
+来了几个 `offer`，看不出「页面自己偷偷又协商了一次」，所以计数器必须在浏览器里。
+
+### 9.2 下行窗格必须由 `seat_update` 驱动，不能用 track 状态推断
+
+空座位同样会触发 `ontrack`：Layout 里每条下行 m-line 都存在，`event.transceiver.mid` 也
+正常。因此「收到 track」不能作为「这个座位有人」的判据。
+
+用 `track.muted` 判断也是错的。实测确认：空座位的 track 在 `ontrack` 那一刻 `muted` 就是
+`false`——那是它的初值，只有在收到过包、随后又断流之后才会变 `true`。按它建窗格会让单人房间
+出现两个黑块。
+
+唯一的权威来源是 `seat_update` 的 `user_id`：为 null 的座位渲染占位或干脆不渲染，有人的座位
+才建窗格，再把 `ontrack` 留档的 stream 挂上去。票 04 因此只留档不渲染，窗格渲染在票 05。
+
+### 9.3 部署必须显式设置 `[rtc] externIP`
+
+不设置时媒体面从本机网卡推导 ICE 候选地址，在回环或容器环境下会得出 `1.0.0.127` 这样的非法
+地址（实测，来自 `SockUtil::get_local_ip` 对 `SIOCGIFCONF` 结果的误读）。answer 里也照实
+下发这个地址，浏览器连不上，ICE 永远停在 `new`。
+
+页面上的表现是最难排查的一类：**入会成功、本地预览正常、没有任何报错，但远端一个人也看不到、
+一个人也听不到**。因为协商本身完全成功，只是媒体通道从未建立。
+
+因此部署时必须写 `externIP`。回环联调用 `127.0.0.1`，公网部署写对外的那个 IP，且 NAT 场景
+下外网映射端口必须与 `[rtc] port` 一致（`conf/config.ini` 里该条目已有同样说明）。
+
+`tests/integration/test_web_frontend.py` 的媒体面配置显式写了 `externIP=127.0.0.1`。
+
 ## 10. 关键取舍
 
 ### 10.1 上限校验放 Go，ZLMediaKit 不校验
@@ -681,8 +717,13 @@ MediaSource::for_each_media(cb, "", vhost, room_id, "");
 ### PR 5 前端 demo
 
 - 依赖：PR 4。
-- 改动：`www/webrtc_sfu/`。
+- 改动：`www/webrtc_sfu/`、`tests/integration/test_web_frontend.py`。
 - 验收：两个浏览器标签互看互听；一人离开后第三人补位，原参会者画面切换不需要重新协商（用 `chrome://webrtc-internals` 确认 `negotiationCount` 不增长）。
+- 已落地的接缝断言（`test_web_frontend.py`，真 Chromium + 假摄像头 + 真信令 + 真媒体面）：错误口令停在入会屏且文案对应；正确口令进入会议屏且恰好一个本地预览；本地预览静音；协商次数为 1；offer 的 mid 与 Layout 一一对应且多一条 `application`；权限被拒时以只听模式入会并给出提示；空座位不出现窗格。
+- **未能在 CI 与本机验证的部分：媒体是否真正流转。** Cursor 沙箱禁止浏览器绑定 UDP，
+  headless Chromium 在里收集不到任何 ICE 候选（`iceGatheringState` 停在 `gathering`、
+  候选列表为空，已实测），ICE/DTLS 因此停在 `new`。上述接缝断言全部不依赖媒体包，
+  所以仍然有效；「互看互听」必须在允许 UDP 的环境里人工验收，不能声称已通过。
 
 ### PR 6 满员压力
 

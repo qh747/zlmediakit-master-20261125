@@ -1,0 +1,247 @@
+/* webrtc_sfu 会议前端。视觉取自 .scratch/webrtc_sfu_frontend/prototype.html 的 A 变体：
+   深色底、顶栏承载控件、未 pin 时纯网格。原型是凭据，这里是产品代码。 */
+
+/* The height chain matters. The prototype's C variant collapsed to 0 height because
+   #root was auto. Every level between html and the grid gets an explicit height or
+   flex:1 + min-height:0, so grid-template-rows: repeat(n, 1fr) has a resolved parent. */
+html, body, #root { height: 100%; }
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+               "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  background: #0b0e14;
+  color: #e8ecf3;
+}
+
+button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; }
+input { font: inherit; }
+h1, p { margin: 0; }
+
+[hidden] { display: none !important; }
+
+/* ---------------- 入会屏 ---------------- */
+
+.join-screen {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(800px 500px at 20% -10%, rgba(91, 157, 255, .16), transparent 60%),
+    radial-gradient(700px 500px at 100% 110%, rgba(125, 107, 255, .14), transparent 60%),
+    #0b0e14;
+}
+
+.join-card {
+  width: min(420px, 100%);
+  padding: 32px 28px;
+  border-radius: 20px;
+  background: #12161f;
+  border: 1px solid rgba(255, 255, 255, .08);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, .5);
+}
+
+.join-card h1 { font-size: 20px; font-weight: 650; letter-spacing: .2px; }
+
+.join-sub {
+  margin-top: 8px;
+  color: #8695ad;
+  font-size: 12.5px;
+}
+
+#join-form {
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field label { font-size: 12px; color: #93a2b9; }
+
+.field input {
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: #0c1017;
+  color: #e8ecf3;
+  border: 1px solid rgba(255, 255, 255, .1);
+  outline: none;
+  transition: border-color 140ms cubic-bezier(.2, .8, .3, 1),
+              box-shadow 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.field input:focus {
+  border-color: #5b9dff;
+  box-shadow: 0 0 0 3px rgba(91, 157, 255, .15);
+}
+
+/* aria-invalid is the single source of truth for the red border; the error text is
+   driven from the same rule in client.js, so the two cannot disagree. */
+.field input[aria-invalid="true"] { border-color: #e0574b; }
+
+.field-err { font-size: 11.5px; color: #ff9c92; min-height: 15px; }
+
+.join-submit {
+  height: 42px;
+  border-radius: 10px;
+  margin-top: 4px;
+  background: linear-gradient(135deg, #5b9dff, #7d6bff);
+  color: #fff;
+  font-weight: 600;
+  transition: opacity 140ms cubic-bezier(.2, .8, .3, 1),
+              transform 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.join-submit:disabled { opacity: .38; cursor: not-allowed; }
+.join-submit:not(:disabled):hover { transform: translateY(-1px); }
+
+.join-status {
+  margin-top: 14px;
+  min-height: 18px;
+  font-size: 12.5px;
+  color: #ff9c92;
+}
+
+.join-status.info { color: #93a2b9; }
+
+/* ---------------- 会议屏 ---------------- */
+
+/* The whole chain below hangs off a resolved height: .meeting-screen is 100% of
+   #root, .meeting-stage takes the leftover with flex:1 + min-height:0, and only then
+   can .grid's rows be fractions of a real number of pixels. */
+.meeting-screen {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.meeting-top {
+  flex: 0 0 auto;
+  height: 60px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 18px;
+  border-bottom: 1px solid rgba(255, 255, 255, .07);
+  background: #0d1118;
+}
+
+.meeting-brand { font-weight: 600; letter-spacing: .3px; }
+
+.meeting-room { display: flex; flex-direction: column; line-height: 1.25; }
+.meeting-room small { color: #7d8aa3; font-size: 11.5px; }
+
+.meeting-spacer { flex: 1; }
+
+.meeting-actions { display: flex; align-items: center; gap: 8px; }
+
+.meeting-fallback {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(230, 178, 60, .16);
+  color: #e6b23c;
+}
+
+.meeting-btn {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: rgba(255, 255, 255, .06);
+  color: #dde5f2;
+  font-size: 13px;
+  transition: background 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.meeting-btn:hover { background: rgba(255, 255, 255, .12); }
+.meeting-btn.danger { background: #d4483d; color: #fff; }
+.meeting-btn.danger:hover { background: #e0574b; }
+
+.meeting-stage {
+  flex: 1;
+  min-height: 0;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 12px;
+}
+
+/* ---------------- 窗格 ---------------- */
+
+.tile {
+  position: relative;
+  border-radius: 14px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  min-width: 0;
+  background: #171c26;
+  border: 1px solid rgba(255, 255, 255, .07);
+}
+
+.tile video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* A local preview is a mirror: the person expects to see themselves as others do
+     not. Only the local tile gets this class. */
+  background: #0c1017;
+}
+
+.tile.mirrored video { transform: scaleX(-1); }
+
+.tile-placeholder {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: .5px;
+  background: #232b3a;
+  color: #b8c6de;
+  text-transform: uppercase;
+}
+
+.tile-meta {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.tile-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(10, 13, 19, .72);
+  color: #dfe6f2;
+}

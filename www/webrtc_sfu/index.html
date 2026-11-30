@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="root">
+
+  <!-- 入会屏。三项全部合规之前提交按钮禁用；不合规的字段单独标红。 -->
+  <!-- The join screen. The submit button stays disabled until all three fields pass;
+       an invalid field is marked on its own. -->
+  <section id="join-screen" class="join-screen">
+    <div class="join-card">
+      <h1>加入会议</h1>
+      <p class="join-sub">填好三项即可入会。房间口令由服务端复核，填错会停在当前页。</p>
+
+      <form id="join-form" novalidate>
+        <div class="field">
+          <label for="join-room">房间名称</label>
+          <input id="join-room" name="room" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="字母、数字、- 或 _">
+          <span class="field-err" data-err-for="room"></span>
+        </div>
+
+        <div class="field">
+          <label for="join-user">用户名称</label>
+          <input id="join-user" name="user" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="字母、数字、- 或 _">
+          <span class="field-err" data-err-for="user"></span>
+        </div>
+
+        <div class="field">
+          <label for="join-token">房间口令</label>
+          <input id="join-token" name="token" type="password" autocomplete="off"
+                 placeholder="至少 4 位">
+          <span class="field-err" data-err-for="token"></span>
+        </div>
+
+        <button id="join-submit" type="submit" class="join-submit" disabled>加入会议</button>
+      </form>
+
+      <!-- 连接与拒绝的提示都落在这里。静默停在按钮上是最糟的失败方式。 -->
+      <!-- Both connection failures and rejections land here. Stalling silently on the
+           button is the worst possible failure mode. -->
+      <p id="join-status" class="join-status" role="status" aria-live="polite"></p>
+    </div>
+  </section>
+
+  <!-- 会议屏。顶栏承载控件，主体在未 pin 时是纯网格（A 变体）。 -->
+  <!-- The meeting screen. The top bar carries the controls; the body is a plain grid
+       until something is pinned (variant A). -->
+  <section id="meeting-screen" class="meeting-screen" hidden>
+    <header class="meeting-top">
+      <div class="meeting-brand">会议</div>
+      <div class="meeting-room">
+        <strong id="meeting-room-name"></strong>
+        <small id="meeting-user-name"></small>
+      </div>
+      <div class="meeting-spacer"></div>
+      <div class="meeting-actions">
+        <span id="meeting-fallback" class="meeting-fallback" hidden>只听模式</span>
+        <button id="btn-leave" type="button" class="meeting-btn danger">离开</button>
+      </div>
+    </header>
+
+    <div class="meeting-stage">
+      <div id="grid" class="grid"></div>
+    </div>
+  </section>
+
+</div>
+
+<script src="client.js"></script>
+</body>
+</html>

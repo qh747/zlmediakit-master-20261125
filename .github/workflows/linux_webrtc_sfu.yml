@@ -35,11 +35,12 @@ on:
       - "CMakeLists.txt"
       # Go 信令服务与它服务的前端。缺了这两条，改 Go 代码不会触发本 workflow，
       # 端到端断言就等于没有守着任何东西。
-      # The Go signaling service and the front end it serves. Without these two
-      # entries a Go change would not trigger this workflow, and its end-to-end
-      # assertions would guard nothing.
+      # The Go signaling service and the front ends it serves. Without these entries
+      # a Go change would not trigger this workflow, and its end-to-end assertions
+      # would guard nothing.
       - "golang/webrtc_sfu/**"
       - "www/webrtc/**"
+      - "www/webrtc_sfu/**"
       - ".github/workflows/linux_webrtc_sfu.yml"
   pull_request:
     # PR 是完整门禁，不加 paths 过滤：漏跑等于没有防线。

@@ -24,7 +24,7 @@ The interface (`src/Extension/Track.h`) exposing `getTracks()` / `getTrack(type)
 One `m=` section of an SDP: `type`, `mid`, `direction`, codec plans, SSRCs, ICE/DTLS/extmap attributes (`webrtc/Sdp.h`). This is the parsed SDP model, not a live stream.
 
 **mid**
-The `a=mid:` label identifying one `RtcMedia` within a session. Under BUNDLE, all `mid`s share a single transport. In this repo `mid` is the stable key that survives source switching; a conference Seat addresses a pair of `mid`s (one video, one audio).
+The `a=mid:` label identifying one `RtcMedia` within a session. Under BUNDLE, all `mid`s share a single transport. A browser assigns `mid`s sequentially in transceiver creation order (`"0"`, `"1"`, …) and cannot produce a sparse set without munging SDP, so a `mid` is a positional index, not an identity. Do not use it to name a Seat; use `seat_id`. What a `mid` *does* do is survive source switching: a conference Seat keeps its `mid`s while the occupant changes.
 
 **MediaTrack**
 The runtime binding between an SDP `RtcMedia` and the packet path (`webrtc/WebRtcTransport.h`). Holds the pointer to `RtcMedia`, answer/offer SSRCs, the send-side `NackList`, and `RtpSwitchCorrector`. One `MediaTrack` per non-application `m=` section.
@@ -48,8 +48,8 @@ One conference, addressed by `roomId` (which doubles as the `MediaTuple.app` of 
 _Avoid_: channel, session
 
 **Seat**
-The downlink slot for one remote participant in a Room: a fixed pair of `m=` sections (one video, one audio) addressed by a pair of `mid`s. A Seat is not owned by anyone; it is rebound from one participant to the next without renegotiation.
-_Avoid_: 单条 m-line 当座位, track slot
+The downlink slot for one remote participant in a Room: a pair of `m=` sections (one video, one audio) sharing one `seat_id`. A Seat is not owned by anyone; it is rebound from one participant to the next without renegotiation. Which `mid`s carry a Seat varies per Member (they are contiguous in transceiver creation order), so a Seat is identified by `seat_id`, never by a `mid` value.
+_Avoid_: 单条 m-line 当座位, track slot, 固定 mid 对
 
 **Uplink**
 A Member's own pair of `m=` sections (audio + video) carrying their published stream to the server. The Uplink is not a Seat.
