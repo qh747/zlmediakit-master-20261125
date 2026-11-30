@@ -46,16 +46,25 @@ const (
 	// (negotiation, binding, or a structurally wrong answer). The reason
 	// carries the media plane's message when there is one.
 	ErrCodeZLMError = "ZLM_ERROR"
+	// ErrCodeAuthFailed rejects a join whose token does not match the
+	// deployment's room password. A missing token and a wrong one share this
+	// code and one reason: distinguishing them would tell an unauthenticated
+	// client whether it guessed the shape of the check.
+	ErrCodeAuthFailed = "AUTH_FAILED"
 )
 
 // ClientMessage is the inbound envelope: method-specific fields are read from
-// the flat message (join carries room_id and user_id, offer carries the SDP).
+// the flat message (join carries room_id, user_id and token, offer carries the
+// SDP).
 type ClientMessage struct {
 	Method        string `json:"method"`
 	TransactionID string `json:"transaction_id,omitempty"`
 	RoomID        string `json:"room_id,omitempty"`
 	UserID        string `json:"user_id,omitempty"`
-	SDP           string `json:"sdp,omitempty"`
+	// Token is the room password on join. Absent means empty, which is what a
+	// client on an unprotected deployment sends.
+	Token string `json:"token,omitempty"`
+	SDP   string `json:"sdp,omitempty"`
 }
 
 // Header is shared by every outbound message and carries the transaction_id

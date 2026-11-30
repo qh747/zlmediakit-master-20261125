@@ -86,11 +86,27 @@ func (s *session) handle(payload []byte) {
 	}
 }
 
+// authFailureReason is the single reason both a wrong and a missing token get.
+// Naming which one failed would let an unauthenticated client tell "this room
+// has a password" from "this room has a different password".
+const authFailureReason = "room password is missing or incorrect"
+
 func (s *session) handleJoin(msg protocol.ClientMessage) {
 	if s.joined {
 		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
 			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: "connection has already joined a room",
+		})
+		return
+	}
+	// Authenticate before anything that touches Room state. Takeover included:
+	// it re-claims an existing Seat by user_id alone, so checking the password
+	// after it would let anyone holding a user_id (not a password) hijack a
+	// live Member's Seat.
+	if !s.srv.roomPasswordOK(msg.Token) {
+		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
+			Code:   protocol.ErrCodeAuthFailed,
+			Reason: authFailureReason,
 		})
 		return
 	}

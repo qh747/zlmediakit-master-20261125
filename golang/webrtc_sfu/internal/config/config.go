@@ -28,6 +28,10 @@ type Config struct {
 	Secret string
 	// MaxPeers is the Seat count of every Room, in [2, 9].
 	MaxPeers int
+	// RoomPassword gates joining: a Member whose join carries a different
+	// token is refused before a Seat is allocated. Empty means the deployment
+	// does not check, which keeps local runs unchanged.
+	RoomPassword string
 	// WWW is the front-end directory served on the same origin as /ws.
 	WWW string
 	// ReadTimeout is the WebSocket read deadline: a client that stops sending
@@ -38,12 +42,18 @@ type Config struct {
 
 // Default values for the flags.
 const (
-	defaultAddr        = ":8080"
-	defaultZLMURL      = "http://127.0.0.1:80"
-	defaultSecret      = ""
-	defaultMaxPeers    = 9
-	defaultWWW         = "www/webrtc_sfu"
-	defaultReadTimeout = 75 * time.Second
+	defaultAddr         = ":8080"
+	defaultZLMURL       = "http://127.0.0.1:80"
+	defaultSecret       = ""
+	defaultMaxPeers     = 9
+	defaultRoomPassword = ""
+	defaultWWW          = "www/webrtc_sfu"
+	defaultReadTimeout  = 75 * time.Second
+
+	// minRoomPasswordLen is the shortest accepted room password. The check
+	// exists to catch a configuration that looks like protection without
+	// being one; it is not a strength policy.
+	minRoomPasswordLen = 4
 )
 
 // ParseConfig builds a Config from command-line style args and environment
@@ -51,12 +61,13 @@ const (
 // typically os.LookupEnv; same-named environment variables override the flags.
 func ParseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
 	cfg := Config{
-		Addr:        defaultAddr,
-		ZLMURL:      defaultZLMURL,
-		Secret:      defaultSecret,
-		MaxPeers:    defaultMaxPeers,
-		WWW:         defaultWWW,
-		ReadTimeout: defaultReadTimeout,
+		Addr:         defaultAddr,
+		ZLMURL:       defaultZLMURL,
+		Secret:       defaultSecret,
+		MaxPeers:     defaultMaxPeers,
+		RoomPassword: defaultRoomPassword,
+		WWW:          defaultWWW,
+		ReadTimeout:  defaultReadTimeout,
 	}
 
 	fs := flag.NewFlagSet("webrtc_sfu", flag.ContinueOnError)
@@ -65,6 +76,7 @@ func ParseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, 
 	fs.StringVar(&cfg.ZLMURL, "zlm", cfg.ZLMURL, "media plane base URL")
 	fs.StringVar(&cfg.Secret, "secret", cfg.Secret, "media plane API secret")
 	fs.IntVar(&cfg.MaxPeers, "max_peers", cfg.MaxPeers, "Seat count per Room, in [2, 9]")
+	fs.StringVar(&cfg.RoomPassword, "room_password", cfg.RoomPassword, "Room join password; empty disables the check")
 	fs.StringVar(&cfg.WWW, "www", cfg.WWW, "front-end directory served on the WS origin")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -90,6 +102,9 @@ func ParseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, 
 			}
 			cfg.MaxPeers = n
 		}
+		if v, ok := lookupEnv("room_password"); ok {
+			cfg.RoomPassword = v
+		}
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -109,6 +124,13 @@ func (c Config) Validate() error {
 	}
 	if c.Secret == "" {
 		return fmt.Errorf(`api secret must not be empty, got ""`)
+	}
+	// A short password is not a weak password warning: it is a configuration
+	// that looks like protection but is guessable, so startup is the place to
+	// stop it. Empty stays legal because it means "no check".
+	if c.RoomPassword != "" && len(c.RoomPassword) < minRoomPasswordLen {
+		return fmt.Errorf("room_password must be at least %d characters when set, got %d",
+			minRoomPasswordLen, len(c.RoomPassword))
 	}
 	return nil
 }

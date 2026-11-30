@@ -233,7 +233,7 @@ WebSocket 文本帧，JSON。字段名沿用 `webrtc/WebRtcSignalingMsg.h` 的�
 
 | method | 字段 | 说明 |
 | --- | --- | --- |
-| `join` | `room_id`, `user_id` | `room_id` 可省略，服务端生成 |
+| `join` | `room_id`, `user_id`, `token` | `room_id` 可省略，服务端生成；`token` 是房间口令，未配置口令的部署可省略 |
 | `offer` | `sdp` | 首次协商的 offer |
 | `leave` | 无 | 主动离开 |
 | `ping` | 无 | 保活，30 秒一次 |
@@ -305,6 +305,11 @@ Uplink 固定占前两条（audio、video）。房间共有 `max_peers` 个 Seat
 | `ZLM_ERROR` | 转发给 ZLMediaKit 失败，带上游返回的 `msg` |
 | `ROOM_NOT_FOUND` | 房间已销毁 |
 | `DUPLICATE_USER` | 同房间已有相同 `user_id` |
+| `AUTH_FAILED` | `join` 的 `token` 与部署口令不符。口令缺失与口令错误返回同一个码与同一条文案，不区分 |
+
+`AUTH_FAILED` 的校验发生在座位分配与 takeover 之前。放在 takeover 之后等于没校验：
+takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，知道对方 `user_id` 的攻击者
+可以绕过口令直接夺座。被拒的 `join` 不占用座位、不创建 transport、不产生媒体面请求。
 
 按评审结论，超限与格式错一律拒接，不做静默降级。
 
@@ -532,6 +537,19 @@ func (c Config) Validate() error {
 `join` 时再校验一次实际人数。满员返回 `ROOM_FULL` 并拒绝入会，不排队不降级。
 
 上限只在 Go 侧。ZLMediaKit 不知道这个数，也不校验。理由见 10.1。
+
+### 8.3.1 房间口令
+
+`room_password` 是可选配置，flag 与同名环境变量，风格同 `max_peers`。空串表示该部署不做校验，
+行为与引入口令前完全一致，因此既有部署与本地开发无需任何改动。
+
+校验在 `handleJoin` 的第一步，早于座位分配与 takeover。这个顺序是安全要求而非实现细节：
+takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，校验放到它之后就等于没有校验。
+见 §6.3 的 `AUTH_FAILED`。
+
+启动时校验长度：非空但少于 4 个字符拒绝启动。这不是密码强度策略，而是拦住「看起来有保护
+其实没有」的配置。口令比较用 `crypto/subtle.ConstantTimeCompare`，避免逐字节比较泄漏匹配
+前缀长度。
 
 ### 8.4 媒体源命名
 

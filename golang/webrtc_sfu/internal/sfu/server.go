@@ -5,6 +5,7 @@
 package sfu
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"sync"
 
@@ -39,6 +40,20 @@ func newServer(cfg config.Config) *server {
 		live:     newLiveness(),
 		sessions: make(map[string]*session),
 	}
+}
+
+// roomPasswordOK reports whether an inbound join token satisfies the
+// deployment's room password. An unset password accepts every token, which is
+// what keeps local runs unchanged.
+//
+// The comparison is constant time over both inputs' bytes. A plain == would
+// leak the length of the matching prefix through timing, and the token is a
+// shared secret that an unauthenticated client gets unlimited attempts at.
+func (s *server) roomPasswordOK(token string) bool {
+	if s.cfg.RoomPassword == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.RoomPassword)) == 1
 }
 
 // handler assembles the routes:

@@ -140,6 +140,16 @@ func TestParseConfigValidation(t *testing.T) {
 			args:         nil,
 			wantContains: []string{"secret"},
 		},
+		{
+			name:         "room password shorter than the minimum",
+			args:         []string{"-secret", "s", "-room_password", "abc"},
+			wantContains: []string{"room_password", "4", "3"},
+		},
+		{
+			name:         "single-character room password from env",
+			env:          map[string]string{"secret": "s", "room_password": "x"},
+			wantContains: []string{"room_password"},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -154,6 +164,45 @@ func TestParseConfigValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestParseConfigRoomPassword pins the password's flag/env plumbing and the
+// boundary at the minimum length. Empty must stay legal: it is how a
+// deployment opts out of the check.
+func TestParseConfigRoomPassword(t *testing.T) {
+	t.Run("absent means no check", func(t *testing.T) {
+		cfg, err := ParseConfig([]string{"-secret", "s"}, envFrom(nil))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if cfg.RoomPassword != "" {
+			t.Errorf("RoomPassword = %q, want empty so the check is off", cfg.RoomPassword)
+		}
+	})
+	t.Run("flag", func(t *testing.T) {
+		cfg, err := ParseConfig([]string{"-secret", "s", "-room_password", "abcd"}, envFrom(nil))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if cfg.RoomPassword != "abcd" {
+			t.Errorf("RoomPassword = %q, want %q", cfg.RoomPassword, "abcd")
+		}
+	})
+	t.Run("env overrides flag", func(t *testing.T) {
+		cfg, err := ParseConfig([]string{"-secret", "s", "-room_password", "fromflag"},
+			envFrom(map[string]string{"room_password": "fromenv"}))
+		if err != nil {
+			t.Fatalf("ParseConfig: %v", err)
+		}
+		if cfg.RoomPassword != "fromenv" {
+			t.Errorf("RoomPassword = %q, want %q (env must override flag)", cfg.RoomPassword, "fromenv")
+		}
+	})
+	t.Run("minimum length is inclusive", func(t *testing.T) {
+		if _, err := ParseConfig([]string{"-secret", "s", "-room_password", "abcd"}, envFrom(nil)); err != nil {
+			t.Errorf("a 4-character password was rejected: %v", err)
+		}
+	})
 }
 
 func TestParseConfigAcceptsValidHosts(t *testing.T) {
