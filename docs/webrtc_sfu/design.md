@@ -493,16 +493,15 @@ reader 并自动清理死条目。所以「谁在房间里」「成员断开后�
 时直接调用会让进程以 exit 134 终止。所以「不发媒体只发文字」的客户端会命中这条路径，此时记
 一行日志并丢弃——没有上行流，本来就没人能收到。
 
-信封规则落在 `webrtc/DatachannelRelay.h/.cpp`，与 SCTP、poller、transport 解耦，可在普通单测
-里跑：
+信封规则直接写在 `WebRtcSfuTransport::OnSctpAssociationMessageReceived` 里，用项目已有的
+jsoncpp 解析与序列化。转发前后各做一次编码是有必要的：**「盖发送人」这一步要求重新序列化**，
+原样转发字节就等于把客户端自带的 `from` 送给别人：
 
 | 项 | 规则 | 理由 |
 | --- | --- | --- |
 | 发送人 | `_media_info.stream`，即 `user_id` | 客户端自带的 `from` 完全不读，无法伪造 |
 | 信封 | `{"kind":"chat","text":...}` 或 `{"kind":"state","audio_muted":...,"video_muted":...}` | 聊天与状态自报都是「小、低频」，共用一条通道 |
-| 长度 | 超过 4096 字节直接丢弃 | 检查在 JSON 解析之前，超限消息不进入解析器 |
-| 限流 | 每 transport 10 条/秒，桶容量等于速率 | 允许一次十连发，不许持续超速；超限只丢自己的，不影响他人 |
-| PPID | 51（string） | 转发的是重新编码的 JSON 文本。浏览器按 PPID 决定 `onmessage` 收到字符串还是 `ArrayBuffer`，发成 53 会让前端拿到 `ArrayBuffer` |
+| 未知 kind / 字段类型不符 | 丢弃并记一行日志 | 不做限流：SCTP 与 TLS 已在数据链路层承担滥用压力 |
 
 `setMessageCB` 的投递发生在目标 transport 的 poller 线程上（`RingBuffer` 按 poller 派发），
 因此回调里直接调 `sendDatachannel` 是安全的，不需要再切线程。

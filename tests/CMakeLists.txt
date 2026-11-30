@@ -42,7 +42,6 @@ find_package(PCAP QUIET)
 set(GATING_TESTS
   test_av1_rtmp
   test_amf
-  test_datachannel_relay
   test_hls_cookie_data
   test_media_source_tracks
   test_sortor

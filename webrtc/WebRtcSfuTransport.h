@@ -13,7 +13,6 @@
 
 #include <map>
 #include <mutex>
-#include "DatachannelRelay.h"
 #include "WebRtcTransport.h"
 #include "Rtsp/RtspMediaSource.h"
 
@@ -192,17 +191,9 @@ private:
     // The uplink RTSP source (the participant's own stream)
     RtspMediaSource::Ptr _uplink_src;
     // 上行推流所有权
+    // 上行源的归属
     // Ownership of the uplink publisher
     std::shared_ptr<void> _uplink_src_ownership;
-
-    // 会议 datachannel 中继的状态（design.md §7.6.1）。令牌桶只在 transport 线程
-    // 上被访问。没有房间成员表：谁来收由既有 RingBuffer 广播决定——本 transport
-    // 广播自己的上行源，房间里其他成员的座位 reader 就会收到。
-    // Conference datachannel relay state (design.md §7.6.1). The token bucket is only
-    // touched on the transport thread. There is no Room member table: who receives is
-    // decided by the existing RingBuffer broadcast — this transport broadcasts on its
-    // own uplink source and the seat readers of the other Room members receive it.
-    TokenBucket _relay_bucket;
 };
 
 }// namespace mediakit

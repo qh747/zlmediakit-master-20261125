@@ -10,6 +10,7 @@
 
 #include "WebRtcSfuTransport.h"
 #include "Common/config.h"
+#include "json/json.h"
 #include <set>
 
 using namespace std;
@@ -129,39 +130,51 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *
     // datachannel_echo behaviour, and echoing a conference frame back to its sender
     // is both meaningless and would make the sender see its own message as somebody
     // else's.
-    auto now = std::chrono::steady_clock::now().time_since_epoch();
-    double now_seconds = std::chrono::duration<double>(now).count();
 
-    DatachannelEnvelope envelope;
-    auto reject = parseDatachannelEnvelope(reinterpret_cast<const char *>(msg), len, _media_info.stream, envelope);
-    if (reject != DatachannelReject::None) {
-        switch (reject) {
-            case DatachannelReject::TooLarge:
-                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: " << len
-                      << " bytes exceeds the " << kDatachannelMaxMessageBytes << " byte cap";
-                break;
-            case DatachannelReject::Malformed:
-                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: not a JSON object";
-                break;
-            case DatachannelReject::UnknownKind:
-                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: unknown or missing kind";
-                break;
-            case DatachannelReject::BadField:
-                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: missing or mistyped field";
-                break;
-            case DatachannelReject::None:
-                break;
+    // 信封：前端发的原样 JSON 文本，只认 kind 与它对应的字段。发送人一律用服务端
+    // 已知的 _media_info.stream（即 user_id）覆盖，客户端自带的 from 完全不读。
+    // Envelope: the raw JSON text the front end sends; only kind and its matching
+    // fields are read. The sender is always overwritten with the server-known
+    // _media_info.stream (the user_id); any client-provided from is ignored.
+    Json::Value root;
+    Json::Reader reader;
+    if (!reader.parse(reinterpret_cast<const char *>(msg), reinterpret_cast<const char *>(msg) + len, root) ||
+        !root.isObject()) {
+        WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: not a JSON object";
+        return;
+    }
+
+    auto kind = root["kind"];
+    if (!kind.isString()) {
+        WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: missing kind";
+        return;
+    }
+
+    Json::Value out;
+    out["kind"] = kind;
+    out["from"] = _media_info.stream;
+    if (kind.asString() == "chat") {
+        auto text = root["text"];
+        if (!text.isString() || text.asString().empty()) {
+            WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: chat without text";
+            return;
         }
+        out["text"] = text;
+    } else if (kind.asString() == "state") {
+        auto audio_muted = root["audio_muted"];
+        auto video_muted = root["video_muted"];
+        if (!audio_muted.isBool() || !video_muted.isBool()) {
+            WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: state without both bools";
+            return;
+        }
+        out["audio_muted"] = audio_muted;
+        out["video_muted"] = video_muted;
+    } else {
+        WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: unknown kind " << kind.asString();
         return;
     }
 
-    if (!_relay_bucket.tryConsume(now_seconds)) {
-        WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: over "
-              << kDatachannelRatePerSecond << " messages per second";
-        return;
-    }
-
-    auto wire = encodeDatachannelEnvelope(envelope);
+    auto wire = Json::writeString(Json::StreamWriterBuilder(), out);
     // 投递给房间里其他成员：广播自己的上行源，其他成员的座位 reader 就会收到
     // （RingBuffer::sendMessage 遍历每个 poller 上的每个 reader）。不需要房间
     // 成员表——谁在看我的流，谁就是房间里的其他人。
@@ -478,7 +491,13 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 return;
             }
             auto &buffer = data.get<toolkit::Buffer>();
-            strong_self->sendDatachannel(0, kDatachannelPpidString, buffer.data(), buffer.size());
+            // PPID 51 是 RFC 8832 §8.3 的 string 类型：浏览器据此把 onmessage 的
+            // 载荷当字符串给出，前端才能直接 JSON.parse。仓库里 WebRtcTalk.cpp 与
+            // WebRtcPlayer.cpp 用的是同一个值。
+            // PPID 51 is the string type from RFC 8832 §8.3: the browser uses it to
+            // hand onmessage a string, which the front end can JSON.parse directly.
+            // WebRtcTalk.cpp and WebRtcPlayer.cpp in this repo use the same value.
+            strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
         });
     };
 
