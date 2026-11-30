@@ -13,6 +13,7 @@
 
 #include <map>
 #include <mutex>
+#include "DatachannelRelay.h"
 #include "WebRtcTransport.h"
 #include "Rtsp/RtspMediaSource.h"
 
@@ -107,6 +108,16 @@ protected:
     //  DTLS-related callbacks
     void OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) override;
 
+#ifdef ENABLE_SCTP
+    // 覆写 datachannel 收包：不调用基类实现，因此既有的回显对本 transport 不再
+    // 生效，改为按会议中继规则转发（design.md §7.6）。
+    // Override the datachannel receive hook: the base implementation is not called,
+    // so the built-in echo no longer applies to this transport; frames are instead
+    // relayed by the conference rule (design.md §7.6).
+    void OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation, uint16_t streamId,
+                                          uint32_t ppid, const uint8_t *msg, size_t len) override;
+#endif
+
 protected:
     ///////MediaSourceEvent override///////
     // 关闭
@@ -183,6 +194,19 @@ private:
     // 上行推流所有权
     // Ownership of the uplink publisher
     std::shared_ptr<void> _uplink_src_ownership;
+
+    // 会议 datachannel 中继的状态（design.md §7.6）。令牌桶只在 transport 线程上
+    // 被访问；Membership 在 onCreate 里取得、在 onDestory 里释放，因此本
+    // transport 出现在房间成员里的时间窗恰好是它的存活期。
+    // Conference datachannel relay state (design.md §7.6). The token bucket is only
+    // touched on the transport thread. The Membership is taken in onCreate and
+    // released in onDestory, so this transport appears in the Room's member set for
+    // exactly its lifetime.
+    RoomRelayRegistry::Membership _relay_membership;
+    TokenBucket _relay_bucket;
+    // 中继注册表是进程级单例，所有 transport 共享
+    // The relay registry is a process-wide singleton shared by every transport
+    static RoomRelayRegistry &relayRegistry();
 };
 
 }// namespace mediakit

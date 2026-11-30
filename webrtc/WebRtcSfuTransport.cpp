@@ -120,8 +120,89 @@ WebRtcSfuTransport::WebRtcSfuTransport(const EventPoller::Ptr &poller,
     CHECK(_uplink_src);
 }
 
+RoomRelayRegistry &WebRtcSfuTransport::relayRegistry() {
+    // 函数内静态变量：C++11 起初始化是线程安全的，且首次用到时才构造，不依赖
+    // 静态初始化顺序。
+    // A function-local static: initialization is thread-safe since C++11 and it is
+    // constructed on first use, which does not depend on static init order.
+    static RoomRelayRegistry registry;
+    return registry;
+}
+
+void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation,
+                                                          uint16_t streamId, uint32_t ppid,
+                                                          const uint8_t *msg, size_t len) {
+    // 基类实现不调用：它做的是 datachannel_echo 回显，而会议里一帧回显给发送者
+    // 既无意义，也会让发送方把自己发的消息当成别人的消息收一遍。
+    // The base implementation is deliberately not called: it performs the
+    // datachannel_echo behaviour, and echoing a conference frame back to its sender
+    // is both meaningless and would make the sender see its own message as somebody
+    // else's.
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    double now_seconds = std::chrono::duration<double>(now).count();
+
+    DatachannelEnvelope envelope;
+    auto reject = parseDatachannelEnvelope(reinterpret_cast<const char *>(msg), len, _media_info.stream, envelope);
+    if (reject != DatachannelReject::None) {
+        switch (reject) {
+            case DatachannelReject::TooLarge:
+                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: " << len
+                      << " bytes exceeds the " << kDatachannelMaxMessageBytes << " byte cap";
+                break;
+            case DatachannelReject::Malformed:
+                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: not a JSON object";
+                break;
+            case DatachannelReject::UnknownKind:
+                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: unknown or missing kind";
+                break;
+            case DatachannelReject::BadField:
+                WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: missing or mistyped field";
+                break;
+            case DatachannelReject::None:
+                break;
+        }
+        return;
+    }
+
+    if (!_relay_bucket.tryConsume(now_seconds)) {
+        WarnL << "datachannel from " << _media_info.shortUrl() << " dropped: over "
+              << kDatachannelRatePerSecond << " messages per second";
+        return;
+    }
+
+    auto wire = encodeDatachannelEnvelope(envelope);
+    relayRegistry().broadcast(_media_info.app, _relay_membership.id(), wire);
+
+    try {
+        NOTICE_EMIT(BroadcastRtcSctpReceivedArgs, Broadcast::kBroadcastRtcSctpReceived, *this, streamId, ppid, msg, len);
+    } catch (std::exception &ex) {
+        WarnL << "Exception occurred: " << ex.what();
+    }
+}
+
 void WebRtcSfuTransport::onCreate() {
     WebRtcTransportImp::onCreate();
+    // 加入会议房间的 datachannel 中继注册表。发送人固定为 _media_info.stream
+    // （user_id），房间为 _media_info.app；这两个值在本 transport 生命周期内不变。
+    // 转发的落地动作是 SendSctpMessage，必须在本 transport 的 poller 线程上执行，
+    // 而 broadcast 可能从别的 transport 线程回调进来，因此这里再切一次线程。
+    // Join the Room's datachannel relay registry. The sender is fixed to
+    // _media_info.stream (the user_id) and the Room to _media_info.app; both are
+    // constant for this transport's lifetime. The actual forwarding calls
+    // SendSctpMessage, which must run on this transport's poller thread, while
+    // broadcast may call back from another transport's thread, hence the second hop.
+    weak_ptr<WebRtcSfuTransport> weak_relay = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
+    _relay_membership = relayRegistry().join(_media_info.app, [weak_relay](const std::string &payload) {
+        auto strong = weak_relay.lock();
+        if (!strong) {
+            return;
+        }
+        strong->getPoller()->async([strong, payload]() {
+            strong->sendDatachannel(0, kDatachannelPpidString, payload.data(), payload.size());
+            return true;
+        });
+    });
+
     // 整条 transport 只挂一个源注册监听（tag==this）。多个座位共用同一 tag 会互相覆盖，
     // 导致后绑定座位的 reader 永远挂不上。必须在 onCreate 里注册：构造函数中
     // shared_from_this() 尚不可用（对象还没被 shared_ptr 接管）。
@@ -223,6 +304,12 @@ void WebRtcSfuTransport::onStartWebRTC() {
 }
 
 void WebRtcSfuTransport::onDestory() {
+    // 先离开房间：房间成员集合必须在 transport 还能发消息时就更新，否则别人
+    // 转发时会尝试往一个正在析构的连接上发。
+    // Leave the Room first: the member set must be updated while this transport can
+    // still be addressed, or somebody else's forward would target a dying connection.
+    _relay_membership.reset();
+
     auto duration = getDuration();
     auto bytes_usage = getBytesUsage();
     // 流量统计事件广播

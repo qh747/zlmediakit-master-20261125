@@ -378,6 +378,8 @@ takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，
 | --- | --- |
 | `webrtc/WebRtcSfuTransport.h` | 继承 `WebRtcTransportImp`，持有座位表 |
 | `webrtc/WebRtcSfuTransport.cpp` | 座位绑定、源 attach、收流写入 |
+| `webrtc/DatachannelRelay.h` | 会议 datachannel 的信封、令牌桶、房间注册表（纯逻辑，含单测） |
+| `webrtc/DatachannelRelay.cpp` | 上述纯逻辑的实现 |
 | `webrtc/WebRtcTransport.cpp` | 夹点：注册 `push_plugin<WebRtcSfuTransport>` 为 `type=sfu`（复用 `push_plugin` 模板，不再另写工厂文件） |
 
 `file(GLOB ...)` 会自动纳入，构建文件不动。
@@ -464,6 +466,34 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const std::string &rid, Rt
 基类已经是 `sendrecv`（见 2.2）。`WebRtcSfuTransport` 不覆写方向配置，answer 自然把 offer 每种类型 8 条下行 `recvonly` 应答成 `sendonly`、1 条上行 `sendonly` 应答成 `recvonly`。
 
 需要覆写 `onRtcConfigure` 的只有一点：`configure.video_mline_count` 与 `audio_mline_count` 对 answer 无影响，不必设。若日后要支持服务端主动生成 offer（例如服务端发起重协商），才需要设置这两个字段。
+
+### 7.6.1 会议 datachannel 中继
+
+基类 `WebRtcTransport::OnSctpAssociationMessageReceived` 做的是 `datachannel_echo` 回显
+（`webrtc/WebRtcTransport.cpp:585`）：把收到的帧原样发回自己。会议里这既无意义——发送方会
+把自己发的话当成别人的收一遍——又没有任何跨连接能力。`WebRtcSfuTransport` 覆写它且**不调用
+基类实现**，因此回显对本 transport 不再生效。
+
+转发规则落在 `webrtc/DatachannelRelay.h/.cpp`，与 SCTP、poller、transport 全部解耦，可在
+普通单测里跑：
+
+| 项 | 规则 | 理由 |
+| --- | --- | --- |
+| 房间键 | `_media_info.app` | transport 已经知道，不需要新协议字段 |
+| 发送人 | `_media_info.stream`，即 `user_id` | 客户端自带的 `from` 完全不读，无法伪造 |
+| 信封 | `{"kind":"chat","text":...}` 或 `{"kind":"state","audio_muted":...,"video_muted":...}` | 聊天与状态自报都是「小、低频」，共用一条通道 |
+| 长度 | 超过 4096 字节直接丢弃 | 检查在 JSON 解析之前，超限消息不进入解析器 |
+| 限流 | 每 transport 10 条/秒，桶容量等于速率 | 允许一次十连发，不许持续超速；超限只丢自己的，不影响他人 |
+| PPID | 51（string） | 转发的是重新编码的 JSON 文本。浏览器按 PPID 决定 `onmessage` 收到字符串还是 `ArrayBuffer`，发成 53 会让前端拿到 `ArrayBuffer` |
+
+**成员集合用弱引用而非显式注销。** transport 的析构路径有多条（正常关闭、异常析构、poller
+上的延迟清理），显式注销漏掉任何一条都会让房间永久留着一个死成员；弱引用对每条路径都成立。
+`onDestory` 里仍然显式 `reset()` 一次，因为那里是唯一能保证「别人转发时不会打到一个正在析构
+的连接上」的时机。
+
+**转发回调在注册表的锁外执行。** 回调要发 SCTP，如果在锁内，一个慢接收方会阻塞所有房间的
+加入与离开。回调自身再切到目标 transport 的 poller 线程，因为 `SendSctpMessage` 必须在该
+线程上调用。
 
 ### 7.7 已知缺陷与规避
 
