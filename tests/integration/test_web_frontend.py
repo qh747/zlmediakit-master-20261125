@@ -278,10 +278,11 @@ async def test_correct_password_enters_with_one_local_preview(page, stack):
     assert info["offerMids"] == ["0", "1", "2", "3"], \
         "unexpected Layout mids: %r" % (info["offerMids"],)
 
-    # A vacant Seat fires ontrack too. Its tile must stay hidden, or a single-person
-    # room shows two black rectangles. Measured: without the mute gate both appeared.
+    # A vacant Seat must not produce a tile at all. Seat tiles are keyed by seat_id,
+    # never by mid, so this selector also asserts the key change.
+    # A vacant Seat fires ontrack too; without the seat_update gate it produced tiles.
     visible_remote = await page.eval_on_selector_all(
-        "#grid .tile[data-mid]:not([data-mid='local']):not([hidden])", "els => els.length")
+        "#grid .tile[data-seat-id]", "els => els.length")
     assert visible_remote == 0, \
         "a vacant Seat must not show a tile, %d did" % visible_remote
 
@@ -310,6 +311,300 @@ async def test_no_media_permission_still_joins(page, stack):
     print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
 
 
+async def join_as(page, stack, user_id):
+    """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
+
+    The meeting screen unhides as soon as join_accept arrives, before startMeeting has
+    finished: capture and the offer happen after it. So waiting on the screen alone
+    returns while the Layout may still be unset, and an assertion that reads Layout
+    state races the capture. That is what produced a null seat id in an earlier
+    revision of these tests.
+    """
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # The offer is the last thing startMeeting does before waiting for the answer, so
+    # the negotiation counter is the readiness signal that does not depend on media
+    # flowing.
+    await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
+
+
+async def seat_tiles(page):
+    """The remote tiles currently shown, as {seat_id: {name, has_picture}}.
+
+    has_picture is whether a video element is visible, which is the page's own answer
+    to "am I showing a picture or a placeholder" — asserting a computed style instead
+    would test the CSS rather than the decision.
+    """
+    return await page.evaluate("""() => {
+      const out = {};
+      document.querySelectorAll('#grid .tile[data-seat-id]').forEach(t => {
+        const v = t.querySelector('video');
+        const ph = t.querySelector('.tile-placeholder');
+        const name = t.querySelector('.tile-name');
+        out[t.dataset.seatId] = {
+          name: name ? name.textContent : null,
+          has_picture: !!(v && !v.hidden),
+          has_placeholder: !!(ph && !ph.hidden),
+          hint: (t.querySelector('.tile-hint') || {}).textContent || '',
+        };
+      });
+      return out;
+    }""")
+
+
+async def test_second_joiner_appears_on_first(page, stack, context, browser):
+    """Assertion: after a second browser joins, the first gains one tile with the
+    other's name, and before that other publishes it shows a placeholder, not a black
+    box."""
+    await join_as(page, stack, USER_ID + "-a")
+
+    # Alone in the Room: no remote tile at all. This is the state a vacant Seat must
+    # not pollute.
+    tiles = await seat_tiles(page)
+    assert tiles == {}, "solo member should have no remote tiles, got %r" % (tiles,)
+
+    other_ctx = await browser.new_context()
+    try:
+        other = await other_ctx.new_page()
+        await join_as(other, stack, USER_ID + "-b")
+
+        # The first browser learns about the newcomer from seat_update, not from media.
+        await page.wait_for_function(
+            "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 1",
+            timeout=20000)
+
+        tiles = await seat_tiles(page)
+        assert len(tiles) == 1, "expected 1 remote tile, got %r" % (tiles,)
+        seat = list(tiles.values())[0]
+        assert seat["name"] == USER_ID + "-b", \
+            "expected the newcomer's name, got %r" % (seat["name"],)
+
+        # A placeholder rather than a black box while the source has not registered or
+        # no video has arrived. Either the hint says so or the placeholder is visible.
+        assert seat["has_placeholder"] or seat["hint"] == "接入中", \
+            "a member with no picture yet must show a placeholder, got %r" % (seat,)
+
+        print("ok second joiner appears on the first with a placeholder", flush=True)
+
+        # And symmetrically: the newcomer sees the first member.
+        await other.wait_for_function(
+            "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 1",
+            timeout=20000)
+        other_tiles = await seat_tiles(other)
+        assert list(other_tiles.values())[0]["name"] == USER_ID + "-a", \
+            "the newcomer should see the first member, got %r" % (other_tiles,)
+        print("ok first member appears on the second", flush=True)
+    finally:
+        await other_ctx.close()
+
+
+async def test_departure_removes_tile(page, stack, context, browser):
+    """Assertion: when one side leaves, the other loses exactly that tile."""
+    await join_as(page, stack, USER_ID + "-c")
+
+    other_ctx = await browser.new_context()
+    other = await other_ctx.new_page()
+    await join_as(other, stack, USER_ID + "-d")
+
+    await page.wait_for_function(
+        "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 1",
+        timeout=20000)
+
+    # Close the second browser's context: the WebSocket dies without a leave frame,
+    # which exercises the same cleanup path a crashed tab does.
+    await other_ctx.close()
+
+    await page.wait_for_function(
+        "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 0",
+        timeout=20000)
+    tiles = await seat_tiles(page)
+    assert tiles == {}, "expected no remote tiles after departure, got %r" % (tiles,)
+    print("ok departure removes the tile", flush=True)
+
+
+async def test_repeated_seat_update_is_idempotent(page, stack):
+    """Assertion: the same seat_update twice must not duplicate tiles.
+
+    seat_update is a whole-Room snapshot, and a duplicated delivery is possible (a
+    takeover pushes a table, then the media plane's resolved flip pushes another).
+    Rendering toward a target set rather than appending is what makes this safe, so it
+    is asserted directly by replaying a frame through the page's own handler.
+    """
+    await join_as(page, stack, USER_ID + "-e")
+
+    count = await page.evaluate("""() => {
+      const seats = [{seat_id: '1', user_id: 'ghost', stream: 'ghost', resolved: false}];
+      window.__sfuTestSeatUpdate(seats);
+      const first = document.querySelectorAll('#grid .tile[data-seat-id]').length;
+      window.__sfuTestSeatUpdate(seats);
+      const second = document.querySelectorAll('#grid .tile[data-seat-id]').length;
+      /* 同一份快照重放两次之后，占位与名字不应变化。 */
+      const name = document.querySelector('#grid .tile[data-seat-id] .tile-name');
+      return { first, second, name: name ? name.textContent : null };
+    }""")
+    assert count["first"] == 1, "replaying a seat_update should create one tile, got %r" % count
+    assert count["second"] == 1, "a repeated seat_update must not duplicate tiles, got %r" % count
+    assert count["name"] == "ghost", "expected the replay's name, got %r" % count["name"]
+    print("ok repeated seat_update is idempotent", flush=True)
+
+
+async def test_resolution_flip_toggles_placeholder(page, stack):
+    """Assertion: a Seat going resolved then unresolved toggles between picture and
+    placeholder, and never leaves a frozen frame behind.
+
+    This one needs a picture to exist before it can assert one is cleared, so the
+    remote stream is faked: the page's own camera is handed in as the downlink stream
+    for that mid. Media delivery is not what is under test here — the placeholder
+    decision is — and faking the stream is what makes the "frozen frame" branch
+    observable at all in an environment where ICE cannot complete.
+    """
+    await join_as(page, stack, USER_ID + "-f")
+
+    # 这个测试只测渲染，不测信令。断开 WebSocket 之后服务端不会再推真实的 seat_update
+    # 把伪造的座位表覆盖掉——否则断言会与一个仍在运行的推送流竞争（实测 1/3 概率失败）。
+    # This test covers rendering only, not signaling. Closing the WebSocket stops the
+    # server from pushing real seat_updates over the fabricated table, which otherwise
+    # races the assertion (measured: 1 in 3 runs failed).
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+
+    result = await page.evaluate("""async () => {
+      /* 座位号不能写死：Locale 里只有「除本人外」的座位，本人那一号不存在。写死 1 时
+         若本人正好坐 1 号，bySeat 里就没有这一项，断言会静默退化成对空窗格的检查
+         （第一版正是如此）。从 Layout 取一个真实存在的下行座位。
+         The seat number must not be hard-coded: a Layout only carries Seats other than
+         the recipient's own, so "1" is absent whenever the recipient holds Seat 1. With
+         a hard-coded 1 the bySeat entry is missing and the assertion silently degrades
+         into checking an empty tile (the first version did exactly that). Take a real
+         downlink Seat from the Layout. */
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('#grid .tile[data-seat-id="' + seatID + '"]');
+      const waitTile = async () => {
+        for (let i = 0; i < 100; i++) {
+          if (tile()) return true;
+          await new Promise(r => setTimeout(r, 20));
+        }
+        return false;
+      };
+
+      /* 先建窗格，再挂流：挂流要落到已存在的窗格上，顺序反了 attachStreamToSeat
+         会因为没有窗格而静默返回。
+         Tile first, stream second: attaching needs an existing tile, and the reverse
+         order makes attachStreamToSeat return silently. */
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: true}]);
+      if (!await waitTile()) return { error: 'tile never appeared for seat ' + seatID };
+      /* 不能假设此刻还没有流：ontrack 在入会协商时就已触发，空座位的下行 m-line 同样
+         会给出 track，所以窗格可能已经有画面。本节只观察「有流时的两种 resolved」，
+         「没流时的占位」由下面的 unresolved 分支覆盖。
+         Do not assume there is no stream yet: ontrack fires during join negotiation for
+         every downlink m-line, vacant or not, so the tile may already have a picture.
+         This section observes both resolved states with a stream present; the
+         no-stream placeholder is covered by the unresolved branch below. */
+      const mid = window.__sfuTestSeatVideoMid(seatID);      /* 用 canvas 造一条一定有 video track 的流。不能指望 getUserMedia：无摄像头的
+         环境里它可能返回没有视频轨的流，那样 hasVideo 为假，断言就测不到「有画面」
+         这一侧。
+         A canvas stream guarantees a video track. getUserMedia cannot be relied on: on a
+         machine with no camera it can return a stream without a video track, which makes
+         hasVideo false and leaves the "picture is shown" branch untested. */
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 64, 48);
+      const cam = canvas.captureStream(5);
+      window.__sfuTestRemoteStream(mid, cam);
+      await new Promise(r => setTimeout(r, 300));
+
+      const afterResolved = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+      };
+
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: false}]);
+      await new Promise(r => setTimeout(r, 100));
+      const afterUnresolved = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+      };
+      return { seatID, mid, afterResolved, afterUnresolved };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["mid"] is not None, \
+        "the Layout must map seat %r to a video mid: %r" % (result["seatID"], result)
+    # With a real video track attached, resolved must show the picture.
+    assert result["afterResolved"]["video_hidden"] is False, \
+        "a resolved Seat with a video track must show it, got %r" % (result,)
+    assert result["afterResolved"]["placeholder_hidden"] is True, \
+        "a resolved Seat must hide its placeholder, got %r" % (result,)
+    assert result["afterResolved"]["hint"] == "", \
+        "a resolved Seat must drop the connecting hint, got %r" % (result,)
+
+    # Going unresolved must hide the video element, or the last frame freezes on
+    # screen and looks like a stalled picture rather than a departure.
+    assert result["afterUnresolved"]["video_hidden"] is True, \
+        "an unresolved Seat must hide its video element, got %r" % (result,)
+    assert result["afterUnresolved"]["placeholder_hidden"] is False, \
+        "an unresolved Seat must show its placeholder, got %r" % (result,)
+    assert result["afterUnresolved"]["hint"] == "接入中", \
+        "an unresolved Seat must say it is connecting, got %r" % (result,)
+
+    print("ok resolution flip toggles picture and placeholder", flush=True)
+
+
+async def test_resolved_without_video_keeps_placeholder(page, stack):
+    """Assertion: a resolved Seat whose stream has no video track keeps the placeholder
+    and says it is waiting, rather than showing an empty element.
+
+    This is the state a member sits in between "the media plane registered my source"
+    and "my first video frame arrived", and also the state of a member publishing audio
+    only. Rendering a black rectangle here is the failure mode ticket 05 names.
+    """
+    await join_as(page, stack, USER_ID + "-g")
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+
+    result = await page.evaluate("""async () => {
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('#grid .tile[data-seat-id="' + seatID + '"]');
+
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'erin', stream: 'erin', resolved: true}]);
+      for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
+      if (!tile()) return { error: 'tile never appeared' };
+
+      /* 用一条只有音频轨的流冒充该座位的下行流：这正是「已注册但没有画面」的形状。
+         Install a stream with only an audio track: that is exactly the shape of
+         "registered but no picture to show". */
+      const ac = new AudioContext();
+      const dest = ac.createMediaStreamDestination();
+      const osc = ac.createOscillator();
+      osc.connect(dest);
+      osc.start();
+      window.__sfuTestRemoteStream(window.__sfuTestSeatVideoMid(seatID), dest.stream);
+      await new Promise(r => setTimeout(r, 200));
+
+      return {
+        seatID,
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+      };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["video_hidden"] is True, \
+        "a stream with no video track must not show a video element, got %r" % (result,)
+    assert result["placeholder_hidden"] is False, \
+        "a resolved Seat with no picture must keep its placeholder, got %r" % (result,)
+    assert result["hint"] == "等待画面", \
+        "a resolved Seat with no picture must say it is waiting, got %r" % (result,)
+    print("ok resolved without a video track keeps the placeholder", flush=True)
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -323,15 +618,27 @@ async def run(media_binary, signaling_binary, headless):
                     executable_path=os.environ.get("SFU_CHROME") or None,
                     args=CHROME_ARGS)
                 try:
+                    # Each entry takes (page, stack) or (page, stack, context, browser).
+                    # The multi-browser ones need their own second context, so they get
+                    # the browser handle; keeping one signature for both would force
+                    # every single-page test to accept arguments it never uses.
                     for test in (
                         test_wrong_password_stays_on_join_screen,
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,
+                        test_second_joiner_appears_on_first,
+                        test_departure_removes_tile,
+                        test_repeated_seat_update_is_idempotent,
+                        test_resolution_flip_toggles_placeholder,
+                        test_resolved_without_video_keeps_placeholder,
                     ):
                         context = await browser.new_context()
                         page = await context.new_page()
                         try:
-                            await test(page, stack)
+                            if test.__code__.co_argcount == 4:
+                                await test(page, stack, context, browser)
+                            else:
+                                await test(page, stack)
                         except Exception as exc:  # noqa: BLE001 - report every failure
                             failures.append((test.__name__, exc))
                             shot = work / ("%s.png" % test.__name__)
@@ -341,7 +648,10 @@ async def run(media_binary, signaling_binary, headless):
                             except Exception:
                                 pass
                         finally:
-                            await context.close()
+                            try:
+                                await context.close()
+                            except Exception:
+                                pass
                 finally:
                     await browser.close()
             if failures:

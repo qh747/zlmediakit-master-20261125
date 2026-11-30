@@ -224,6 +224,22 @@ h1, p { margin: 0; }
   text-transform: uppercase;
 }
 
+/* 接入中：源还没在媒体面注册。占位保留首字母，下方一行小字说明还没到。 */
+/* Connecting: the source is not registered with the media plane yet. The initials stay
+   and a small line below says it has not arrived. */
+.tile.waiting .tile-placeholder { opacity: .55; }
+
+.tile-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 30px;
+  padding: 0 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: #7d8aa3;
+}
+
 .tile-meta {
   position: absolute;
   left: 10px;

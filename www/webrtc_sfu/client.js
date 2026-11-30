@@ -22,6 +22,7 @@
   /* Layout 的取值。与服务端 internal/layout 的常量逐字对应。 */
   /* Layout wire values, matching internal/layout's constants exactly. */
   var KIND_UPLINK = 'uplink';
+  var KIND_DOWNLINK = 'downlink';
   var TYPE_AUDIO = 'audio';
   var TYPE_VIDEO = 'video';
   var DIR_SENDONLY = 'sendonly';
@@ -181,6 +182,84 @@
   window.__sfuNegotiationCount = 0;
   window.__sfuTrackInfo = {};
 
+  /*
+   * 测试钩子：把一份 seat_update 喂给渲染逻辑。存在的原因是「重复快照不产生重复窗格」
+   * 这条只有在对同一份表重放两次时才观察得到，而让服务端故意重复下发需要改 Go 侧代码
+   * 去制造一个不该存在的场景。这里重放的正是服务端真实会发的帧形状。
+   *
+   * A test hook that feeds one seat_update to the renderer. It exists because
+   * "a repeated snapshot must not duplicate tiles" is only observable by replaying the
+   * same table twice, and making the server duplicate a frame would need Go code that
+   * manufactures a state it should never produce. What is replayed here is exactly the
+   * frame shape the server really sends.
+   */
+  window.__sfuTestSeatUpdate = function (seats) {
+    renderSeats(seats);
+  };
+
+  /* 测试钩子：某个座位对应哪条 video mid。断言要验证「resolved 翻转会重新尝试挂流」，
+     而挂流目标由 Layout 决定，测试不该自己重算一遍这份映射。
+     Returns the video mid for a Seat. The assertion for "a resolved flip retries the
+     attach" needs the attach target, and the test must not recompute the mapping. */
+  window.__sfuTestSeatVideoMid = function (seatID) {
+    if (!session || !session.seatMids) return null;
+    var entry = session.seatMids.bySeat[seatID];
+    return entry ? entry.video_mid : null;
+  };
+
+  /* 测试钩子：Layout 里第一个下行座位号。测试不该假设座位号：Layout 只装「除本人外」
+     的座位，本人那一号不在其中，写死会得到一个不存在的座位。
+     The first downlink Seat in the Layout. A test must not assume a seat number: a
+     Layout only carries Seats other than the recipient's own, so a hard-coded number
+     can name a Seat that is not there. */
+  window.__sfuTestFirstDownlinkSeat = function () {
+    if (!session || !session.seatMids) return null;
+    var keys = Object.keys(session.seatMids.bySeat);
+    return keys.length ? keys[0] : null;
+  };
+
+  window.__sfuTestLayout = function () {
+    return session ? { layout: session.layout, seatMids: session.seatMids } : null;
+  };
+
+  /* 测试钩子：停掉保活与信令连接。渲染类断言需要在没有服务端推送的情况下观察，否则会
+     与真实的 seat_update 竞争（伪造的座位表被下一帧覆盖）。先摘掉 onclose，否则它会把
+     人送回入会屏并清空网格。
+     Stops keepalive and the signaling socket. Rendering assertions need to observe the
+     page without server pushes, or they race real seat_updates that overwrite a
+     fabricated table. onclose is detached first, or it sends the page back to the join
+     screen and clears the grid. */
+  window.__sfuTestDisconnect = function () {
+    if (!session) return;
+    if (session.pingTimer) {
+      clearInterval(session.pingTimer);
+      session.pingTimer = null;
+    }
+    if (session.ws) {
+      session.ws.onclose = null;
+      session.ws.onerror = null;
+      try { session.ws.close(); } catch (e) { /* 已关 */ }
+      session.ws = null;
+    }
+  };
+
+  /* 测试钩子：直接把一条流当成某个 mid 的下行流。存在的理由是「resolved 由真变假时
+     必须清掉画面」这条断言要先有画面才能观察，而在 ICE 建不起来的环境里真实下行流永远
+     不会出现。断言的对象是占位的取舍，不是包从哪来。
+     A test hook that installs a stream as a mid's downlink stream. It exists because
+     "a false resolution must clear the picture" can only be observed once a picture
+     exists, and in an environment where ICE cannot complete a real downlink never
+     arrives. What is under test is the placeholder decision, not where packets come
+     from. */
+  window.__sfuTestRemoteStream = function (mid, stream) {
+    session.remoteStreams[mid] = stream;
+    var seatID = session.seatMids && session.seatMids.byMid[mid];
+    if (!seatID) return;
+    attachStreamToSeat(mid);
+    var tile = session.tiles[seatID];
+    if (tile) paintTile(tile, tile.element.dataset.resolved === 'true');
+  };
+
   function resetSession() {
     if (!session) return;
     if (session.pingTimer) clearInterval(session.pingTimer);
@@ -247,6 +326,7 @@
     session.roomID = accept.room_id;
     session.userID = accept.user_id;
     session.joined = true;
+    session.seatMids = buildSeatMidMap(accept.layout);
 
     /* 上行本地预览：静音，因为同时播放麦克风会啸叫；镜像，因为人看自己期待镜像。 */
     /* Uplink local preview: muted (playing the microphone back howls) and mirrored
@@ -296,27 +376,17 @@
     grid.appendChild(tile);
     relayoutGrid();
   }
+  /* 下行 track 按 mid 索引并留档。窗格本身由 seat_update 建（见 renderSeats），
+     因为「这个座位有人」的唯一权威来源是 seat_update 的 user_id：空座位同样会触发
+     ontrack，且 track.muted 初值就是 false（实测），用它推断会让单人房间出现黑块。
+     mid 只用来把流挂到已经建好的窗格上。
 
-  /* 下行 track 按 mid 索引并留档，但这一期不创建窗格。
-     *
-     * 判定「这个座位有人」需要 seat_update（它的 user_id 是唯一权威来源），那是票 05
-     * 的职责。用 track.muted 当判据是错的：实测确认空座位的 track 在 ontrack 那一刻
-     * muted 就是 false（初值如此，只有收到包之后又断流才会变 true），所以按它建窗格
-     * 会让单人房间出现两个黑块。
-     *
-     * 因此这里只记录，不渲染：票 05 按 seat_update 建窗格，再把这里留档的 stream 挂上去。
-     *
-     * Downlink tracks are indexed by mid and kept, but no tile is created here.
-     *
-     * Deciding "this Seat has a person" needs seat_update, whose user_id is the only
-     * authority; that is ticket 05. track.muted is the wrong test: a vacant Seat's
-     * track is already muted === false at ontrack time (that is the initial value; it
-     * only turns true after packets arrive and then stop), so building tiles from it
-     * put two black rectangles in a single-person room.
-     *
-     * So this only records. Ticket 05 creates tiles from seat_update and attaches the
-     * stream kept here.
-     */
+     Downlink tracks are indexed by mid and kept. Tiles themselves are built from
+     seat_update (see renderSeats) because seat_update's user_id is the only authority
+     on "this Seat has a person": a vacant Seat fires ontrack too, and track.muted is
+     false at that moment (measured), so inferring from it put black rectangles in a
+     single-person room. mid is only used to attach a stream to a tile that already
+     exists. */
   function bindRemoteTrack(event) {
     var mid = event.transceiver && event.transceiver.mid;
     if (!mid) return;
@@ -326,6 +396,239 @@
       kind: event.track.kind,
       muted: event.track.muted,
     };
+    var seatID = session.seatMids && session.seatMids.byMid[mid];
+    if (!seatID) return;
+    attachStreamToSeat(mid);
+    /* 流到了就重画该窗格：此时才可能有画面，而 resolved 可能早已为真（那一路不会被
+       再次推送）。不重画的话窗格会停在「等待画面」上。
+       Redraw the tile once the stream is here: that is the first moment a picture is
+       possible, and resolved may already be true, in which case no further push comes.
+       Without the redraw the tile stays on "waiting for the picture". */
+    var tile = session.tiles[seatID];
+    if (tile) paintTile(tile, tile.element.dataset.resolved === 'true');
+  }
+
+  /* seat_id -> {video_mid, audio_mid}，从 Layout 建一次。座位换人时 mid 不变，
+     所以这张表整个会议期间都是对的。 */
+  /* seat_id -> {video_mid, audio_mid}, built once from the Layout. A Seat swap keeps
+     the mids, so this table stays correct for the whole meeting. */
+  function buildSeatMidMap(layout) {
+    var byMid = Object.create(null);
+    var bySeat = Object.create(null);
+    layout.mids.forEach(function (m) {
+      if (m.kind !== KIND_DOWNLINK || m.seat_id === null) return;
+      byMid[m.mid] = m.seat_id;
+      var entry = bySeat[m.seat_id] || (bySeat[m.seat_id] = { video_mid: null, audio_mid: null });
+      if (m.type === TYPE_VIDEO) entry.video_mid = m.mid;
+      else if (m.type === TYPE_AUDIO) entry.audio_mid = m.mid;
+    });
+    return { byMid: byMid, bySeat: bySeat };
+  }
+
+  /* 把一个窗格的可视状态渲染出来。这是**唯一**决定「显示画面还是占位」的地方：
+     两个调用点各自决定显隐会让它们互相覆盖，实测出现过「画面已出但提示仍是接入中」
+     的不一致状态。
+
+     状态由两个输入定：座位是否有占用者没在推流（resolved），以及有没有可放的 video
+     track。前者表达「这个人还没到」，后者表达「有没有画面可看」。
+
+     Renders one tile's visible state. This is the only place that decides "picture or
+     placeholder": letting the two call sites decide independently meant they overwrote
+     each other, and a real inconsistent state was measured — a picture showing while
+     the hint still said "connecting".
+
+     Two inputs decide it: whether the occupant has not published (resolved) and whether
+     there is a video track to show. The first means "this person has not arrived", the
+     second "there is a picture to look at". */
+  function paintTile(tile, resolved) {
+    var hasVideo = false;
+    if (resolved && tile.video.srcObject) {
+      hasVideo = tile.video.srcObject.getVideoTracks &&
+                tile.video.srcObject.getVideoTracks().length > 0;
+    }
+
+    tile.video.hidden = !hasVideo;
+    tile.placeholder.hidden = hasVideo;
+
+    /* 有画面就尝试播放。autoplay 被策略拒绝时不该退回占位：占位表达的是「这个人还没有
+       画面」，而 play() 失败仅仅是「浏览器没自动播」。把两者混为一谈会让画面永远不出现，
+       而用户本可以点一下播放。
+
+       Attempt playback when there is a picture. A refused autoplay must not fall back to
+       the placeholder: the placeholder means "this person has no picture yet", while a
+       failed play() only means "the browser did not start it". Conflating the two leaves
+       the picture permanently absent even though the user could click play. */
+    if (hasVideo && tile.video.paused) {
+      var played = tile.video.play();
+      if (played && played.catch) played.catch(function () { /* 交给浏览器控件 */ });
+    }
+
+    if (!resolved) {
+      tile.hint.textContent = '接入中';
+      tile.element.classList.add('waiting');
+    } else if (!hasVideo) {
+      /* 已注册但画面还没到。文案说清楚是「马上有」，而不是让占位看起来像静止的。 */
+      /* Registered but the picture has not arrived. Say "any moment now" rather than
+         leaving the placeholder looking static. */
+      tile.hint.textContent = '等待画面';
+      tile.element.classList.remove('waiting');
+    } else {
+      tile.hint.textContent = '';
+      tile.element.classList.remove('waiting');
+    }
+  }
+
+  /* 把留档的 stream 挂到该座位对应的窗格上。视觉只来自 video mid：一个窗格里放一条
+     音频 video 元素没有意义，而音频必须与视频同一个元素才能同步播放。
+     没有 video track 时（例如对方的摄像头关了）保留占位，不要留下黑框。
+
+     Attaches the kept stream to that Seat's tile. Only the video mid drives the visual:
+     an audio element in a tile is meaningless, and audio must share one element with
+     the video to stay in sync. With no video track (the other side turned its camera
+     off) the placeholder stays; no black frame is left behind. */
+  function attachStreamToSeat(videoMid) {
+    var seatID = session.seatMids.byMid[videoMid];
+    if (!seatID) return;
+    var tile = session.tiles[seatID];
+    if (!tile) return;
+    var stream = session.remoteStreams[videoMid];
+    if (!stream) return;
+
+    tile.video.srcObject = stream;
+    relayoutGrid();
+  }
+
+  /* ---------------- 窗格渲染 ---------------- */
+
+  /*
+   * 按 seat_update 的整房快照渲染下行窗格。
+   *
+   * 快照覆盖 1..maxPeers 中除本人外的全部座位，不是增量，所以这里按「目标集合」渲染而不是
+   * 按事件追加：先算出应该存在的座位，再对齐已有窗格。这样重复的 seat_update 天然幂等
+   * （同一份表来两次什么也不会变），座位换人也只是同一个窗格里换了名字与流，DOM 不重建。
+   *
+   * Renders downlink tiles from seat_update's whole-Room snapshot.
+   *
+   * The snapshot covers every Seat in 1..maxPeers except the recipient's own, and it is
+   * never a delta, so this renders toward a target set rather than appending per event:
+   * compute which Seats should exist, then reconcile. That makes a repeated seat_update
+   * idempotent for free (the same table twice changes nothing), and a Seat swap is just
+   * a new name and stream in an existing tile with no DOM rebuild.
+   */
+  function renderSeats(seats) {
+    if (!session) return;
+    var wanted = Object.create(null);
+
+    seats.forEach(function (seat) {
+      /* 空座位不渲染窗格，也不留占位：票面明确要求，而且留占位会让 9 人房里出现
+         一屏灰框。
+         A vacant Seat gets no tile and no placeholder: the ticket requires it, and a
+         placeholder here would fill a 9-seat room with grey frames. */
+      if (!seat.user_id) return;
+      wanted[seat.seat_id] = seat;
+    });
+
+    /* 先把消失的窗格移除。有人在位但流还没到时不属于这一类：那是 resolved 为假，
+       窗格仍在。 */
+    /* Remove tiles whose Seat is gone first. A Seat that is occupied but has no stream
+       yet is not one of these: that is resolved false, and its tile stays. */
+    Object.keys(session.tiles).forEach(function (seatID) {
+      if (!wanted[seatID]) {
+        session.tiles[seatID].element.remove();
+        delete session.tiles[seatID];
+        delete session.occupants[seatID];
+      }
+    });
+
+    Object.keys(wanted).forEach(function (seatID) {
+      var seat = wanted[seatID];
+      var tile = session.tiles[seatID];
+      if (!tile) {
+        tile = session.tiles[seatID] = createRemoteTile(seatID);
+        grid.appendChild(tile.element);
+      }
+
+      /* 换人时名字要跟着换。用 seat_update 的 user_id，不用窗格里残留的状态。 */
+      /* The name follows a Seat swap, taken from seat_update rather than left over in
+         the tile. */
+      if (session.occupants[seatID] !== seat.user_id) {
+        session.occupants[seatID] = seat.user_id;
+        tile.name.textContent = seat.user_id;
+        tile.placeholder.textContent = initialsOf(seat.user_id);
+        /* 座位换人后 mid 不变但 srcObject 要换；ontrack 会再次触发并重新挂，
+           这里先清空避免短暂显示上一个占用者的一帧。 */
+        /* A Seat swap keeps the mid but must change srcObject. ontrack fires again and
+           reattaches; clearing here avoids briefly showing the previous occupant's
+           frame. */
+        tile.video.srcObject = null;
+        tile.video.hidden = true;
+      }
+
+      /* resolved 决定占位还是画面。resolved 为假表示该占用者的源还没在媒体面注册，
+         占位文案用「接入中」并保留用户名，这样用户知道是谁还没来。
+         resolved decides placeholder vs picture. False means the occupant's source is
+         not registered with the media plane yet; the placeholder says so and keeps the
+         name, so it is clear who has not arrived. */
+      tile.element.dataset.resolved = seat.resolved === true ? 'true' : 'false';
+
+      /* resolved 由假变真时重新尝试挂流：发布者退会后重推、或座位换人后新占用者开始
+         推流，走的都是这条路径，而 ontrack 不会因为同一颗源重连而再次触发。不重挂的话
+         窗格会永远停在占位上，看起来像「对方一直在接入中」。
+
+         A false-to-true flip retries the attach: a publisher that restarts, or a Seat's
+         new occupant starting to publish, arrives exactly this way, and ontrack does not
+         fire again for the same source. Without the retry the tile stays on its
+         placeholder and looks like the other side never arrived. */
+      if (seat.resolved === true && session.seatMids) {
+        var mids = session.seatMids.bySeat[seatID];
+        if (mids && mids.video_mid) attachStreamToSeat(mids.video_mid);
+      }
+
+      paintTile(tile, seat.resolved === true);
+    });
+
+    relayoutGrid();
+  }
+
+  function createRemoteTile(seatID) {
+    var element = document.createElement('div');
+    element.className = 'tile';
+    element.dataset.seatId = seatID;
+
+    var video = document.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    video.hidden = true;
+    element.appendChild(video);
+
+    /* 占位用名字首字母，与原型一致。没有画面时它就是唯一能区分人的东西。 */
+    /* The placeholder shows name initials, as in the prototype. With no picture it is
+       the only thing telling people apart. */
+    var placeholder = document.createElement('div');
+    placeholder.className = 'tile-placeholder';
+    element.appendChild(placeholder);
+
+    var meta = document.createElement('div');
+    meta.className = 'tile-meta';
+    var name = document.createElement('span');
+    name.className = 'tile-name';
+    meta.appendChild(name);
+    element.appendChild(meta);
+
+    var hint = document.createElement('span');
+    hint.className = 'tile-hint';
+    element.appendChild(hint);
+
+    return { element: element, video: video, placeholder: placeholder, name: name, hint: hint };
+  }
+
+  /* 名字首字母。中文取首字，拉丁取前两个字母大写，与原型一致。 */
+  /* Initials: the first character for CJK, the first two letters upper-cased for
+     Latin, matching the prototype. */
+  function initialsOf(name) {
+    if (!name) return '?';
+    if (/[\u4e00-\u9fa5]/.test(name[0])) return name[0];
+    return name.slice(0, 2).toUpperCase();
   }
 
   /* 只把可见窗格计入网格：hidden 的窗格仍占 grid 单元格，不排除会让单人房间空出
@@ -358,7 +661,13 @@
     }
 
     session = { ws: ws, roomID: roomID, userID: userID, joined: false, pc: null, localStream: null,
-                remoteStreams: Object.create(null) };
+                remoteStreams: Object.create(null),
+                /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
+                /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
+                   stay, but a mid never carries Seat identity. */
+                tiles: Object.create(null),
+                occupants: Object.create(null),
+                seatMids: null };
 
     /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
        永远停在「加入中」。 */
@@ -447,11 +756,12 @@
       }
 
       case 'seat_update':
-        /* 这一期只用来知道「有几个下行窗格」，媒体绑定由 ontrack 按 mid 完成。
-           窗格渲染与占位在票 05。 */
-        /* This iteration only needs the downlink count; media binding is done by
-           ontrack keyed on mid. Tile rendering and placeholders are ticket 05. */
-        session.seats = msg.seats;
+        /* 整房快照，不是增量。渲染是幂等的，所以重复或乱序到达都不会让视图长期错位。
+           这也是 resolved 翻转的推送通道：不用轮询。
+           A whole-Room snapshot, never a delta. Rendering is idempotent, so a duplicate
+           or reordered delivery cannot leave the view permanently wrong. It is also how
+           a resolved flip is pushed: no polling. */
+        renderSeats(msg.seats || []);
         break;
 
       case 'error':
