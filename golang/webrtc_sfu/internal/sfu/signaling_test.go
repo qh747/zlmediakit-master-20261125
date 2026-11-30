@@ -38,8 +38,10 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 	if aliceSeat != 1 {
 		t.Errorf("alice seat = %d, want 1 (lowest free)", aliceSeat)
 	}
-	// alice holds Seat 1 in a 3-Seat Room: mids 0,1 then 4,5,6,7.
-	assertMidSet(t, acc.Layout, []string{"0", "1", "4", "5", "6", "7"})
+	// alice holds Seat 1 in a 3-Seat Room: Uplink takes mids 0,1 and the two
+	// remote Seats take 2,3 and 4,5. mid values are contiguous whatever the
+	// Seat, because a browser assigns them sequentially and cannot write holes.
+	assertMidSet(t, acc.Layout, []string{"0", "1", "2", "3", "4", "5"})
 
 	bob := dialWS(t, ts)
 	writeMsg(t, bob, joinMsg("tx-bob", "room-a", "bob"))
@@ -52,8 +54,18 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 	if bobSeat != 2 {
 		t.Errorf("bob seat = %d, want 2", bobSeat)
 	}
-	// bob holds Seat 2: mids 0,1 then 2,3,6,7 (4,5 missing).
-	assertMidSet(t, bobAcc.Layout, []string{"0", "1", "2", "3", "6", "7"})
+	// bob holds Seat 2: still mids 0..5, but Seat 1's pair and Seat 3's pair
+	// carry different seat_ids than in alice's Layout.
+	assertMidSet(t, bobAcc.Layout, []string{"0", "1", "2", "3", "4", "5"})
+
+	// The own Seat is not encoded in the mid values, so it must be recoverable
+	// from the seat_ids alone — the same derivation the front end uses.
+	if got := testkit.SeatFromLayout(t, acc.Layout); got != 1 {
+		t.Errorf("alice's own seat = %d, want 1", got)
+	}
+	if got := testkit.SeatFromLayout(t, bobAcc.Layout); got != 2 {
+		t.Errorf("bob's own seat = %d, want 2", got)
+	}
 
 	// Uplink pair sits at mid 0/1 in every Layout.
 	for name, l := range map[string]layout.Layout{"alice": acc.Layout, "bob": bobAcc.Layout} {

@@ -1,7 +1,6 @@
 package testkit
 
 import (
-	"strconv"
 	"testing"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
@@ -16,18 +15,26 @@ func MidSet(l layout.Layout) map[string]bool {
 	return m
 }
 
-// SeatFromLayout derives a Member's own Seat from the hole in their Layout:
-// the unique seat k whose Layout Slot pair (2k, 2k+1) is entirely absent.
-func SeatFromLayout(t *testing.T, l layout.Layout) int {
-	t.Helper()
-	mids := MidSet(l)
-	for k := 1; k <= l.MaxPeers; k++ {
-		video := strconv.Itoa(2 * k)
-		audio := strconv.Itoa(2*k + 1)
-		if !mids[video] && !mids[audio] {
-			return k
+// SeatIDs returns the seat_ids named by a Layout, for the tests that care about
+// which Seats appear rather than where they sit in the mid space.
+func SeatIDs(l layout.Layout) map[string]bool {
+	out := make(map[string]bool, len(l.Mids))
+	for _, m := range l.Mids {
+		if m.SeatID != nil {
+			out[*m.SeatID] = true
 		}
 	}
-	t.Fatalf("no hole found in layout with %d mids: %v", len(l.Mids), l.Mids)
-	return 0
+	return out
+}
+
+// SeatFromLayout reports a Member's own Seat from their Layout, failing the
+// test when the Layout does not describe one. The derivation itself lives in
+// layout.Layout.OwnSeat so the front end and this helper share one definition.
+func SeatFromLayout(t *testing.T, l layout.Layout) int {
+	t.Helper()
+	seat, ok := l.OwnSeat()
+	if !ok {
+		t.Fatalf("no hole found in layout with %d mids: %v", len(l.Mids), l.Mids)
+	}
+	return seat
 }

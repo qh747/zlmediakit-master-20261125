@@ -94,7 +94,7 @@ func TestBindSendsWholeTableDeclaration(t *testing.T) {
 
 	seats := []media.BindSeat{
 		{SeatID: "1", VideoMid: "2", AudioMid: "3", RTPID: strPtr("bob"), Stream: strPtr("bob")},
-		{SeatID: "3", VideoMid: "6", AudioMid: "7"}, // vacant: empty declaration
+		{SeatID: "3", VideoMid: "4", AudioMid: "5"}, // vacant: empty declaration
 	}
 	if err := client.Bind("transport-1", seats); err != nil {
 		t.Fatalf("bind: %v", err)
@@ -107,7 +107,7 @@ func TestBindSendsWholeTableDeclaration(t *testing.T) {
 	fakeplane.AssertRequest(t, reqs[0], "POST", "/index/api/webrtc_sfu_bind")
 	fakeplane.BodyIsJSON(t, reqs[0], `{"id":"transport-1","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
-		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 	]}`)
 }
 

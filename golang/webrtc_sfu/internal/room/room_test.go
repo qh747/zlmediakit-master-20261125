@@ -154,14 +154,25 @@ func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
 	if got := len(alice.Mids); got != 6 {
 		t.Fatalf("alice got %d mids, want 6", got)
 	}
-	mids := testkit.MidSet(alice)
-	// Seat 3 is unoccupied but keeps its Slot pair (6, 7) in alice's Layout.
-	if !mids["6"] || !mids["7"] {
-		t.Errorf("empty seat 3 slot missing from alice's layout: %v", alice.Mids)
+	// Seat 3 is unoccupied but still gets an m-line pair, because occupancy has
+	// never mattered to the Layout. mid values carry no seat meaning any more,
+	// so the check is on the seat_ids present.
+	got := testkit.SeatIDs(alice)
+	if !got["2"] || !got["3"] {
+		t.Errorf("empty seat 3 missing from alice's layout: %v", alice.Mids)
 	}
-	// alice's own Slot pair (2, 3) is a hole.
-	if mids["2"] || mids["3"] {
+	// alice's own Seat is the one that is absent, and only that one.
+	if got["1"] {
 		t.Errorf("own seat 1 leaked into alice's layout: %v", alice.Mids)
+	}
+	if len(got) != 2 {
+		t.Errorf("alice's layout names %d seats, want 2 (own seat excluded): %v", len(got), alice.Mids)
+	}
+	// mid values run contiguously from 0, which is what a browser can build.
+	for i, m := range alice.Mids {
+		if m.Mid != strconv.Itoa(i) {
+			t.Errorf("mids[%d] = %q, want %q (contiguous): %v", i, m.Mid, strconv.Itoa(i), alice.Mids)
+		}
 	}
 }
 

@@ -36,15 +36,7 @@ func TestParse(t *testing.T) {
 // sectionsOf rebuilds the section list of an SDP built by testkit.MakeSDP, so
 // a case can mutate it before handing it back.
 func sectionsOf(text string) []testkit.Section {
-	var out []testkit.Section
-	for _, m := range Parse(text) {
-		dir := m.Direction
-		if dir == "sendrecv" {
-			dir = ""
-		}
-		out = append(out, testkit.Section{Kind: m.Kind, Mid: m.Mid, Direction: dir})
-	}
-	return out
+	return testkit.SectionsOf(text)
 }
 
 func TestLint(t *testing.T) {
@@ -131,5 +123,87 @@ func TestLintRejectsWrongCountBeforeDirection(t *testing.T) {
 	err := Lint(testkit.MakeSDP(sections), l)
 	if err == nil || err.Code != protocol.ErrCodeBadLayout {
 		t.Fatalf("Lint = %v, want %s", err, protocol.ErrCodeBadLayout)
+	}
+}
+
+// TestLintToleratesOneApplication: a browser adds an application m-line of its
+// own when the page opens a data channel, and it picks the mid and the position
+// itself. Lint must accept it without letting it collide with a Seat.
+func TestLintToleratesOneApplication(t *testing.T) {
+	l := layout.Build(3, 2) // mids 0..5, own Seat 2
+	const freeMid = "6"     // one past the Layout's last mid
+
+	appendSection := func(kind, mid, dir string) func([]testkit.Section) []testkit.Section {
+		return func(sections []testkit.Section) []testkit.Section {
+			return append(sections, testkit.Section{Kind: kind, Mid: mid, Direction: dir})
+		}
+	}
+	// The browser may place its section anywhere in the order, not just last.
+	prependSection := func(kind, mid, dir string) func([]testkit.Section) []testkit.Section {
+		return func(sections []testkit.Section) []testkit.Section {
+			return append([]testkit.Section{{Kind: kind, Mid: mid, Direction: dir}}, sections...)
+		}
+	}
+
+	cases := []struct {
+		name     string
+		mutate   func([]testkit.Section) []testkit.Section
+		wantCode string
+	}{
+		{
+			name:   "one application section appended",
+			mutate: appendSection("application", freeMid, "sendrecv"),
+		},
+		{
+			name:   "one application section prepended",
+			mutate: prependSection("application", freeMid, "sendrecv"),
+		},
+		{
+			name:   "application section without a direction attribute",
+			mutate: appendSection("application", freeMid, ""),
+		},
+		{
+			name:   "inactive application section",
+			mutate: appendSection("application", freeMid, "inactive"),
+		},
+		{
+			name: "two application sections",
+			mutate: func(sections []testkit.Section) []testkit.Section {
+				return append(sections,
+					testkit.Section{Kind: testkit.KindApplication, Mid: freeMid, Direction: "sendrecv"},
+					testkit.Section{Kind: testkit.KindApplication, Mid: "7", Direction: "sendrecv"},
+				)
+			},
+			wantCode: protocol.ErrCodeBadLayout,
+		},
+		{
+			name:     "application section steals a layout mid",
+			mutate:   appendSection("application", "2", "sendrecv"),
+			wantCode: protocol.ErrCodeBadLayout,
+		},
+		{
+			name:     "application section steals the uplink mid",
+			mutate:   appendSection("application", "0", "sendrecv"),
+			wantCode: protocol.ErrCodeBadLayout,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sections := sectionsOf(testkit.OfferFor(l))
+			sections = c.mutate(sections)
+			err := Lint(testkit.MakeSDP(sections), l)
+			if c.wantCode == "" {
+				if err != nil {
+					t.Fatalf("Lint = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Lint = nil, want %s", c.wantCode)
+			}
+			if err.Code != c.wantCode {
+				t.Errorf("Lint code = %s, want %s (reason %q)", err.Code, c.wantCode, err.Reason)
+			}
+		})
 	}
 }

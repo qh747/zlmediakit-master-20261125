@@ -6,19 +6,10 @@ import (
 	"testing"
 )
 
-// midSet returns the set of mid strings in a Layout.
-func midSet(l Layout) map[string]bool {
-	m := make(map[string]bool, len(l.Mids))
-	for _, e := range l.Mids {
-		m[e.Mid] = true
-	}
-	return m
-}
-
 func TestBuildLayoutGolden(t *testing.T) {
-	// Design doc section 6.1: a Member holding Seat 2 in a 3-Seat Room gets
-	// mids 0, 1, 2, 3, 6, 7 (4, 5 missing). Uplink: mid 0 audio, mid 1 video.
-	// Seat k: mid 2k video first, mid 2k+1 audio.
+	// A Member holding Seat 2 in a 3-Seat Room gets mids 0..5: Uplink takes 0
+	// and 1, then Seat 1 takes 2 and 3, Seat 3 takes 4 and 5. Seat 2 is the
+	// Member's own, so it contributes no m-line at all.
 	type golden struct {
 		name     string
 		maxPeers int
@@ -28,7 +19,7 @@ func TestBuildLayoutGolden(t *testing.T) {
 	str := func(s string) *string { return &s }
 	cases := []golden{
 		{
-			name:     "3-seat room, interior seat is a hole",
+			name:     "3-seat room, interior seat keeps mids contiguous",
 			maxPeers: 3,
 			seat:     2,
 			want: []Mid{
@@ -36,12 +27,12 @@ func TestBuildLayoutGolden(t *testing.T) {
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
 				{Mid: "2", Kind: "downlink", SeatID: str("1"), Type: "video", Direction: "recvonly"},
 				{Mid: "3", Kind: "downlink", SeatID: str("1"), Type: "audio", Direction: "recvonly"},
-				{Mid: "6", Kind: "downlink", SeatID: str("3"), Type: "video", Direction: "recvonly"},
-				{Mid: "7", Kind: "downlink", SeatID: str("3"), Type: "audio", Direction: "recvonly"},
+				{Mid: "4", Kind: "downlink", SeatID: str("3"), Type: "video", Direction: "recvonly"},
+				{Mid: "5", Kind: "downlink", SeatID: str("3"), Type: "audio", Direction: "recvonly"},
 			},
 		},
 		{
-			name:     "2-seat room, last seat keeps mids contiguous",
+			name:     "2-seat room, last seat",
 			maxPeers: 2,
 			seat:     2,
 			want: []Mid{
@@ -52,14 +43,14 @@ func TestBuildLayoutGolden(t *testing.T) {
 			},
 		},
 		{
-			name:     "2-seat room, first seat makes mids non-contiguous",
+			name:     "2-seat room, first seat",
 			maxPeers: 2,
 			seat:     1,
 			want: []Mid{
 				{Mid: "0", Kind: "uplink", SeatID: nil, Type: "audio", Direction: "sendonly"},
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
-				{Mid: "4", Kind: "downlink", SeatID: str("2"), Type: "video", Direction: "recvonly"},
-				{Mid: "5", Kind: "downlink", SeatID: str("2"), Type: "audio", Direction: "recvonly"},
+				{Mid: "2", Kind: "downlink", SeatID: str("2"), Type: "video", Direction: "recvonly"},
+				{Mid: "3", Kind: "downlink", SeatID: str("2"), Type: "audio", Direction: "recvonly"},
 			},
 		},
 	}
@@ -90,6 +81,9 @@ func TestBuildLayoutGolden(t *testing.T) {
 	}
 }
 
+// TestBuildLayoutInvariants is the contract a browser can reproduce: mid values
+// run 0,1,2,... with no gaps, in ascending order. Any hole would be unwritable
+// without munging the SDP, so this is the property that must never regress.
 func TestBuildLayoutInvariants(t *testing.T) {
 	for maxPeers := 2; maxPeers <= 9; maxPeers++ {
 		for seat := 1; seat <= maxPeers; seat++ {
@@ -105,8 +99,6 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					t.Errorf("MaxPeers = %d, want %d", l.MaxPeers, maxPeers)
 				}
 
-				mids := midSet(l)
-
 				// Uplink: mid "0" is AUDIO, mid "1" is VIDEO, both sendonly.
 				if g := l.Mids[0]; g.Mid != "0" || g.Kind != "uplink" || g.Type != "audio" || g.Direction != "sendonly" || g.SeatID != nil {
 					t.Errorf("mids[0] = %+v, want uplink audio sendonly at mid 0", g)
@@ -115,82 +107,62 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					t.Errorf("mids[1] = %+v, want uplink video sendonly at mid 1", g)
 				}
 
-				// Every Seat k != own seat occupies its fixed Layout Slot
-				// (2k, 2k+1): video first, then audio, both recvonly.
+				// Every Seat except the Member's own appears exactly twice, as
+				// a video/audio recvonly pair carrying that seat_id.
+				perSeat := make(map[string]int, maxPeers)
+				for _, e := range l.Mids {
+					if e.SeatID == nil {
+						continue
+					}
+					perSeat[*e.SeatID]++
+					if e.Kind != "downlink" || e.Direction != "recvonly" {
+						t.Errorf("seat %s mid %s = %+v, want downlink recvonly", *e.SeatID, e.Mid, e)
+					}
+				}
+				if len(perSeat) != maxPeers-1 {
+					t.Errorf("layout names %d seats, want %d (own seat excluded)", len(perSeat), maxPeers-1)
+				}
 				for k := 1; k <= maxPeers; k++ {
-					videoMid := strconv.Itoa(2 * k)
-					audioMid := strconv.Itoa(2*k + 1)
+					id := strconv.Itoa(k)
 					if k == seat {
-						// The Member's own Slot is a hole: no m-line at all.
-						if mids[videoMid] || mids[audioMid] {
-							t.Errorf("own seat %d leaked into layout: mids %v", k, mids)
+						if perSeat[id] != 0 {
+							t.Errorf("own seat %d leaked into layout: %v", k, l.Mids)
 						}
 						continue
 					}
-					video := findMid(t, l, videoMid)
-					audio := findMid(t, l, audioMid)
-					if video.Type != "video" || video.Direction != "recvonly" || video.Kind != "downlink" {
-						t.Errorf("seat %d video mid %s = %+v, want downlink video recvonly", k, videoMid, video)
-					}
-					if audio.Type != "audio" || audio.Direction != "recvonly" || audio.Kind != "downlink" {
-						t.Errorf("seat %d audio mid %s = %+v, want downlink audio recvonly", k, audioMid, audio)
-					}
-					if video.SeatID == nil || *video.SeatID != strconv.Itoa(k) {
-						t.Errorf("seat %d video mid %s seat_id = %v, want %d", k, videoMid, video.SeatID, k)
-					}
-					if audio.SeatID == nil || *audio.SeatID != strconv.Itoa(k) {
-						t.Errorf("seat %d audio mid %s seat_id = %v, want %d", k, audioMid, audio.SeatID, k)
+					if perSeat[id] != 2 {
+						t.Errorf("seat %d appears %d times, want 2 (video + audio)", k, perSeat[id])
 					}
 				}
 
-				// mids run in ascending order. The full mid space is
-				// 0..2*max_peers+1 and the only hole is the Member's own
-				// Slot pair; the values are non-contiguous exactly when that
-				// hole is interior, i.e. when the Member does not hold the
-				// last Seat.
-				prev := -1
-				for _, e := range l.Mids {
-					n, err := strconv.Atoi(e.Mid)
-					if err != nil {
-						t.Fatalf("mid %q is not a decimal string", e.Mid)
-					}
-					if n <= prev {
-						t.Errorf("mids not ascending: %v", l.Mids)
-					}
-					prev = n
-				}
-				holes := 0
-				for n := 0; n <= 2*maxPeers+1; n++ {
-					if !mids[strconv.Itoa(n)] {
-						holes++
+				// The property this whole change exists for: contiguous and
+				// ascending from 0, with no gaps for any seat.
+				for i, e := range l.Mids {
+					if e.Mid != strconv.Itoa(i) {
+						t.Errorf("mids[%d] = %q, want %q (contiguous from 0): %v", i, e.Mid, strconv.Itoa(i), l.Mids)
 					}
 				}
-				if holes != 2 {
-					t.Errorf("hole count in 0..%d = %d, want 2 (own Slot pair)", 2*maxPeers+1, holes)
-				}
-				contiguous := true
-				for i := 1; i < len(l.Mids); i++ {
-					a, _ := strconv.Atoi(l.Mids[i-1].Mid)
-					b, _ := strconv.Atoi(l.Mids[i].Mid)
-					if b != a+1 {
-						contiguous = false
-					}
-				}
-				if want := seat == maxPeers; contiguous != want {
-					t.Errorf("contiguous = %v, want %v (seat %d of %d): %v", contiguous, want, seat, maxPeers, l.Mids)
+
+				// The own Seat must be recoverable from the SeatIDs alone,
+				// since a contiguous mid carries no seat meaning.
+				if got, ok := l.OwnSeat(); !ok || got != seat {
+					t.Errorf("Layout.OwnSeat() = %d,%v, want %d,true", got, ok, seat)
 				}
 			})
 		}
 	}
 }
 
-func findMid(t *testing.T, l Layout, mid string) Mid {
-	t.Helper()
-	for _, e := range l.Mids {
-		if e.Mid == mid {
-			return e
-		}
+// TestSeatReportsNoHole covers the degenerate input: a Layout that names every
+// Seat has no own Seat to report, and callers must not mistake that for Seat 1.
+func TestSeatReportsNoHole(t *testing.T) {
+	l := Build(2, 1)
+	// Fill in the missing seat by hand, so no hole remains.
+	id := "1"
+	l.Mids = append(l.Mids,
+		Mid{Mid: strconv.Itoa(len(l.Mids)), Kind: KindDownlink, SeatID: &id, Type: TypeVideo, Direction: DirectionRecvonly},
+	)
+	if got, ok := l.OwnSeat(); ok {
+		t.Errorf("OwnSeat() = %d,true, want false when the Layout has no hole", got)
 	}
-	t.Fatalf("mid %s missing from layout %v", mid, l.Mids)
-	return Mid{}
 }

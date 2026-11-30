@@ -56,12 +56,8 @@ A Member's own pair of `m=` sections (audio + video) carrying their published st
 _Avoid_: 上行座位
 
 **Layout**
-The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats, with `mid` assignments fixed up front.
-_Avoid_: offer 模板
-
-**Layout Slot**
-The fixed position Seat *k* occupies in every Member's Layout: the `mid` pair `(2k, 2k+1)`. A Slot exists in every Layout whether or not the Seat is currently occupied, so a Member's own Seat shows up as a Slot with no `m=` section in their own offer, and `mid`s therefore run non-contiguously.
-_Avoid_: 座位号, mid 索引
+The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
+_Avoid_: offer 模板, Layout Slot
 
 **Occupant**
 The Member currently bound to a Seat.

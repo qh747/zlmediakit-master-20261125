@@ -62,10 +62,11 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	}
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
 	// alice holds Seat 1: her table is Seats 2 and 3, both vacant, carried
-	// as empty declarations rather than skipped.
+	// as empty declarations rather than skipped. mid values are contiguous in
+	// seat order, so Seat 2 takes 2,3 and Seat 3 takes 4,5.
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-1","seats":[
-		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
-		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 	]}`)
 
 	// bob joins and offers: now every Member's table is bound, the newcomer
@@ -97,13 +98,13 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"alice","stream":"alice"},
-		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 	]}`)
 	// Then the existing Member's whole table on their own transport.
 	fakeplane.AssertRequest(t, reqs[2], "POST", "/index/api/webrtc_sfu_bind")
 	fakeplane.BodyIsJSON(t, reqs[2], `{"id":"transport-1","seats":[
-		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"},
-		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 	]}`)
 }
 
@@ -298,7 +299,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 					// declaration, not skipped.
 					restore := binds[len(binds)-1]
 					fakeplane.BodyIsJSON(t, restore, `{"id":"transport-1","seats":[
-						{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
+						{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
 					]}`)
 					if attempt > 1 && restore.Body != lastRestore {
 						t.Errorf("attempt %d: restore body = %s, want the identical pre-join snapshot %s",
@@ -327,7 +328,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 			}
 			binds := fakeplane.Filter(fake.Requests(), "POST", "/index/api/webrtc_sfu_bind")
 			fakeplane.BodyIsJSON(t, binds[len(binds)-1], `{"id":"transport-1","seats":[
-				{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"}
+				{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"}
 			]}`)
 		})
 	}

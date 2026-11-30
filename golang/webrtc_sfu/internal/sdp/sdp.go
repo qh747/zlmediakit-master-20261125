@@ -24,6 +24,10 @@ type Media struct {
 // section never matches and is rejected as a direction error.
 const directionSendrecv = "sendrecv"
 
+// kindApplication is the m-line a browser adds for a data channel. The media
+// plane negotiates it, but it carries no Seat, so Lint tolerates it.
+const kindApplication = "application"
+
 // Parse extracts the m-line inventory of an SDP: one entry per m= section, in
 // order. Only the m= line's kind, the a=mid: label and the direction
 // attribute are read.
@@ -66,21 +70,44 @@ type LintError struct {
 func (e *LintError) Error() string { return e.Code + ": " + e.Reason }
 
 // Lint compares the offer's structure against the Layout before any
-// media-plane call is made. The m-line count must equal the Layout's, the mid
-// set must match the Layout's mids as an exact set, and each m-line's
-// direction must match the Layout's. Layout verdicts (count, mid set) are
-// decided before direction verdicts.
+// media-plane call is made. The audio/video m-line count must equal the
+// Layout's, their mid set must match the Layout's mids as an exact set, and
+// each one's direction must match the Layout's.
+//
+// An `application` m-line is tolerated, at most one. A browser adds it itself
+// when the page opens a data channel, and its position in the m-line order is
+// not predictable, so its mid is checked only for collision with the Layout's
+// mids. Its direction is not checked: the browser may write sendrecv, inactive,
+// or omit the attribute, and none of those say anything about a Seat.
 func Lint(offerSDP string, l layout.Layout) *LintError {
 	medias := Parse(offerSDP)
-	if len(medias) != len(l.Mids) {
+
+	// Split the application sections out before the counts are compared, so the
+	// rest of this function stays exactly as strict as it was.
+	var media, application []Media
+	for _, m := range medias {
+		if m.Kind == kindApplication {
+			application = append(application, m)
+			continue
+		}
+		media = append(media, m)
+	}
+	if len(application) > 1 {
 		return &LintError{
 			Code:   protocol.ErrCodeBadLayout,
-			Reason: fmt.Sprintf("offer has %d m-lines, the layout expects %d", len(medias), len(l.Mids)),
+			Reason: fmt.Sprintf("offer has %d application m-lines, at most 1 is allowed", len(application)),
 		}
 	}
 
-	byMid := make(map[string]Media, len(medias))
-	for _, m := range medias {
+	if len(media) != len(l.Mids) {
+		return &LintError{
+			Code:   protocol.ErrCodeBadLayout,
+			Reason: fmt.Sprintf("offer has %d m-lines, the layout expects %d", len(media), len(l.Mids)),
+		}
+	}
+
+	byMid := make(map[string]Media, len(media))
+	for _, m := range media {
 		byMid[m.Mid] = m
 	}
 	// Equal counts plus every Layout mid present proves the mid set matches
@@ -90,6 +117,16 @@ func Lint(offerSDP string, l layout.Layout) *LintError {
 			return &LintError{
 				Code:   protocol.ErrCodeBadLayout,
 				Reason: fmt.Sprintf("offer mid set differs from the layout: mid %s missing", want.Mid),
+			}
+		}
+	}
+	// The application m-line may carry any mid as long as it does not steal one
+	// the Layout owns: a collision would make a Seat unaddressable.
+	for _, a := range application {
+		if _, taken := byMid[a.Mid]; taken {
+			return &LintError{
+				Code:   protocol.ErrCodeBadLayout,
+				Reason: fmt.Sprintf("application m-line reuses the layout's mid %s", a.Mid),
 			}
 		}
 	}

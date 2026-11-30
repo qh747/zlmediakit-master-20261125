@@ -264,16 +264,18 @@ WebSocket 文本帧，JSON。字段名沿用 `webrtc/WebRtcSignalingMsg.h` 的�
     {"mid": "1", "kind": "uplink",   "seat_id": null, "type": "video", "direction": "sendonly"},
     {"mid": "2", "kind": "downlink", "seat_id": "1",  "type": "video", "direction": "recvonly"},
     {"mid": "3", "kind": "downlink", "seat_id": "1",  "type": "audio", "direction": "recvonly"},
-    {"mid": "6", "kind": "downlink", "seat_id": "3",  "type": "video", "direction": "recvonly"},
-    {"mid": "7", "kind": "downlink", "seat_id": "3",  "type": "audio", "direction": "recvonly"}
+    {"mid": "4", "kind": "downlink", "seat_id": "3",  "type": "video", "direction": "recvonly"},
+    {"mid": "5", "kind": "downlink", "seat_id": "3",  "type": "audio", "direction": "recvonly"}
   ],
   "max_peers": 3
 }
 ```
 
-`mid` 用十进制字符串，与 `RtcMedia::mid` 一致。`kind` 区分上行与下行；`seat_id` 把一个 Seat 的 video/audio 一对 m-line 归为一组，Uplink 为 null。前端按顺序写 offer，`mid` 由服务端指定，前端只填充不自造。
+`mid` 用十进制字符串，与 `RtcMedia::mid` 一致。`kind` 区分上行与下行；`seat_id` 把一个 Seat 的 video/audio 一对 m-line 归为一组，Uplink 为 null。前端按顺序建 transceiver，`mid` 是浏览器分配的连续序号，**不编码座位号**，前端只按 `seat_id` 认座位。
 
-Uplink 固定占前两条（audio、video）。房间共有 `max_peers` 个 Seat，编号 1 到 `max_peers`；Seat k 在每个成员的 Layout 里固定占 Layout Slot `(2k, 2k+1)`，每对先 video 后 audio。每个成员的 Layout 是本人 Uplink 加上不属于自己的 `max_peers - 1` 个 Seat，自己座位的 Slot 是洞：上例本人占 Seat 2，offer 的 `mid` 是 0、1、2、3、6、7，4、5 缺失。总 m-line 数为 `2 * max_peers`（上行 2 条加下行 `2 * (max_peers - 1)` 条）；只有本人占 `max_peers` 号座位时 `mid` 才连续。
+Uplink 固定占前两条（audio、video）。房间共有 `max_peers` 个 Seat，编号 1 到 `max_peers`；其余 Seat 按 `seat_id` 升序、跳过本人，每对先 video 后 audio 依次编号。每个成员的 Layout 是本人 Uplink 加上不属于自己的 `max_peers - 1` 个 Seat；上例本人占 Seat 2，offer 的 `mid` 是 0、1、2、3、4、5，连续无洞。总 m-line 数为 `2 * max_peers`（上行 2 条加下行 `2 * (max_peers - 1)` 条）。
+
+**为什么不再用「每座位固定 Slot」。** `mid` 必须连续：浏览器的 `RTCRtpTransceiver.mid` 只读，`createOffer()` 按 transceiver 创建顺序分配 `0, 1, 2…`，要写出稀疏 `mid` 只能改 SDP 文本，那是规范禁止的 munging，Chrome 正在逐步禁用。因此本人座位不再由「缺失的 `mid` 对」推出，而是 `1..max_peers` 中**唯一没有被任何 `seat_id` 命名的那个**。见 ADR 0005。
 
 ### 6.2 seat_update 结构
 
@@ -327,8 +329,7 @@ Uplink 固定占前两条（audio、video）。房间共有 `max_peers` 个 Seat
   "id": "<transport id from /index/api/webrtc>",
   "seats": [
     {"seat_id": "1", "video_mid": "2", "audio_mid": "3", "rtp_id": "alice", "stream": "alice"},
-    {"seat_id": "2", "video_mid": "4", "audio_mid": "5", "rtp_id": "bob",   "stream": "bob"},
-    {"seat_id": "3", "video_mid": "6", "audio_mid": "7", "rtp_id": null,    "stream": null}
+    {"seat_id": "3", "video_mid": "4", "audio_mid": "5", "rtp_id": null,    "stream": null}
   ]
 }
 ```
@@ -660,6 +661,6 @@ MediaSource::for_each_media(cb, "", vhost, room_id, "");
 4. `roomId` 与 `userId` 字符集限制为字母、数字、短横线、下划线。中文与任意 UTF-8 不支持。
 5. 一次协商固定到会议结束，不做服务端主动重协商。
 6. m-line 清单补全：每人 `2 * max_peers` 条（上行 audio+video，下行每个他人 Seat 一对），9 人满员约 48 KB。初稿漏了上行 video 与下行 audio。
-7. Seat 是一对 m-line（video+audio）的下行槽位，绑定/换人/解绑以 Seat 为原子单位；房间共 `max_peers` 个 Seat（编号 1 到 `max_peers`），Seat k 固定占 Layout Slot `(2k, 2k+1)`，每个成员的 Layout 只含不属于自己的 `max_peers - 1` 个 Seat，自己的 Slot 是洞，自己画面本地预览。
+7. Seat 是一对 m-line（video+audio）的下行槽位，绑定/换人/解绑以 Seat 为原子单位；房间共 `max_peers` 个 Seat（编号 1 到 `max_peers`），每个成员的 Layout 只含不属于自己的 `max_peers - 1` 个 Seat，自己画面本地预览。
 8. `type=sfu` 的 `/index/api/webrtc` 响应附加 `token`（其余 `type` 不变），供 Go 调用 `DELETE /index/api/delete_webrtc`；该接口只接受 DELETE 方法。
 9. PR 2 验收只验 answer 结构，媒体流验证延至 PR 3。

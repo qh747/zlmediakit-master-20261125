@@ -75,9 +75,11 @@ def make_video_mline(mid, direction):
 
 
 def make_sfu_offer():
-    """Layout per design.md §6.1: uplink first (audio, video), then one
-    recvonly pair per downlink seat (video first)."""
+    """Layout: uplink first (audio, video), then one recvonly pair per downlink
+    seat (video first). mid values are contiguous from 0 because that is all a
+    browser can build — a hole would require munging the SDP text."""
     mids = range(2 * MAX_PEERS)
+    next_mid = 0
     sdp = (
         'v=0\r\n'
         'o=- 0 0 IN IP4 127.0.0.1\r\n'
@@ -85,11 +87,17 @@ def make_sfu_offer():
         't=0 0\r\n'
         'a=group:BUNDLE %s\r\n' % ' '.join(str(m) for m in mids)
     )
-    sdp += make_audio_mline(0, 'sendonly')
-    sdp += make_video_mline(1, 'sendonly')
-    for seat in range(1, MAX_PEERS):
-        sdp += make_video_mline(2 * seat, 'recvonly')
-        sdp += make_audio_mline(2 * seat + 1, 'recvonly')
+    sdp += make_audio_mline(next_mid, 'sendonly')
+    next_mid += 1
+    sdp += make_video_mline(next_mid, 'sendonly')
+    next_mid += 1
+    # One pair per remote seat: this script plays the Member who holds the last
+    # Seat, so every lower seat is a downlink.
+    for _seat in range(1, MAX_PEERS):
+        sdp += make_video_mline(next_mid, 'recvonly')
+        next_mid += 1
+        sdp += make_audio_mline(next_mid, 'recvonly')
+        next_mid += 1
     return sdp
 
 

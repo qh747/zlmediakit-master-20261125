@@ -16,6 +16,9 @@ type Section struct {
 	Direction string // empty means the section carries no direction attribute
 }
 
+// KindApplication is the m-line kind a browser adds for a data channel.
+const KindApplication = "application"
+
 // MakeSDP assembles an SDP from hand-built m= sections.
 func MakeSDP(sections []Section) string {
 	var b strings.Builder
@@ -44,6 +47,23 @@ func OfferFor(l layout.Layout) string {
 	for _, m := range l.Mids {
 		sections = append(sections, Section{Kind: m.Type, Mid: m.Mid, Direction: m.Direction})
 	}
+	return MakeSDP(sections)
+}
+
+// OfferForWithDataChannel mirrors a Layout and appends the application m-line a
+// browser adds itself once the page opens a data channel. mid must not collide
+// with any Layout mid; callers pass one past the Layout's last.
+func OfferForWithDataChannel(l layout.Layout, mid string) string {
+	sections := SectionsOf(OfferFor(l))
+	sections = append(sections, Section{Kind: KindApplication, Mid: mid, Direction: "sendrecv"})
+	return MakeSDP(sections)
+}
+
+// AnswerForWithDataChannel is AnswerFor plus the same application m-line, the
+// way a real answer mirrors the offer's data-channel section.
+func AnswerForWithDataChannel(l layout.Layout, mid string) string {
+	sections := SectionsOf(AnswerFor(l))
+	sections = append(sections, Section{Kind: KindApplication, Mid: mid, Direction: "sendrecv"})
 	return MakeSDP(sections)
 }
 

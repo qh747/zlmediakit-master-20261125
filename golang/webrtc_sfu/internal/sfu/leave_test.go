@@ -102,7 +102,7 @@ func TestLeaveDeletesTransportAndClearsFreedSeatDeclaration(t *testing.T) {
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
-		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":"carol","stream":"carol"}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":"carol","stream":"carol"}
 	]}`)
 	fakeplane.AssertRequest(t, reqs[2], "POST", "/index/api/webrtc_sfu_bind")
 	fakeplane.BodyIsJSON(t, reqs[2], `{"id":"transport-3","seats":[
