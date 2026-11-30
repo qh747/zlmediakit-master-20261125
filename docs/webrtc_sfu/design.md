@@ -479,17 +479,31 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const std::string &rid, Rt
 
 ### 8.1 模块结构
 
+Go 的一个目录就是一个包，所以分层靠目录边界落地，不靠文件名约定。依赖是单向的：
+`config` / `protocol` / `layout` 是叶子，`room` 依赖 `media` 与自己，`sfu` 是唯一的组合根。
+
 ```
 golang/webrtc_sfu/
 ├── go.mod
-├── main.go          启动、配置加载
-├── room.go          Room 与成员注册表
-├── seat.go          Seat 分配与释放
-├── signaling.go     WebSocket 与会话状态机
-├── zlm.go           ZLMediaKit HTTP 客户端
-├── config.go        maxPeers 校验（2 到 9）
-└── *_test.go
+├── main.go                 启动与配置加载（薄，只调 config.ParseConfig 与 sfu.Serve）
+├── internal/
+│   ├── config/             配置解析与 maxPeers 校验（2 到 9）
+│   ├── protocol/           wire 契约：method 常量、ErrCode*、消息结构体
+│   ├── layout/             固定 Layout 构造（Build）、mid 描述与方向/类型常量
+│   ├── sdp/                m= 行解析（Parse）与结构检查（Lint）
+│   ├── media/              媒体面 HTTP 客户端：Negotiate / Bind / DeleteTransport
+│   ├── room/               Room 注册表、Seat 分配、座位表、发布门禁
+│   ├── sfu/                组合根：WebSocket 会话、join/leave/takeover 事务、hooks、outbox
+│   ├── fakeplane/          测试用媒体面 HTTP 假实现（不被生产代码导入）
+│   └── testkit/            跨包共享的测试构件：Layout 探针、SDP 构造器
+└── test/
+    └── e2e/                黑盒端到端用例，只经 sfu.NewHandler 与真实 MediaServer 交互
 ```
+
+两条边界值得记住：
+
+- **单元测试留在所属包的目录里**，因为 Go 的白盒测试必须与被测代码同包。硬要搬到单独目录，就得把内部状态全部导出，代价远大于收益。只有跨包共享的构件才上提到 `testkit`。
+- **`test/e2e` 是唯一的外部包**，它只能看见 `internal/*` 的导出符号。这一约束是有意的：E2E 断言的是 wire 协议，不是实现细节。
 
 唯一外部依赖是 `github.com/gorilla/websocket`。其余用标准库。
 

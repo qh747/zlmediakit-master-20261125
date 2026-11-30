@@ -3,6 +3,11 @@ package sfu
 import (
 	"testing"
 	"time"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
 )
 
 // The takeover contract (ticket 08). A Member who comes back with the same
@@ -15,7 +20,7 @@ import (
 
 // countRequests counts the recorded media-plane calls with the given method and
 // path.
-func countRequests(f *fakeMediaPlane, method, path string) int {
+func countRequests(f *fakeplane.Plane, method, path string) int {
 	n := 0
 	for _, r := range f.Requests() {
 		if r.Method == method && r.Path == path {
@@ -29,14 +34,14 @@ func countRequests(f *fakeMediaPlane, method, path string) int {
 // admitted, the previous transport is deleted before the new negotiation, and
 // the Member keeps their original Seat instead of being rejected or moved.
 func TestReconnectTakesOverTheSameSeat(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
 	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
 	bob, bobAcc := joinAndNegotiate(t, ts, "room-a", "bob")
-	if got := seatFromLayout(t, bobAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, bobAcc.Layout); got != 2 {
 		t.Fatalf("bob seat = %d, want 2", got)
 	}
 
@@ -49,7 +54,7 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 
 	// bob comes back on a fresh connection with the same user_id.
 	again, againAcc := joinAndNegotiate(t, ts, "room-a", "bob")
-	if got := seatFromLayout(t, againAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
 		t.Errorf("reconnected bob seat = %d, want 2 (original Seat)", got)
 	}
 	if countRequests(fake, "DELETE", "/index/api/delete_webrtc") != 1 {
@@ -84,23 +89,21 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 // TestTakeoverSucceedsWithinRetryBudget: a negotiate rejected as already
 // publishing is retried and succeeds once the previous transport is gone.
 func TestTakeoverSucceedsWithinRetryBudget(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
 	joinAndNegotiate(t, ts, "room-a", "alice")
 	conn, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 
-	fake.mu.Lock()
-	fake.alreadyPublishingTimes = 3
-	fake.mu.Unlock()
+	fake.SetAlreadyPublishing(3)
 	_ = conn // still open: the server has not noticed it died, which is the window
 
 	start := time.Now()
 	again, againAcc := joinAndNegotiate(t, ts, "room-a", "bob")
 	elapsed := time.Since(start)
-	if got := seatFromLayout(t, againAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
 		t.Errorf("reconnected bob seat = %d, want 2", got)
 	}
 	// Three retries at 100ms are the expected wait; the budget is 2s.
@@ -117,41 +120,37 @@ func TestTakeoverSucceedsWithinRetryBudget(t *testing.T) {
 // releases the source must not hang the client forever, and the failure must
 // keep the previous Member's Seat and declaration intact.
 func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
 	joinAndNegotiate(t, ts, "room-a", "alice")
 	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 
-	fake.mu.Lock()
-	fake.alreadyPublishingTimes = 1000000 // never releases
-	fake.mu.Unlock()
-	_ = bob // still open: the Seat is declared, which is what makes this a takeover
+	fake.SetAlreadyPublishing(1000000) // never releases
+	_ = bob                            // still open: the Seat is declared, which is what makes this a takeover
 
 	again := dialWS(t, ts)
 	writeMsg(t, again, joinMsg("tx", "room-a", "bob"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, again, &acc)
-	writeMsg(t, again, offerMsg("tx-offer", offerFor(acc.Layout)))
-	var em errorMessage
+	writeMsg(t, again, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
+	var em protocol.ErrorMessage
 	readMsg(t, again, &em)
-	if em.Method != methodError || em.Code != ErrCodeZLMError {
-		t.Fatalf("got %+v, want error %s once the retry budget is spent", em, ErrCodeZLMError)
+	if em.Method != protocol.MethodError || em.Code != protocol.ErrCodeZLMError {
+		t.Fatalf("got %+v, want error %s once the retry budget is spent", em, protocol.ErrCodeZLMError)
 	}
 
 	// The media plane recovers for everyone else: the never-releasing knob was
 	// about this one stream, not the media plane.
-	fake.mu.Lock()
-	fake.alreadyPublishingTimes = 0
-	fake.mu.Unlock()
+	fake.SetAlreadyPublishing(0)
 
 	// The Room still declares bob in Seat 2: the failed takeover restored the
 	// pre-takeover state, so a new user lands in Seat 3 rather than taking
 	// the Seat the failed takeover would have freed.
 	_, carolAcc := joinAndNegotiate(t, ts, "room-a", "carol")
-	if got := seatFromLayout(t, carolAcc.Layout); got != 3 {
+	if got := testkit.SeatFromLayout(t, carolAcc.Layout); got != 3 {
 		t.Errorf("carol seat = %d, want 3 (bob's Seat 2 kept by the restored Room)", got)
 	}
 	again.Close()
@@ -165,50 +164,46 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 // would evict a Member for the rest of the Room's life, because nobody else can
 // claim the Seat and the Member's own retry is the only way back.
 func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
 	joinAndNegotiate(t, ts, "room-a", "alice")
 	joinAndNegotiate(t, ts, "room-a", "bob")
 
-	fake.mu.Lock()
-	fake.alreadyPublishingTimes = 1000000
-	fake.mu.Unlock()
+	fake.SetAlreadyPublishing(1000000)
 
 	// First attempt spends the whole budget and fails.
 	failed := dialWS(t, ts)
 	writeMsg(t, failed, joinMsg("tx-1", "room-a", "bob"))
-	var firstAcc joinAccept
+	var firstAcc protocol.JoinAccept
 	readMsg(t, failed, &firstAcc)
-	writeMsg(t, failed, offerMsg("tx-offer-1", offerFor(firstAcc.Layout)))
-	var em errorMessage
+	writeMsg(t, failed, offerMsg("tx-offer-1", testkit.OfferFor(firstAcc.Layout)))
+	var em protocol.ErrorMessage
 	readMsg(t, failed, &em)
-	if em.Code != ErrCodeZLMError {
-		t.Fatalf("first takeover got %+v, want %s", em, ErrCodeZLMError)
+	if em.Code != protocol.ErrCodeZLMError {
+		t.Fatalf("first takeover got %+v, want %s", em, protocol.ErrCodeZLMError)
 	}
 	failed.Close()
 
 	// The media plane releases the source; the Member retries on a new socket.
-	fake.mu.Lock()
-	fake.alreadyPublishingTimes = 0
-	fake.mu.Unlock()
+	fake.SetAlreadyPublishing(0)
 
 	recovered := dialWS(t, ts)
 	writeMsg(t, recovered, joinMsg("tx-2", "room-a", "bob"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, recovered, &acc)
-	if acc.Method != methodJoinAccept {
+	if acc.Method != protocol.MethodJoinAccept {
 		t.Fatalf("retry after a spent budget got %+v, want join_accept", acc)
 	}
-	if got := seatFromLayout(t, acc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, acc.Layout); got != 2 {
 		t.Errorf("recovered bob seat = %d, want 2 (the Seat was never released)", got)
 	}
-	writeMsg(t, recovered, offerMsg("tx-offer-2", offerFor(acc.Layout)))
-	var ans answerMessage
+	writeMsg(t, recovered, offerMsg("tx-offer-2", testkit.OfferFor(acc.Layout)))
+	var ans protocol.Answer
 	readMsg(t, recovered, &ans)
-	if ans.Method != methodAnswer {
+	if ans.Method != protocol.MethodAnswer {
 		t.Fatalf("recovered takeover got %+v, want answer", ans)
 	}
 	recovered.Close()
@@ -218,8 +213,8 @@ func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
 // nothing has no deregistration event to wait for, so the takeover must not
 // wait on one. The join completes promptly.
 func TestTakeoverOfNeverPublishedMemberDoesNotWait(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -237,14 +232,14 @@ func TestTakeoverOfNeverPublishedMemberDoesNotWait(t *testing.T) {
 // TestRoomAtCapacityAcceptsReconnect: the membership count is unchanged by a
 // takeover, so a full Room still accepts its own Member back.
 func TestRoomAtCapacityAcceptsReconnect(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 2
 		c.ZLMURL = fake.URL()
 	})
 	joinAndNegotiate(t, ts, "room-a", "alice")
 	bob, bobAcc := joinAndNegotiate(t, ts, "room-a", "bob")
-	if got := seatFromLayout(t, bobAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, bobAcc.Layout); got != 2 {
 		t.Fatalf("bob seat = %d, want 2", got)
 	}
 
@@ -253,10 +248,10 @@ func TestRoomAtCapacityAcceptsReconnect(t *testing.T) {
 	// The Room is full (alice + bob's declaration). Bob's reconnect is
 	// admitted, not rejected as ROOM_FULL.
 	again, againAcc := joinAndNegotiate(t, ts, "room-a", "bob")
-	if againAcc.Method != methodJoinAccept {
+	if againAcc.Method != protocol.MethodJoinAccept {
 		t.Fatalf("reconnect into a full Room got %+v, want join_accept", againAcc)
 	}
-	if got := seatFromLayout(t, againAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
 		t.Errorf("reconnected bob seat = %d, want 2", got)
 	}
 	again.Close()
@@ -266,8 +261,8 @@ func TestRoomAtCapacityAcceptsReconnect(t *testing.T) {
 // updated table per remaining Member — not one for the departure and another
 // for the return — and the newcomer's stream appears in the original Seat.
 func TestTakeoverTellsTheOthersExactlyOnce(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -296,8 +291,8 @@ func TestTakeoverTellsTheOthersExactlyOnce(t *testing.T) {
 // user_id leave exactly one Member in that Seat — a later ordinary join by a
 // different user lands in the next free Seat, proving the Seat is single.
 func TestTakeoverLeavesOneMemberInTheSeat(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -305,16 +300,16 @@ func TestTakeoverLeavesOneMemberInTheSeat(t *testing.T) {
 	joinAndNegotiate(t, ts, "room-a", "bob")
 	first, firstAcc := joinAndNegotiate(t, ts, "room-a", "bob")
 	second, secondAcc := joinAndNegotiate(t, ts, "room-a", "bob")
-	if got := seatFromLayout(t, firstAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, firstAcc.Layout); got != 2 {
 		t.Errorf("first reconnect seat = %d, want 2", got)
 	}
-	if got := seatFromLayout(t, secondAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, secondAcc.Layout); got != 2 {
 		t.Errorf("second reconnect seat = %d, want 2", got)
 	}
 
 	// One bob, not two: a new user takes Seat 3, and Seat 1 stays alice's.
 	_, carolAcc := joinAndNegotiate(t, ts, "room-a", "carol")
-	if got := seatFromLayout(t, carolAcc.Layout); got != 3 {
+	if got := testkit.SeatFromLayout(t, carolAcc.Layout); got != 3 {
 		t.Errorf("carol seat = %d, want 3 (one bob only)", got)
 	}
 	first.Close()

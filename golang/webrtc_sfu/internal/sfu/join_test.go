@@ -2,38 +2,28 @@ package sfu
 
 import (
 	"fmt"
-	"net/http/httptest"
 	"testing"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
+	"net/http/httptest"
 )
 
 // The join transaction (spec 入场事务): the offer is linted against the
-// Layout first, negotiated, every Member's whole Seat table is bound, and the
-// answer is delivered only after every binding has succeeded.
+// layout.Layout first, negotiated, every Member's whole Seat table is bound, and the
 
-func offerMsg(txn, sdp string) map[string]any {
-	return map[string]any{"method": "offer", "transaction_id": txn, "sdp": sdp}
-}
-
-// answerFor builds the answer SDP the fake returns: the Layout's m-lines
+// answerFor builds the answer SDP the fake returns: the layout.Layout's m-lines
 // mirrored with the directions flipped, the way a real answer mirrors an
 // offer.
-func answerFor(l Layout) string {
-	sections := make([]sdpSection, 0, len(l.Mids))
-	for _, m := range l.Mids {
-		dir := directionRecvonly
-		if m.Direction == directionRecvonly {
-			dir = directionSendonly
-		}
-		sections = append(sections, sdpSection{kind: m.Type, mid: m.Mid, direction: dir})
-	}
-	return makeSDP(sections)
-}
 
 func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	answer := answerFor(buildLayout(3, 1)) // any 6-m-line answer: only the count is checked
-	fake.answerSDP = answer
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	answer := testkit.AnswerFor(layout.Build(3, 1)) // any 6-m-line answer: only the count is checked
+	fake.AnswerSDP = answer
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -41,15 +31,15 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	// alice joins and offers.
 	alice := dialWS(t, ts)
 	writeMsg(t, alice, joinMsg("tx-a", "room-a", "alice"))
-	var aliceAcc joinAccept
+	var aliceAcc protocol.JoinAccept
 	readMsg(t, alice, &aliceAcc)
-	offerA := offerFor(aliceAcc.Layout)
+	offerA := testkit.OfferFor(aliceAcc.Layout)
 
 	fake.ResetRequests()
 	writeMsg(t, alice, offerMsg("tx-a-offer", offerA))
-	var aliceAns answerMessage
+	var aliceAns protocol.Answer
 	readMsg(t, alice, &aliceAns)
-	if aliceAns.Method != methodAnswer || aliceAns.TransactionID != "tx-a-offer" {
+	if aliceAns.Method != protocol.MethodAnswer || aliceAns.TransactionID != "tx-a-offer" {
 		t.Fatalf("alice got %+v, want answer echoing tx-a-offer", aliceAns)
 	}
 	if aliceAns.SDP != answer {
@@ -63,17 +53,17 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	if len(reqs) != 2 {
 		t.Fatalf("media plane got %d requests, want 2 (negotiate + bind): %+v", len(reqs), reqs)
 	}
-	assertRequest(t, reqs[0], "POST", "/index/api/webrtc")
+	fakeplane.AssertRequest(t, reqs[0], "POST", "/index/api/webrtc")
 	if q := reqs[0].Query; q.Get("app") != "room-a" || q.Get("stream") != "alice" {
 		t.Errorf("negotiate query = %v, want app=room-a&stream=alice", q)
 	}
-	if trimForCompare(reqs[0].Body) != trimForCompare(offerA) {
+	if fakeplane.TrimForCompare(reqs[0].Body) != fakeplane.TrimForCompare(offerA) {
 		t.Errorf("negotiate body = %q, want the offer SDP", reqs[0].Body)
 	}
-	assertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
+	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
 	// alice holds Seat 1: her table is Seats 2 and 3, both vacant, carried
 	// as empty declarations rather than skipped.
-	bodyIsJSON(t, reqs[1], `{"id":"transport-1","seats":[
+	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-1","seats":[
 		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
 		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
@@ -82,15 +72,15 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	// included.
 	bob := dialWS(t, ts)
 	writeMsg(t, bob, joinMsg("tx-b", "room-a", "bob"))
-	var bobAcc joinAccept
+	var bobAcc protocol.JoinAccept
 	readMsg(t, bob, &bobAcc)
-	offerB := offerFor(bobAcc.Layout)
+	offerB := testkit.OfferFor(bobAcc.Layout)
 
 	fake.ResetRequests()
 	writeMsg(t, bob, offerMsg("tx-b-offer", offerB))
-	var bobAns answerMessage
+	var bobAns protocol.Answer
 	readMsg(t, bob, &bobAns)
-	if bobAns.Method != methodAnswer || bobAns.SDP != answer || bobAns.TransportID != "transport-2" {
+	if bobAns.Method != protocol.MethodAnswer || bobAns.SDP != answer || bobAns.TransportID != "transport-2" {
 		t.Fatalf("bob got %+v, want answer with the media plane SDP and transport-2", bobAns)
 	}
 
@@ -98,20 +88,20 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	if len(reqs) != 3 {
 		t.Fatalf("media plane got %d requests, want 3 (negotiate + 2 binds): %+v", len(reqs), reqs)
 	}
-	assertRequest(t, reqs[0], "POST", "/index/api/webrtc")
+	fakeplane.AssertRequest(t, reqs[0], "POST", "/index/api/webrtc")
 	if q := reqs[0].Query; q.Get("app") != "room-a" || q.Get("stream") != "bob" {
 		t.Errorf("negotiate query = %v, want app=room-a&stream=bob", q)
 	}
 	// The newcomer's own table first: every Seat but their own, stream ==
 	// user_id, vacant Seats as empty declarations.
-	assertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
-	bodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
+	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webrtc_sfu_bind")
+	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"alice","stream":"alice"},
 		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 	// Then the existing Member's whole table on their own transport.
-	assertRequest(t, reqs[2], "POST", "/index/api/webrtc_sfu_bind")
-	bodyIsJSON(t, reqs[2], `{"id":"transport-1","seats":[
+	fakeplane.AssertRequest(t, reqs[2], "POST", "/index/api/webrtc_sfu_bind")
+	fakeplane.BodyIsJSON(t, reqs[2], `{"id":"transport-1","seats":[
 		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"},
 		{"seat_id":"3","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
@@ -120,22 +110,22 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 func TestJoinCompletesWithUnresolvedBinds(t *testing.T) {
 	// Every echoed Seat is resolved=false — the documented late-publisher
 	// state. The join must complete and deliver the answer anyway.
-	fake := newFakeMediaPlane(t)
-	fake.answerSDP = answerFor(buildLayout(2, 1))
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	fake.AnswerSDP = testkit.AnswerFor(layout.Build(2, 1))
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 2
 		c.ZLMURL = fake.URL()
 	})
 
 	conn := dialWS(t, ts)
 	writeMsg(t, conn, joinMsg("", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, conn, &acc)
 
-	writeMsg(t, conn, offerMsg("tx", offerFor(acc.Layout)))
-	var ans answerMessage
+	writeMsg(t, conn, offerMsg("tx", testkit.OfferFor(acc.Layout)))
+	var ans protocol.Answer
 	readMsg(t, conn, &ans)
-	if ans.Method != methodAnswer {
+	if ans.Method != protocol.MethodAnswer {
 		t.Fatalf("got %+v, want answer despite unresolved binds", ans)
 	}
 }
@@ -146,47 +136,47 @@ func TestJoinCompletesWithUnresolvedBinds(t *testing.T) {
 // Member stays joined and may retry with a corrected offer.
 
 func TestOfferLintRejectsWithoutTouchingMediaPlane(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	fake.answerSDP = answerFor(buildLayout(3, 1))
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	fake.AnswerSDP = testkit.AnswerFor(layout.Build(3, 1))
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
 
 	conn := dialWS(t, ts)
 	writeMsg(t, conn, joinMsg("", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, conn, &acc)
-	offer := offerFor(acc.Layout)
-	sections := sectionsOf(offer)
+	offer := testkit.OfferFor(acc.Layout)
+	sections := testkit.SectionsOf(offer)
 
-	unknownMid := func(in []sdpSection) []sdpSection {
-		out := append([]sdpSection(nil), in...)
-		out[len(out)-1].mid = "99"
+	unknownMid := func(in []testkit.Section) []testkit.Section {
+		out := append([]testkit.Section(nil), in...)
+		out[len(out)-1].Mid = "99"
 		return out
 	}
-	wrongDirection := func(in []sdpSection) []sdpSection {
-		out := append([]sdpSection(nil), in...)
-		out[0].direction = directionRecvonly // uplink must be sendonly
+	wrongDirection := func(in []testkit.Section) []testkit.Section {
+		out := append([]testkit.Section(nil), in...)
+		out[0].Direction = layout.DirectionRecvonly // uplink must be sendonly
 		return out
 	}
 
 	cases := []struct {
 		name   string
 		code   string
-		mutate func([]sdpSection) []sdpSection
+		mutate func([]testkit.Section) []testkit.Section
 	}{
-		{name: "m-line count differs", code: ErrCodeBadLayout, mutate: dropLastOf},
-		{name: "mid set differs", code: ErrCodeBadLayout, mutate: unknownMid},
-		{name: "direction differs", code: ErrCodeBadDirection, mutate: wrongDirection},
+		{name: "m-line count differs", code: protocol.ErrCodeBadLayout, mutate: testkit.DropLast},
+		{name: "mid set differs", code: protocol.ErrCodeBadLayout, mutate: unknownMid},
+		{name: "direction differs", code: protocol.ErrCodeBadDirection, mutate: wrongDirection},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			fake.ResetRequests()
-			writeMsg(t, conn, offerMsg("tx-bad", makeSDP(c.mutate(sections))))
-			var em errorMessage
+			writeMsg(t, conn, offerMsg("tx-bad", testkit.MakeSDP(c.mutate(sections))))
+			var em protocol.ErrorMessage
 			readMsg(t, conn, &em)
-			if em.Method != methodError || em.Code != c.code {
+			if em.Method != protocol.MethodError || em.Code != c.code {
 				t.Fatalf("got %+v, want error %s", em, c.code)
 			}
 			if em.TransactionID != "tx-bad" {
@@ -202,9 +192,9 @@ func TestOfferLintRejectsWithoutTouchingMediaPlane(t *testing.T) {
 	// conforming offer completes the transaction.
 	fake.ResetRequests()
 	writeMsg(t, conn, offerMsg("tx-ok", offer))
-	var ans answerMessage
+	var ans protocol.Answer
 	readMsg(t, conn, &ans)
-	if ans.Method != methodAnswer {
+	if ans.Method != protocol.MethodAnswer {
 		t.Fatalf("got %+v, want answer after a corrected offer", ans)
 	}
 	if len(fake.Requests()) == 0 {
@@ -245,18 +235,18 @@ func TestOfferRollbackMatrix(t *testing.T) {
 			for attempt := 1; attempt <= 2; attempt++ {
 				bob := dialWS(t, ts)
 				writeMsg(t, bob, joinMsg("", "room-a", "bob"))
-				var bobAcc joinAccept
+				var bobAcc protocol.JoinAccept
 				readMsg(t, bob, &bobAcc)
 
 				fake.ResetRequests()
-				fake.bindFailures = append(fake.bindFailures, c.fail...)
-				fake.dropAnsMLine = c.dropAnsMLine
+				fake.BindFailures = append(fake.BindFailures, c.fail...)
+				fake.DropAnsMLine = c.dropAnsMLine
 				txn := fmt.Sprintf("tx-bad-%d", attempt)
-				writeMsg(t, bob, offerMsg(txn, offerFor(bobAcc.Layout)))
-				var em errorMessage
+				writeMsg(t, bob, offerMsg(txn, testkit.OfferFor(bobAcc.Layout)))
+				var em protocol.ErrorMessage
 				readMsg(t, bob, &em)
-				if em.Method != methodError || em.Code != ErrCodeZLMError {
-					t.Fatalf("attempt %d: got %+v, want error %s", attempt, em, ErrCodeZLMError)
+				if em.Method != protocol.MethodError || em.Code != protocol.ErrCodeZLMError {
+					t.Fatalf("attempt %d: got %+v, want error %s", attempt, em, protocol.ErrCodeZLMError)
 				}
 				if em.TransactionID != txn {
 					t.Errorf("transaction_id = %q, want %s", em.TransactionID, txn)
@@ -269,7 +259,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 				if len(reqs) == 0 {
 					t.Fatal("a failed join produced no media-plane requests")
 				}
-				assertRequest(t, reqs[0], "POST", "/index/api/webrtc") // negotiate
+				fakeplane.AssertRequest(t, reqs[0], "POST", "/index/api/webrtc") // negotiate
 
 				// The binds attempted before the rollback, and the restore
 				// pushes that follow it. The newcomer's own failing bind
@@ -284,7 +274,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 				if c.dropAnsMLine {
 					wantBinds, wantRestores = 0, 0
 				}
-				binds := filterMethodPath(reqs, "POST", "/index/api/webrtc_sfu_bind")
+				binds := fakeplane.Filter(reqs, "POST", "/index/api/webrtc_sfu_bind")
 				if len(binds) != wantBinds+wantRestores {
 					t.Fatalf("attempt %d: media plane got %d binds, want %d (%d attempted + %d restored): %+v",
 						attempt, len(binds), wantBinds+wantRestores, wantBinds, wantRestores, binds)
@@ -292,7 +282,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 
 				// The rollback deleted the newcomer's transport — and
 				// nothing else did.
-				deletes := filterMethodPath(reqs, "DELETE", "/index/api/delete_webrtc")
+				deletes := fakeplane.Filter(reqs, "DELETE", "/index/api/delete_webrtc")
 				if len(deletes) != 1 {
 					t.Fatalf("attempt %d: got %d deletes, want exactly 1: %+v", attempt, len(deletes), deletes)
 				}
@@ -307,7 +297,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 					// table: the newcomer's Seat vacant again, as an empty
 					// declaration, not skipped.
 					restore := binds[len(binds)-1]
-					bodyIsJSON(t, restore, `{"id":"transport-1","seats":[
+					fakeplane.BodyIsJSON(t, restore, `{"id":"transport-1","seats":[
 						{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 					]}`)
 					if attempt > 1 && restore.Body != lastRestore {
@@ -324,19 +314,19 @@ func TestOfferRollbackMatrix(t *testing.T) {
 			// newcomer back on their Seat.
 			bob := dialWS(t, ts)
 			writeMsg(t, bob, joinMsg("", "room-a", "bob"))
-			var bobAcc joinAccept
+			var bobAcc protocol.JoinAccept
 			readMsg(t, bob, &bobAcc)
 
 			fake.ResetRequests()
-			fake.dropAnsMLine = false
-			writeMsg(t, bob, offerMsg("tx-good", offerFor(bobAcc.Layout)))
-			var ans answerMessage
+			fake.DropAnsMLine = false
+			writeMsg(t, bob, offerMsg("tx-good", testkit.OfferFor(bobAcc.Layout)))
+			var ans protocol.Answer
 			readMsg(t, bob, &ans)
-			if ans.Method != methodAnswer {
+			if ans.Method != protocol.MethodAnswer {
 				t.Fatalf("after rollback: got %+v, want answer on retry", ans)
 			}
-			binds := filterMethodPath(fake.Requests(), "POST", "/index/api/webrtc_sfu_bind")
-			bodyIsJSON(t, binds[len(binds)-1], `{"id":"transport-1","seats":[
+			binds := fakeplane.Filter(fake.Requests(), "POST", "/index/api/webrtc_sfu_bind")
+			fakeplane.BodyIsJSON(t, binds[len(binds)-1], `{"id":"transport-1","seats":[
 				{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"}
 			]}`)
 		})
@@ -346,21 +336,21 @@ func TestOfferRollbackMatrix(t *testing.T) {
 // roomWithAlice starts a two-seat room with alice joined and negotiated on
 // transport-1, her table bound once. The rollback tests drive bob's failed
 // join attempts against it.
-func roomWithAlice(t *testing.T) (*fakeMediaPlane, *httptest.Server) {
+func roomWithAlice(t *testing.T) (*fakeplane.Plane, *httptest.Server) {
 	t.Helper()
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 2
 		c.ZLMURL = fake.URL()
 	})
 	alice := dialWS(t, ts)
 	writeMsg(t, alice, joinMsg("", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, alice, &acc)
-	writeMsg(t, alice, offerMsg("tx-a", offerFor(acc.Layout)))
-	var ans answerMessage
+	writeMsg(t, alice, offerMsg("tx-a", testkit.OfferFor(acc.Layout)))
+	var ans protocol.Answer
 	readMsg(t, alice, &ans)
-	if ans.Method != methodAnswer || ans.TransportID != "transport-1" {
+	if ans.Method != protocol.MethodAnswer || ans.TransportID != "transport-1" {
 		t.Fatalf("alice got %+v, want answer with transport-1", ans)
 	}
 	return fake, ts
@@ -368,12 +358,3 @@ func roomWithAlice(t *testing.T) (*fakeMediaPlane, *httptest.Server) {
 
 // filterMethodPath returns the recorded requests matching method and path, in
 // arrival order.
-func filterMethodPath(reqs []fakeRequest, method, path string) []fakeRequest {
-	var out []fakeRequest
-	for _, r := range reqs {
-		if r.Method == method && r.Path == path {
-			out = append(out, r)
-		}
-	}
-	return out
-}

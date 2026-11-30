@@ -1,6 +1,11 @@
 package sfu
 
-import "strconv"
+import (
+	"strconv"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
+)
 
 // The seat_update broadcast (design doc section 6.2): each Member receives the
 // whole Room — Seats 1..max_peers except their own Slot, in Seat order — never
@@ -28,25 +33,25 @@ type seatUpdateEntry struct {
 // seatUpdateMessage is the seat_update frame: the whole Room except the
 // recipient's own Slot.
 type seatUpdateMessage struct {
-	serverHeader
+	protocol.Header
 	Seats []seatUpdateEntry `json:"seats"`
 }
 
 // buildSeatUpdate builds one recipient's snapshot: every Seat of 1..maxPeers
 // except the recipient's own Slot, in Seat order. A Member's own Slot never
 // appears in their table.
-func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]seatState) []seatUpdateEntry {
+func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]room.SeatState) []seatUpdateEntry {
 	out := make([]seatUpdateEntry, 0, maxPeers-1)
 	for k := 1; k <= maxPeers; k++ {
 		if k == ownSeat {
 			continue
 		}
 		entry := seatUpdateEntry{SeatID: strconv.Itoa(k)}
-		if st := seats[k]; st.userID != "" {
-			user := st.userID
+		if st := seats[k]; st.UserID != "" {
+			user := st.UserID
 			entry.UserID = &user
 			entry.Stream = &user
-			entry.Resolved = st.resolved
+			entry.Resolved = st.Resolved
 		}
 		out = append(out, entry)
 	}
@@ -58,7 +63,7 @@ func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]seatState) []seatUpdat
 // so fan-out cannot block on a slow peer. A full queue means the Member is not
 // keeping up: the session is disconnected, which runs the eager-leave path.
 func (s *session) sendSeatUpdate(seats []seatUpdateEntry) {
-	msg := seatUpdateMessage{serverHeader: serverHeader{Method: methodSeatUpdate}, Seats: seats}
+	msg := seatUpdateMessage{Header: protocol.Header{Method: protocol.MethodSeatUpdate}, Seats: seats}
 	if s.outbox.push(msg) {
 		return
 	}
@@ -90,21 +95,20 @@ func (s *session) drainOutbox() {
 // broadcastSeatUpdate delivers each remaining Member their whole-Room
 // snapshot. Every remaining Member is updated, negotiated or not: the table
 // is what the client renders from.
-// broadcastSeatUpdate pushes the same table to every Member in recipients.
-func (srv *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]seatState, recipients []memberState) {
-	srv.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, "")
+func (s *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState) {
+	s.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, "")
 }
 
 // broadcastSeatUpdateExcept pushes the table to every Member in recipients but
 // exclude, who already has it. The exclusion is what keeps a post-entry fan-out
 // from sending the entering Member the same table twice.
-func (srv *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats map[int]seatState, recipients []memberState, exclude string) {
+func (s *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState, exclude string) {
 	for _, m := range recipients {
-		if m.userID == exclude {
+		if m.UserID == exclude {
 			continue
 		}
-		if sess := srv.sessionFor(roomID, m.userID); sess != nil {
-			sess.sendSeatUpdate(buildSeatUpdate(maxPeers, m.seat, seats))
+		if sess := s.sessionFor(roomID, m.UserID); sess != nil {
+			sess.sendSeatUpdate(buildSeatUpdate(maxPeers, m.Seat, seats))
 		}
 	}
 }
@@ -116,19 +120,19 @@ func (srv *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats 
 // is then excluded from the broadcast, so nobody receives the same table twice
 // — which is also what makes a takeover's return exactly one update per Member
 // (story 19).
-func (srv *server) publishSeatTables(roomID, userID string) {
-	snap := srv.rooms.RoomState(roomID)
+func (s *server) publishSeatTables(roomID, userID string) {
+	snap := s.rooms.RoomState(roomID)
 	if snap == nil {
 		return
 	}
-	me := memberOf(snap.members, userID)
+	me := memberOf(snap.Members, userID)
 	if me == nil {
 		return
 	}
-	if sess := srv.sessionFor(roomID, userID); sess != nil {
-		sess.sendSeatUpdate(buildSeatUpdate(snap.maxPeers, me.seat, snap.seats))
+	if sess := s.sessionFor(roomID, userID); sess != nil {
+		sess.sendSeatUpdate(buildSeatUpdate(snap.MaxPeers, me.Seat, snap.Seats))
 	}
-	srv.broadcastSeatUpdateExcept(roomID, snap.maxPeers, snap.seats, snap.members, userID)
+	s.broadcastSeatUpdateExcept(roomID, snap.MaxPeers, snap.Seats, snap.Members, userID)
 }
 
 // sessionKey addresses one Member's registered session.
@@ -136,28 +140,28 @@ func sessionKey(roomID, userID string) string { return roomID + "\x00" + userID 
 
 // registerSession installs the session as the WS delivery target for its
 // Member's seat_update frames. It is called the moment a join succeeds.
-func (srv *server) registerSession(roomID, userID string, sess *session) {
-	srv.sessionsMu.Lock()
-	defer srv.sessionsMu.Unlock()
-	srv.sessions[sessionKey(roomID, userID)] = sess
+func (s *server) registerSession(roomID, userID string, sess *session) {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	s.sessions[sessionKey(roomID, userID)] = sess
 }
 
 // unregisterSession removes the session's registration if it is still the
 // registered one, so a connection ending can never detach a later Member of
 // the same user_id.
-func (srv *server) unregisterSession(roomID, userID string, sess *session) {
-	srv.sessionsMu.Lock()
-	defer srv.sessionsMu.Unlock()
+func (s *server) unregisterSession(roomID, userID string, sess *session) {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
 	key := sessionKey(roomID, userID)
-	if srv.sessions[key] == sess {
-		delete(srv.sessions, key)
+	if s.sessions[key] == sess {
+		delete(s.sessions, key)
 	}
 }
 
 // sessionFor returns the registered session for a Member, or nil when there
 // is none (nothing can be delivered then).
-func (srv *server) sessionFor(roomID, userID string) *session {
-	srv.sessionsMu.Lock()
-	defer srv.sessionsMu.Unlock()
-	return srv.sessions[sessionKey(roomID, userID)]
+func (s *server) sessionFor(roomID, userID string) *session {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	return s.sessions[sessionKey(roomID, userID)]
 }

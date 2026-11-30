@@ -1,14 +1,18 @@
-package sfu
+package room
 
 import (
 	"regexp"
 	"strconv"
 	"sync"
 	"testing"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
 )
 
-// joinRoom performs one registry operation and reports the Member's Seat as
-// revealed by the hole in their Layout, plus the error code when rejected.
+// roomStep is one registry operation and the Member's Seat as revealed by the
+// hole in their Layout, plus the error code when rejected.
 type roomStep struct {
 	kind     string // "join" or "leave"
 	user     string
@@ -18,12 +22,12 @@ type roomStep struct {
 
 func runRoomSteps(t *testing.T, maxPeers int, steps []roomStep) {
 	t.Helper()
-	reg := newRoomRegistry(maxPeers)
+	reg := NewRegistry(maxPeers)
 	const roomID = "room-a"
 	for i, s := range steps {
 		switch s.kind {
 		case "join":
-			_, layout, err := reg.Join(roomID, s.user)
+			_, l, err := reg.Join(roomID, s.user)
 			if s.wantErr != "" {
 				je, ok := err.(*JoinError)
 				if !ok {
@@ -38,8 +42,8 @@ func runRoomSteps(t *testing.T, maxPeers int, steps []roomStep) {
 				t.Fatalf("step %d (%s %s): %v", i, s.kind, s.user, err)
 			}
 			if s.wantSeat != 0 {
-				if got := seatFromLayout(t, layout); got != s.wantSeat {
-					t.Fatalf("step %d (%s %s): seat = %d, want %d (mids %v)", i, s.kind, s.user, got, s.wantSeat, layout.Mids)
+				if got := testkit.SeatFromLayout(t, l); got != s.wantSeat {
+					t.Fatalf("step %d (%s %s): seat = %d, want %d (mids %v)", i, s.kind, s.user, got, s.wantSeat, l.Mids)
 				}
 			}
 		case "leave":
@@ -84,13 +88,13 @@ func TestRoomSeatAllocation(t *testing.T) {
 			steps: []roomStep{
 				{kind: "join", user: "alice", wantSeat: 1},
 				{kind: "join", user: "bob", wantSeat: 2},
-				{kind: "join", user: "carol", wantErr: ErrCodeRoomFull},
+				{kind: "join", user: "carol", wantErr: protocol.ErrCodeRoomFull},
 				// The rejected join consumed nothing: one leave frees
 				// exactly one seat, and the room is full again at two.
-				{kind: "join", user: "carol", wantErr: ErrCodeRoomFull},
+				{kind: "join", user: "carol", wantErr: protocol.ErrCodeRoomFull},
 				{kind: "leave", user: "alice"},
 				{kind: "join", user: "carol", wantSeat: 1},
-				{kind: "join", user: "dave", wantErr: ErrCodeRoomFull},
+				{kind: "join", user: "dave", wantErr: protocol.ErrCodeRoomFull},
 			},
 		},
 		{
@@ -120,7 +124,7 @@ func TestRoomSeatAllocation(t *testing.T) {
 			maxPeers: 3,
 			steps: []roomStep{
 				{kind: "join", user: "alice", wantSeat: 1},
-				{kind: "join", user: "alice", wantErr: ErrCodeDuplicateUser},
+				{kind: "join", user: "alice", wantErr: protocol.ErrCodeDuplicateUser},
 				{kind: "join", user: "bob", wantSeat: 2},
 			},
 		},
@@ -142,7 +146,7 @@ func TestRoomSeatAllocation(t *testing.T) {
 }
 
 func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
-	reg := newRoomRegistry(3)
+	reg := NewRegistry(3)
 	_, alice, err := reg.Join("room-a", "alice")
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +154,7 @@ func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
 	if got := len(alice.Mids); got != 6 {
 		t.Fatalf("alice got %d mids, want 6", got)
 	}
-	mids := midSet(alice)
+	mids := testkit.MidSet(alice)
 	// Seat 3 is unoccupied but keeps its Slot pair (6, 7) in alice's Layout.
 	if !mids["6"] || !mids["7"] {
 		t.Errorf("empty seat 3 slot missing from alice's layout: %v", alice.Mids)
@@ -162,7 +166,7 @@ func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
 }
 
 func TestJoinGeneratesRoomID(t *testing.T) {
-	reg := newRoomRegistry(3)
+	reg := NewRegistry(3)
 	generated := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 	id1, layout1, err := reg.Join("", "alice")
@@ -172,7 +176,7 @@ func TestJoinGeneratesRoomID(t *testing.T) {
 	if !generated.MatchString(id1) {
 		t.Errorf("generated room_id %q violates the permitted character set", id1)
 	}
-	if got := seatFromLayout(t, layout1); got != 1 {
+	if got := testkit.SeatFromLayout(t, layout1); got != 1 {
 		t.Errorf("alice seat = %d, want 1", got)
 	}
 
@@ -190,7 +194,7 @@ func TestJoinGeneratesRoomID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := seatFromLayout(t, layout3); got != 2 {
+	if got := testkit.SeatFromLayout(t, layout3); got != 2 {
 		t.Errorf("carol seat = %d, want 2 in generated room %q", got, id1)
 	}
 }
@@ -212,14 +216,14 @@ func TestJoinRejectsBadIDs(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			reg := newRoomRegistry(3)
+			reg := NewRegistry(3)
 			_, _, err := reg.Join(c.roomID, c.userID)
 			je, ok := err.(*JoinError)
 			if !ok {
 				t.Fatalf("err = %v (%T), want JoinError", err, err)
 			}
-			if je.Code != ErrCodeInvalidArgument {
-				t.Errorf("code = %s, want %s", je.Code, ErrCodeInvalidArgument)
+			if je.Code != protocol.ErrCodeInvalidArgument {
+				t.Errorf("code = %s, want %s", je.Code, protocol.ErrCodeInvalidArgument)
 			}
 		})
 	}
@@ -227,8 +231,8 @@ func TestJoinRejectsBadIDs(t *testing.T) {
 
 func TestConcurrentJoinsGetDistinctSeats(t *testing.T) {
 	const maxPeers = 9
-	reg := newRoomRegistry(maxPeers)
-	layouts := make([]Layout, maxPeers)
+	reg := NewRegistry(maxPeers)
+	layouts := make([]layout.Layout, maxPeers)
 	errs := make([]error, maxPeers)
 	var wg sync.WaitGroup
 	for i := 0; i < maxPeers; i++ {
@@ -245,7 +249,7 @@ func TestConcurrentJoinsGetDistinctSeats(t *testing.T) {
 			t.Errorf("user-%d: %v", i, errs[i])
 			continue
 		}
-		s := seatFromLayout(t, layouts[i])
+		s := testkit.SeatFromLayout(t, layouts[i])
 		if seen[s] {
 			t.Errorf("seat %d handed to more than one Member", s)
 		}
@@ -253,5 +257,61 @@ func TestConcurrentJoinsGetDistinctSeats(t *testing.T) {
 	}
 	if len(seen) != maxPeers {
 		t.Errorf("got %d distinct seats, want %d", len(seen), maxPeers)
+	}
+}
+
+func TestPublishGateVerdicts(t *testing.T) {
+	reg := NewRegistry(2)
+	// room-a keeps a spare Seat, so an undeclared user is rejected for being
+	// undeclared rather than for capacity.
+	if _, _, err := reg.Join("room-a", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	// room-b is full, so any further publisher could never fit.
+	for _, user := range []string{"bob", "carol"} {
+		if _, _, err := reg.Join("room-b", user); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A declared Member publishing their own stream is allowed, even at
+	// capacity: they already hold a Seat.
+	if verdict := reg.PublishGate("room-b", "bob"); verdict != "" {
+		t.Errorf("declared Member verdict = %q, want an empty verdict", verdict)
+	}
+	// An unknown Room, an undeclared user in a Room with room to spare, and a
+	// full Room each get a non-empty verdict, and they are distinct: a log
+	// line tells the three apart.
+	reasons := map[string]string{
+		"unknown room":    reg.PublishGate("ghost", "alice"),
+		"undeclared user": reg.PublishGate("room-a", "mallory"),
+		"at capacity":     reg.PublishGate("room-b", "dave"),
+	}
+	seen := map[string]string{}
+	for name, verdict := range reasons {
+		if verdict == "" {
+			t.Fatalf("%s verdict is empty, want a rejection reason", name)
+		}
+		if other, dup := seen[verdict]; dup {
+			t.Errorf("%s shares its verdict %q with %s", name, verdict, other)
+		}
+		seen[verdict] = name
+	}
+}
+
+func TestClearDropsEveryRoom(t *testing.T) {
+	reg := NewRegistry(3)
+	if _, _, err := reg.Join("room-a", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reg.Join("room-b", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.Len(); got != 2 {
+		t.Fatalf("registry holds %d rooms, want 2", got)
+	}
+	reg.Clear()
+	if got := reg.Len(); got != 0 {
+		t.Fatalf("registry holds %d rooms after Clear, want 0", got)
 	}
 }

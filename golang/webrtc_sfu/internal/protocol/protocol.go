@@ -1,0 +1,112 @@
+// Package protocol is the wire contract between a client and the Signaling
+// Service: the WebSocket method names, the message envelopes both directions
+// use, and the error codes a rejection carries.
+//
+// Nothing here has behaviour. Keeping it separate is what lets the Signaling
+// Service and the tests that speak the protocol talk about the same names
+// without either depending on the other.
+package protocol
+
+import "github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+
+// WebSocket method names. Every inbound and outbound frame names itself in its
+// "method" field.
+const (
+	MethodJoin       = "join"
+	MethodOffer      = "offer"
+	MethodLeave      = "leave"
+	MethodPing       = "ping"
+	MethodJoinAccept = "join_accept"
+	MethodJoinReject = "join_reject"
+	MethodAnswer     = "answer"
+	MethodSeatUpdate = "seat_update"
+	MethodError      = "error"
+	MethodPong       = "pong"
+)
+
+// Error codes carried in join_reject and error messages. The strings are wire
+// contract: they are stable once chosen (design doc section 6.3).
+const (
+	// ErrCodeRoomFull rejects a join beyond max_peers.
+	ErrCodeRoomFull = "ROOM_FULL"
+	// ErrCodeDuplicateUser rejects a join whose user_id already exists in the
+	// Room. Takeover replaces this branch with a re-join into the same Seat.
+	ErrCodeDuplicateUser = "DUPLICATE_USER"
+	// ErrCodeInvalidArgument rejects a malformed join (bad room_id/user_id).
+	// It extends the design doc's code table, which has no invalid-argument
+	// entry.
+	ErrCodeInvalidArgument = "INVALID_ARGUMENT"
+	// ErrCodeBadLayout rejects an offer whose m-line count or mid set differs
+	// from the Member's Layout. The media plane is never called.
+	ErrCodeBadLayout = "BAD_LAYOUT"
+	// ErrCodeBadDirection rejects an offer whose per-m-line direction differs
+	// from the Member's Layout. The media plane is never called.
+	ErrCodeBadDirection = "BAD_DIRECTION"
+	// ErrCodeZLMError reports a media-plane failure in the join transaction
+	// (negotiation, binding, or a structurally wrong answer). The reason
+	// carries the media plane's message when there is one.
+	ErrCodeZLMError = "ZLM_ERROR"
+)
+
+// ClientMessage is the inbound envelope: method-specific fields are read from
+// the flat message (join carries room_id and user_id, offer carries the SDP).
+type ClientMessage struct {
+	Method        string `json:"method"`
+	TransactionID string `json:"transaction_id,omitempty"`
+	RoomID        string `json:"room_id,omitempty"`
+	UserID        string `json:"user_id,omitempty"`
+	SDP           string `json:"sdp,omitempty"`
+}
+
+// Header is shared by every outbound message and carries the transaction_id
+// echo.
+type Header struct {
+	Method        string `json:"method"`
+	TransactionID string `json:"transaction_id,omitempty"`
+}
+
+// ICEServer is one entry of join_accept's ice_servers array (the standard
+// RTCIceServer shape). The array is present but empty when the media plane
+// reports ICE disabled.
+type ICEServer struct {
+	URLs []string `json:"urls"`
+}
+
+// JoinAccept admits a Member: the Room they landed in, their id, their
+// Layout, and the ICE servers to use.
+type JoinAccept struct {
+	Header
+	RoomID     string        `json:"room_id"`
+	UserID     string        `json:"user_id"`
+	Layout     layout.Layout `json:"layout"`
+	ICEServers []ICEServer   `json:"ice_servers"`
+}
+
+// JoinReject refuses a join with its wire error code.
+type JoinReject struct {
+	Header
+	Code   string `json:"code"`
+	Reason string `json:"reason"`
+}
+
+// ErrorMessage reports a protocol or media-plane failure on an established
+// session.
+type ErrorMessage struct {
+	Header
+	Code   string `json:"code"`
+	Reason string `json:"reason"`
+}
+
+// Answer delivers the negotiated SDP and the transport id. It is sent only
+// after every Seat table has been bound, so a rolled-back join leaves the
+// client with no answer at all.
+type Answer struct {
+	Header
+	SDP         string `json:"sdp"`
+	TransportID string `json:"transport_id"`
+}
+
+// Pong answers a ping.
+type Pong struct {
+	Header
+}

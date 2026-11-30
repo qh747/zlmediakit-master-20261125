@@ -1,4 +1,4 @@
-package sfu
+package layout
 
 import (
 	"fmt"
@@ -15,22 +15,6 @@ func midSet(l Layout) map[string]bool {
 	return m
 }
 
-// seatFromLayout derives a Member's own Seat from the hole in their Layout:
-// the unique seat k whose Layout Slot pair (2k, 2k+1) is entirely absent.
-func seatFromLayout(t *testing.T, l Layout) int {
-	t.Helper()
-	mids := midSet(l)
-	for k := 1; k <= l.MaxPeers; k++ {
-		video := strconv.Itoa(2 * k)
-		audio := strconv.Itoa(2*k + 1)
-		if !mids[video] && !mids[audio] {
-			return k
-		}
-	}
-	t.Fatalf("no hole found in layout with %d mids: %v", len(l.Mids), l.Mids)
-	return 0
-}
-
 func TestBuildLayoutGolden(t *testing.T) {
 	// Design doc section 6.1: a Member holding Seat 2 in a 3-Seat Room gets
 	// mids 0, 1, 2, 3, 6, 7 (4, 5 missing). Uplink: mid 0 audio, mid 1 video.
@@ -39,7 +23,7 @@ func TestBuildLayoutGolden(t *testing.T) {
 		name     string
 		maxPeers int
 		seat     int
-		want     []LayoutMid
+		want     []Mid
 	}
 	str := func(s string) *string { return &s }
 	cases := []golden{
@@ -47,7 +31,7 @@ func TestBuildLayoutGolden(t *testing.T) {
 			name:     "3-seat room, interior seat is a hole",
 			maxPeers: 3,
 			seat:     2,
-			want: []LayoutMid{
+			want: []Mid{
 				{Mid: "0", Kind: "uplink", SeatID: nil, Type: "audio", Direction: "sendonly"},
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
 				{Mid: "2", Kind: "downlink", SeatID: str("1"), Type: "video", Direction: "recvonly"},
@@ -60,7 +44,7 @@ func TestBuildLayoutGolden(t *testing.T) {
 			name:     "2-seat room, last seat keeps mids contiguous",
 			maxPeers: 2,
 			seat:     2,
-			want: []LayoutMid{
+			want: []Mid{
 				{Mid: "0", Kind: "uplink", SeatID: nil, Type: "audio", Direction: "sendonly"},
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
 				{Mid: "2", Kind: "downlink", SeatID: str("1"), Type: "video", Direction: "recvonly"},
@@ -71,7 +55,7 @@ func TestBuildLayoutGolden(t *testing.T) {
 			name:     "2-seat room, first seat makes mids non-contiguous",
 			maxPeers: 2,
 			seat:     1,
-			want: []LayoutMid{
+			want: []Mid{
 				{Mid: "0", Kind: "uplink", SeatID: nil, Type: "audio", Direction: "sendonly"},
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
 				{Mid: "4", Kind: "downlink", SeatID: str("2"), Type: "video", Direction: "recvonly"},
@@ -81,7 +65,7 @@ func TestBuildLayoutGolden(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := buildLayout(c.maxPeers, c.seat)
+			got := Build(c.maxPeers, c.seat)
 			if got.MaxPeers != c.maxPeers {
 				t.Errorf("MaxPeers = %d, want %d", got.MaxPeers, c.maxPeers)
 			}
@@ -110,7 +94,7 @@ func TestBuildLayoutInvariants(t *testing.T) {
 	for maxPeers := 2; maxPeers <= 9; maxPeers++ {
 		for seat := 1; seat <= maxPeers; seat++ {
 			t.Run(fmt.Sprintf("max_peers=%d seat=%d", maxPeers, seat), func(t *testing.T) {
-				l := buildLayout(maxPeers, seat)
+				l := Build(maxPeers, seat)
 
 				// Total m-line count is 2 * max_peers: two Uplink plus one
 				// pair per remote Seat.
@@ -200,7 +184,7 @@ func TestBuildLayoutInvariants(t *testing.T) {
 	}
 }
 
-func findMid(t *testing.T, l Layout, mid string) LayoutMid {
+func findMid(t *testing.T, l Layout, mid string) Mid {
 	t.Helper()
 	for _, e := range l.Mids {
 		if e.Mid == mid {
@@ -208,5 +192,5 @@ func findMid(t *testing.T, l Layout, mid string) LayoutMid {
 		}
 	}
 	t.Fatalf("mid %s missing from layout %v", mid, l.Mids)
-	return LayoutMid{}
+	return Mid{}
 }

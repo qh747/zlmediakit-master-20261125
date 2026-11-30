@@ -1,4 +1,4 @@
-package sfu
+package e2e
 
 import (
 	"encoding/json"
@@ -14,6 +14,10 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/sfu"
 )
 
 // The end-to-end suite (ticket 09): a real media-plane binary plus this
@@ -245,7 +249,7 @@ func newE2ERoom(t *testing.T, binary string, directProxy bool) *e2eRoom {
 	hookBase := fmt.Sprintf("http://127.0.0.1:%d", port)
 	mp := startMediaPlane(t, binary, hookBase, directProxy)
 
-	cfg := Config{
+	cfg := config.Config{
 		Addr:        fmt.Sprintf("127.0.0.1:%d", port),
 		ZLMURL:      mp.baseURL,
 		Secret:      "e2e",
@@ -253,12 +257,11 @@ func newE2ERoom(t *testing.T, binary string, directProxy bool) *e2eRoom {
 		WWW:         t.TempDir(),
 		ReadTimeout: 30 * time.Second,
 	}
-	srv := newServer(cfg)
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		t.Fatalf("listen %s: %v", cfg.Addr, err)
 	}
-	httpSrv := &http.Server{Handler: srv.handler()}
+	httpSrv := &http.Server{Handler: sfu.NewHandler(cfg)}
 	go httpSrv.Serve(ln)
 	t.Cleanup(func() { httpSrv.Close() })
 
@@ -283,15 +286,15 @@ func TestE2EDirectProxyModes(t *testing.T) {
 			conn := room.sig.dial(t)
 
 			writeMsg(t, conn, joinMsg("tx-join", "e2e-room", "alice"))
-			var acc joinAccept
+			var acc protocol.JoinAccept
 			readMsg(t, conn, &acc)
-			if acc.Method != methodJoinAccept {
+			if acc.Method != protocol.MethodJoinAccept {
 				t.Fatalf("got %+v, want join_accept", acc)
 			}
 			writeMsg(t, conn, offerMsg("tx-offer", e2eOffer(acc.Layout)))
-			var ans answerMessage
+			var ans protocol.Answer
 			readMsg(t, conn, &ans)
-			if ans.Method != methodAnswer {
+			if ans.Method != protocol.MethodAnswer {
 				t.Fatalf("got %+v, want answer: the media plane rejected the negotiation", ans)
 			}
 			if ans.TransportID == "" {
@@ -401,21 +404,21 @@ func TestE2EJoinerSeesExistingMember(t *testing.T) {
 
 	alice := room.sig.dial(t)
 	writeMsg(t, alice, joinMsg("", "e2e-room", "alice"))
-	var aliceAcc joinAccept
+	var aliceAcc protocol.JoinAccept
 	readMsg(t, alice, &aliceAcc)
 	writeMsg(t, alice, offerMsg("tx-a", e2eOffer(aliceAcc.Layout)))
-	var aliceAns answerMessage
+	var aliceAns protocol.Answer
 	readMsg(t, alice, &aliceAns)
 	assertSeatUpdateMethod(t, firstMessage(t, alice))
 
 	bob := room.sig.dial(t)
 	writeMsg(t, bob, joinMsg("", "e2e-room", "bob"))
-	var bobAcc joinAccept
+	var bobAcc protocol.JoinAccept
 	readMsg(t, bob, &bobAcc)
 	writeMsg(t, bob, offerMsg("tx-b", e2eOffer(bobAcc.Layout)))
-	var bobAns answerMessage
+	var bobAns protocol.Answer
 	readMsg(t, bob, &bobAns)
-	if bobAns.Method != methodAnswer {
+	if bobAns.Method != protocol.MethodAnswer {
 		t.Fatalf("bob got %+v, want answer", bobAns)
 	}
 	assertSeatUpdateMethod(t, firstMessage(t, bob))
@@ -449,12 +452,12 @@ func TestE2EJoinerSeatPushesDownlink(t *testing.T) {
 
 	alice := room.sig.dial(t)
 	writeMsg(t, alice, joinMsg("", "e2e-room", "alice"))
-	var aliceAcc joinAccept
+	var aliceAcc protocol.JoinAccept
 	readMsg(t, alice, &aliceAcc)
 	writeMsg(t, alice, offerMsg("tx-a", e2eOffer(aliceAcc.Layout)))
-	var aliceAns answerMessage
+	var aliceAns protocol.Answer
 	readMsg(t, alice, &aliceAns)
-	if aliceAns.Method != methodAnswer {
+	if aliceAns.Method != protocol.MethodAnswer {
 		t.Fatalf("alice got %+v, want answer", aliceAns)
 	}
 	assertSeatUpdateMethod(t, firstMessage(t, alice))
@@ -466,12 +469,12 @@ func TestE2EJoinerSeatPushesDownlink(t *testing.T) {
 
 	bob := room.sig.dial(t)
 	writeMsg(t, bob, joinMsg("", "e2e-room", "bob"))
-	var bobAcc joinAccept
+	var bobAcc protocol.JoinAccept
 	readMsg(t, bob, &bobAcc)
 	writeMsg(t, bob, offerMsg("tx-b", e2eOffer(bobAcc.Layout)))
-	var bobAns answerMessage
+	var bobAns protocol.Answer
 	readMsg(t, bob, &bobAns)
-	if bobAns.Method != methodAnswer {
+	if bobAns.Method != protocol.MethodAnswer {
 		t.Fatalf("bob got %+v, want answer", bobAns)
 	}
 	assertSeatUpdateMethod(t, firstMessage(t, bob))
@@ -503,16 +506,16 @@ func TestE2ETakeoverKeepsTheSeat(t *testing.T) {
 	binary := requireMediaPlane(t)
 	room := newE2ERoom(t, binary, true)
 
-	joinAs := func(user string) (*websocket.Conn, answerMessage) {
+	joinAs := func(user string) (*websocket.Conn, protocol.Answer) {
 		t.Helper()
 		conn := room.sig.dial(t)
 		writeMsg(t, conn, joinMsg("", "e2e-room", user))
-		var acc joinAccept
+		var acc protocol.JoinAccept
 		readMsg(t, conn, &acc)
 		writeMsg(t, conn, offerMsg("tx-"+user, e2eOffer(acc.Layout)))
-		var ans answerMessage
+		var ans protocol.Answer
 		readMsg(t, conn, &ans)
-		if ans.Method != methodAnswer {
+		if ans.Method != protocol.MethodAnswer {
 			t.Fatalf("%s got %+v, want answer", user, ans)
 		}
 		if ans.TransportID == "" {
@@ -538,15 +541,15 @@ func TestE2ETakeoverKeepsTheSeat(t *testing.T) {
 	// Seats, so the takeover's Layout carries more m-lines than the original.
 	alice2 := room.sig.dial(t)
 	writeMsg(t, alice2, joinMsg("", "e2e-room", "alice"))
-	var takeAcc joinAccept
+	var takeAcc protocol.JoinAccept
 	readMsg(t, alice2, &takeAcc)
-	if takeAcc.Method != methodJoinAccept {
+	if takeAcc.Method != protocol.MethodJoinAccept {
 		t.Fatalf("takeover join got %+v, want join_accept", takeAcc)
 	}
 	writeMsg(t, alice2, offerMsg("tx-takeover", e2eOffer(takeAcc.Layout)))
-	var takeAns answerMessage
+	var takeAns protocol.Answer
 	readMsg(t, alice2, &takeAns)
-	if takeAns.Method != methodAnswer {
+	if takeAns.Method != protocol.MethodAnswer {
 		t.Fatalf("takeover got %+v, want answer", takeAns)
 	}
 	if takeAns.TransportID == "" || takeAns.TransportID == aliceAns.TransportID {
@@ -583,24 +586,24 @@ func TestE2ELatePublisherFlipsResolved(t *testing.T) {
 	// to be a second Member: alice's own frames could never report her Seat.
 	alice := room.sig.dial(t)
 	writeMsg(t, alice, joinMsg("", "e2e-room", "alice"))
-	var aliceAcc joinAccept
+	var aliceAcc protocol.JoinAccept
 	readMsg(t, alice, &aliceAcc)
 	writeMsg(t, alice, offerMsg("tx-a", e2eOffer(aliceAcc.Layout)))
-	var aliceAns answerMessage
+	var aliceAns protocol.Answer
 	readMsg(t, alice, &aliceAns)
-	if aliceAns.Method != methodAnswer {
+	if aliceAns.Method != protocol.MethodAnswer {
 		t.Fatalf("alice got %+v, want answer", aliceAns)
 	}
 	assertSeatUpdateMethod(t, firstMessage(t, alice))
 
 	bob := room.sig.dial(t)
 	writeMsg(t, bob, joinMsg("", "e2e-room", "bob"))
-	var bobAcc joinAccept
+	var bobAcc protocol.JoinAccept
 	readMsg(t, bob, &bobAcc)
 	writeMsg(t, bob, offerMsg("tx-b", e2eOffer(bobAcc.Layout)))
-	var bobAns answerMessage
+	var bobAns protocol.Answer
 	readMsg(t, bob, &bobAns)
-	if bobAns.Method != methodAnswer {
+	if bobAns.Method != protocol.MethodAnswer {
 		t.Fatalf("bob got %+v, want answer", bobAns)
 	}
 
@@ -641,12 +644,12 @@ func TestE2ECapacityRejectsAndLeavesRoomIntact(t *testing.T) {
 		user := fmt.Sprintf("u%d", i)
 		conn := room.sig.dial(t)
 		writeMsg(t, conn, joinMsg("", "e2e-room", user))
-		var acc joinAccept
+		var acc protocol.JoinAccept
 		readMsg(t, conn, &acc)
 		writeMsg(t, conn, offerMsg("tx", e2eOffer(acc.Layout)))
-		var ans answerMessage
+		var ans protocol.Answer
 		readMsg(t, conn, &ans)
-		if ans.Method != methodAnswer {
+		if ans.Method != protocol.MethodAnswer {
 			t.Fatalf("%s got %+v, want answer", user, ans)
 		}
 		assertSeatUpdateMethod(t, firstMessage(t, conn))
@@ -654,10 +657,10 @@ func TestE2ECapacityRejectsAndLeavesRoomIntact(t *testing.T) {
 
 	extra := room.sig.dial(t)
 	writeMsg(t, extra, joinMsg("tx-extra", "e2e-room", "overflow"))
-	var rej joinReject
+	var rej protocol.JoinReject
 	readMsg(t, extra, &rej)
-	if rej.Method != methodJoinReject || rej.Code != ErrCodeRoomFull {
-		t.Fatalf("got %+v, want join_reject %s", rej, ErrCodeRoomFull)
+	if rej.Method != protocol.MethodJoinReject || rej.Code != protocol.ErrCodeRoomFull {
+		t.Fatalf("got %+v, want join_reject %s", rej, protocol.ErrCodeRoomFull)
 	}
 }
 
@@ -679,7 +682,6 @@ func publishRTSP(t *testing.T, mp *mediaPlane, app, stream string) {
 		t.Fatalf("start ffmpeg: %v", err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	return
 }
 
 // sfuSeatInfo is one row of /index/api/webrtc_sfu_info, the media plane's own

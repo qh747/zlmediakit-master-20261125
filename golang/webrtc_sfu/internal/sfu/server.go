@@ -1,3 +1,7 @@
+// Package sfu is the Signaling Service: the WebSocket endpoint, the static
+// front end, and the join / leave / takeover transactions that drive the media
+// plane. Room state itself lives in package room; this package composes it
+// with the media-plane client and the hook endpoints.
 package sfu
 
 import (
@@ -5,14 +9,18 @@ import (
 	"sync"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
 // server is the Signaling Service: the WebSocket endpoint plus the static
 // front end, both on one origin.
 type server struct {
-	cfg   Config
-	rooms *RoomRegistry
-	media *mediaClient
+	cfg   config.Config
+	rooms *room.Registry
+	media *media.Client
 	binds *bindGate
 	live  *liveness
 
@@ -22,11 +30,11 @@ type server struct {
 	sessions   map[string]*session
 }
 
-func newServer(cfg Config) *server {
+func newServer(cfg config.Config) *server {
 	return &server{
 		cfg:      cfg,
-		rooms:    newRoomRegistry(cfg.MaxPeers),
-		media:    newMediaClient(cfg.ZLMURL, cfg.Secret),
+		rooms:    room.NewRegistry(cfg.MaxPeers),
+		media:    media.NewClient(cfg.ZLMURL, cfg.Secret),
 		binds:    newBindGate(),
 		live:     newLiveness(),
 		sessions: make(map[string]*session),
@@ -36,7 +44,7 @@ func newServer(cfg Config) *server {
 // handler assembles the routes:
 //
 //   - /ws:          the WebSocket endpoint
-//   - /hook/on_*:   the five media-plane hook endpoints (ticket 05)
+//   - /hook/on_*:   the five media-plane hook endpoints
 //   - /hook/:       reserved subtree, refuses anything else
 //   - /:            the front-end directory
 //
@@ -77,7 +85,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 // Serve 启动服务并阻塞。它把原先 main.go 里的三步——起存活检测、装 handler、
 // 监听——收进库内，让 liveness 与 handler 保持私有。
 // Serve starts the service and blocks, keeping liveness and handler private.
-func Serve(cfg Config) error {
+func Serve(cfg config.Config) error {
 	s := newServer(cfg)
 	go s.live.run()
 	return http.ListenAndServe(cfg.Addr, s.handler())
@@ -86,6 +94,6 @@ func Serve(cfg Config) error {
 // NewHandler 返回服务的 http.Handler，供需要在已绑定 listener 上起服务的调用方
 // 使用（E2E 测试要拿到真实端口）。它不暴露 server 结构体本身。
 // NewHandler exposes the handler without exposing the server struct.
-func NewHandler(cfg Config) http.Handler {
+func NewHandler(cfg config.Config) http.Handler {
 	return newServer(cfg).handler()
 }

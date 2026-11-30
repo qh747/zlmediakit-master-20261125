@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"os"
 
-	sfu "github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/sfu"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/sfu"
 )
 
 func main() {
-	cfg, err := sfu.ParseConfig(os.Args[1:], os.LookupEnv)
+	cfg, err := config.ParseConfig(os.Args[1:], os.LookupEnv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "webrtc_sfu:", err)
 		os.Exit(1)

@@ -69,32 +69,6 @@ func decodeHookBody(r *http.Request, dst any) bool {
 	return json.NewDecoder(r.Body).Decode(dst) == nil
 }
 
-// publishGate is the on_publish verdict for one (app, stream) pair: an empty
-// verdict allows the publish, a non-empty one is the rejection reason. The
-// stream name is the user id — the service never produces another. A publish
-// is allowed exactly when its stream is the user id of a declared Member of
-// that Room; anything else is rejected: an unknown Room, a user the Room never
-// declared, or — when the Room has no Seat that could ever fit the publisher —
-// a Room at capacity. The verdict is computed from Room state alone, so the
-// gate answers fast and never touches the media plane.
-func (reg *RoomRegistry) publishGate(app, stream string) string {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	room := reg.rooms[app]
-	if room == nil {
-		return fmt.Sprintf("unknown room %q", app)
-	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	if room.members[stream] != nil {
-		return "" // the Room's declared Member publishing their own stream
-	}
-	if len(room.members) >= room.maxPeers {
-		return fmt.Sprintf("room %q is at capacity", app)
-	}
-	return fmt.Sprintf("user %q is not a declared member of room %q", stream, app)
-}
-
 // handleHookPublish is the publish gate: the media plane consults it before
 // creating a transport, so a rejection costs nothing to undo.
 func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +80,7 @@ func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
 		hookOK(w) // unexpected body shape: code zero, no retry
 		return
 	}
-	if reason := s.rooms.publishGate(body.App, body.Stream); reason != "" {
+	if reason := s.rooms.PublishGate(body.App, body.Stream); reason != "" {
 		hookDenyPublish(w, reason)
 		return
 	}
@@ -132,7 +106,7 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if snap := s.rooms.SetResolution(body.App, body.Stream, *body.Regist); snap != nil {
-		s.broadcastSeatUpdate(body.App, snap.maxPeers, snap.seats, snap.members)
+		s.broadcastSeatUpdate(body.App, snap.MaxPeers, snap.Seats, snap.Members)
 	}
 	hookOK(w)
 }
@@ -156,14 +130,6 @@ func (s *server) handleHookSfuBind(w http.ResponseWriter, r *http.Request) {
 	hookOK(w)
 }
 
-// clear drops every Room: a media-plane restart destroyed every transport the
-// Rooms were claiming.
-func (reg *RoomRegistry) clear() {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	reg.rooms = make(map[string]*Room)
-}
-
 // handleHookServerStarted learns that the media plane restarted: every Room
 // it knew about is gone with its transports. The body is the media plane's
 // whole config table — any JSON object is the expected shape; a malformed
@@ -171,7 +137,7 @@ func (reg *RoomRegistry) clear() {
 func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
 	if decodeHookBody(r, &body) {
-		s.rooms.clear()
+		s.rooms.Clear()
 	}
 	hookOK(w)
 }

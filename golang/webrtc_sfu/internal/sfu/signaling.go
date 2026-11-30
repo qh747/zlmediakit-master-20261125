@@ -7,87 +7,15 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
-
-// The WebSocket protocol: JSON text frames with a flat `method` plus an
-// optional `transaction_id` echoed back in the response, snake_case fields.
-//
-// Client to server: join, offer, leave, ping. Server to client: join_accept,
-// join_reject, answer, seat_update, error, pong. The seat_update payload
-// (seat_update.go) is the broadcast primitive; ticket 06 grows its send path.
-const (
-	methodJoin       = "join"
-	methodOffer      = "offer"
-	methodLeave      = "leave"
-	methodPing       = "ping"
-	methodJoinAccept = "join_accept"
-	methodJoinReject = "join_reject"
-	methodAnswer     = "answer"
-	methodSeatUpdate = "seat_update"
-	methodError      = "error"
-	methodPong       = "pong"
-)
-
-// clientMessage is the inbound envelope: method-specific fields are read from
-// the flat message (join carries room_id and user_id, offer carries the SDP).
-type clientMessage struct {
-	Method        string `json:"method"`
-	TransactionID string `json:"transaction_id,omitempty"`
-	RoomID        string `json:"room_id,omitempty"`
-	UserID        string `json:"user_id,omitempty"`
-	SDP           string `json:"sdp,omitempty"`
-}
-
-// serverHeader is shared by every outbound message and carries the
-// transaction_id echo.
-type serverHeader struct {
-	Method        string `json:"method"`
-	TransactionID string `json:"transaction_id,omitempty"`
-}
-
-// ICEServer is one entry of join_accept's ice_servers array (the standard
-// RTCIceServer shape). The array is present but empty until ticket 04 assembles
-// it from the media plane's rtc.* configuration.
-type ICEServer struct {
-	URLs []string `json:"urls"`
-}
-
-type joinAccept struct {
-	serverHeader
-	RoomID     string      `json:"room_id"`
-	UserID     string      `json:"user_id"`
-	Layout     Layout      `json:"layout"`
-	ICEServers []ICEServer `json:"ice_servers"`
-}
-
-type joinReject struct {
-	serverHeader
-	Code   string `json:"code"`
-	Reason string `json:"reason"`
-}
-
-type errorMessage struct {
-	serverHeader
-	Code   string `json:"code"`
-	Reason string `json:"reason"`
-}
-
-// answerMessage delivers the negotiated SDP and the transport id. It is sent
-// only after every Seat table has been bound, so a rolled-back join leaves the
-// client with no answer at all.
-type answerMessage struct {
-	serverHeader
-	SDP         string `json:"sdp"`
-	TransportID string `json:"transport_id"`
-}
-
-type pongMessage struct {
-	serverHeader
-}
 
 // session is one WebSocket connection. It holds at most one membership; the
 // session's own read loop is the only writer, and leaving frees the Seat
-// eagerly (the departing Member's media-plane cleanup is ticket 07).
+// eagerly.
 type session struct {
 	conn *websocket.Conn
 	srv  *server
@@ -138,30 +66,30 @@ func (s *session) cleanup() {
 }
 
 func (s *session) handle(payload []byte) {
-	var msg clientMessage
+	var msg protocol.ClientMessage
 	if err := json.Unmarshal(payload, &msg); err != nil {
-		s.sendError("", ErrCodeInvalidArgument, "message is not valid JSON")
+		s.sendError("", protocol.ErrCodeInvalidArgument, "message is not valid JSON")
 		return
 	}
 	switch msg.Method {
-	case methodJoin:
+	case protocol.MethodJoin:
 		s.handleJoin(msg)
-	case methodOffer:
+	case protocol.MethodOffer:
 		s.handleOffer(msg)
-	case methodLeave:
+	case protocol.MethodLeave:
 		s.handleLeave()
-	case methodPing:
-		s.writeJSON(pongMessage{serverHeader{Method: methodPong, TransactionID: msg.TransactionID}})
+	case protocol.MethodPing:
+		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:
 		// Unknown method.
-		s.sendError(msg.TransactionID, ErrCodeInvalidArgument, fmt.Sprintf("unknown method %q", msg.Method))
+		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, fmt.Sprintf("unknown method %q", msg.Method))
 	}
 }
 
-func (s *session) handleJoin(msg clientMessage) {
+func (s *session) handleJoin(msg protocol.ClientMessage) {
 	if s.joined {
-		s.writeJSON(joinReject{serverHeader: serverHeader{Method: methodJoinReject, TransactionID: msg.TransactionID},
-			Code:   ErrCodeInvalidArgument,
+		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
+			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: "connection has already joined a room",
 		})
 		return
@@ -175,28 +103,21 @@ func (s *session) handleJoin(msg clientMessage) {
 		return
 	}
 
-	roomID, layout, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
+	roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
 	if err != nil {
-		code, reason := ErrCodeInvalidArgument, err.Error()
-		if je, ok := err.(*JoinError); ok {
-			code, reason = je.Code, je.Reason
-		}
-		s.writeJSON(joinReject{serverHeader: serverHeader{Method: methodJoinReject, TransactionID: msg.TransactionID},
-			Code:   code,
-			Reason: reason,
-		})
+		s.rejectJoin(msg, err)
 		return
 	}
-	s.acceptJoin(msg, roomID, layout)
+	s.acceptJoin(msg, roomID, l)
 }
 
 // rejectJoin answers a rejected join, mapping a JoinError to its wire code.
-func (s *session) rejectJoin(msg clientMessage, err error) {
-	code, reason := ErrCodeInvalidArgument, err.Error()
-	if je, ok := err.(*JoinError); ok {
+func (s *session) rejectJoin(msg protocol.ClientMessage, err error) {
+	code, reason := protocol.ErrCodeInvalidArgument, err.Error()
+	if je, ok := err.(*room.JoinError); ok {
 		code, reason = je.Code, je.Reason
 	}
-	s.writeJSON(joinReject{serverHeader: serverHeader{Method: methodJoinReject, TransactionID: msg.TransactionID},
+	s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
 		Code:   code,
 		Reason: reason,
 	})
@@ -205,16 +126,16 @@ func (s *session) rejectJoin(msg clientMessage, err error) {
 // acceptJoin records a successful admission on the session and answers
 // join_accept. Both the fresh-join and takeover paths end here, so the two
 // cannot drift in what the client is told.
-func (s *session) acceptJoin(msg clientMessage, roomID string, layout Layout) {
+func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout.Layout) {
 	s.joined = true
 	s.roomID = roomID
 	s.userID = msg.UserID
 	s.srv.registerSession(roomID, msg.UserID, s)
-	s.writeJSON(joinAccept{serverHeader: serverHeader{Method: methodJoinAccept, TransactionID: msg.TransactionID},
+	s.writeJSON(protocol.JoinAccept{Header: protocol.Header{Method: protocol.MethodJoinAccept, TransactionID: msg.TransactionID},
 		RoomID:     roomID,
 		UserID:     msg.UserID,
-		Layout:     layout,
-		ICEServers: s.srv.media.iceServers(),
+		Layout:     l,
+		ICEServers: s.srv.media.ICEServers(),
 	})
 }
 
@@ -226,7 +147,7 @@ func (s *session) handleLeave() {
 }
 
 func (s *session) sendError(txn, code, reason string) {
-	s.writeJSON(errorMessage{serverHeader: serverHeader{Method: methodError, TransactionID: txn},
+	s.writeJSON(protocol.ErrorMessage{Header: protocol.Header{Method: protocol.MethodError, TransactionID: txn},
 		Code:   code,
 		Reason: reason,
 	})

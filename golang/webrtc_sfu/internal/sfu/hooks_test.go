@@ -1,13 +1,17 @@
 package sfu
 
 import (
-	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"encoding/json"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
+	"net/http"
+	"net/http/httptest"
 )
 
 // The five media-plane hook endpoints (ticket 05). Every one of them answers
@@ -76,38 +80,9 @@ func hookErr(fields map[string]json.RawMessage) string {
 
 // newTestServerWith is newTestServer plus the server handle, for hook tests
 // that assert Room state transitions.
-func newTestServerWith(t *testing.T, mutate func(*Config)) (*server, *httptest.Server) {
-	t.Helper()
-	cfg := Config{
-		Addr:        "ignored-in-tests",
-		ZLMURL:      "http://127.0.0.1:80",
-		Secret:      "test-secret",
-		MaxPeers:    3,
-		WWW:         t.TempDir(),
-		ReadTimeout: 5 * time.Second,
-	}
-	if mutate != nil {
-		mutate(&cfg)
-	}
-	s := newServer(cfg)
-	ts := httptest.NewServer(s.handler())
-	t.Cleanup(ts.Close)
-	return s, ts
-}
 
 // joinOne joins one Member over WS and returns their join_accept, which is
 // what the hook tests need to set up Room state the honest way.
-func joinOne(t *testing.T, ts *httptest.Server, roomID, userID string) joinAccept {
-	t.Helper()
-	conn := dialWS(t, ts)
-	writeMsg(t, conn, joinMsg("txn-"+userID, roomID, userID))
-	var acc joinAccept
-	readMsg(t, conn, &acc)
-	if acc.Layout.Mids == nil {
-		t.Fatalf("%s got %+v, want join_accept with a Layout", userID, acc)
-	}
-	return acc
-}
 
 // hookMsg extracts the human-readable message field, empty when absent.
 func hookMsg(fields map[string]json.RawMessage) string {
@@ -156,8 +131,8 @@ func assertGateRejection(t *testing.T, fields map[string]json.RawMessage) {
 // no transport-deletion step is needed afterwards. The gate answers from Room
 // state alone and never touches the media plane.
 func TestPublishGateRejectsUnknownRoomAndBlocksTransportCreation(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) { c.ZLMURL = fake.URL() })
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
 
 	fields := postHook(t, ts, "/hook/on_publish", `{"app":"ghost","stream":"alice","id":"transport-9","ip":"192.0.2.1","port":40000}`)
 	assertGateRejection(t, fields)
@@ -171,8 +146,8 @@ func TestPublishGateRejectsUnknownRoomAndBlocksTransportCreation(t *testing.T) {
 // rejected the same way — an enumerated stream name cannot become a source in
 // someone else's Room.
 func TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) { c.ZLMURL = fake.URL() })
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
 	joinOne(t, ts, "room-a", "alice")
 	fake.ResetRequests() // the join's getServerConfig is not the gate's doing
 
@@ -187,8 +162,8 @@ func TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation(t *tes
 // whose Room is at capacity is rejected — no Seat could ever fit this
 // publisher, and the rejection still costs zero transport-creation work.
 func TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 2
 		c.ZLMURL = fake.URL()
 	})
@@ -207,8 +182,8 @@ func TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation(t *testing.T
 // in-flight publish — the Room's declared Member for that stream — is allowed
 // even when every Seat is taken, because the Member already holds their Seat.
 func TestPublishGateAllowsDeclaredMemberEvenWhenRoomFull(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 2
 		c.ZLMURL = fake.URL()
 	})
@@ -227,8 +202,8 @@ func TestPublishGateAllowsDeclaredMemberEvenWhenRoomFull(t *testing.T) {
 // TestPublishGateRejectionReasonsAreDistinct: the three gate verdicts carry
 // three distinct reasons, so a log line tells them apart.
 func TestPublishGateRejectionReasonsAreDistinct(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 2
 		c.ZLMURL = fake.URL()
 	})
@@ -255,27 +230,27 @@ func TestPublishGateRejectionReasonsAreDistinct(t *testing.T) {
 // media plane does not create the transport — the join fails with ZLM_ERROR
 // and no bind or delete call follows, because there is nothing to undo.
 func TestJoinNegotiatePublishGateBlocksTransportWithoutBindOrDelete(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) { c.ZLMURL = fake.URL() })
-	fake.hookBaseURL = ts.URL
-	fake.hookStreamOverride = "mallory" // the media plane is asked about a stream no Room declares
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
+	fake.HookBaseURL = ts.URL
+	fake.HookStreamOverride = "mallory" // the media plane is asked about a stream no Room declares
 
 	alice := dialWS(t, ts)
 	writeMsg(t, alice, joinMsg("tx-join", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, alice, &acc)
 
-	writeMsg(t, alice, offerMsg("tx-offer", offerFor(acc.Layout)))
-	var msg errorMessage
+	writeMsg(t, alice, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
+	var msg protocol.ErrorMessage
 	readMsg(t, alice, &msg)
-	if msg.Method != methodError || msg.Code != ErrCodeZLMError {
-		t.Fatalf("alice got %+v, want error %s", msg, ErrCodeZLMError)
+	if msg.Method != protocol.MethodError || msg.Code != protocol.ErrCodeZLMError {
+		t.Fatalf("alice got %+v, want error %s", msg, protocol.ErrCodeZLMError)
 	}
-	if state := fake.hookState(); !state.consulted || state.allowed {
+	if state := fake.HookState(); !state.Consulted || state.Allowed {
 		t.Fatalf("the publish hook was not consulted or not denied: %+v", state)
 	}
-	binds := filterMethodPath(fake.Requests(), "POST", "/index/api/webrtc_sfu_bind")
-	deletes := filterMethodPath(fake.Requests(), "POST", "/index/api/delete_webrtc")
+	binds := fakeplane.Filter(fake.Requests(), "POST", "/index/api/webrtc_sfu_bind")
+	deletes := fakeplane.Filter(fake.Requests(), "POST", "/index/api/delete_webrtc")
 	if len(binds) != 0 || len(deletes) != 0 {
 		t.Fatalf("after a gated refusal the media plane saw %d binds and %d deletes, want 0 and 0", len(binds), len(deletes))
 	}
@@ -286,23 +261,23 @@ func TestJoinNegotiatePublishGateBlocksTransportWithoutBindOrDelete(t *testing.T
 // published, and the declared Member's publish is allowed — the answer is
 // delivered normally.
 func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) { c.ZLMURL = fake.URL() })
-	fake.hookBaseURL = ts.URL
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
+	fake.HookBaseURL = ts.URL
 
 	alice := dialWS(t, ts)
 	writeMsg(t, alice, joinMsg("tx-join", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, alice, &acc)
 
-	writeMsg(t, alice, offerMsg("tx-offer", offerFor(acc.Layout)))
-	var ans answerMessage
+	writeMsg(t, alice, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
+	var ans protocol.Answer
 	readMsg(t, alice, &ans)
-	if ans.Method != methodAnswer {
+	if ans.Method != protocol.MethodAnswer {
 		t.Fatalf("alice got %+v, want answer", ans)
 	}
-	state := fake.hookState()
-	if state.app != "room-a" || state.stream != "alice" || !state.allowed {
+	state := fake.HookState()
+	if state.App != "room-a" || state.Stream != "alice" || !state.Allowed {
 		t.Fatalf("publish hook was asked %+v, want room-a/alice allowed", state)
 	}
 }
@@ -378,9 +353,7 @@ func TestServerStartedClearsEveryRoom(t *testing.T) {
 
 // roomCount reports how many Rooms the registry holds.
 func roomCount(s *server) int {
-	s.rooms.mu.Lock()
-	defer s.rooms.mu.Unlock()
-	return len(s.rooms.rooms)
+	return s.rooms.Len()
 }
 
 // TestStreamChangedRegistrationMarksSeatResolved: a source registration for a
@@ -437,20 +410,12 @@ func TestStreamChangedUnknownStreamIsIgnored(t *testing.T) {
 // assertResolved checks one Member's Seat Resolution state.
 func assertResolved(t *testing.T, s *server, roomID, userID string, want bool) {
 	t.Helper()
-	s.rooms.mu.Lock()
-	defer s.rooms.mu.Unlock()
-	room := s.rooms.rooms[roomID]
-	if room == nil {
-		t.Fatalf("room %q missing", roomID)
-	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	me := room.members[userID]
-	if me == nil {
+	got, ok := s.rooms.MemberResolved(roomID, userID)
+	if !ok {
 		t.Fatalf("member %q missing from room %q", userID, roomID)
 	}
-	if me.Resolved != want {
-		t.Fatalf("member %q/%q resolved = %v, want %v", roomID, userID, me.Resolved, want)
+	if got != want {
+		t.Fatalf("member %q/%q resolved = %v, want %v", roomID, userID, got, want)
 	}
 }
 
@@ -477,22 +442,22 @@ func TestBindGateDeniesEnumeratedTransportIdWithErrInCodeZeroEnvelope(t *testing
 // transaction are allowed. Once the transaction has settled, the same
 // transport id is denied like any other.
 func TestBindGateAllowsExactlyTheJoinsInFlightBindings(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) { c.ZLMURL = fake.URL() })
-	fake.bindHookBaseURL = ts.URL
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
+	fake.BindHookBaseURL = ts.URL
 
 	alice := dialWS(t, ts)
 	writeMsg(t, alice, joinMsg("tx-join", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, alice, &acc)
-	writeMsg(t, alice, offerMsg("tx-offer", offerFor(acc.Layout)))
-	var ans answerMessage
+	writeMsg(t, alice, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
+	var ans protocol.Answer
 	readMsg(t, alice, &ans)
-	if ans.Method != methodAnswer {
+	if ans.Method != protocol.MethodAnswer {
 		t.Fatalf("alice got %+v, want answer — the in-flight bind must be authorized", ans)
 	}
-	state := fake.bindHookState()
-	if !state.consulted || !state.allowed || state.id != ans.TransportID {
+	state := fake.BindHookState()
+	if !state.Consulted || !state.Allowed || state.ID != ans.TransportID {
 		t.Fatalf("bind hook was asked %+v, want %s allowed mid-transaction", state, ans.TransportID)
 	}
 

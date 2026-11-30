@@ -4,6 +4,11 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
 // The takeover path (ticket 08): a Member who drops and comes back with the
@@ -39,23 +44,23 @@ const (
 
 // adoptTakeover runs the takeover transaction for a reconnecting Member.
 // Order is the contract: the Seat declaration is kept while the previous
-// transport's credentials are taken away (RoomRegistry.Depose), the displaced
+// transport's credentials are taken away (Registry.Depose), the displaced
 // session is disconnected, the transport is destroyed, and only then does the
 // Member negotiate again — on the Seat the Room never released. That ordering
 // is what keeps the media plane from seeing a destroy race a fresh negotiate
 // for the same stream.
-func (s *session) adoptTakeover(msg clientMessage) {
+func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 	transportID, token, ok := s.srv.rooms.Depose(msg.RoomID, msg.UserID)
 	if !ok {
 		// The Room forgot the Member (a restart hook, or the last other
 		// Member leaving): fall back to a fresh join rather than answering
 		// with a Layout that is not there.
-		roomID, layout, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
+		roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
 		if err != nil {
 			s.rejectJoin(msg, err)
 			return
 		}
-		s.acceptJoin(msg, roomID, layout)
+		s.acceptJoin(msg, roomID, l)
 		return
 	}
 
@@ -70,7 +75,7 @@ func (s *session) adoptTakeover(msg clientMessage) {
 	}
 
 	if transportID != "" {
-		if err := s.srv.media.deleteTransport(transportID, token); err != nil {
+		if err := s.srv.media.DeleteTransport(transportID, token); err != nil {
 			log.Printf("webrtc_sfu: takeover %s/%s: delete_webrtc failed (continuing): %v",
 				msg.RoomID, msg.UserID, err)
 		}
@@ -78,27 +83,27 @@ func (s *session) adoptTakeover(msg clientMessage) {
 
 	seat, ok := s.srv.rooms.SeatOf(msg.RoomID, msg.UserID)
 	if !ok {
-		s.rejectJoin(msg, &JoinError{Code: ErrCodeInvalidArgument,
+		s.rejectJoin(msg, &room.JoinError{Code: protocol.ErrCodeInvalidArgument,
 			Reason: fmt.Sprintf("room %q is gone during takeover", msg.RoomID)})
 		return
 	}
 	s.takeover = true
-	s.acceptJoin(msg, msg.RoomID, buildLayout(s.srv.rooms.maxPeers, seat))
+	s.acceptJoin(msg, msg.RoomID, layout.Build(s.srv.rooms.MaxPeers(), seat))
 }
 
 // negotiateRetrying negotiates the reconnecting Member's offer, retrying while
 // the media plane still reports the previous transport as publishing. It
 // returns the media plane's last error once the budget is spent, so the caller
 // rejects the join with ZLM_ERROR.
-func (s *session) negotiateRetrying(offerSDP string) (*negotiateResult, error) {
+func (s *session) negotiateRetrying(offerSDP string) (*media.NegotiateResult, error) {
 	deadline := time.Now().Add(takeoverRetryBudget)
 	for {
-		neg, err := s.srv.media.negotiate(s.roomID, s.userID, offerSDP)
+		neg, err := s.srv.media.Negotiate(s.roomID, s.userID, offerSDP)
 		if err == nil {
 			return neg, nil
 		}
-		ae, ok := err.(*apiError)
-		if !ok || !ae.alreadyPublishing {
+		ae, ok := err.(*media.Error)
+		if !ok || !ae.AlreadyPublishing {
 			return nil, err // a real failure: no amount of waiting helps
 		}
 		if time.Now().Add(takeoverRetryInterval).After(deadline) {

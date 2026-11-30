@@ -1,8 +1,10 @@
-package sfu
+package e2e
 
 import (
 	"fmt"
 	"strings"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
 )
 
 // e2eOffer builds a real SDP offer for the given Layout: a BUNDLE group
@@ -15,7 +17,7 @@ import (
 // webrtc/Sdp.cpp checks the BUNDLE group (line 1377) and needs usable ICE/DTLS
 // candidates to answer, so the end-to-end suite cannot reuse the minimal
 // builder.
-func e2eOffer(l Layout) string {
+func e2eOffer(l layout.Layout) string {
 	mids := make([]string, 0, len(l.Mids))
 	for _, m := range l.Mids {
 		mids = append(mids, m.Mid)
@@ -38,7 +40,7 @@ func e2eOffer(l Layout) string {
 
 	for _, m := range l.Mids {
 		switch m.Type {
-		case typeAudio:
+		case layout.TypeAudio:
 			fmt.Fprintf(&b, "m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8\r\n")
 			b.WriteString("a=rtpmap:111 opus/48000/2\r\n")
 			b.WriteString("a=rtpmap:0 PCMU/8000\r\n")
@@ -56,7 +58,7 @@ func e2eOffer(l Layout) string {
 		fmt.Fprintf(&b, "a=mid:%s\r\n", m.Mid)
 		fmt.Fprintf(&b, "a=%s\r\n", m.Direction)
 		b.WriteString("a=msid:- stream\r\n")
-		if m.Kind == kindUplink {
+		if m.Kind == layout.KindUplink {
 			b.WriteString("a=ssrc:1001 cname:e2e\r\n")
 		}
 	}

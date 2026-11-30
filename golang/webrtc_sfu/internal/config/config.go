@@ -1,4 +1,4 @@
-package sfu
+package config
 
 import (
 	"flag"

@@ -1,4 +1,9 @@
-package sfu
+// Package room owns the conference state: Rooms, Members, Seats, the Layout
+// each Member is issued, and the Seat tables the media plane is bound to.
+//
+// It is pure state. Nothing here performs I/O: the media plane is driven by
+// the caller from the plans and snapshots this package returns.
+package room
 
 import (
 	"crypto/rand"
@@ -8,30 +13,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
-)
 
-// Error codes carried in join_reject and error messages. The strings are wire
-// contract: they are stable once chosen (design doc section 6.3).
-const (
-	// ErrCodeRoomFull rejects a join beyond max_peers.
-	ErrCodeRoomFull = "ROOM_FULL"
-	// ErrCodeDuplicateUser rejects a join whose user_id already exists in the
-	// Room. Ticket 08 replaces this branch with Takeover.
-	ErrCodeDuplicateUser = "DUPLICATE_USER"
-	// ErrCodeInvalidArgument rejects a malformed join (bad room_id/user_id).
-	// It extends the design doc's code table, which has no invalid-argument
-	// entry.
-	ErrCodeInvalidArgument = "INVALID_ARGUMENT"
-	// ErrCodeBadLayout rejects an offer whose m-line count or mid set differs
-	// from the Member's Layout. The media plane is never called.
-	ErrCodeBadLayout = "BAD_LAYOUT"
-	// ErrCodeBadDirection rejects an offer whose per-m-line direction differs
-	// from the Member's Layout. The media plane is never called.
-	ErrCodeBadDirection = "BAD_DIRECTION"
-	// ErrCodeZLMError reports a media-plane failure in the join transaction
-	// (negotiation, binding, or a structurally wrong answer). The reason
-	// carries the media plane's message when there is one.
-	ErrCodeZLMError = "ZLM_ERROR"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
 // JoinError is a rejection carrying its wire error code.
@@ -57,8 +42,8 @@ type Member struct {
 	Resolved    bool // Seat Resolution: true once the Occupant's MediaSource has registered (hook-written; default false)
 }
 
-// Room is one conference: a pool of maxPeers Seats numbered from 1. The last
-// Member leaving destroys the Room (enforced by RoomRegistry).
+// Room is one conference: a pool of MaxPeers Seats numbered from 1. The last
+// Member leaving destroys the Room (enforced by Registry).
 type Room struct {
 	id       string
 	maxPeers int
@@ -68,31 +53,33 @@ type Room struct {
 	members map[string]*Member // keyed by user_id
 }
 
-// RoomRegistry maps room_id to Room. The registry lock guards the map; each
-// Room has its own lock for membership. Seat allocation and Layout generation
+// Registry maps room_id to Room. The registry lock guards the map; each Room
+// has its own lock for membership. Seat allocation and Layout generation
 // happen under the room lock.
-type RoomRegistry struct {
+type Registry struct {
 	mu       sync.Mutex
 	rooms    map[string]*Room
 	maxPeers int
 }
 
-func newRoomRegistry(maxPeers int) *RoomRegistry {
-	return &RoomRegistry{rooms: make(map[string]*Room), maxPeers: maxPeers}
+// NewRegistry builds an empty registry; every Room it creates holds maxPeers
+// Seats.
+func NewRegistry(maxPeers int) *Registry {
+	return &Registry{rooms: make(map[string]*Room), maxPeers: maxPeers}
 }
 
 // Join adds userID to the Room, creating the Room when it does not exist. An
 // empty roomID asks for a generated one, which is returned. The returned
 // Layout is the Member's Uplink plus every Seat but their own. A rejected join
 // leaves the Room untouched.
-func (reg *RoomRegistry) Join(roomID, userID string) (string, Layout, error) {
+func (reg *Registry) Join(roomID, userID string) (string, layout.Layout, error) {
 	if roomID != "" {
 		if err := validateRoomID(roomID); err != nil {
-			return "", Layout{}, err
+			return "", layout.Layout{}, err
 		}
 	}
 	if err := validateUserID(userID); err != nil {
-		return "", Layout{}, err
+		return "", layout.Layout{}, err
 	}
 
 	reg.mu.Lock()
@@ -102,19 +89,19 @@ func (reg *RoomRegistry) Join(roomID, userID string) (string, Layout, error) {
 	if id == "" {
 		id = reg.generateRoomIDLocked()
 	}
-	room := reg.rooms[id]
-	if room == nil {
-		room = &Room{id: id, maxPeers: reg.maxPeers, members: make(map[string]*Member)}
-		reg.rooms[id] = room
+	r := reg.rooms[id]
+	if r == nil {
+		r = &Room{id: id, maxPeers: reg.maxPeers, members: make(map[string]*Member)}
+		reg.rooms[id] = r
 	}
 
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	seat, err := room.joinLocked(userID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seat, err := r.joinLocked(userID)
 	if err != nil {
-		return "", Layout{}, err
+		return "", layout.Layout{}, err
 	}
-	return id, buildLayout(room.maxPeers, seat), nil
+	return id, layout.Build(r.maxPeers, seat), nil
 }
 
 // Depose is the takeover counterpart of Leave: it keeps userID's Seat and
@@ -126,16 +113,16 @@ func (reg *RoomRegistry) Join(roomID, userID string) (string, Layout, error) {
 //
 // It reports false when the Room or Member is gone, in which case there is
 // nothing to depose and the caller stops.
-func (reg *RoomRegistry) Depose(roomID, userID string) (transportID, token string, ok bool) {
+func (reg *Registry) Depose(roomID, userID string) (transportID, token string, ok bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return "", "", false
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	m := room.members[userID]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[userID]
 	if m == nil {
 		return "", "", false
 	}
@@ -149,29 +136,29 @@ func (reg *RoomRegistry) Depose(roomID, userID string) (transportID, token strin
 
 // IsMember reports whether the Room declares userID: the probe that decides
 // whether a join is a takeover or a first entry.
-func (reg *RoomRegistry) IsMember(roomID, userID string) bool {
+func (reg *Registry) IsMember(roomID, userID string) bool {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return false
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	return room.members[userID] != nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.members[userID] != nil
 }
 
 // SeatOf reports the Seat userID currently holds in roomID.
-func (reg *RoomRegistry) SeatOf(roomID, userID string) (int, bool) {
+func (reg *Registry) SeatOf(roomID, userID string) (int, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return 0, false
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	if m := room.members[userID]; m != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m := r.members[userID]; m != nil {
 		return m.Seat, true
 	}
 	return 0, false
@@ -180,51 +167,54 @@ func (reg *RoomRegistry) SeatOf(roomID, userID string) (int, bool) {
 // Leave removes userID from their Room, freeing their Seat immediately. The
 // Room is destroyed when its last Member leaves. Leaving a Room or user that
 // is not there is a no-op returning nil, so a repeated leave cannot free a
-// Seat twice or delete a transport twice. The returned leaveEvent is the
+// Seat twice or delete a transport twice. The returned LeaveEvent is the
 // departure's fan-out plan: the deleted transport's credentials plus the
 // post-leave Room state every fan-out is computed from.
-func (reg *RoomRegistry) Leave(roomID, userID string) *leaveEvent {
+func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return nil
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	me := room.members[userID]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	me := r.members[userID]
 	if me == nil {
 		return nil
 	}
-	ev := &leaveEvent{
-		transportID: me.TransportID,
-		token:       me.Token,
-		maxPeers:    room.maxPeers,
-		seats:       make(map[int]seatState, len(room.members)),
+	ev := &LeaveEvent{
+		TransportID: me.TransportID,
+		Token:       me.Token,
+		MaxPeers:    r.maxPeers,
+		Seats:       make(map[int]SeatState, len(r.members)),
 	}
-	delete(room.members, userID)
-	for _, m := range room.membersBySeatLocked() {
-		ev.seats[m.Seat] = seatState{userID: m.UserID, resolved: m.Resolved}
-		ev.members = append(ev.members, memberState{userID: m.UserID, seat: m.Seat, transportID: m.TransportID})
+	delete(r.members, userID)
+	for _, m := range r.membersBySeatLocked() {
+		ev.Seats[m.Seat] = SeatState{UserID: m.UserID, Resolved: m.Resolved}
+		ev.Members = append(ev.Members, MemberState{UserID: m.UserID, Seat: m.Seat, TransportID: m.TransportID})
 	}
-	if len(room.members) == 0 {
+	if len(r.members) == 0 {
 		delete(reg.rooms, roomID)
-		ev.roomGone = true
+		ev.RoomGone = true
 	}
 	return ev
 }
 
+// MaxPeers reports the Seat count every Room in the registry holds.
+func (reg *Registry) MaxPeers() int { return reg.maxPeers }
+
 func (r *Room) joinLocked(userID string) (int, error) {
 	if len(r.members) >= r.maxPeers {
 		return 0, &JoinError{
-			Code:   ErrCodeRoomFull,
+			Code:   protocol.ErrCodeRoomFull,
 			Reason: fmt.Sprintf("room %q is full at %d members", r.id, r.maxPeers),
 		}
 	}
 	if _, ok := r.members[userID]; ok {
 		return 0, &JoinError{
-			Code:   ErrCodeDuplicateUser,
+			Code:   protocol.ErrCodeDuplicateUser,
 			Reason: fmt.Sprintf("user %q is already in room %q", userID, r.id),
 		}
 	}
@@ -271,50 +261,50 @@ func (r *Room) membersBySeatLocked() []*Member {
 }
 
 // seatStatesLocked snapshots every occupied Seat for a seat_update fan-out.
-// A freed Seat is simply absent, which buildSeatUpdate carries as a vacant
+// A freed Seat is simply absent, which BuildSeatUpdate carries as a vacant
 // row.
-func (r *Room) seatStatesLocked() map[int]seatState {
-	out := make(map[int]seatState, len(r.members))
+func (r *Room) seatStatesLocked() map[int]SeatState {
+	out := make(map[int]SeatState, len(r.members))
 	for _, m := range r.members {
-		out[m.Seat] = seatState{userID: m.UserID, resolved: m.Resolved}
+		out[m.Seat] = SeatState{UserID: m.UserID, Resolved: m.Resolved}
 	}
 	return out
 }
 
 // memberStatesLocked lists the Members' fan-out coordinates in Seat order.
-func (r *Room) memberStatesLocked() []memberState {
+func (r *Room) memberStatesLocked() []MemberState {
 	ms := r.membersBySeatLocked()
-	out := make([]memberState, 0, len(ms))
+	out := make([]MemberState, 0, len(ms))
 	for _, m := range ms {
-		out = append(out, memberState{userID: m.UserID, seat: m.Seat, transportID: m.TransportID})
+		out = append(out, MemberState{UserID: m.UserID, Seat: m.Seat, TransportID: m.TransportID})
 	}
 	return out
 }
 
-// roomSnapshot is one Room's post-transition state, the input every
-// seat_update fan-out is computed from.
-type roomSnapshot struct {
-	maxPeers int
-	seats    map[int]seatState
-	members  []memberState
+// Snapshot is one Room's post-transition state, the input every seat_update
+// fan-out is computed from.
+type Snapshot struct {
+	MaxPeers int
+	Seats    map[int]SeatState
+	Members  []MemberState
 }
 
 // RoomState returns the Room's current table state for a fan-out, or nil when
 // the Room no longer exists. The snapshot is taken under the Room lock, so a
 // fan-out never mixes two states.
-func (reg *RoomRegistry) RoomState(roomID string) *roomSnapshot {
+func (reg *Registry) RoomState(roomID string) *Snapshot {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return nil
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	return &roomSnapshot{
-		maxPeers: room.maxPeers,
-		seats:    room.seatStatesLocked(),
-		members:  room.memberStatesLocked(),
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return &Snapshot{
+		MaxPeers: r.maxPeers,
+		Seats:    r.seatStatesLocked(),
+		Members:  r.memberStatesLocked(),
 	}
 }
 
@@ -323,75 +313,75 @@ func (reg *RoomRegistry) RoomState(roomID string) *roomSnapshot {
 // event matched no Member, or flipped nothing). The fan-out is driven off the
 // returned snapshot so the pushed table is exactly the state the flip
 // produced.
-func (reg *RoomRegistry) SetResolution(roomID, userID string, resolved bool) *roomSnapshot {
+func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapshot {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return nil
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	m := room.members[userID]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[userID]
 	if m == nil || m.Resolved == resolved {
 		return nil
 	}
 	m.Resolved = resolved
-	return &roomSnapshot{
-		maxPeers: room.maxPeers,
-		seats:    room.seatStatesLocked(),
-		members:  room.memberStatesLocked(),
+	return &Snapshot{
+		MaxPeers: r.maxPeers,
+		Seats:    r.seatStatesLocked(),
+		Members:  r.memberStatesLocked(),
 	}
 }
 
-// plannedBind is one Member's whole Seat table in the bind plan.
-type plannedBind struct {
-	userID      string
-	transportID string // empty for the newcomer: filled from the negotiation
-	seats       []bindSeat
+// PlannedBind is one Member's whole Seat table in the bind plan.
+type PlannedBind struct {
+	UserID      string
+	TransportID string // empty for the newcomer: filled from the negotiation
+	Seats       []media.BindSeat
 }
 
-// joinPlan is what the join transaction needs from the Room: the newcomer's
+// JoinPlan is what the join transaction needs from the Room: the newcomer's
 // Layout and the whole-table bind plan for every bindable Member. It is the
 // pre-join snapshot the rollback restores to.
-type joinPlan struct {
-	layout Layout
-	binds  []plannedBind
+type JoinPlan struct {
+	Layout layout.Layout
+	Binds  []PlannedBind
 }
 
 // PlanJoin captures the bind plan for userID's entry transaction: the
 // newcomer's own table first, then every existing Member holding a transport,
 // in Seat order. Members that have not negotiated yet hold no transport and
 // cannot be bound; their tables are pushed when their own transaction runs.
-func (reg *RoomRegistry) PlanJoin(roomID, userID string) (*joinPlan, error) {
+func (reg *Registry) PlanJoin(roomID, userID string) (*JoinPlan, error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
-	room := reg.rooms[roomID]
-	if room == nil {
-		return nil, &JoinError{Code: ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	me := room.members[userID]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	me := r.members[userID]
 	if me == nil {
-		return nil, &JoinError{Code: ErrCodeInvalidArgument, Reason: fmt.Sprintf("user %q is not in room %q", userID, roomID)}
+		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("user %q is not in room %q", userID, roomID)}
 	}
 
-	occupants := room.occupantsLocked()
-	plan := &joinPlan{layout: buildLayout(room.maxPeers, me.Seat)}
-	plan.binds = append(plan.binds, plannedBind{
-		userID: userID,
-		seats:  buildSeatTable(plan.layout, occupants),
+	occupants := r.occupantsLocked()
+	plan := &JoinPlan{Layout: layout.Build(r.maxPeers, me.Seat)}
+	plan.Binds = append(plan.Binds, PlannedBind{
+		UserID: userID,
+		Seats:  BuildSeatTable(plan.Layout, occupants),
 	})
-	for _, m := range room.membersBySeatLocked() {
+	for _, m := range r.membersBySeatLocked() {
 		if m.UserID == userID || m.TransportID == "" {
 			continue
 		}
-		plan.binds = append(plan.binds, plannedBind{
-			userID:      m.UserID,
-			transportID: m.TransportID,
-			seats:       buildSeatTable(buildLayout(room.maxPeers, m.Seat), occupants),
+		plan.Binds = append(plan.Binds, PlannedBind{
+			UserID:      m.UserID,
+			TransportID: m.TransportID,
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants),
 		})
 	}
 	return plan, nil
@@ -399,16 +389,16 @@ func (reg *RoomRegistry) PlanJoin(roomID, userID string) (*joinPlan, error) {
 
 // CommitTransport retains the negotiated transport credentials on the Member
 // after every binding has succeeded.
-func (reg *RoomRegistry) CommitTransport(roomID, userID, transportID, token string) {
+func (reg *Registry) CommitTransport(roomID, userID, transportID, token string) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	if m := room.members[userID]; m != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m := r.members[userID]; m != nil {
 		m.TransportID = transportID
 		m.Token = token
 	}
@@ -421,38 +411,41 @@ func (reg *RoomRegistry) CommitTransport(roomID, userID, transportID, token stri
 // plane. It is idempotent: the removal of an absent Member is a no-op and the
 // declarations are whole-table, so partially applied tables are simply
 // overwritten.
-func (reg *RoomRegistry) RollbackJoin(roomID, userID string, touched []string) []plannedBind {
+func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []PlannedBind {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
-	room := reg.rooms[roomID]
-	if room == nil {
+	r := reg.rooms[roomID]
+	if r == nil {
 		return nil
 	}
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	delete(room.members, userID)
-	if len(room.members) == 0 {
-		delete(reg.rooms, roomID)
-		return nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.members[userID]; ok {
+		delete(r.members, userID)
+		if len(r.members) == 0 {
+			delete(reg.rooms, roomID)
+			return nil
+		}
 	}
 
-	var restores []plannedBind
-	for _, user := range touched {
-		m := room.members[user]
+	occupants := r.occupantsLocked()
+	out := make([]PlannedBind, 0, len(touched))
+	for _, id := range touched {
+		m := r.members[id]
 		if m == nil || m.TransportID == "" {
-			continue // left meanwhile, or never negotiated: nothing to restore
+			continue
 		}
-		restores = append(restores, plannedBind{
-			userID:      user,
-			transportID: m.TransportID,
-			seats:       buildSeatTable(buildLayout(room.maxPeers, m.Seat), room.occupantsLocked()),
+		out = append(out, PlannedBind{
+			UserID:      m.UserID,
+			TransportID: m.TransportID,
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants),
 		})
 	}
-	return restores
+	return out
 }
 
-func (reg *RoomRegistry) generateRoomIDLocked() string {
+func (reg *Registry) generateRoomIDLocked() string {
 	for {
 		var b [4]byte
 		if _, err := rand.Read(b[:]); err != nil {
@@ -466,21 +459,21 @@ func (reg *RoomRegistry) generateRoomIDLocked() string {
 	}
 }
 
-// idPattern is the permitted character set for room_id and user_id: letters,
+// IDPattern is the permitted character set for room_id and user_id: letters,
 // digits, '-' and '_' only, so they stay valid URL path segments (and valid
 // directory names if recording is ever enabled).
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+var IDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func validateRoomID(roomID string) error {
 	if strings.Contains(roomID, "/") {
 		return &JoinError{
-			Code:   ErrCodeInvalidArgument,
+			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: fmt.Sprintf("room_id %q must not contain '/'", roomID),
 		}
 	}
-	if !idPattern.MatchString(roomID) {
+	if !IDPattern.MatchString(roomID) {
 		return &JoinError{
-			Code:   ErrCodeInvalidArgument,
+			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: fmt.Sprintf("room_id %q may only contain letters, digits, '-' and '_'", roomID),
 		}
 	}
@@ -490,13 +483,13 @@ func validateRoomID(roomID string) error {
 func validateUserID(userID string) error {
 	if userID == "" {
 		return &JoinError{
-			Code:   ErrCodeInvalidArgument,
+			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: "user_id is required",
 		}
 	}
-	if !idPattern.MatchString(userID) {
+	if !IDPattern.MatchString(userID) {
 		return &JoinError{
-			Code:   ErrCodeInvalidArgument,
+			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: fmt.Sprintf("user_id %q may only contain letters, digits, '-' and '_'", userID),
 		}
 	}

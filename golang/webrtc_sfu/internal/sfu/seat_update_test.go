@@ -1,11 +1,15 @@
 package sfu
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
+	"encoding/json"
 	"github.com/gorilla/websocket"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
 )
 
 // The seat_update contract (ticket 06). The table is the whole Room minus the
@@ -25,7 +29,7 @@ func seatTable(t *testing.T, raw json.RawMessage) []seatUpdateEntry {
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		t.Fatalf("seat_update %s: %v", raw, err)
 	}
-	if msg.Method != methodSeatUpdate {
+	if msg.Method != protocol.MethodSeatUpdate {
 		t.Fatalf("frame %s is not a seat_update", raw)
 	}
 	return msg.Seats
@@ -51,8 +55,8 @@ func derefStr(p *string) string {
 // by the table they render from — every Seat of the Room except their own
 // Slot, vacant Seats included, so placeholders come from one message.
 func TestJoinDeliversInitialSeatTable(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -60,7 +64,7 @@ func TestJoinDeliversInitialSeatTable(t *testing.T) {
 
 	bob, bobAcc, table := joinAndNegotiateWithTable(t, ts, "room-a", "bob")
 	_ = bob
-	own := seatFromLayout(t, bobAcc.Layout)
+	own := testkit.SeatFromLayout(t, bobAcc.Layout)
 	if own != 2 {
 		t.Fatalf("bob seat = %d, want 2", own)
 	}
@@ -91,8 +95,8 @@ func TestJoinDeliversInitialSeatTable(t *testing.T) {
 // an Occupant flips their Seat to resolved and pushes the updated table to
 // every Member — nobody polls for it.
 func TestStreamRegistrationFlipsResolvedAndPushesTable(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -122,8 +126,8 @@ func TestStreamRegistrationFlipsResolvedAndPushesTable(t *testing.T) {
 // TestStreamDeregistrationKeepsOccupantAndClearsResolved: the Occupant keeps
 // their Seat; only the flag flips, and the table is re-pushed.
 func TestStreamDeregistrationKeepsOccupantAndClearsResolved(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -149,8 +153,8 @@ func TestStreamDeregistrationKeepsOccupantAndClearsResolved(t *testing.T) {
 // TestStreamEventForUnknownSeatPushesNothing: an event about media this
 // process never declared changes nothing and is not broadcast.
 func TestStreamEventForUnknownSeatPushesNothing(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -167,8 +171,8 @@ func TestStreamEventForUnknownSeatPushesNothing(t *testing.T) {
 // TestRepeatedRegistrationPushesNothingNew: an event that flips no state is
 // not a re-push — resolved staying true must not chatter.
 func TestRepeatedRegistrationPushesNothingNew(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	ts := newTestServer(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -189,8 +193,8 @@ func TestRepeatedRegistrationPushesNothingNew(t *testing.T) {
 // disconnects them — which frees their Seat through the leave path — while the
 // well-behaved Member keeps receiving updates.
 func TestOutboxOverflowDisconnectsTheLaggard(t *testing.T) {
-	fake := newFakeMediaPlane(t)
-	srv, ts := newTestServerWith(t, func(c *Config) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
@@ -230,7 +234,7 @@ func TestOutboxOverflowDisconnectsTheLaggard(t *testing.T) {
 	// Bob's Seat is freed: a later join takes Seat 2, not Seat 3.
 	carol, carolAcc := joinAndNegotiate(t, ts, "room-a", "carol")
 	_ = carol
-	if got := seatFromLayout(t, carolAcc.Layout); got != 2 {
+	if got := testkit.SeatFromLayout(t, carolAcc.Layout); got != 2 {
 		t.Errorf("carol seat = %d, want 2 (bob's freed Seat)", got)
 	}
 
@@ -241,7 +245,7 @@ func TestOutboxOverflowDisconnectsTheLaggard(t *testing.T) {
 				Method string `json:"method"`
 			}
 			json.Unmarshal(raw, &env)
-			if env.Method != methodSeatUpdate {
+			if env.Method != protocol.MethodSeatUpdate {
 				t.Fatalf("alice got %s, want only seat_update frames then the pong", raw)
 			}
 		}

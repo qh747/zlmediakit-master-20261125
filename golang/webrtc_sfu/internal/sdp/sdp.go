@@ -1,14 +1,19 @@
-package sfu
+// Package sdp reads the m-line inventory of an SDP and lints an offer
+// against a Layout. Codecs and everything else belong to the media plane.
+package sdp
 
 import (
 	"fmt"
 	"strings"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
-// sdpMedia is one parsed m= section: the only SDP facts the join transaction
-// needs. Mid comes from a=mid:, direction from the section's direction
+// Media is one parsed m= section: the only SDP facts the join transaction
+// needs. Mid comes from a=mid:, Direction from the section's direction
 // attribute (the SDP default is sendrecv when the attribute is absent).
-type sdpMedia struct {
+type Media struct {
 	Mid       string
 	Kind      string
 	Direction string
@@ -19,11 +24,11 @@ type sdpMedia struct {
 // section never matches and is rejected as a direction error.
 const directionSendrecv = "sendrecv"
 
-// parseSDP extracts the m-line inventory of an SDP: one entry per m= section,
-// in order. Only the m= line's kind, the a=mid: label and the direction
-// attribute are read; codecs and everything else belong to the media plane.
-func parseSDP(sdp string) []sdpMedia {
-	var medias []sdpMedia
+// Parse extracts the m-line inventory of an SDP: one entry per m= section, in
+// order. Only the m= line's kind, the a=mid: label and the direction
+// attribute are read.
+func Parse(sdp string) []Media {
+	var medias []Media
 	for _, line := range strings.Split(sdp, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if strings.HasPrefix(line, "m=") {
@@ -31,7 +36,7 @@ func parseSDP(sdp string) []sdpMedia {
 			if fields := strings.Fields(strings.TrimPrefix(line, "m=")); len(fields) > 0 {
 				kind = fields[0]
 			}
-			medias = append(medias, sdpMedia{Kind: kind, Direction: directionSendrecv})
+			medias = append(medias, Media{Kind: kind, Direction: directionSendrecv})
 			continue
 		}
 		if len(medias) == 0 {
@@ -50,49 +55,49 @@ func parseSDP(sdp string) []sdpMedia {
 	return medias
 }
 
-// lintError is a rejected offer carrying its wire error code: BAD_LAYOUT for a
+// LintError is a rejected offer carrying its wire error code: BAD_LAYOUT for a
 // wrong m-line count or mid set, BAD_DIRECTION for a wrong per-m-line
 // direction.
-type lintError struct {
+type LintError struct {
 	Code   string
 	Reason string
 }
 
-func (e *lintError) Error() string { return e.Code + ": " + e.Reason }
+func (e *LintError) Error() string { return e.Code + ": " + e.Reason }
 
-// lintOffer compares the offer's structure against the Layout before any
+// Lint compares the offer's structure against the Layout before any
 // media-plane call is made. The m-line count must equal the Layout's, the mid
 // set must match the Layout's mids as an exact set, and each m-line's
 // direction must match the Layout's. Layout verdicts (count, mid set) are
 // decided before direction verdicts.
-func lintOffer(offerSDP string, layout Layout) *lintError {
-	medias := parseSDP(offerSDP)
-	if len(medias) != len(layout.Mids) {
-		return &lintError{
-			Code:   ErrCodeBadLayout,
-			Reason: fmt.Sprintf("offer has %d m-lines, the layout expects %d", len(medias), len(layout.Mids)),
+func Lint(offerSDP string, l layout.Layout) *LintError {
+	medias := Parse(offerSDP)
+	if len(medias) != len(l.Mids) {
+		return &LintError{
+			Code:   protocol.ErrCodeBadLayout,
+			Reason: fmt.Sprintf("offer has %d m-lines, the layout expects %d", len(medias), len(l.Mids)),
 		}
 	}
 
-	byMid := make(map[string]sdpMedia, len(medias))
+	byMid := make(map[string]Media, len(medias))
 	for _, m := range medias {
 		byMid[m.Mid] = m
 	}
 	// Equal counts plus every Layout mid present proves the mid set matches
 	// exactly: a duplicated mid would leave another one missing.
-	for _, want := range layout.Mids {
+	for _, want := range l.Mids {
 		if _, ok := byMid[want.Mid]; !ok {
-			return &lintError{
-				Code:   ErrCodeBadLayout,
+			return &LintError{
+				Code:   protocol.ErrCodeBadLayout,
 				Reason: fmt.Sprintf("offer mid set differs from the layout: mid %s missing", want.Mid),
 			}
 		}
 	}
-	for _, want := range layout.Mids {
+	for _, want := range l.Mids {
 		got := byMid[want.Mid]
 		if got.Direction != want.Direction {
-			return &lintError{
-				Code:   ErrCodeBadDirection,
+			return &LintError{
+				Code:   protocol.ErrCodeBadDirection,
 				Reason: fmt.Sprintf("mid %s has direction %q, the layout wants %q", want.Mid, got.Direction, want.Direction),
 			}
 		}

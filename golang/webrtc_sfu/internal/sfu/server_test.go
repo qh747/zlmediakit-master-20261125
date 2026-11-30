@@ -2,11 +2,14 @@ package sfu
 
 import (
 	"io"
-	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"net/http"
+	"path/filepath"
 )
 
 // TestStaticHostingSameOrigin: the front-end directory is served on the same
@@ -17,7 +20,7 @@ func TestStaticHostingSameOrigin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(www, "index.html"), []byte("<h1>sfu</h1>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ts := newTestServer(t, func(c *Config) { c.WWW = www })
+	ts := newTestServer(t, func(c *config.Config) { c.WWW = www })
 
 	// Static file on the server's origin.
 	resp, err := http.Get(ts.URL + "/index.html")
@@ -33,7 +36,7 @@ func TestStaticHostingSameOrigin(t *testing.T) {
 	// The WebSocket endpoint answers on the very same origin.
 	conn := dialWS(t, ts)
 	writeMsg(t, conn, joinMsg("", "room-a", "alice"))
-	var acc joinAccept
+	var acc protocol.JoinAccept
 	readMsg(t, conn, &acc)
 	if acc.Method != "join_accept" {
 		t.Fatalf("got %+v, want join_accept", acc)
@@ -56,7 +59,7 @@ func TestRoutesDoNotShadowEachOther(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(www, "hook", "on_publish"), []byte("static-hook"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ts := newTestServer(t, func(c *Config) { c.WWW = www })
+	ts := newTestServer(t, func(c *config.Config) { c.WWW = www })
 
 	// /ws is the WebSocket endpoint, not the static file named ws.
 	resp, err := http.Get(ts.URL + "/ws")
