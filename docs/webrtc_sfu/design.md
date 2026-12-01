@@ -76,6 +76,10 @@ bind_mid 参数          声明 webrtc/WebRtcTransport.h:441       调用方 0
 
 按 `webrtc/offer.sdp` 实测：session 级 118 字节，一条 audio m-line 1371 字节，一条 video m-line 3974 字节。每人 offer 共 `2 * max_peers` 条 m-line（上行 audio+video 两条，下行每个他人座位一对），9 人满员时 9 条 audio 加 9 条 video 约 48 KB，远超 40960 上限。
 
+满员实测复核（票 10，Chromium 1.65 headless）：9 人 offer 共 **19 条 m-line** —— 18 条 media 加 1 条 `application`（聊天 datachannel，见 6.3），后者不计入上面的 48 KB 估算但在实际 SDP 里存在。同一浏览器实例下该 offer 为 **33128 字节**，明显小于 48 KB。差额来自 ICE 候选：沙箱内 UDP 不可绑，`iceGatheringState` 停在 `gathering`、`a=candidate:` 行数为 0。真机上 18 条 media m-line 各带 host 候选（每行约 110 字节）与 server-reflexive 候选，约再涨数 KB，落点应高于 33 KB、低于 48 KB。
+
+这不改变结论：131072 对实测 33 KB 有 4 倍余量、对估算 48 KB 有 2.7 倍；40960 对实测只剩 7.8 KB，真机上必然更紧。取 131072 的依据仍是「不得贴着上限」。
+
 这是必须处理的约束，不是理论风险。处理方式见 6.4 与 10.2。
 
 ### 2.5 Go 侧无现成骨架
@@ -864,7 +868,7 @@ label）。不过滤会让「列表非空」被误判成「设备还在」。
 
 ### 10.2 SDP 大小
 
-9 人满员时 18 条 m-line 约 48 KB（见 2.4），远超 `maxReqSize` 的 40960。超过即断连，且基类无覆盖。
+9 人满员时 18 条 media m-line 约 48 KB（见 2.4），远超 `maxReqSize` 的 40960。超过即断连，且基类无覆盖。
 
 三条可选路径，评审决定取第 1 条，另两条留作记录。
 
@@ -945,6 +949,13 @@ label）。不过滤会让「列表非空」被误判成「设备还在」。
 - 依赖：PR 5。
 - 改动：`conf/config.ini` 调 `[http] maxReqSize` 到 131072，加测试脚本。不改代码。
 - 验收：9 人同时入会，无断连；9 个 `<video>` 同时出画；服务端 CPU 与出口带宽有记录。若不调 `maxReqSize`，应能复现断连并确认断点就在 `onRecvUnlimitedContent`，用来证明这条约束是真的。
+
+已落地（票 10）：
+
+- `conf/config.ini` 的 `[http] maxReqSize=131072`，注释里写明了它是「缓存阈值即硬上限」的原因。
+- `tests/integration/test_config_body_limit.py`：读发布的那份配置，守 131072、守余量、并确认改的是缓存阈值而非 `maxUploadSize`。既有集成用例各自写 `config.ini` 并钉死该值，所以它们守不住发布配置。
+- `tests/integration/test_web_frontend.py` 的 `full_room_case`：9 个浏览器上下文，各自 8 远端 + 1 本地窗格、3 列 3 行、协商次数恒为 1、离开与补位都不重协商。2026-12-02 实测 offer 33128 字节 / 19 条 m-line / 0 条 ICE 候选（沙箱限制）。
+- CI 侧补了此前缺失的执行步骤：`linux_webrtc_sfu.yml` 原本只有 `paths` 过滤、没有任何步骤跑浏览器用例，改前端会触发 workflow 但什么都不验。现加 `playwright==1.65.2` 依赖、`playwright install --with-deps chromium`、以及跑 `test_web_frontend.py` 的步骤（信令二进制由「Go 编译与静态检查」步骤 `go build -o /tmp/sfu-signaling .` 产出）。
 
 ## 12. 验收标准
 

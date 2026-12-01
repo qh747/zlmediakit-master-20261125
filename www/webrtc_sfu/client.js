@@ -1609,6 +1609,28 @@
     return refreshDeviceList();
   };
 
+  /* 测试钩子：本次会议的 RTCPeerConnection。offer 大小的构成（m-line 数、候选行数）只能
+     从这里读，而「为什么沙箱里的 offer 比真机小」正是要回答的问题。
+     The meeting's RTCPeerConnection. The make-up of the offer size (m-line count, candidate
+     lines) is only readable here, and "why the sandbox offer is smaller than a real one" is
+     exactly the question to answer. */
+  window.__sfuTestPc = function () {
+    return session ? session.pc : null;
+  };
+
+  /* 测试钩子：本次会议 offer 的 SDP 字节数。票 10 要求记录一次实测大小，作为后续再调
+     `[http] maxReqSize` 的依据——这个数决定了满员时会不会被请求体上限掐断。
+     The byte length of this meeting's offer SDP. Ticket 10 requires one measured figure as the
+     basis for any later change to [http] maxReqSize: this number decides whether a full room
+     hits the request-body cap. */
+  window.__sfuTestOfferBytes = function () {
+    if (!session || !session.pc || !session.pc.localDescription) return null;
+    /* SDP 是 ASCII，所以字节数与字符数相同；用 Blob 取真实字节数，不靠假设。 */
+    /* An SDP is ASCII, so bytes and characters coincide; Blob gives the real byte count instead
+       of assuming it. */
+    return new Blob([session.pc.localDescription.sdp]).size;
+  };
+
   window.__sfuTestLayout = function () {
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };

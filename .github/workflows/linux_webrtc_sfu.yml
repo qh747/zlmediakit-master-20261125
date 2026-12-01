@@ -130,6 +130,13 @@ jobs:
         run: |
           go build ./...
           go vet ./...
+          # 浏览器用例要起一个真信令服务，所以这里显式产出到固定路径。`go build ./...`
+          # 只做编译检查，不落盘，不能当二进制来源。
+          # The browser case starts a real signaling service, so build to a fixed path here.
+          # `go build ./...` only compiles for checking and writes nothing, so it cannot serve
+          # as the binary source.
+          go build -o /tmp/sfu-signaling .
+          echo "SFU_SIGNALING=/tmp/sfu-signaling" >> $GITHUB_ENV
 
       - name: Go 单元测试（假媒体面）
         working-directory: golang/webrtc_sfu
@@ -153,3 +160,37 @@ jobs:
       - name: 真实 DTLS 媒体通路
         run: |
           python3 tests/integration/test_webrtc_sfu_dtls.py --server "$SFU_SERVER"
+
+      # 上面两个用例各自写一份 config.ini 并把 maxReqSize 钉成 131072，所以它们无论
+      # conf/config.ini 写了什么都会通过。这条读的是真正发布出去的那份，守的是「满员
+      # offer 不会被请求体上限掐断」这个部署前提。
+      # The two cases above each write their own config.ini with maxReqSize pinned to 131072, so
+      # they pass whatever conf/config.ini says. This one reads the file that actually ships and
+      # guards the deployment precondition that a full-room offer is not dropped by the body cap.
+      - name: 发布配置的请求体上限
+        run: |
+          python3 tests/integration/test_config_body_limit.py
+
+      # Chromium 的版本必须与 requirements.txt 里的 playwright 一致，否则 browserType 会因
+      # 「找不到配套的可执行文件」直接失败。--with-deps 装的是 runner 缺少的系统库
+      # （libnss3、libatk 等），不装则 headless 也起不来。
+      # The Chromium build must match the pinned playwright, or browserType fails with "executable
+      # does not exist". --with-deps installs the system libraries the runner lacks (libnss3,
+      # libatk and friends) without which even headless will not start.
+      - name: 安装 Chromium
+        run: |
+          python3 -m playwright install --with-deps chromium
+
+      # 前端接缝与满员用例。票 10 的断言（9 人满员、3x3、补位不重协商）全在这一步里，
+      # 只加 paths 过滤而不跑这一步，等于「改了前端也会触发 CI」但什么都没验。
+      # The front-end seam and full-room cases. All of ticket 10's assertions (nine Seats, 3x3,
+      # replacement without renegotiation) live here; a paths filter without this step would mean
+      # "a front-end change triggers CI" while verifying nothing.
+      - name: 浏览器接缝与满员
+        env:
+          SFU_MEDIA_SERVER: ${{ env.SFU_SERVER }}
+          SFU_SIGNALING: ${{ env.SFU_SIGNALING }}
+        run: |
+          python3 tests/integration/test_web_frontend.py \
+            --media-server "$SFU_MEDIA_SERVER" \
+            --signaling "$SFU_SIGNALING"

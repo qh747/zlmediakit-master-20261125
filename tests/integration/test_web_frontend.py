@@ -119,8 +119,14 @@ externIP=127.0.0.1
 class Stack:
     """A real MediaServer plus a real Signaling Service, wired together."""
 
-    def __init__(self, media_binary, signaling_binary, work):
+    def __init__(self, media_binary, signaling_binary, work, max_peers=MAX_PEERS):
         self.work = work
+        # 满员测试要 9 个座位，而普通用例只需 2 个。做成参数而不是另一个 Stack 子类：
+        # 两者除这一个数之外完全相同，重复一份启动逻辑只会让以后改配置漏掉一处。
+        # The full-room test needs nine Seats while the ordinary cases need two. A parameter
+        # rather than a Stack subclass: the two differ only in this number, and duplicating the
+        # startup logic would mean a future config change misses one copy.
+        self.max_peers = max_peers
         self.media_port = free_port()
         self.rtsp_port = free_port()
         self.rtmp_port = free_port()
@@ -159,7 +165,7 @@ class Stack:
                 "-addr", "127.0.0.1:%d" % self.signal_port,
                 "-zlm", "http://127.0.0.1:%d" % self.media_port,
                 "-secret", "e2e",
-                "-max_peers", str(MAX_PEERS),
+                "-max_peers", str(self.max_peers),
                 "-room_password", ROOM_PASSWORD,
                 "-www", str(ROOT / "www" / "webrtc_sfu"),
             ],
@@ -1649,6 +1655,227 @@ async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, sta
     print("ok the device fallback is visible and reaches the dropdown", flush=True)
 
 
+async def full_room_case(media_binary, signaling_binary, headless):
+    """The 9-seat full-room check, in its own Stack because it needs max_peers 9.
+
+    Nine browser contexts that all negotiate a 20-m-line offer is the one case that stresses the
+    request-body limit: a full-room offer is roughly 48KB against the 40960 default. Running it
+    in the shared Stack would give every other case nine Seats to reason about.
+
+    A separate function rather than an entry in run()'s list because the Stack differs, not just
+    the page. Both are called from run() so a single invocation still covers everything.
+
+    Every browser is joined sequentially, not concurrently: nine simultaneous getUserMedia calls
+    on one machine starve each other and produce timeouts that look like layout bugs. What the
+    ticket requires is that all nine can be in the room together, which a sequential join still
+    establishes.
+    """
+    from playwright.async_api import async_playwright
+
+    total = 9
+    work = Path(tempfile.mkdtemp(prefix="sfu-full-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=total) as stack:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    for index in range(total):
+                        context = await browser.new_context()
+                        contexts.append(context)
+                        page = await context.new_page()
+                        await join_as(page, stack, "%s-f%d" % (USER_ID, index + 1))
+
+                    # 每个人都要看到其余 8 路加自己的本地窗格。
+                    # Everyone must see the other eight plus their own local tile.
+                    #
+                    # 先等窗格数稳定到 8：最后一个入会者的 seat_update 到达其他人是异步的，
+                    # 立刻断言会读到 7（实测）。等的是服务端快照传播，不是渲染。
+                    # Wait for the tile count to settle at 8 first: the last joiner's seat_update
+                    # reaches the others asynchronously, and asserting at once reads 7 (measured).
+                    # What is awaited is snapshot propagation, not rendering.
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        await page.wait_for_function(
+                            """() => document.querySelectorAll('.tile[data-seat-id]').length === 8""",
+                            timeout=30000)
+                        counts = await page.evaluate("""() => ({
+                          remote: document.querySelectorAll('.tile[data-seat-id]').length,
+                          local: document.querySelectorAll('.tile[data-mid="local"]').length,
+                          negs: window.__sfuNegotiationCount,
+                          columns: window.__sfuTestView().columns,
+                          rows: window.__sfuTestView().rows,
+                        })""")
+                        who = index + 1
+                        assert counts["remote"] == total - 1, \
+                            "browser %d must show 8 remote tiles, got %r" % (who, counts)
+                        assert counts["local"] == 1, \
+                            "browser %d must have one local tile, got %r" % (who, counts)
+                        assert counts["negs"] == 1, \
+                            "browser %d must negotiate once, got %r" % (who, counts)
+                        # 9 人 3 列 3 行。Chromium 把 0 序列化成 `0px`，所以不写死整串。
+                        # Nine people: three columns by three rows. Chromium serialises 0 as
+                        # `0px`, so the whole string is not compared verbatim.
+                        assert counts["columns"] == "repeat(3, minmax(0px, 1fr))", \
+                            "browser %d must be 3 columns, got %r" % (who, counts)
+                        assert counts["rows"] == "repeat(3, minmax(0px, 1fr))", \
+                            "browser %d must be 3 rows, got %r" % (who, counts)
+
+                    # 窗格不能塌陷：9 个都得有真实高度，否则是「9 个窗格全 0 高」这种
+                    # 只在满员时才出现的退化。
+                    # No collapsing: all nine must have real height, or the degeneration is "nine
+                    # tiles all zero height", which only appears at full occupancy.
+                    heights = await contexts[0].pages[0].evaluate("""() => {
+                      return Array.from(document.querySelectorAll('.tile'))
+                        .map(t => Math.round(t.getBoundingClientRect().height));
+                    }""")
+                    assert len(heights) == total, \
+                        "nine tiles must be laid out, got %r" % (heights,)
+                    assert all(h > 0 for h in heights), \
+                        "no tile may collapse to zero height at full occupancy: %r" % (heights,)
+
+                    # 满员下聊天仍可用，且不串台。
+                    #
+                    # 真实的隔离由服务端的中继做，而它走 datachannel；沙箱里 datachannel 停在
+                    # connecting（ICE 建不起来，见 design.md §9 末尾），广播这条路走不通。
+                    # 所以这里给每个浏览器注入**不同**的一条，验的是「各自只看到自己那条、
+                    # 署名取自信封、没有别人的内容漏进来」。串台的表现正是某人的窗格里出现
+                    # 了别人的文本。
+                    #
+                    # Chat still works at full occupancy without crossing wires.
+                    #
+                    # The real isolation is the server relay's job, and it runs over the data
+                    # channel; in the sandbox the channel sits at connecting (ICE cannot complete,
+                    # see the end of design.md §9), so a broadcast cannot be exercised. Each
+                    # browser is therefore injected a **different** message, which verifies "each
+                    # sees only its own, the sender comes from the envelope, and nobody else's text
+                    # leaks in". A crossed wire is precisely another person's text appearing in
+                    # your tile.
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        await page.evaluate("""i => window.__sfuTestReceiveChat(
+                          {kind:'chat', from:'sender-' + i, text:'whisper to ' + i})""", index + 1)
+
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        state = await page.evaluate("() => window.__sfuTestChat()")
+                        who = index + 1
+                        assert len(state["messages"]) == 1, \
+                            "browser %d must hold exactly its own message, got %r" % (who, state)
+                        mine = state["messages"][0]
+                        assert mine["text"] == "whisper to %d" % who, \
+                            "browser %d must see only its own text, got %r" % (who, mine)
+                        assert mine["who"] == "sender-%d" % who, \
+                            "browser %d must see the envelope's sender, got %r" % (who, mine)
+                        assert mine["self"] is False, \
+                            "a relayed message is not self: %r" % (mine,)
+
+                    # 一人离开：其余人掉一个窗格，协商次数不变。
+                    # One leaves: the others lose one tile and the count does not move.
+                    await contexts[0].close()
+                    contexts.pop(0)
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        await page.wait_for_function(
+                            """() => document.querySelectorAll('.tile[data-seat-id]').length === 7""",
+                            timeout=30000)
+                        counts = await page.evaluate("""() => ({
+                          tiles: document.querySelectorAll('.tile[data-seat-id]').length,
+                          negs: window.__sfuNegotiationCount,
+                        })""")
+                        assert counts["tiles"] == total - 2, \
+                            "browser %d must drop to 7 remote tiles, got %r" % (index + 2, counts)
+                        assert counts["negs"] == 1, \
+                            "a departure must not renegotiate, got %r" % (counts,)
+
+                    # 补位：新来的人能入会，其余人回到 8 个窗格，仍不重协商。
+                    # A late joiner: they can join, the others return to eight tiles, still no
+                    # renegotiation.
+                    filler_context = await browser.new_context()
+                    contexts.append(filler_context)
+                    filler = await filler_context.new_page()
+                    await join_as(filler, stack, "%s-filler" % USER_ID)
+
+                    for index, context in enumerate(contexts[:-1]):
+                        page = context.pages[0]
+                        await page.wait_for_function(
+                            """() => document.querySelectorAll('.tile[data-seat-id]').length === 8""",
+                            timeout=30000)
+                        negs = await page.evaluate("() => window.__sfuNegotiationCount")
+                        assert negs == 1, \
+                            "a replacement must not renegotiate, got %r" % (negs,)
+
+                    filler_counts = await filler.evaluate("""() => ({
+                      tiles: document.querySelectorAll('.tile[data-seat-id]').length,
+                      negs: window.__sfuNegotiationCount,
+                    })""")
+                    assert filler_counts["tiles"] == total - 1, \
+                        "the replacement must see 8 remote tiles, got %r" % (filler_counts,)
+                    assert filler_counts["negs"] == 1, \
+                        "the replacement must negotiate once, got %r" % (filler_counts,)
+
+                    # 记录 offer 大小。票面要求一个实测数字，作为以后再调 [http] maxReqSize 的
+                    # 依据；这里顺带把构成也打印出来，因为沙箱里 ICE 收集不到候选，字节数比
+                    # 真机小，"这个数为什么不是 48KB"必须能在日志里回答。
+                    # Record the offer size. The ticket asks for one measured figure as the basis
+                    # for a later [http] maxReqSize change; the make-up is printed too, because
+                    # ICE gathers no candidates in the sandbox and the byte count is smaller than
+                    # on a real machine: "why is this not 48KB" has to be answerable from the log.
+                    offer = await filler.evaluate("""() => {
+                      const pc = window.__sfuTestPc();
+                      const sdp = pc && pc.localDescription ? pc.localDescription.sdp : '';
+                      return {
+                        bytes: window.__sfuTestOfferBytes(),
+                        mlines: (sdp.match(/^m=/gm) || []).length,
+                        candidates: (sdp.match(/^a=candidate:/gm) || []).length,
+                        gathering: pc ? pc.iceGatheringState : null,
+                      };
+                    }""")
+                    print("offer bytes: %r (9 seats; %r m-lines, %r candidates gathered)"
+                          % (offer["bytes"], offer["mlines"], offer["candidates"]), flush=True)
+                    assert offer["mlines"] == 2 * total + 1, \
+                        "a full room's offer must carry two m-lines per Seat plus one data " \
+                        "channel, got %r" % (offer,)
+                    # 请求体上限必须显著大于实测值。40960 的余量只剩几 KB，而真机的 ICE 候选
+                    # 与更多 codec 参数会把 SDP 推高，没有余量就等于下次满员才崩。
+                    # The body cap must be well above the measured size. 40960 leaves only a few
+                    # KB, and real ICE candidates plus more codec parameters push the SDP higher:
+                    # no headroom means it breaks the next time the room fills.
+                    assert offer["bytes"] * 2 < 131072, \
+                        "131072 must leave at least 2x headroom over a full-room offer, got %r" \
+                        % (offer,)
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    except Exception as exc:  # noqa: BLE001 - report every failure
+        failures.append(("full_room", exc))
+        shot = work / "full_room.png"
+        try:
+            await browser.screenshot(path=str(shot))
+            print("screenshot: %s" % shot, flush=True)
+        except Exception:
+            pass
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -1737,6 +1964,14 @@ async def run(media_binary, signaling_binary, headless):
         for name, exc in failures:
             print("FAIL %s: %s" % (name, exc), flush=True)
         return 1
+
+    # 满员用例单独一个 Stack（max_peers 9），所以放在共享 Stack 关闭之后跑。
+    # The full-room case needs its own Stack (max_peers 9), so it runs after the shared one
+    # closes.
+    full_status = await full_room_case(media_binary, signaling_binary, headless)
+    if full_status != 0:
+        return full_status
+
     print("all browser seam assertions passed", flush=True)
     return 0
 
