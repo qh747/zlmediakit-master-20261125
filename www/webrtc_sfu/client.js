@@ -2653,14 +2653,32 @@
   /* 错误码各有文案。口令错与报文非法必须能区分，否则用户不知道该改哪一样。 */
   /* Each code gets its own text. A wrong password and a malformed message must be
      distinguishable, or the user cannot tell what to fix. */
+  /*
+   * 把服务端的错误码翻成给人看的话。
+   *
+   * 这张表只放服务端**会发**的码。初稿还写过一个 `ROOM_NOT_FOUND`（房间已销毁），实现后
+   * 确认不存在这个码：房间销毁的语义是连接被关闭，不是回一条错误。留在这里的分支没有人
+   * 能触发，会让人以为漏了实现。
+   *
+   * `DUPLICATE_USER` 同理不可达：服务端的 join 流程先判 `IsMember` 并走 takeover，所以
+   * "名字已占用"永远走不到拒绝分支。不列它，避免给用户一句永不出现的提示。
+   *
+   * Translate the server's error codes into something a person can read.
+   *
+   * Only codes the server actually sends belong here. An earlier draft had ROOM_NOT_FOUND
+   * ("room destroyed"), which turned out not to exist: destroying a room closes the
+   * connection rather than answering with an error. A branch nobody can reach reads as a
+   * missing implementation.
+   *
+   * DUPLICATE_USER is unreachable for the same kind of reason: the server's join path checks
+   * IsMember first and takes over the Seat, so "name taken" never reaches a rejection.
+   */
   function rejectText(code, reason) {
     switch (code) {
       case 'AUTH_FAILED':
         return '房间口令不正确';
       case 'ROOM_FULL':
         return '房间已满员';
-      case 'DUPLICATE_USER':
-        return '这个名字已在房间里，请换一个用户名称';
       case 'INVALID_ARGUMENT':
         return '请求不合法：' + (reason || '请检查填写内容');
       case 'BAD_LAYOUT':
@@ -2668,8 +2686,6 @@
         return '协商报文不合规：' + (reason || code);
       case 'ZLM_ERROR':
         return '媒体面出错：' + (reason || '请稍后重试');
-      case 'ROOM_NOT_FOUND':
-        return '房间已不存在';
       default:
         return reason || ('入会失败：' + code);
     }

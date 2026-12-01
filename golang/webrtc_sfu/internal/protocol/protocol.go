@@ -31,6 +31,10 @@ const (
 	ErrCodeRoomFull = "ROOM_FULL"
 	// ErrCodeDuplicateUser rejects a join whose user_id already exists in the
 	// Room. Takeover replaces this branch with a re-join into the same Seat.
+	//
+	// The join path checks IsMember first and takes over, so this code is never
+	// sent in practice: only room.joinLocked's defensive branch still returns it.
+	// Kept so the branch has a code to answer with if the ordering ever changes.
 	ErrCodeDuplicateUser = "DUPLICATE_USER"
 	// ErrCodeInvalidArgument rejects a malformed join (bad room_id/user_id).
 	// It extends the design doc's code table, which has no invalid-argument

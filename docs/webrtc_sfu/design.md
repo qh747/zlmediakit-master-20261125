@@ -307,9 +307,16 @@ Uplink 固定占前两条（audio、video）。房间共有 `max_peers` 个 Seat
 | `BAD_LAYOUT` | offer 的 m-line 数与 layout 不符，或 `mid` 集合不匹配 |
 | `BAD_DIRECTION` | 某条 m-line 的 direction 与 layout 不符 |
 | `ZLM_ERROR` | 转发给 ZLMediaKit 失败，带上游返回的 `msg` |
-| `ROOM_NOT_FOUND` | 房间已销毁 |
-| `DUPLICATE_USER` | 同房间已有相同 `user_id` |
+| `INVALID_ARGUMENT` | join 报文格式非法。这一条不在此表初稿里，是实现时补的 |
 | `AUTH_FAILED` | `join` 的 `token` 与部署口令不符。口令缺失与口令错误返回同一个码与同一条文案，不区分 |
+
+初稿还列过两个码，实现后它们**不可达**，因此不在此表内：
+
+- `ROOM_NOT_FOUND`：房间销毁后没有任何回包路径会带上它。房间销毁的语义是连接已被关闭，
+  而不是收到一条错误码。
+- `DUPLICATE_USER`：`signaling.go` 的 join 流程先做 `IsMember` 检查并走 takeover，
+  所以"用户已在房间里"永远进不到 `room.joinLocked` 的那个分支。该分支保留作为防御，
+  但服务端不会发出这个码。前端 `rejectText` 里对应的文案也因此永不显示。
 
 `AUTH_FAILED` 的校验发生在座位分配与 takeover 之前。放在 takeover 之后等于没校验：
 takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，知道对方 `user_id` 的攻击者
@@ -496,6 +503,19 @@ reader 并自动清理死条目。所以「谁在房间里」「成员断开后�
 `_ring` 又只在首个 RTP 包到达时才创建（`RtspMediaSourceImp::onWrite`）。实测确认：ring 为空
 时直接调用会让进程以 exit 134 终止。所以「不发媒体只发文字」的客户端会命中这条路径，此时记
 一行日志并丢弃——没有上行流，本来就没人能收到。
+
+**这条约束的边界要说清，因为它不只影响"故意不发媒体"的人：**
+
+1. 任何客户端在**首个 RTP 包到达之前**发聊天，都会被丢掉。窗口通常在毫秒级（入会即开始推流），
+   实践上不可感知，但它是真实存在的时序窗口，不是零。
+2. **「只听模式」的用户永久发不出聊天。** 前端 `captureLocalMedia` 的降级链是
+   audio+video → audio → video → 全失败。只有全失败时 `media.stream` 为 null，两条上行
+   transceiver（`sendonly`，无 track）永不产生 RTP 包，ring 永不创建，该用户此后发出的每一条
+   聊天都在服务端被丢弃。他看得到别人的消息，自己的发不出去，而且没有任何提示。
+
+第 2 条的代价与修法都要看清再决定：修它需要一条不依赖 ring 的投递路径，也就是自建房间成员表，
+而本设计正是为了避开成员表才用 ring 广播（见本节开头）。用户侧的最小代价修法是**在无流时禁用
+聊天输入并说明原因**，让"发不出去"变成可见状态而不是静默丢弃。本轮未改，留作后续决策。
 
 信封规则直接写在 `WebRtcSfuTransport::OnSctpAssociationMessageReceived` 里，用项目已有的
 jsoncpp 解析与序列化。转发前后各做一次编码是有必要的：**「盖发送人」这一步要求重新序列化**，
