@@ -338,6 +338,36 @@ async def join_as(page, stack, user_id):
     await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
 
 
+async def join_without_media(page, stack, user_id):
+    """Join with no camera and no microphone, so nothing is on the uplink.
+
+    The page must be told before it loads: captureLocalMedia runs during startMeeting, so
+    overriding getUserMedia after navigation is too late. An init script is the only hook
+    that runs first.
+
+    Both devices must fail for this path to trigger. Denying just video makes
+    captureLocalMedia fall back to audio-only, which is a different case (chat works there,
+    since one RTP stream exists). Rejecting everything is what leaves media.stream null and
+    the uplink silent.
+
+    The rejection reason has to look like a real denial — NotFoundError, which is what a
+    machine with no devices reports — because the fallback chain catches every error and
+    retries with narrower constraints, and a generic Error would still end in the same place
+    but would not be what a user without hardware sees.
+    """
+    await page.add_init_script("""
+      navigator.mediaDevices.getUserMedia = function () {
+        return Promise.reject(new DOMException('no devices', 'NotFoundError'));
+      };
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
+
+
 async def seat_tiles(page):
     """The remote tiles currently shown, as {seat_id: {name, has_picture}}.
 
@@ -1286,6 +1316,78 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
     print("ok an open but blurred panel still counts as unread", flush=True)
 
 
+async def test_a_member_with_no_media_cannot_send_chat(page, stack):
+    """Assertion: with nothing on the uplink, the composer is disabled and says why.
+
+    This is the "listen-only" failure mode: captureLocalMedia's fallback chain ends with
+    media.stream null, both uplink transceivers carry no track, no RTP packet is ever sent, the
+    server-side ring is never created, and every chat message is dropped server-side with only a
+    log line. The user would see everyone else's messages and have their own vanish.
+
+    The assertion is about the visible state, because that is what the fix is: the box is
+    disabled and a note states the reason. Asserting the note's wording as a substring keeps it
+    from breaking on punctuation while still proving the reason reached the user.
+    """
+    await join_without_media(page, stack, USER_ID + "-nomedia")
+    await page.click("#btn-chat")
+    state = await chat_state(page)
+
+    assert state is not None, "the meeting must still start without media"
+    assert state["inputDisabled"] is True, \
+        "a member with no media must not be offered a chat box that cannot deliver: %r" % (state,)
+    assert state["sendDisabled"] is True, \
+        "the send button must be disabled too: %r" % (state,)
+    assert "无法发送" in state["blockedNote"], \
+        "the reason must be visible, not just a disabled control: %r" % (state,)
+    assert "接收" in state["blockedNote"], \
+        "the note must say receiving still works, or it reads as 'this meeting is broken': %r" \
+        % (state,)
+
+    # 发送路径本身也要拦住。Playwright 拒绝点击 disabled 元素，这本身就是"点不动"的证明；
+    # 再强行启用输入框并触发点击，验证 sendChat 自己的守卫也没漏。
+    # The send path is guarded too. Playwright refuses to click a disabled element, which is
+    # itself proof the control cannot be operated; forcing the box enabled and clicking again
+    # verifies sendChat's own guard has no hole.
+    try:
+        await page.click("#btn-chat-send", timeout=2000)
+        clicked = True
+    except Exception:
+        clicked = False
+    assert clicked is False, "the send button must not be clickable while nothing publishes"
+
+    await page.evaluate("""() => {
+      const box = document.getElementById('chat-input');
+      box.disabled = false;
+      box.value = 'sneaking one through';
+      const send = document.getElementById('btn-chat-send');
+      send.disabled = false;
+    }""")
+    await page.click("#btn-chat-send")
+    after = await chat_state(page)
+    assert after["messages"] == [], \
+        "a message that cannot be delivered must not appear as sent: %r" % (after,)
+    print("ok a member with no media is told chat cannot be sent", flush=True)
+
+
+async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
+    """Assertion: the ordinary case is not caught by the new guard.
+
+    A guard that disables the composer for everyone would pass the test above and break the
+    conference. This checks the enabled state on the fake-camera path the other cases use.
+    """
+    await join_as(page, stack, USER_ID + "-hasmedia")
+    await page.click("#btn-chat")
+    state = await chat_state(page)
+
+    assert state["inputDisabled"] is False, \
+        "a member publishing media must keep the chat box enabled: %r" % (state,)
+    assert state["sendDisabled"] is False, \
+        "the send button must stay enabled: %r" % (state,)
+    assert state["blockedNote"] == "", \
+        "no warning may appear when chat works: %r" % (state,)
+    print("ok a member with media keeps the chat box enabled", flush=True)
+
+
 async def test_blank_message_is_not_sent(page, stack):
     """Assertion: blank input sends nothing and adds no bubble."""
     await join_as(page, stack, USER_ID + "-blank")
@@ -1921,6 +2023,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_message_text_and_sender_are_rendered,
                         test_an_open_panel_on_a_blurred_window_still_counts_as_unread,
                         test_blank_message_is_not_sent,
+                        test_a_member_with_no_media_cannot_send_chat,
+                        test_a_member_with_media_keeps_the_chat_box_enabled,
                         test_the_send_button_explains_an_unready_channel,
                         test_a_malformed_frame_is_dropped_without_breaking_the_ui,
                         test_enter_sends_and_shift_enter_breaks_the_line,

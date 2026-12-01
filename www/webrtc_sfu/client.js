@@ -73,6 +73,10 @@
   var chatMessages = document.getElementById('chat-messages');
   var chatInput = document.getElementById('chat-input');
   var btnChatSend = document.getElementById('btn-chat-send');
+  /* 无上行媒体时显示在 composer 上方的说明。见 applyChatAvailability。 */
+  /* The note above the composer shown when nothing is on the uplink. See
+     applyChatAvailability. */
+  var chatBlocked = document.getElementById('chat-blocked');
   var btnChatClose = document.getElementById('btn-chat-close');
   var grid = document.getElementById('grid');
   var stageView = document.getElementById('stage-view');
@@ -690,8 +694,71 @@
     if (chatState.open === 'open') chatMessages.scrollTop = chatMessages.scrollHeight;
   }
 
+  /*
+   * 聊天能不能发出去。
+   *
+   * 判据是**首次推流**，不是"此刻有没有 track"。服务端的 ring 在首个 RTP 包到达时创建，
+   * 之后一直存在：入会时拿到过 track 就已经建好了 ring，用户随后关摄像头（videoTrack 置
+   * null，走 track.stop()）或静音都不会销毁它，聊天照常能发。
+   *
+   * 反过来说，入会时一条 track 都没有，上行 m-line 虽然存在（sendonly，无 track 合法）
+   * 却永远不产生 RTP 包，ring 永远不创建，此后每条聊天都在
+   * WebRtcSfuTransport::OnSctpAssociationMessageReceived 里被丢弃 —— 只留一行 WarnL。
+   * 用户看得到别人的消息，自己的发不出去，且毫无提示。
+   *
+   * 所以标记记在 session.chatBlocked 上，入会时定一次，不在每次发送时重算：
+   * 重算会把"关了摄像头"误判成"发不了聊天"。
+   *
+   * Whether chat can be delivered.
+   *
+   * The test is whether the member ever published, not whether a track exists right now. The
+   * server creates the ring when the first RTP packet arrives and keeps it, so a track at join
+   * time is enough: turning the camera off afterwards (videoTrack set to null via
+   * track.stop()) or muting does not destroy the ring, and chat keeps working.
+   *
+   * Conversely, joining with no track at all leaves the uplink m-lines in place (sendonly
+   * without a track is legal) but they never emit an RTP packet, the ring is never created, and
+   * every message is dropped in WebRtcSfuTransport::OnSctpAssociationMessageReceived with just
+   * a WarnL line. The user sees everyone else's messages, cannot send their own, and is told
+   * nothing.
+   *
+   * The flag is therefore latched once at join (session.chatBlocked) rather than recomputed per
+   * send: recomputing would mistake "camera off" for "cannot chat".
+   */
+  function canSendChat() {
+    return !!session && !session.chatBlocked;
+  }
+
+  /* 把「发不出聊天」这件事变成看得见的状态：输入框与发送按钮禁用，composer 上方写明
+     原因。可发送时清掉提示并恢复控件。
+     Turn "cannot chat" into a visible state: the input and send button are disabled and the
+     reason sits above the composer. When sending is possible the note is cleared and the
+     controls return. */
+  function applyChatAvailability() {
+    var allowed = canSendChat();
+    chatInput.disabled = !allowed;
+    btnChatSend.disabled = !allowed;
+    if (allowed) {
+      chatBlocked.textContent = '';
+      chatBlocked.hidden = true;
+      return;
+    }
+    chatBlocked.textContent = '未取得麦克风或摄像头（也没有任何媒体在上行），'
+      + '本局无法发送消息。对面的消息仍可正常接收。';
+    chatBlocked.hidden = false;
+  }
+
   function sendChat() {
     if (!session) return;
+
+    /* 无上行媒体时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的 keydown 也
+       可能在禁用状态下被合成事件触发。
+       With nothing on the uplink the message cannot be delivered. The box is already
+       disabled; this guards again because a synthetic keydown can still fire. */
+    if (!canSendChat()) {
+      showToast('当前没有媒体在上行，消息发不出去');
+      return;
+    }
 
     var payload = SfuChat.outgoing(chatInput.value);
     if (!payload) {
@@ -1457,6 +1524,12 @@
           };
         }),
       channelState: session.chatChannel ? session.chatChannel.readyState : null,
+      /* 无上行媒体时输入被禁用。断言要能区分"发不出去"与"通道没开"这两种原因。
+         The composer is disabled when nothing is on the uplink. Assertions must be able to
+         tell "cannot send" apart from "the channel is not open". */
+      inputDisabled: chatInput.disabled,
+      sendDisabled: btnChatSend.disabled,
+      blockedNote: chatBlocked.hidden ? '' : chatBlocked.textContent,
     };
   };
 
@@ -1748,6 +1821,12 @@
     chatPanel.classList.remove('open');
     chatPanel.setAttribute('aria-hidden', 'true');
     chatDot.hidden = true;
+    /* 聊天可用性回到默认（可发送）。resetSession 已把 session 置空，canSendChat 因此返回
+       可发送；显式调用是为了让输入框与提示复位，不依赖"下次入会时总会重算"这个假设。
+       Chat availability returns to its default (sendable). resetSession already cleared
+       session, so canSendChat says sendable; the explicit call resets the box and the note
+       rather than relying on "the next join always recomputes". */
+    applyChatAvailability();
     document.title = '会议';
     showToast('');
     meetingScreen.hidden = true;
@@ -1828,6 +1907,12 @@
     session.videoSender = videoSender;
     session.micOn = !!audioTrack;
     session.camOn = !!videoTrack;
+    /* 上行 track 的有无决定聊天能不能发出去，与通道是否打开无关。闩定在这里而不是每次
+       发送时重算：用户随后关摄像头会让 videoTrack 变 null，重算就会误判成发不了。
+       See canSendChat. Latched here rather than recomputed per send: turning the camera off
+       later nulls videoTrack, and recomputing would misread that as "cannot chat". */
+    session.chatBlocked = !audioTrack && !videoTrack;
+    applyChatAvailability();
 
     /* 档位只在入会时探测一次。没有视频轨就没有可裁的档位，整个控件隐藏。
        Tiers are probed once, at join. With no video track there is nothing to prune, and

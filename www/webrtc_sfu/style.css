@@ -431,6 +431,28 @@ h1, p { margin: 0; }
   gap: 8px;
   align-items: flex-end;
   border-top: 1px solid rgba(255, 255, 255, .07);
+  /* 发不出消息时的说明要占整行、排到输入框上方，所以 composer 允许换行，说明自己
+     flex-basis: 100%。 */
+  /* The "cannot send" note takes a whole row above the input, so the composer may wrap and
+     the note asks for flex-basis: 100% itself. */
+  flex-wrap: wrap;
+}
+
+/* 无上行媒体时的说明。用警示色而非错误色：这不是故障，是这个会议成员只能听和看。 */
+/* The note shown while nothing is on the uplink. An advisory tone rather than an error one:
+   this is not a failure, just a member who can only listen and watch. */
+.chat-blocked {
+  flex: 1 0 100%;
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #f5c451;
+}
+
+.chat-input:disabled,
+.chat-send:disabled {
+  opacity: .45;
+  cursor: not-allowed;
 }
 
 .chat-input {

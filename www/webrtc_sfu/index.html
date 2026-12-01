@@ -142,6 +142,12 @@
       <div id="chat-messages" class="chat-messages" role="log" aria-live="polite"></div>
 
       <div class="chat-composer">
+        <!-- 只有一条上行 media track 都没有时才会出现：那种情况下服务端的广播中继没有
+             ring 可用，消息发不出去，所以直接禁用输入而不让用户以为发出去了。 -->
+        <!-- Shown only when there is not a single uplink media track: the server-side relay
+             has no ring to broadcast on in that case, so the composer is disabled rather than
+             letting the user believe a message went out. -->
+        <p id="chat-blocked" class="chat-blocked" hidden></p>
         <textarea id="chat-input" class="chat-input" rows="1"
                   placeholder="Enter 发送，Shift+Enter 换行"
                   aria-label="消息内容"></textarea>
