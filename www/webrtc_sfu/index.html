@@ -80,6 +80,14 @@
           <span class="meeting-btn-text">摄像头</span>
         </button>
 
+        <!-- 聊天。红点是唯一的未读指示，不带数字（票面要求）。 -->
+        <!-- Chat. The dot is the only unread indicator, with no count (as the ticket asks). -->
+        <button id="btn-chat" type="button" class="meeting-btn chat-btn"
+                aria-expanded="false" aria-controls="chat-panel">
+          <span class="meeting-btn-text">聊天</span>
+          <span id="chat-dot" class="dot" hidden></span>
+        </button>
+
         <button id="btn-leave" type="button" class="meeting-btn danger">离开</button>
       </div>
     </header>
@@ -103,11 +111,35 @@
          the user believing they are on 1080p while still on 480p. role="status" also
          announces it to a screen reader. -->
     <p id="meeting-toast" class="meeting-toast" role="status" aria-live="polite" hidden></p>
+
+    <!-- 聊天面板。覆盖式滑出，关掉后完全不占空间（A 变体的关键取舍：9 人房里不能永久
+         牺牲一条宽度）。默认关闭由 CSS 的 transform 实现，不是 hidden ——滑出动画需要
+         元素在布局里。 -->
+    <!-- The chat panel. It slides over the stage and takes no space once closed — the key
+         trade-off of variant A: a permanent column would cost width in a 9-seat room. Closed
+         by default via a CSS transform rather than hidden, because a slide animation needs
+         the element to be laid out. -->
+    <aside id="chat-panel" class="chat-panel" aria-label="聊天" aria-hidden="true">
+      <div class="chat-head">
+        <span>聊天</span>
+        <button id="btn-chat-close" type="button" class="chat-close" aria-label="关闭聊天">×</button>
+      </div>
+
+      <div id="chat-messages" class="chat-messages" role="log" aria-live="polite"></div>
+
+      <div class="chat-composer">
+        <textarea id="chat-input" class="chat-input" rows="1"
+                  placeholder="Enter 发送，Shift+Enter 换行"
+                  aria-label="消息内容"></textarea>
+        <button id="btn-chat-send" type="button" class="chat-send">发送</button>
+      </div>
+    </aside>
   </section>
 
 </div>
 
 <script src="layout.js"></script>
+<script src="chat.js"></script>
 <script src="client.js"></script>
 </body>
 </html>

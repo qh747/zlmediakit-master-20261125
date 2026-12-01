@@ -65,6 +65,13 @@
   var btnMic = document.getElementById('btn-mic');
   var btnCam = document.getElementById('btn-cam');
   var selectTier = document.getElementById('select-tier');
+  var btnChat = document.getElementById('btn-chat');
+  var chatDot = document.getElementById('chat-dot');
+  var chatPanel = document.getElementById('chat-panel');
+  var chatMessages = document.getElementById('chat-messages');
+  var chatInput = document.getElementById('chat-input');
+  var btnChatSend = document.getElementById('btn-chat-send');
+  var btnChatClose = document.getElementById('btn-chat-close');
   var grid = document.getElementById('grid');
   var stageView = document.getElementById('stage-view');
   var stage = document.getElementById('stage');
@@ -617,6 +624,137 @@
     return false;
   }
 
+  /* ---------------- 聊天 ---------------- */
+
+  /*
+   * 聊天状态。未读的判定全部在 SfuChat 里（纯函数、有单测），这里只持有它返回的状态
+   * 并据此画界面。把「何时算已读」写在这里会变成一个没人能验证的布尔表达式。
+   *
+   * Chat state. Every unread decision lives in SfuChat (pure, unit-tested); this only holds
+   * what it returns and paints accordingly. Inlining "when does this count as read" here
+   * would produce a boolean expression nobody can verify.
+   */
+  var chatState = SfuChat.initialState();
+
+  /* 渲染未读的两种表现：按钮上的红点与页面标题前缀。两者永远同进同退，因为它们读的是
+     同一个 chatState.unread。
+     Renders the two faces of unread: the dot on the button and the title prefix. They always
+     move together because both read the same chatState.unread. */
+  function renderChatState() {
+    if (!session) return;
+
+    chatDot.hidden = !SfuChat.showsDot(chatState);
+    document.title = SfuChat.titleFor(chatState, session.roomID || '会议');
+
+    var open = chatState.open === 'open';
+    chatPanel.classList.toggle('open', open);
+    chatPanel.setAttribute('aria-hidden', open ? 'false' : 'true');
+    btnChat.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function appendMessage(from, text, isSelf) {
+    var item = document.createElement('div');
+    item.className = 'chat-msg' + (isSelf ? ' self' : '');
+
+    /* 显示发送者名字，取自服务端覆盖后的 from。本地发出的消息也用同一个名字：
+       否则自己发的话在自己界面上没有署名，看起来像系统消息。
+       Show the sender's name, taken from the server-overwritten from. A locally sent message
+       uses the same name; otherwise your own line has no attribution and reads like a system
+       notice. */
+    var who = document.createElement('span');
+    who.className = 'chat-msg-who';
+    who.textContent = from;
+    item.appendChild(who);
+
+    var body = document.createElement('span');
+    body.className = 'chat-msg-body';
+    /* textContent，不是 innerHTML：对端送来的文本绝不能当 HTML 解析。这是最直接的
+       XSS 面，而 textContent 顺带把换行也原样保留了。
+       textContent, never innerHTML: text from a peer must never be parsed as HTML. That is
+       the most direct XSS surface, and textContent also preserves newlines as-is. */
+    body.textContent = text;
+    item.appendChild(body);
+
+    chatMessages.appendChild(item);
+    /* 只在用户已经在看面板时滚到底。面板关着时滚动没有意义，而且会在打开时把位置
+       弄到一个意料之外的地方。
+       Scroll to the bottom only while the user is already looking at the panel. Scrolling
+       while it is closed means nothing and would land the view somewhere unexpected on open. */
+    if (chatState.open === 'open') chatMessages.scrollTop = chatMessages.scrollHeight;
+  }
+
+  function sendChat() {
+    if (!session) return;
+
+    var payload = SfuChat.outgoing(chatInput.value);
+    if (!payload) {
+      /* 空白不发送，也不报错：按 Enter 在空输入框里是很自然的动作。超长则要说一声，
+         否则用户会以为发出去了。
+         Blank is not sent and not an error: pressing Enter in an empty box is natural.
+         Oversized gets a word, or the user believes it went out. */
+      if (chatInput.value.trim() !== '') {
+        showToast('消息过长（上限 ' + SfuChat.MAX_TEXT_LENGTH + ' 字），未发送');
+      }
+      return;
+    }
+
+    if (!session.chatChannel || session.chatChannel.readyState !== 'open') {
+      /* 通道没就绪时明确说一声。静默丢弃是最糟的失败方式：用户以为发了，对方没收到。
+         Say so when the channel is not ready. Silently dropping is the worst failure mode: the
+         user believes it was sent and the other side never sees it. */
+      showToast('聊天通道尚未就绪，消息未发送');
+      return;
+    }
+
+    try {
+      session.chatChannel.send(JSON.stringify(payload));
+    } catch (err) {
+      showToast('发送失败：' + (err && err.message ? err.message : '通道已关闭'));
+      return;
+    }
+
+    /* 本地立即上屏。服务端不回显自己的消息（它只广播给别人），所以等回显等于永远看不到
+       自己说了什么。名字用 session.userID，与服务端会填的 from 是同一个值。
+       Echo locally at once. The server does not reflect your own message (it only broadcasts to
+       others), so waiting for an echo means never seeing what you said. The name is
+       session.userID, the same value the server would put in from. */
+    appendMessage(session.userID, payload.text, true);
+    chatInput.value = '';
+    chatInput.style.height = 'auto';
+  }
+
+  function openChat() {
+    chatState = SfuChat.openPanel(chatState);
+    renderChatState();
+    chatInput.focus();
+  }
+
+  function closeChat() {
+    chatState = SfuChat.closePanel(chatState);
+    renderChatState();
+  }
+
+  function toggleChat() {
+    if (chatState.open === 'open') closeChat();
+    else openChat();
+  }
+
+  /* 收到一条 datachannel 文本。解析与筛选在 SfuChat.parseIncoming（纯函数、有单测），
+     这里只负责进列表与未读状态。
+     One datachannel text arrives. Parsing and filtering live in SfuChat.parseIncoming (pure,
+     unit-tested); this only appends and updates unread. */
+  function receiveChat(raw) {
+    var message = SfuChat.parseIncoming(raw);
+    /* 丢弃要在状态机之前：一条坏消息不该点亮红点，否则用户点开面板只看到空气。
+       Drop before touching the state machine: a bad frame must not light the dot, or the user
+       opens the panel to find nothing. */
+    if (!message) return;
+
+    chatState = SfuChat.receive(chatState);
+    appendMessage(message.from, message.text, false);
+    renderChatState();
+  }
+
   /* ---------------- 会议内提示 ---------------- */
 
   var toastTimer = null;
@@ -734,6 +872,54 @@
     return true;
   };
 
+  /* 测试钩子：聊天状态与消息列表。未读的三种转移在单测里逐条钉住，浏览器侧要验的是
+     「状态有没有真的画到红点与标题上」，所以这里返回的是渲染的输入加上渲染的结果。
+     Chat state and the message list. The three unread transitions are pinned in the unit suite;
+     what the browser side must verify is "did the state reach the dot and the title", so this
+     returns both the render inputs and their outcome. */
+  window.__sfuTestChat = function () {
+    if (!session) return null;
+    return {
+      open: chatState.open,
+      focused: chatState.focused,
+      unread: chatState.unread,
+      dotHidden: chatDot.hidden,
+      title: document.title,
+      panelOpen: chatPanel.classList.contains('open'),
+      messages: Array.prototype.map.call(
+        chatMessages.querySelectorAll('.chat-msg'),
+        function (el) {
+          return {
+            who: (el.querySelector('.chat-msg-who') || {}).textContent || '',
+            text: (el.querySelector('.chat-msg-body') || {}).textContent || '',
+            self: el.classList.contains('self'),
+          };
+        }),
+      channelState: session.chatChannel ? session.chatChannel.readyState : null,
+    };
+  };
+
+  /* 测试钩子：按服务端会发出的帧形状喂一条消息给接收路径。存在的理由是集成测试里两个
+     浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上（见设计文档 §9 末尾）。
+     这里走的是 onmessage 会走的那条函数，只是绕开了传输层。
+     Feeds one message to the receive path in the shape the server sends. It exists because a
+     real datachannel between two browsers needs ICE to complete, which the sandbox cannot do
+     (see the end of section 9). This calls the same function onmessage would, skipping only
+     the transport. */
+  window.__sfuTestReceiveChat = function (framed) {
+    receiveChat(typeof framed === 'string' ? framed : JSON.stringify(framed));
+  };
+
+  /* 测试钩子：模拟焦点变化。真实焦点由 window 事件驱动，而无头浏览器里 document.hasFocus()
+     的行为不稳定，断言不该依赖它。
+     Simulates a focus change. Real focus is driven by window events, and document.hasFocus() is
+     unreliable in headless Chromium, so assertions must not depend on it. */
+  window.__sfuTestSetFocus = function (focused) {
+    if (!session) return;
+    chatState = SfuChat.setFocus(chatState, !!focused);
+    renderChatState();
+  };
+
   window.__sfuTestLayout = function () {
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };
@@ -826,6 +1012,17 @@
     strip.textContent = '';
     grid.hidden = false;
     stageView.hidden = true;
+    /* 聊天状态与消息随会话一起清掉：换房间后不该还挂着上一个房间的对话与红点。
+       Chat state and messages clear with the session: a new room must not inherit the previous
+       room's conversation or unread dot. */
+    chatState = SfuChat.initialState();
+    chatMessages.textContent = '';
+    chatInput.value = '';
+    chatInput.style.height = 'auto';
+    chatPanel.classList.remove('open');
+    chatPanel.setAttribute('aria-hidden', 'true');
+    chatDot.hidden = true;
+    document.title = '会议';
     showToast('');
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
@@ -841,14 +1038,22 @@
   async function startMeeting(accept) {
     var pc = new RTCPeerConnection({ iceServers: accept.ice_servers || [] });
 
-    /* negotiated datachannel：id 由双方事先约定，不依赖 DCEP 打开。这一期还不发消息，
-       但必须现在就建，因为它是 offer 里那条 application m-line 的来源，而它在入会
-       这一刻被写进 SDP 后就再也不能变。 */
-    /* A negotiated data channel: the id is agreed in advance, so no DCEP exchange is
-       needed. Nothing is sent this iteration, but it must exist now because it is what
-       makes the offer carry the application m-line, and that m-line is frozen into the
-       SDP at join and can never change afterwards. */
-    pc.createDataChannel('chat', { negotiated: true, id: 0 });
+    /* negotiated datachannel：id 由双方事先约定，不依赖 DCEP 打开。它同时是 offer 里
+       那条 application m-line 的来源，而那条 m-line 在入会这一刻就冻结进 SDP 了。
+       必须留引用：后面所有聊天都走这一条，不新建第二条连接或通道。
+       A negotiated data channel: the id is agreed in advance, so no DCEP exchange is needed.
+       It is also what makes the offer carry the application m-line, frozen into the SDP at
+       join. The reference must be kept: all chat goes over this one, with no second
+       connection or channel. */
+    var chatChannel = pc.createDataChannel('chat', { negotiated: true, id: 0 });
+
+    /* 收到的每一帧都可能是聊天或状态自报（kind 区分）。解析在 SfuChat 里做。
+       Every received frame may be chat or a state report (distinguished by kind). Parsing
+       happens in SfuChat. */
+    chatChannel.onmessage = function (event) {
+      receiveChat(event.data);
+    };
+    session.chatChannel = chatChannel;
 
     var media = await captureLocalMedia();
     if (media.reason) meetingFallback.textContent = media.reason;
@@ -1445,7 +1650,11 @@
                 /* 被 pin 的窗格身份，纯本地状态：不进信令，退出重进不复原。
                    The pinned tile's identity. Purely local: never signalled, never restored
                    on rejoin. */
-                pinned: null };
+                pinned: null,
+                /* 聊天通道。整场会议只有一条，见 startMeeting。
+                   The chat channel. There is exactly one for the whole meeting; see
+                   startMeeting. */
+                chatChannel: null };
 
     /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
        永远停在「加入中」。 */
@@ -1504,6 +1713,11 @@
         meetingUserName.textContent = msg.user_id;
         joinScreen.hidden = true;
         meetingScreen.hidden = false;
+        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀。
+           Reset chat on admission and sync the title once: the previous room may have left an
+           unread prefix behind. */
+        chatState = SfuChat.initialState();
+        document.title = SfuChat.titleFor(chatState, msg.room_id);
         /* 保活从这里开始：服务端只回 pong，从不主动 ping。 */
         /* Keepalive starts here: the server only answers pong, never originates ping. */
         session.pingTimer = setInterval(function () {
@@ -1596,6 +1810,67 @@
     leaveMeeting('');
   });
 
+  btnChat.addEventListener('click', function () {
+    if (!session) return;
+    toggleChat();
+  });
+
+  btnChatClose.addEventListener('click', function () {
+    if (!session) return;
+    closeChat();
+    /* 焦点回到按钮：关闭后焦点留在已隐藏的输入框里会让键盘用户困住。
+       Return focus to the button: leaving it inside a hidden textarea traps keyboard users. */
+    btnChat.focus();
+  });
+
+  btnChatSend.addEventListener('click', function () {
+    sendChat();
+  });
+
+  chatInput.addEventListener('keydown', function (event) {
+    /* Enter 发送，Shift+Enter 换行（票面要求）。检查 isComposing：中文输入法用 Enter
+       确认候选词时不能顺手把半截拼音发出去——这是最容易漏的一条，而它只在真实输入法
+       下出现。
+       Enter sends, Shift+Enter breaks the line (as the ticket asks). isComposing is checked
+       so an IME confirming a candidate with Enter does not send half a pinyin syllable — the
+       easiest rule to miss, and it only shows up with a real input method. */
+    if (event.key !== 'Enter') return;
+    if (event.shiftKey) return;
+    if (event.isComposing) return;
+    event.preventDefault();
+    sendChat();
+  });
+
+  /* 输入框随内容长高，封顶在一个上限，超过就滚动。多行消息在固定 38px 的单行框里看不全。
+     The box grows with its content up to a cap, then scrolls: a multi-line message is
+     invisible in a fixed 38px single-line field. */
+  chatInput.addEventListener('input', function () {
+    chatInput.style.height = 'auto';
+    chatInput.style.height = Math.min(chatInput.scrollHeight, 120) + 'px';
+  });
+
+  /*
+   * 焦点与可见性都算「用户在看」。只用 focus 不够：切到别的窗口时 window 仍有 focus，
+   * document.hasFocus() 才会变假；而切到同一个浏览器窗口的另一个标签页时连 hasFocus()
+   * 都可能仍为真，visibilitychange 才是可靠的那个信号。两个都接，任一为假即视为失焦。
+   *
+   * Both focus and visibility count as "the user is looking". focus alone is not enough:
+   * switching to another window leaves the window focused while document.hasFocus() turns
+   * false, and switching to another tab in the same window can leave even hasFocus() true,
+   * where visibilitychange is the reliable signal. Both are wired; either being false counts
+   * as blurred.
+   */
+  function syncFocus() {
+    if (!session) return;
+    var focused = document.hasFocus() && document.visibilityState === 'visible';
+    chatState = SfuChat.setFocus(chatState, focused);
+    renderChatState();
+  }
+
+  window.addEventListener('focus', syncFocus);
+  window.addEventListener('blur', syncFocus);
+  document.addEventListener('visibilitychange', syncFocus);
+
   /*
    * pin 的点击。用事件委托挂在会议屏上，一处覆盖三种点击：网格里的窗格、主舞台、胶片条
    * 里的窗格。三者的差别只在「身份」，而身份由最近的 [data-seat-id] / [data-mid="local"]
@@ -1616,10 +1891,10 @@
    */
   meetingScreen.addEventListener('click', function (event) {
     if (!session) return;
-    /* 顶栏与提示条不参与 pin：它们里的按钮点一下不该改变布局。
-       The top bar and notice take no part in pinning: a click on their controls must not
-       change the layout. */
-    if (event.target.closest('.meeting-top, .meeting-toast')) return;
+    /* 顶栏、提示条与聊天面板不参与 pin：它们里的按钮点一下不该改变布局。
+       The top bar, notice and chat panel take no part in pinning: a click on their controls
+       must not change the layout. */
+    if (event.target.closest('.meeting-top, .meeting-toast, .chat-panel')) return;
 
     var tile = event.target.closest('.tile');
     if (!tile || tile.hidden) return;

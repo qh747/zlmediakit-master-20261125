@@ -1146,6 +1146,250 @@ async def test_pinning_keeps_the_same_element_and_stream(page, stack):
     print("ok pinning moves the tile and keeps its stream", flush=True)
 
 
+async def chat_state(page):
+    """The chat panel as the page currently presents it."""
+    return await page.evaluate("() => window.__sfuTestChat()")
+
+
+async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
+    """Assertion: the panel is closed by default, the button opens it, closing collapses it.
+
+    Also asserts the title carries the room name and no unread prefix at admission, which is
+    the baseline the unread assertions depend on.
+    """
+    await join_as(page, stack, USER_ID + "-chat")
+    state = await chat_state(page)
+
+    assert state["open"] == "closed", "the panel must start closed: %r" % (state,)
+    assert state["panelOpen"] is False, "no .open class at start: %r" % (state,)
+    assert state["dotHidden"] is True, "no dot at start: %r" % (state,)
+    assert state["title"] == "e2e-room - 会议", \
+        "the title carries the room and no prefix: %r" % (state,)
+
+    await page.click("#btn-chat")
+    opened = await chat_state(page)
+    assert opened["open"] == "open", "clicking the button opens it: %r" % (opened,)
+    assert opened["panelOpen"] is True, "the .open class is applied: %r" % (opened,)
+
+    # 再点一次收起（票面：再点或关闭按钮收起）
+    # Clicking again collapses it (the ticket: toggling or the close button).
+    await page.click("#btn-chat")
+    closed = await chat_state(page)
+    assert closed["open"] == "closed", "clicking again collapses it: %r" % (closed,)
+
+    # 关闭按钮那条路径
+    # The close-button path.
+    await page.click("#btn-chat")
+    await page.click("#btn-chat-close")
+    viaButton = await chat_state(page)
+    assert viaButton["open"] == "closed", \
+        "the close button collapses it too: %r" % (viaButton,)
+    print("ok the chat panel starts closed and toggles on click", flush=True)
+
+
+async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
+    """Assertion: a message arriving with the panel closed shows the dot and the title prefix,
+    with no count."""
+    await join_as(page, stack, USER_ID + "-dot")
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'ping'})")
+    state = await chat_state(page)
+
+    assert state["unread"] is True, "a message on a closed panel is unread: %r" % (state,)
+    assert state["dotHidden"] is False, "the dot must appear: %r" % (state,)
+    assert state["title"] == "● e2e-room - 会议", \
+        "the title gains the prefix: %r" % (state,)
+    assert "1" not in state["title"], "the prefix carries no count: %r" % (state,)
+    assert state["open"] == "closed", "receiving must not open the panel: %r" % (state,)
+
+    # 再来两条也只给一个点、一个前缀，不带数字。
+    # Two more still yield one dot and one prefix, with no number.
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'ping again'})")
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'bob', text:'third'})")
+    three = await chat_state(page)
+    assert three["title"] == "● e2e-room - 会议", \
+        "three unread still show no count: %r" % (three,)
+    assert len(three["messages"]) == 3, "every message is listed: %r" % (three,)
+    print("ok a message on a closed panel sets the dot and prefix", flush=True)
+
+
+async def test_opening_the_panel_clears_the_dot_and_prefix(page, stack):
+    """Assertion: opening a focused panel clears both at once."""
+    await join_as(page, stack, USER_ID + "-clear")
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'hi'})")
+    before = await chat_state(page)
+    assert before["unread"] is True, "precondition: unread: %r" % (before,)
+
+    await page.click("#btn-chat")
+    after = await chat_state(page)
+
+    assert after["unread"] is False, "opening clears unread: %r" % (after,)
+    assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
+    assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
+    print("ok opening the panel clears the dot and prefix", flush=True)
+
+
+async def test_message_text_and_sender_are_rendered(page, stack):
+    """Assertion: the text and the server-supplied sender both appear, verbatim."""
+    await join_as(page, stack, USER_ID + "-text")
+
+    # 带换行与特殊字符的文本必须原样显示，不能被当 HTML 解析。
+    # Text with newlines and special characters must appear verbatim, never parsed as HTML.
+    await page.evaluate("""() => window.__sfuTestReceiveChat({
+      kind: 'chat', from: 'bob', text: 'a\\nb <script>x</script> & done'
+    })""")
+    await page.click("#btn-chat")
+    state = await chat_state(page)
+
+    assert len(state["messages"]) == 1, "exactly one message: %r" % (state,)
+    message = state["messages"][0]
+    assert message["who"] == "bob", "the sender comes from the envelope: %r" % (message,)
+    assert message["text"] == "a\nb <script>x</script> & done", \
+        "the text must be verbatim and not parsed as HTML: %r" % (message,)
+    assert message["self"] is False, "a received message is not self: %r" % (message,)
+    print("ok the message text and sender are rendered verbatim", flush=True)
+
+
+async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, stack):
+    """Assertion: an open panel does not make a message read while the window is unfocused."""
+    await join_as(page, stack, USER_ID + "-blur")
+    await page.click("#btn-chat")
+    await page.evaluate("() => window.__sfuTestSetFocus(false)")
+
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'while away'})")
+    state = await chat_state(page)
+
+    assert state["open"] == "open", "the panel is still open: %r" % (state,)
+    assert state["unread"] is True, \
+        "an open but unfocused panel must not swallow the message: %r" % (state,)
+    assert state["dotHidden"] is False, "the dot appears: %r" % (state,)
+    assert state["title"] == "● e2e-room - 会议", "the prefix appears: %r" % (state,)
+
+    # 切回前台就清掉（票面第 10 条）
+    # Coming back to the foreground clears both (ticket item 10).
+    await page.evaluate("() => window.__sfuTestSetFocus(true)")
+    after = await chat_state(page)
+    assert after["unread"] is False, "regaining focus clears it: %r" % (after,)
+    assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
+    assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
+    print("ok an open but blurred panel still counts as unread", flush=True)
+
+
+async def test_blank_message_is_not_sent(page, stack):
+    """Assertion: blank input sends nothing and adds no bubble."""
+    await join_as(page, stack, USER_ID + "-blank")
+    await page.click("#btn-chat")
+
+    for text in ("", "   ", "\n\t"):
+        await page.fill("#chat-input", text)
+        await page.click("#btn-chat-send")
+    state = await chat_state(page)
+
+    assert state["messages"] == [], "blank input must add nothing: %r" % (state,)
+    print("ok a blank message is not sent", flush=True)
+
+
+async def test_the_send_button_explains_an_unready_channel(page, stack):
+    """Assertion: with the data channel not open, sending says so instead of dropping silently.
+
+    The channel is still 'connecting' here because ICE cannot complete in the sandbox (see
+    section 9 of the design doc) — which makes this the natural environment for the check.
+    """
+    await join_as(page, stack, USER_ID + "-unready")
+    await page.click("#btn-chat")
+    await page.fill("#chat-input", "does this go anywhere")
+
+    state = await chat_state(page)
+    # 前置：通道确实还没打开，否则这条断言测的不是它。
+    # Precondition: the channel really is not open, or this asserts something else.
+    assert state["channelState"] != "open", \
+        "precondition: the channel is not open yet, got %r" % (state,)
+
+    await page.click("#btn-chat-send")
+    toast = await page.evaluate("""() => {
+      const t = document.querySelector('#meeting-toast');
+      return t && !t.hidden ? t.textContent : '';
+    }""")
+    after = await chat_state(page)
+
+    assert "未发送" in toast, "the failure must be visible, got %r" % (toast,)
+    assert after["messages"] == [], "nothing is listed as sent: %r" % (after,)
+    assert await page.input_value("#chat-input") == "does this go anywhere", \
+        "the text must survive so the user can retry"
+    print("ok an unready channel is reported rather than dropping silently", flush=True)
+
+
+async def test_a_malformed_frame_is_dropped_without_breaking_the_ui(page, stack):
+    """Assertion: bad frames are discarded and light no dot.
+
+    A dropped frame must not mark unread, or the user opens the panel to find nothing.
+    """
+    await join_as(page, stack, USER_ID + "-bad")
+    baseline = await chat_state(page)
+
+    frames = [
+        "not json",
+        "{}",
+        '{"kind":"state","from":"a","audio_muted":true,"video_muted":false}',
+        '{"kind":"chat","from":"a"}',
+        '{"kind":"chat","from":"a","text":""}',
+        '{"kind":"chat","text":"no sender"}',
+    ]
+    for frame in frames:
+        await page.evaluate("f => window.__sfuTestReceiveChat(f)", frame)
+
+    # 超长消息单独一条：票面要求它被丢弃且界面不崩。
+    # The oversized one separately: the ticket requires it dropped without breaking the UI.
+    huge = "x" * 5000
+    await page.evaluate("t => window.__sfuTestReceiveChat({kind:'chat', from:'a', text:t})", huge)
+
+    after = await chat_state(page)
+    assert after["messages"] == [], "every bad frame must be dropped: %r" % (after,)
+    assert after["unread"] == baseline["unread"], \
+        "a dropped frame must not light the dot: %r" % (after,)
+    assert after["title"] == baseline["title"], \
+        "a dropped frame must not touch the title: %r" % (after,)
+    print("ok malformed and oversized frames are dropped without breaking the UI", flush=True)
+
+
+async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
+    """Assertion: Enter sends, Shift+Enter inserts a newline instead of sending."""
+    await join_as(page, stack, USER_ID + "-enter")
+    await page.click("#btn-chat")
+    await page.fill("#chat-input", "")
+    await page.focus("#chat-input")
+
+    await page.keyboard.type("line1")
+    await page.keyboard.down("Shift")
+    await page.keyboard.press("Enter")
+    await page.keyboard.up("Shift")
+    await page.keyboard.type("line2")
+
+    # Shift+Enter 必须留在输入框里，而不是发出去。
+    # Shift+Enter must stay in the box rather than send.
+    assert await page.input_value("#chat-input") == "line1\nline2", \
+        "Shift+Enter must insert a newline, got %r" % (await page.input_value("#chat-input"),)
+    assert (await chat_state(page))["messages"] == [], \
+        "Shift+Enter must not send"
+
+    # 单按 Enter 发送。通道没开，所以结果是一个提示而不是气泡；输入框清空与否取决于
+    # 通道状态，所以这里只断言「没有变成两行」这个反向特征消失。
+    # A plain Enter sends. The channel is not open, so the result is a notice rather than a
+    # bubble; whether the box clears depends on the channel state, so this only asserts the
+    # newline case no longer happens.
+    await page.keyboard.press("Enter")
+    toast = await page.evaluate("""() => {
+      const t = document.querySelector('#meeting-toast');
+      return t && !t.hidden ? t.textContent : '';
+    }""")
+    assert "未发送" in toast, "a plain Enter must attempt a send, got %r" % (toast,)
+    print("ok Enter sends and Shift+Enter breaks the line", flush=True)
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -1185,6 +1429,15 @@ async def run(media_binary, signaling_binary, headless):
                         test_pinned_member_leaving_restores_the_grid,
                         test_pin_survives_a_resize_without_collapsing,
                         test_pinning_keeps_the_same_element_and_stream,
+                        test_chat_panel_starts_closed_and_opens_on_click,
+                        test_message_while_closed_sets_dot_and_title_prefix,
+                        test_opening_the_panel_clears_the_dot_and_prefix,
+                        test_message_text_and_sender_are_rendered,
+                        test_an_open_panel_on_a_blurred_window_still_counts_as_unread,
+                        test_blank_message_is_not_sent,
+                        test_the_send_button_explains_an_unready_channel,
+                        test_a_malformed_frame_is_dropped_without_breaking_the_ui,
+                        test_enter_sends_and_shift_enter_breaks_the_line,
                     ):
                         context = await browser.new_context()
                         page = await context.new_page()
