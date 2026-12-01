@@ -903,6 +903,249 @@ async def test_listen_only_hides_media_controls(page, stack):
     print("ok listen-only hides the tier control and disables the device buttons", flush=True)
 
 
+async def layout_view(page):
+    """The view shape the renderer currently has."""
+    return await page.evaluate("() => window.__sfuTestView()")
+
+
+async def seed_seats(page, seat_ids):
+    """Fabricate occupied Seats through the real seat_update path.
+
+    The grid geometry and pinning are pure client logic; what matters here is that the
+    renderer builds one tile per occupied Seat. Fabricating the snapshot is the only way to
+    reach 5+ tiles, since a real room would need that many browsers.
+
+    The WebSocket is detached first: the server keeps pushing its own seat_update, and a
+    push landing between the fabricate and the assertion silently restores the real (nearly
+    empty) room. Measured — without this the pin assertions failed one round-trip later.
+    """
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    seats = [{"seat_id": sid, "user_id": "u" + sid, "resolved": False} for sid in seat_ids]
+    await page.evaluate("s => window.__sfuTestSeatUpdate(s)", seats)
+    await page.wait_for_function(
+        "n => document.querySelectorAll('.tile[data-seat-id]').length >= n",
+        arg=len(seat_ids), timeout=5000)
+
+
+async def test_grid_columns_follow_the_occupancy_rule(page, stack):
+    """Assertion: the grid's column count matches the ticket's table at every occupancy.
+
+    Measured from the inline grid-template-columns the renderer writes, because that is what
+    actually decides the layout — asserting columnsFor() alone would only re-test the pure
+    function the unit suite already covers.
+    """
+    await join_as(page, stack, USER_ID + "-grid")
+
+    # 本地预览本身算一个可见窗格，所以远端座位数取「目标人数 - 1」。
+    # The local preview is itself a visible tile, so take (target - 1) remote Seats.
+    cases = [
+        (1, 1),  # only the local preview
+        (2, 2),
+        (4, 2),
+        (6, 3),
+        (9, 3),
+    ]
+
+    for total, expected_columns in cases:
+        remote = ["%d" % (100 + i) for i in range(total - 1)]
+        # 座位表是整房快照，重放会覆盖上一轮，所以每轮直接给全量。
+        # The snapshot is whole-room, so replaying replaces the previous round.
+        await seed_seats(page, remote)
+        view = await layout_view(page)
+        assert len(view["order"]) == total, \
+            "%d people should yield %d tiles, got %r" % (total, total, view)
+        assert view["columns"] == "repeat(%d, minmax(0px, 1fr))" % expected_columns, \
+            "%d people need %d columns, got %r" % (total, expected_columns, view["columns"])
+        assert view["gridHidden"] is False, "unpinned means the plain grid: %r" % (view,)
+        assert view["stageViewHidden"] is True, \
+            "unpinned must not show a strip, got %r" % (view,)
+        print("ok %d people use %d columns" % (total, expected_columns), flush=True)
+
+
+async def test_clicking_a_grid_tile_pins_it(page, stack):
+    """Assertion: clicking a grid tile puts it on the stage and the rest in the strip."""
+    await join_as(page, stack, USER_ID + "-pin")
+    await seed_seats(page, ["201", "202"])
+    before = await layout_view(page)
+    assert before["pinned"] is None, "nothing is pinned at start: %r" % (before,)
+
+    clicked = await page.evaluate("() => window.__sfuTestClickTile('201')")
+    assert clicked is True, "the tile must exist to be clicked"
+    after = await layout_view(page)
+
+    assert after["pinned"] == "201", "the clicked tile becomes pinned: %r" % (after,)
+    assert after["stageIDs"] == ["201"], "the stage holds just it: %r" % (after,)
+    assert sorted(after["stripIDs"]) == ["202", "local"], \
+        "everyone else goes to the strip: %r" % (after,)
+    assert after["gridHidden"] is True, "pinned hides the grid: %r" % (after,)
+    assert after["stageViewHidden"] is False, "pinned shows the stage view: %r" % (after,)
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "pinning must not renegotiate, got %r" % (count,)
+    print("ok clicking a grid tile pins it", flush=True)
+
+
+async def test_clicking_the_stage_unpins(page, stack):
+    """Assertion: clicking the stage returns to the plain grid."""
+    await join_as(page, stack, USER_ID + "-unpin")
+    await seed_seats(page, ["301", "302"])
+    await page.evaluate("() => window.__sfuTestClickTile('301')")
+    pinned = await layout_view(page)
+    assert pinned["stageIDs"] == ["301"], "precondition: pinned on 301: %r" % (pinned,)
+
+    await page.evaluate("() => window.__sfuTestClickTile('301')")
+    after = await layout_view(page)
+
+    assert after["pinned"] is None, "clicking the stage unpins: %r" % (after,)
+    assert after["gridHidden"] is False, "the plain grid is back: %r" % (after,)
+    assert after["stageViewHidden"] is True, "the stage view is gone: %r" % (after,)
+    assert sorted(after["gridIDs"]) == ["301", "302", "local"], \
+        "everyone is back in the grid: %r" % (after,)
+    assert after["stripIDs"] == [], "no strip when unpinned: %r" % (after,)
+
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "unpinning must not renegotiate, got %r" % (count,)
+    print("ok clicking the stage unpins back to the grid", flush=True)
+
+
+async def test_clicking_a_strip_tile_swaps_the_stage(page, stack):
+    """Assertion: clicking a strip tile swaps the stage; the old stage returns to the strip."""
+    await join_as(page, stack, USER_ID + "-swap")
+    await seed_seats(page, ["401", "402"])
+    await page.evaluate("() => window.__sfuTestClickTile('401')")
+    first = await layout_view(page)
+    assert first["stageIDs"] == ["401"], "precondition: 401 on the stage: %r" % (first,)
+
+    await page.evaluate("() => window.__sfuTestClickTile('402')")
+    after = await layout_view(page)
+
+    assert after["pinned"] == "402", "the strip tile takes the stage: %r" % (after,)
+    assert after["stageIDs"] == ["402"], "the stage holds just it: %r" % (after,)
+    assert "401" in after["stripIDs"], \
+        "the previous stage returns to the strip: %r" % (after,)
+    assert sorted(after["stripIDs"]) == ["401", "local"], \
+        "the strip keeps everyone but the new stage: %r" % (after,)
+
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "swapping must not renegotiate, got %r" % (count,)
+    print("ok clicking a strip tile swaps the stage", flush=True)
+
+
+async def test_pinned_member_leaving_restores_the_grid(page, stack):
+    """Assertion: when the pinned person leaves, the view falls back to a plain grid.
+
+    Leaving a stage holder is the case that would otherwise strand an empty stage: the pin
+    state outlives the tile, so the renderer has to notice the identity is gone.
+    """
+    await join_as(page, stack, USER_ID + "-leave")
+    await seed_seats(page, ["501", "502"])
+    await page.evaluate("() => window.__sfuTestClickTile('501')")
+    pinned = await layout_view(page)
+    assert pinned["stageIDs"] == ["501"], "precondition: 501 on the stage: %r" % (pinned,)
+
+    # 整房快照里去掉 501，等价于那个人离开。
+    # Drop 501 from the whole-room snapshot: equivalent to that person leaving.
+    await seed_seats(page, ["502"])
+    await page.wait_for_function(
+        "() => window.__sfuTestView().pinned === null", timeout=5000)
+    after = await layout_view(page)
+
+    assert after["pinned"] is None, "a departed stage holder cannot stay pinned: %r" % (after,)
+    assert after["gridHidden"] is False, "the grid comes back: %r" % (after,)
+    assert after["stageViewHidden"] is True, "no empty stage is left: %r" % (after,)
+    assert sorted(after["gridIDs"]) == ["502", "local"], \
+        "the survivors are in the grid: %r" % (after,)
+    print("ok a departed pinned member restores the grid", flush=True)
+
+
+async def test_pin_survives_a_resize_without_collapsing(page, stack):
+    """Assertion: neither the stage nor a grid tile collapses to zero height on resize.
+
+    The height chain is the classic failure here: a flex/grid level with auto height makes
+    every descendant's fraction resolve to zero. Asserting non-zero heights at two viewport
+    sizes is the only way to catch it from outside.
+    """
+    await join_as(page, stack, USER_ID + "-resize")
+    await seed_seats(page, ["601", "602"])
+
+    for width, height in ((1280, 720), (640, 480)):
+        await page.set_viewport_size({"width": width, "height": height})
+        await page.wait_for_timeout(120)
+
+        # 网格态
+        # Unpinned.
+        box = await page.evaluate("""() => {
+          const el = document.querySelector('#grid .tile');
+          const b = el.getBoundingClientRect();
+          return {w: Math.round(b.width), h: Math.round(b.height)};
+        }""")
+        assert box["w"] > 0 and box["h"] > 0, \
+            "a grid tile collapsed at %dx%d: %r" % (width, height, box)
+
+        # pin 态
+        # Pinned.
+        await page.evaluate("() => window.__sfuTestClickTile('601')")
+        await page.wait_for_timeout(120)
+        pinned = await page.evaluate("""() => {
+          const stage = document.querySelector('#stage .tile');
+          const strip = document.querySelector('#strip .tile');
+          const s = stage.getBoundingClientRect();
+          const t = strip ? strip.getBoundingClientRect() : null;
+          return {stage: {w: Math.round(s.width), h: Math.round(s.height)},
+                  strip: t ? {w: Math.round(t.width), h: Math.round(t.height)} : null};
+        }""")
+        assert pinned["stage"]["w"] > 0 and pinned["stage"]["h"] > 0, \
+            "the stage collapsed at %dx%d: %r" % (width, height, pinned)
+        if pinned["strip"]:
+            assert pinned["strip"]["w"] > 0 and pinned["strip"]["h"] > 0, \
+                "a strip tile collapsed at %dx%d: %r" % (width, height, pinned)
+
+        await page.evaluate("() => window.__sfuTestClickTile('601')")
+        print("ok no collapse at %dx%d" % (width, height), flush=True)
+
+
+async def test_pinning_keeps_the_same_element_and_stream(page, stack):
+    """Assertion: pinning moves the tile, it does not rebuild it.
+
+    Rebuilding would drop the attached MediaStream and the playback position, so a pinned
+    participant would go black until the next ontrack — which never comes for an already
+    negotiated transceiver. Marking the element and the stream before pinning, then checking
+    both survive, is the only way to see the difference from outside; every other pin
+    assertion passes on a rebuilt element too (measured).
+    """
+    await join_as(page, stack, USER_ID + "-move")
+    await seed_seats(page, ["701", "702"])
+
+    # 给窗格挂一条可识别的流并打上元素标记。
+    # Attach a recognisable stream to the tile and mark the element.
+    await page.evaluate("""() => {
+      const el = document.querySelector('.tile[data-seat-id="701"]');
+      el.dataset.testMarker = 'original';
+      el.querySelector('video').srcObject = new MediaStream();  // 空流，只验同一性
+      el.querySelector('video').dataset.testMarker = 'original-video';
+    }""")
+
+    await page.evaluate("() => window.__sfuTestClickTile('701')")
+    survived = await page.evaluate("""() => {
+      const el = document.querySelector('#stage .tile[data-seat-id="701"]');
+      if (!el) return { error: 'the pinned tile is not on the stage' };
+      const video = el.querySelector('video');
+      return {
+        tileMarker: el.dataset.testMarker || null,
+        videoMarker: video ? (video.dataset.testMarker || null) : null,
+        hasStream: !!(video && video.srcObject),
+      };
+    }""")
+
+    assert survived.get("error") is None, "test setup failed: %r" % (survived,)
+    assert survived["tileMarker"] == "original", \
+        "the pinned tile must be the same element, got %r" % (survived,)
+    assert survived["videoMarker"] == "original-video", \
+        "the video element must not be rebuilt, got %r" % (survived,)
+    assert survived["hasStream"] is True, \
+        "the attached stream must survive pinning, got %r" % (survived,)
+    print("ok pinning moves the tile and keeps its stream", flush=True)
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -935,6 +1178,13 @@ async def run(media_binary, signaling_binary, headless):
                         test_failed_tier_switch_keeps_the_old_tier,
                         test_tier_options_are_pruned_by_capability,
                         test_listen_only_hides_media_controls,
+                        test_grid_columns_follow_the_occupancy_rule,
+                        test_clicking_a_grid_tile_pins_it,
+                        test_clicking_the_stage_unpins,
+                        test_clicking_a_strip_tile_swaps_the_stage,
+                        test_pinned_member_leaving_restores_the_grid,
+                        test_pin_survives_a_resize_without_collapsing,
+                        test_pinning_keeps_the_same_element_and_stream,
                     ):
                         context = await browser.new_context()
                         page = await context.new_page()

@@ -85,7 +85,16 @@
     </header>
 
     <div class="meeting-stage">
+      <!-- 未 pin 时只有网格；pin 后出现主舞台 + 底部胶片条。胶片条不是常驻元素，所以它
+           与主舞台一起放在默认隐藏的容器里，未 pin 状态不会多出一条空行。 -->
+      <!-- Unpinned, only the grid exists; pinning adds a stage plus a bottom strip. The
+           strip is not a permanent element, so it lives with the stage inside a container
+           that is hidden by default — an unpinned room never has an extra empty row. -->
       <div id="grid" class="grid"></div>
+      <div id="stage-view" class="stage-view" hidden>
+        <div id="stage" class="stage"></div>
+        <div id="strip" class="strip"></div>
+      </div>
     </div>
 
     <!-- 会中提示。切换档位失败必须可见：静默失败会让用户以为已经切到 1080p 而实际还是
@@ -98,6 +107,7 @@
 
 </div>
 
+<script src="layout.js"></script>
 <script src="client.js"></script>
 </body>
 </html>

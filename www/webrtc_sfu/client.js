@@ -66,6 +66,9 @@
   var btnCam = document.getElementById('btn-cam');
   var selectTier = document.getElementById('select-tier');
   var grid = document.getElementById('grid');
+  var stageView = document.getElementById('stage-view');
+  var stage = document.getElementById('stage');
+  var strip = document.getElementById('strip');
 
   /* ---------------- 入会屏校验 ---------------- */
 
@@ -696,6 +699,41 @@
     return keys.length ? keys[0] : null;
   };
 
+  /* 测试钩子：当前视图形状。断言「三种点击各产生预期的主舞台与胶片条成员」只能读这个：
+     数 DOM 里谁在 stage 谁在 strip 会依赖元素顺序，而顺序是实现细节。
+     The current view shape. Asserting "each of the three clicks yields the expected stage and
+     strip" has to read this: counting DOM membership would depend on element order, which is
+     an implementation detail. */
+  window.__sfuTestView = function () {
+    if (!session) return null;
+    var tiles = visibleTiles();
+    return {
+      order: tiles.map(function (t) { return t.id; }),
+      pinned: session.pinned,
+      gridHidden: grid.hidden,
+      stageViewHidden: stageView.hidden,
+      stageIDs: Array.prototype.map.call(stage.children, tileIDOf),
+      stripIDs: Array.prototype.map.call(strip.children, tileIDOf),
+      gridIDs: Array.prototype.map.call(grid.children, tileIDOf),
+      columns: grid.style.gridTemplateColumns,
+      rows: grid.style.gridTemplateRows,
+    };
+  };
+
+  /* 测试钩子：按身份点一个窗格，走的是真实的点击路径（事件委托），不是直接调
+     renderLayout。这样断言覆盖的是「点了之后会怎样」，而不是「函数返回值是多少」。
+     Clicks a tile by identity through the real delegated handler rather than calling
+     renderLayout. The assertion then covers "what happens when clicked", not "what the
+     function returns". */
+  window.__sfuTestClickTile = function (id) {
+    var element;
+    if (id === 'local') element = document.querySelector('.tile[data-mid="local"]');
+    else element = document.querySelector('.tile[data-seat-id="' + id + '"]');
+    if (!element) return false;
+    element.click();
+    return true;
+  };
+
   window.__sfuTestLayout = function () {
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };
@@ -756,8 +794,7 @@
        video" and failing (measured: 1 in 3 runs). The assertion is about the injected
        shape, so real tracks stop rewriting this mid afterwards. */
     if (!session.testLockedMids) session.testLockedMids = Object.create(null);
-    session.testLockedMids[mid] = true;
-    var seatID = session.seatMids && session.seatMids.byMid[mid];
+    session.testLockedMids[mid] = true;    var seatID = session.seatMids && session.seatMids.byMid[mid];
     if (!seatID) return;
     attachStreamToSeat(mid);
     var tile = session.tiles[seatID];
@@ -785,6 +822,10 @@
     var roomID = session ? session.roomID : '';
     resetSession();
     grid.textContent = '';
+    stage.textContent = '';
+    strip.textContent = '';
+    grid.hidden = false;
+    stageView.hidden = true;
     showToast('');
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
@@ -956,16 +997,21 @@
     if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
-    /* 只在原位置替换本地窗格：insertBefore 认的是「第一条」，而这个元素永远是第一条。
-       远端窗格统一排在它后面，因为 renderSeats 一直用 appendChild。
-       Replace the local tile in place: the element is always first, and remote tiles are
-       appended after it by renderSeats. */
-    var existing = grid.querySelector('.tile[data-mid="local"]');
-    if (existing) grid.replaceChild(tile, existing);
-    else grid.insertBefore(tile, grid.firstChild);
+    /* 本地窗格在任意容器里都可能存在：未 pin 时在 grid，pin 时可能在主舞台或胶片条。
+       所以按文档级查找，并且在**原父容器里**原位替换——把它搬回 grid 会让被 pin 的
+       本地窗格跳一下。
+       The local tile can be in any container: the grid when unpinned, the stage or strip
+       when pinned. So it is found document-wide and replaced in place **within its current
+       parent**; moving it back to the grid would make a pinned local preview jump. */
+    var existing = document.querySelector('.tile[data-mid="local"]');
+    if (existing && existing.parentNode) {
+      existing.parentNode.replaceChild(tile, existing);
+    } else {
+      grid.insertBefore(tile, grid.firstChild);
+    }
 
     session.localPreview = video;
-    relayoutGrid();
+    renderLayout();
   }
   /* 下行 track 按 mid 索引并留档。窗格本身由 seat_update 建（见 renderSeats），
      因为「这个座位有人」的唯一权威来源是 seat_update 的 user_id：空座位同样会触发
@@ -983,7 +1029,7 @@
     if (!mid) return;
     /* 被测试锁住的 mid 不接受真实 track，见 __sfuTestRemoteStream。 */
     /* A locked mid ignores real tracks; see __sfuTestRemoteStream. */
-    if (session.testLockedMids && session.testLockedMids[mid]) return;
+    if (isLockedMid(mid)) return;
 
     session.remoteStreams[mid] = event.streams[0] || new MediaStream([event.track]);
     window.__sfuTrackInfo[mid] = {
@@ -1000,6 +1046,15 @@
        Without the redraw the tile stays on "waiting for the picture". */
     var tile = session.tiles[seatID];
     if (tile) paintTile(tile, tile.element.dataset.resolved === 'true');
+  }
+
+  /* 某个 mid 是否被测试锁住。锁只由 __sfuTestRemoteStream 设立，生产路径永不设置，
+     所以这是一个恒为假的分支——它的存在是为了让「注入的流不被真实流覆盖」可断言。 */
+  /* Whether a mid is locked by a test. Only __sfuTestRemoteStream sets a lock; the
+     production path never does, so this branch is always false there — it exists so that
+     "the injected stream is not overwritten by a real one" is assertable. */
+  function isLockedMid(mid) {
+    return !!(session && session.testLockedMids && session.testLockedMids[mid]);
   }
 
   /* seat_id -> {video_mid, audio_mid}，从 Layout 建一次。座位换人时 mid 不变，
@@ -1089,7 +1144,7 @@
     if (!stream) return;
 
     tile.video.srcObject = stream;
-    relayoutGrid();
+    renderLayout();
   }
 
   /* ---------------- 窗格渲染 ---------------- */
@@ -1175,13 +1230,22 @@
          placeholder and looks like the other side never arrived. */
       if (seat.resolved === true && session.seatMids) {
         var mids = session.seatMids.bySeat[seatID];
-        if (mids && mids.video_mid) attachStreamToSeat(mids.video_mid);
+        /* 被测试锁住的 mid 不重新挂真实流：注入的流是断言要观察的那个形状，任何一次
+           晚到的 seat_update 都不该把它换回去（实测：断连是异步的，在途帧仍会触发这里，
+           造成 1/3 概率失败）。
+           A locked mid is not re-attached to the real stream: the injected one is the shape
+           the assertion observes, and no late seat_update may put the real one back
+           (measured: disconnecting is async, an in-flight frame still lands here and causes
+           a 1-in-3 failure). */
+        if (mids && mids.video_mid && !isLockedMid(mids.video_mid)) {
+          attachStreamToSeat(mids.video_mid);
+        }
       }
 
       paintTile(tile, seat.resolved === true);
     });
 
-    relayoutGrid();
+    renderLayout();
   }
 
   function createRemoteTile(seatID) {
@@ -1226,18 +1290,124 @@
   }
 
   /* 只把可见窗格计入网格：hidden 的窗格仍占 grid 单元格，不排除会让单人房间空出
-     两块位置。 */
-  /* Counts only visible tiles: a hidden tile still occupies a grid cell, and not
-     excluding it would leave two empty slots in a single-person room. */
+     两块位置。
+
+     几何本身由 layout.js 的纯函数给出，这里只把它写成 CSS。列数与行数的规则（1 人
+     1 列、3–4 人 2 列、5–6 人 3 列……）全部在那边，单测也在那边。
+     Only visible tiles count: a hidden tile still occupies a grid cell, and not excluding
+     it would leave two empty slots in a single-person room.
+
+     The geometry itself comes from layout.js's pure functions; this only writes it as CSS.
+     The column and row rules all live over there, and so do the unit tests. */
   function relayoutGrid() {
-    var visible = 0;
-    for (var i = 0; i < grid.children.length; i++) {
-      if (!grid.children[i].hidden) visible++;
+    var visible = visibleTiles();
+    var geometry = SfuLayout.gridFor(visible.length);
+    grid.style.gridTemplateColumns = 'repeat(' + geometry.columns + ', minmax(0, 1fr))';
+    grid.style.gridTemplateRows = 'repeat(' + geometry.rows + ', minmax(0, 1fr))';
+  }
+
+  /*
+   * 可见窗格的身份与元素，按渲染顺序（本地在前）。
+   *
+   * 不能只扫 grid.children：pin 之后窗格被搬进主舞台与胶片条，网格是空的。所以身份
+   * 来源是 session.tiles（远端）加上本地预览，元素从任意一个容器里找。
+   *
+   * The visible tiles' identities and elements in render order (local first).
+   *
+   * grid.children is not enough: once pinned, tiles live in the stage and strip and the grid
+   * is empty. Identities therefore come from session.tiles (remote) plus the local preview,
+   * and each element is looked up wherever it currently sits.
+   */
+  function visibleTiles() {
+    var result = [];
+
+    var local = document.querySelector('.tile[data-mid="local"]');
+    if (local && !local.hidden) result.push({ id: 'local', element: local });
+
+    Object.keys(session.tiles).forEach(function (seatID) {
+      var element = session.tiles[seatID].element;
+      if (element.hidden) return;
+      result.push({ id: seatID, element: element });
+    });
+
+    return result;
+  }
+
+  function tileIDOf(element) {
+    if (element.dataset.mid === 'local') return 'local';
+    return element.dataset.seatId || '';
+  }
+
+  /*
+   * 按 pin 状态把窗格放到网格、主舞台或胶片条。
+   *
+   * 窗格元素是**移动**而不是重建：从文档里摘下再插回去，<video> 的 srcObject 与播放
+   * 位置都保留（HTML 规范如此，只有 load() 才会重置）。重建会丢掉已挂的流，而流是
+   * 缓存在 session.remoteStreams 里的，重建后要重新 attach，多一条会出错的路径。
+   *
+   * 三种视图都由 layout.js 的 viewFor 算出来，这里不判断，只执行。因此「被 pin 者
+   * 离开自动还原」不需要额外分支：id 不在可见集合里，viewFor 就返回网格。
+   *
+   * Places tiles into the grid, the stage, or the strip according to the pin state.
+   *
+   * Tiles are *moved*, never rebuilt: detaching and re-inserting an element keeps a
+   * <video>'s srcObject and playback position (per the HTML spec, only load() resets it).
+   * Rebuilding would drop the attached stream, which is cached in session.remoteStreams,
+   * adding a path that can go wrong.
+   *
+   * All three views come from layout.js's viewFor; this only executes them. So "unpin when
+   * the pinned person leaves" needs no extra branch: an id absent from the visible set makes
+   * viewFor return the grid.
+   */
+  function renderLayout() {
+    if (!session) return;
+
+    var tiles = visibleTiles();
+    var byID = Object.create(null);
+    var order = [];
+    tiles.forEach(function (t) {
+      byID[t.id] = t.element;
+      order.push(t.id);
+    });
+
+    var view = SfuLayout.viewFor(order, session.pinned);
+    session.pinned = view.pinned;
+
+    if (view.grid) {
+      stageView.hidden = true;
+      grid.hidden = false;
+      /* 网格里按 order 重排一次：pin 期间搬走的元素要回到网格，原位置已经在它后面了。
+         每次都按 order 重排而不是「插回记下的下标」，因为下标会随增删失效。
+         Reorder inside the grid once: elements that left for the stage must come back, and
+         their old slot is behind something else now. Reordering by order every time beats
+         "insert back at the recorded index", because recorded indices go stale.
+         appendChild 对已在 grid 里的元素是移动，不是复制。 */
+      /* appendChild on an element already in the grid moves it, never copies it. */
+      order.forEach(function (id) { grid.appendChild(byID[id]); });
+      relayoutGrid();
+      return;
     }
-    var cols = visible <= 1 ? 1 : (visible <= 4 ? 2 : 3);
-    var rows = Math.max(1, Math.ceil(visible / cols));
-    grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
-    grid.style.gridTemplateRows = 'repeat(' + rows + ', minmax(0, 1fr))';
+
+    /* pin 状态：网格让位给主舞台 + 胶片条。网格里的元素先全部摘出去，避免同一个
+       <video> 同时存在于两处。
+       Pinned: the grid yields to the stage plus strip. Every element leaves the grid first so
+       one <video> is never in two places at once. */
+    grid.hidden = true;
+    stageView.hidden = false;
+
+    stage.textContent = '';
+    strip.textContent = '';
+    stage.appendChild(byID[view.stage]);
+    view.strip.forEach(function (id) { strip.appendChild(byID[id]); });
+
+    /* 主舞台只有一个窗格，它是 flex 里撑满的那个；胶片条是一行横向列表，列数按成员数。
+       网格此时是隐藏的，所以不再算网格几何——算了也不会显示，只会让下一份断言读到
+       一个与当前视图无关的列数。
+       The stage holds one tile that fills the flex area; the strip is a single horizontal
+       row whose column count follows its members. The grid is hidden now, so its geometry is
+       no longer computed: it would not show, and it would only make the next assertion read a
+       column count unrelated to what is on screen. */
+    strip.style.gridTemplateColumns = 'repeat(' + Math.max(1, view.strip.length) + ', minmax(0, 1fr))';
   }
 
   /* ---------------- 信令 ---------------- */
@@ -1271,7 +1441,11 @@
                 audioSender: null, videoSender: null,
                 localPreview: null,
                 micOn: true, camOn: true,
-                tier: null, tiers: null };
+                tier: null, tiers: null,
+                /* 被 pin 的窗格身份，纯本地状态：不进信令，退出重进不复原。
+                   The pinned tile's identity. Purely local: never signalled, never restored
+                   on rejoin. */
+                pinned: null };
 
     /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
        永远停在「加入中」。 */
@@ -1420,6 +1594,41 @@
 
   btnLeave.addEventListener('click', function () {
     leaveMeeting('');
+  });
+
+  /*
+   * pin 的点击。用事件委托挂在会议屏上，一处覆盖三种点击：网格里的窗格、主舞台、胶片条
+   * 里的窗格。三者的差别只在「身份」，而身份由最近的 [data-seat-id] / [data-mid="local"]
+   * 提供——这也正是 layout.js 的 nextPinned 需要的全部输入。
+   *
+   * 点击不区分「点的是哪块区域」：主舞台与窗格是同一个元素（pin 时窗格被移进主舞台），
+   * 所以「点主舞台」在 DOM 上就是「点那个窗格」。区分它们的成本是一层包装元素，收益是
+   * 零——nextPinned 已经用「点的就是被 pin 的那个」表达了还原。
+   *
+   * Pin clicks. Delegated on the meeting screen so one listener covers all three: a tile in
+   * the grid, the stage, and a tile in the strip. They differ only in identity, which the
+   * nearest [data-seat-id] / [data-mid="local"] supplies — exactly nextPinned's input.
+   *
+   * Clicks do not distinguish "which region": the stage and the tile are one element (pinned,
+   * the tile moves into the stage), so "clicking the stage" is "clicking that tile" in the
+   * DOM. A wrapper element could separate them, at the cost of a node for no gain —
+   * nextPinned already reads "clicking the pinned one" as unpinning.
+   */
+  meetingScreen.addEventListener('click', function (event) {
+    if (!session) return;
+    /* 顶栏与提示条不参与 pin：它们里的按钮点一下不该改变布局。
+       The top bar and notice take no part in pinning: a click on their controls must not
+       change the layout. */
+    if (event.target.closest('.meeting-top, .meeting-toast')) return;
+
+    var tile = event.target.closest('.tile');
+    if (!tile || tile.hidden) return;
+
+    var id = tileIDOf(tile);
+    if (!id) return;
+
+    session.pinned = SfuLayout.nextPinned(session.pinned, id);
+    renderLayout();
   });
 
   btnMic.addEventListener('click', function () {

@@ -247,6 +247,81 @@ h1, p { margin: 0; }
   gap: 12px;
 }
 
+/* ---------------- pin 视图 ---------------- */
+
+/* 主舞台 + 胶片条。作为 flex 子项撑满 stage，内部再竖分：主舞台吃掉剩余高度，胶片条
+   固定高度。两者都要 min-height: 0，否则 grid 轨道算不出确定高度，窗格会塌陷（原型
+   的 C 变体正是这样塌成 0 高的）。 */
+/* Stage plus strip. Fills the stage as a flex child and splits vertically: the stage takes
+   the remaining height, the strip is a fixed-height row. Both need min-height: 0, or the
+   grid tracks cannot resolve a definite height and the tiles collapse — exactly how the
+   prototype's C variant collapsed to zero. */
+.stage-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+/* 主舞台里的窗格撑满。它是 .tile，所以圆角与占位样式直接复用。 */
+/* The stage's tile fills it. It is a .tile, so rounded corners and the placeholder come
+   free. */
+.stage > .tile {
+  flex: 1;
+  min-height: 0;
+}
+
+/* 胶片条：一行横向列表，固定高度，不参与竖向分配。人数超过一行能显示的数量时横向
+   滚动——但 9 人房里胶片条最多 8 个窗格，每格约 1/8 宽，仍在一屏之内，滚动是兜底。 */
+/* The strip: a single horizontal row of fixed height that takes no vertical share. It
+   scrolls horizontally past what one row holds, but a 9-seat room leaves at most 8 tiles
+   there at roughly 1/8 width each, so scrolling is a backstop. */
+.strip {
+  flex: 0 0 auto;
+  height: 108px;
+  display: grid;
+  gap: 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.strip > .tile {
+  min-width: 0;
+}
+
+/* 胶片条里的窗格比网格小，名字与占位也要跟着缩，否则一个 108px 高的窗格里塞一个
+   72px 的头像圈会溢出。 */
+/* Strip tiles are smaller than grid tiles, so names and placeholders shrink too; a 72px
+   avatar circle inside a 108px tile would overflow otherwise. */
+.strip > .tile .tile-placeholder {
+  width: 40px;
+  height: 40px;
+  font-size: 15px;
+}
+
+.strip > .tile .tile-hint { display: none; }
+.strip > .tile .tile-meta { bottom: 5px; left: 6px; right: 6px; font-size: 11px; }
+
+/* 网格/主舞台里的窗格可点：pin 的入口。给一个可点的视觉提示，否则用户不知道能点。 */
+/* Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
+   or nobody discovers it. */
+.grid > .tile,
+.stage > .tile,
+.strip > .tile {
+  cursor: pointer;
+  transition: border-color 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.grid > .tile:hover,
+.strip > .tile:hover { border-color: rgba(91, 157, 255, .5); }
+
 /* ---------------- 窗格 ---------------- */
 
 .tile {
