@@ -39,6 +39,21 @@ FULL_ROOM_MLINES = 2 * 9 + 1
 
 def http_section(text):
     """Return the `[http]` section's key/value pairs, lowercased keys."""
+    return section_values(text, "http")
+
+
+def hook_section(text):
+    """Return the `[hook]` section's key/value pairs, lowercased keys."""
+    return section_values(text, "hook")
+
+
+def section_values(text, wanted):
+    """Return one config section's key/value pairs, keys lowercased.
+
+    Comment lines are stripped before parsing, so the multi-line explanatory comments above
+    each hook entry cannot be mistaken for values. The reason those comments exist is exactly
+    that the values look harmless when empty.
+    """
     section = None
     values = {}
     for raw in text.splitlines():
@@ -48,7 +63,7 @@ def http_section(text):
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1].strip().lower()
             continue
-        if section != "http":
+        if section != wanted:
             continue
         if "=" in line:
             key, value = line.split("=", 1)
@@ -111,6 +126,60 @@ def check_the_offer_actually_needs_a_raised_limit():
         % (FULL_ROOM_MLINES,))
 
 
+def check_the_hook_wiring_a_conference_needs_is_present():
+    """The four hook URLs the conference cannot work without must be set.
+
+    Measured: with all four empty, two browsers join a room and the second one's screen stays
+    empty — the first member sees zero remote tiles while the join reports success. The cause is
+    that a Seat's resolved flag only flips on `on_stream_changed`; with no hook the flag stays
+    false and no tile is ever created. Nothing in the logs points at the hook.
+
+    `on_publish` and `on_sfu_bind` are the two authorization gates (join, then seat-table
+    changes). `on_server_started` and `on_server_keepalive` are liveness: without them a
+    restarted media plane keeps a stale Room, and joins are admitted against a dead one. Those
+    two degrade rather than break, so they are checked separately below.
+    """
+    values = hook_section(CONFIG.read_text(encoding="utf-8"))
+    for key in ("on_publish", "on_stream_changed", "on_sfu_bind"):
+        assert values.get(key), (
+            "[hook] %s is empty. A conference deployed this way joins successfully and shows no "
+            "remote tiles at all, with no error anywhere: resolved never flips without "
+            "on_stream_changed, and the join/seat gates are off without the other two. "
+            "Values: %r" % (key, values))
+
+
+def check_the_liveness_hooks_are_present():
+    """on_server_started and on_server_keepalive guard degradation, not correctness.
+
+    Empty here does not stop a meeting from working; it makes a media-plane restart leave a
+    stale Room and lets joins be admitted while the media plane is dead. Worth a check, kept
+    separate from the three above so the reason for each is legible.
+    """
+    values = hook_section(CONFIG.read_text(encoding="utf-8"))
+    for key in ("on_server_started", "on_server_keepalive"):
+        assert values.get(key), (
+            "[hook] %s is empty; the signaling service loses its restart and liveness signals. "
+            "Values: %r" % (key, values))
+
+
+def check_the_hook_urls_point_at_the_signaling_default():
+    """A stale port in these URLs is the same failure as an empty one, only harder to see.
+
+    The signaling service listens on :8080 by default (`defaultAddr` in internal/config). The
+    shipped config must agree, or a default deployment silently sends every hook to a port
+    nobody is listening on — which looks exactly like an empty hook.
+    """
+    values = hook_section(CONFIG.read_text(encoding="utf-8"))
+    for key in ("on_publish", "on_stream_changed", "on_sfu_bind",
+                "on_server_started", "on_server_keepalive"):
+        url = values.get(key) or ""
+        assert ":8080/" in url, (
+            "[hook] %s must point at the signaling service's default port 8080, got %r"
+            % (key, url))
+        assert url.endswith("/hook/" + key), (
+            "[hook] %s must post to its own route /hook/%s, got %r" % (key, key, url))
+
+
 if __name__ == "__main__":
     failures = []
     checks = [
@@ -120,6 +189,11 @@ if __name__ == "__main__":
          check_it_is_the_buffer_threshold_not_the_streaming_cap),
         ("a full-room offer still needs a raised limit",
          check_the_offer_actually_needs_a_raised_limit),
+        ("the conference's hook wiring is present",
+         check_the_hook_wiring_a_conference_needs_is_present),
+        ("the liveness hooks are present", check_the_liveness_hooks_are_present),
+        ("the hook URLs point at the signaling default",
+         check_the_hook_urls_point_at_the_signaling_default),
     ]
     for name, check in checks:
         try:

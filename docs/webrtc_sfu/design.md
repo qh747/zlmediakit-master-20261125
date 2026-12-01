@@ -381,6 +381,32 @@ takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，
 
 三个新接口都不带 `CHECK_SECRET`，与既有 `/index/api/webrtc` 一致。理由见 10.1。
 
+### 6.5 部署前提：五个 hook 必须配置
+
+会议功能不是「编译好就能用」，它依赖 `conf/config.ini` 的 `[hook]` 里五个 URL。这些值在仓库里
+落地为 `http://127.0.0.1:8080/...`（信令服务的默认 `-addr` 是 `:8080`，见
+`internal/config` 的 `defaultAddr`）。部署到别的地址时要一起改。
+
+| 配置 | 作用 | 置空的后果 |
+| --- | --- | --- |
+| `on_publish` | 入会闸门（座位、口令、容量） | 任何人可创建 transport 并推流，校验被绕过 |
+| `on_stream_changed` | 流的注册与注销，驱动 `resolved` 翻转 | **入会成功但一个远端窗格都不出现**，无任何报错 |
+| `on_sfu_bind` | 座位表变更的鉴权 | 持有 transport id 的调用方可任意改写座位绑定 |
+| `on_server_started` | 媒体面重启时清空陈旧房间 | 重启后房间与座位表停留在旧状态 |
+| `on_server_keepalive` | 媒体面存活判定 | 媒体面已死仍接纳入会，失败在调用媒体面那一步 |
+
+第二条是最坏的一类失败，实测确认：两个浏览器入会、四个 hook 全空时，第一个浏览器
+`document.querySelectorAll('.tile[data-seat-id]')` 返回空数组 —— 房间里明明有第二个人，屏幕上
+什么都没有，日志里也没有指向 hook 的一行。原因是 `resolved` 只在 `on_stream_changed` 里翻转，
+没有该事件就永远是 `false`，而前端只在 `resolved` 为真时才渲染出画面（§9.2）。
+
+对照组（同样两人入会，保留 hook）出现一个 `resolved: "false"` 的窗格，至少能看到「谁还没来」。
+所以这两者的差别不是「画面快慢」，是「有没有」—— 置空时整个会议功能等于不存在。
+
+`tests/integration/test_config_body_limit.py` 的三条断言守着这五个值（存在、端口是 8080、
+路径与键名对应）。测试套件自己写 `config.ini`，所以它们守不住发布配置；这三条读的是真正
+发布的 `conf/config.ini`。
+
 ## 7. ZLMediaKit C++ 内部实现
 
 ### 7.1 新增文件

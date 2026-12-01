@@ -426,6 +426,17 @@ def main():
                 cfg.add_section(section)
             cfg[section].update(values)
 
+        # 发布配置里的 hook 指向信令服务，本测试不启动它；留着会让 type=sfu 的入会
+        # 以 connection refused 失败（同 test_webrtc_sfu.py 的情况）。
+        # The shipped config's hooks point at the signaling service, which this test does not
+        # run; leaving them set fails the type=sfu join with connection refused (same as
+        # test_webrtc_sfu.py).
+        if 'hook' not in cfg:
+            cfg.add_section('hook')
+        for key in list(cfg['hook'].keys()):
+            if key != 'enable':
+                cfg['hook'][key] = ''
+
         with (work / 'config.ini').open('w') as out:
             cfg.write(out)
 

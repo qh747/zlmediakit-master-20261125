@@ -37,8 +37,44 @@
 
 **处置：** 前端删掉两个死分支（会让人以为漏了实现），`design.md` §6.3 的错误码表移出这两个码并写明为何不可达，`protocol.go` 的常量注释补一句"实际不发送"。Go 侧分支不动 —— 防御性代码保留是对的，只是不再对外声称存在这个码。
 
-## 三、只听模式发不出聊天（已修）
+## 三、发布的配置里五个 hook 全空（已修，最严重）
 
+`conf/config.ini` 的 `[hook]` 段里 `on_publish`、`on_stream_changed`、`on_sfu_bind`、
+`on_server_started`、`on_server_keepalive` 五项在改动前**全部为空**，而会议功能五项全依赖。
+设计文档从未把这写成部署前提。
+
+**实测的后果**（两组对照，各两个浏览器入会同房间）：
+
+| 配置 | 第一个浏览器看到的远端窗格 | 日志 |
+| --- | --- | --- |
+| 五项全空 | **0 个**（`.tile[data-seat-id]` 返回空数组），入会本身"成功" | 无任何指向 hook 的记录 |
+| 保留 hook | 1 个 `resolved: "false"`（占位「接入中」） | 正常 |
+
+链路：`resolved` 只在 `on_stream_changed` 里翻转 → 空则永远 false → 前端只在 resolved 为真时
+渲染画面（§9.2）→ 窗格根本不创建。这不是画面慢，是画面不存在：**默认配置部署的会议功能
+完全不可用，而且没有任何线索指向原因**。
+
+`on_publish` 与 `on_sfu_bind` 空着则是两道鉴权门失效；`on_server_started` 与
+`on_server_keepalive` 空着让重启后房间陈旧、媒体面已死仍接纳入会。
+
+**处置：** 五个 URL 写进 `conf/config.ini`（指向信令服务默认端口 8080 的对应路由），
+每条加注释说明置空的具体后果。`test_config_body_limit.py` 加三条断言守它们（存在、端口
+8080、路径与键名对应），反向验证：清空 `on_stream_changed` 会打回。`design.md` 新增 §6.5
+记录这张表与实测证据。
+
+**为什么测试没抓到：** 集成测试自己写 `config.ini` 并配齐 hook，所以它们全绿；守发布配置的
+断言此前只有 `maxReqSize` 那一条。
+
+**附带发现（测试侧镜像问题）：** 改完配置后 `test_webrtc_sfu.py` 立刻失败 —— `type=sfu` 入会
+返回 `-400 [network err]:3(connection refused)`。原因是该测试从发布的 `conf/config.ini` 复制
+配置骨架，只覆盖自己要测的 `on_sfu_bind`，其余四项仍是发布值，而它不启动信令服务，于是
+`on_publish` 把入会请求发到无人监听的 8080。
+
+这反过来证明新建的配置在起作用，但也说明「从发布配置复制」是有毒的默认：发布配置一旦
+填上任何指向外部的 URL，所有复制它的测试都会失败。已在 `test_webrtc_sfu.py`（两处）与
+`test_webrtc_sfu_dtls.py` 里显式清空 `[hook]` 段，只留被测的那一项。
+
+## 四、只听模式发不出聊天（已修）
 - C++ `WebRtcSfuTransport.cpp` 要求 `_uplink_src->getRing()` 非空才广播。
 - ring 在 `RtspMediaSourceImp.cpp` 的 `onWrite`（首个 RTP 包）里创建。
 - **「只听模式」的用户永久发不出聊天。** 前端 `captureLocalMedia` 的降级链是
@@ -60,7 +96,7 @@
 
 第 1 条的毫秒级窗口未处理：修它同样需要成员表，而常态下入会即推流，窗口不可感知。
 
-## 四、未验证（环境限制，非代码问题）
+## 五、未验证（环境限制，非代码问题）
 
 - 媒体包是否真正流转：沙箱禁止绑定 UDP，`iceGatheringState` 停在 `gathering`、候选数为 0，ICE/DTLS 停在 `new`。票 04 已如实标注，本轮复核确认该限制仍在。
 - 因此"互看互听"这一条仍未通过人工验收，需在允许 UDP 的环境里做。

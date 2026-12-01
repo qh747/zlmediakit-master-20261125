@@ -444,6 +444,16 @@ def check_sfu_bind_auth(server_binary, cfg_template, work, start):
         if 'hook' not in cfg:
             cfg.add_section('hook')
         cfg['hook']['enable'] = '1'
+        # 只留本用例要测的那一个 hook。发布配置里其余 hook 指向信令服务的默认地址，
+        # 这个测试不跑信令服务，留着它们会让 type=sfu 的入会请求直接 connection refused
+        # （实测：on_publish 生效后 alice 的入会就返回 -400 network err）。
+        # Keep only the hook under test. The others in the shipped config point at the
+        # signaling service's default address, which this test does not run; leaving them set
+        # makes the type=sfu join fail with connection refused (measured: with on_publish
+        # wired, alice's join returns -400 network err).
+        for key in list(cfg['hook'].keys()):
+            if key not in ('enable', 'on_sfu_bind'):
+                cfg['hook'][key] = ''
         cfg['hook']['on_sfu_bind'] = 'http://127.0.0.1:%d/on_sfu_bind' % hook_port
         hook_work = work / 'hook'
         hook_work.mkdir(parents=True, exist_ok=True)
@@ -527,6 +537,17 @@ def main():
             if section not in cfg:
                 cfg.add_section(section)
             cfg[section].update(values)
+
+        # 发布配置里的 hook 指向信令服务，本测试不启动它；留着会让 type=sfu 的入会
+        # 以 connection refused 失败。整段清空，只保留开关。
+        # The shipped config's hooks point at the signaling service, which this test does not
+        # run; leaving them set fails the type=sfu join with connection refused. Clear the
+        # whole section but the switch.
+        if 'hook' not in cfg:
+            cfg.add_section('hook')
+        for key in list(cfg['hook'].keys()):
+            if key != 'enable':
+                cfg['hook'][key] = ''
 
         def start(command, name):
             logfile = (work / (name + '.log')).open('w+')
