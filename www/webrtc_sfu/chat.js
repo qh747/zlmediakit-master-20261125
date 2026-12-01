@@ -176,6 +176,78 @@
     return { kind: 'chat', text: text };
   }
 
+  /*
+   * 自己的静音状态，供别人判断「这个人静音了所以不参与说话高亮」。
+   *
+   * 状态自报与聊天共用一条通道（见 design.md §7.6.1）：两者都是「小、低频」，为状态单开
+   * 一条通道要多一条 m-line，而 m-line 在入会时就被冻结了。
+   *
+   * 不发 from：服务端用 user_id 覆盖。字段名与服务端读的一致（audio_muted / video_muted），
+   * 服务端对类型不对的帧直接丢弃，所以这里必须是布尔。
+   *
+   * Your own mute state, so others can tell "this person is muted and takes no part in the
+   * speech highlight".
+   *
+   * State shares the chat channel (see design.md §7.6.1): both are small and infrequent, and a
+   * second channel for state would need another m-line, which is frozen at join.
+   *
+   * No from: the server overwrites it with user_id. The field names match what the server reads
+   * (audio_muted / video_muted), and it drops a frame whose types are wrong, so these must be
+   * booleans.
+   */
+  function outgoingState(audioMuted, videoMuted) {
+    return {
+      kind: 'state',
+      audio_muted: !!audioMuted,
+      video_muted: !!videoMuted,
+    };
+  }
+
+  /* 一条收到的状态自报。这里不关心是谁——from 由服务端填，调用方拿它更新自己那份
+     「谁静音了」的表。返回 null 表示帧不可用。
+     A received state report. Who sent it is not decided here — from is filled in by the server,
+     and the caller updates its own "who is muted" table with it. null means an unusable frame. */
+  function parseState(raw) {
+    if (typeof raw !== 'string' || raw === '') return null;
+
+    var message;
+    try {
+      message = JSON.parse(raw);
+    } catch (err) {
+      return null;
+    }
+    if (!message || typeof message !== 'object') return null;
+    if (message.kind !== 'state') return null;
+    if (typeof message.audio_muted !== 'boolean') return null;
+    if (typeof message.video_muted !== 'boolean') return null;
+    if (typeof message.from !== 'string' || message.from === '') return null;
+
+    return {
+      from: message.from,
+      audioMuted: message.audio_muted,
+      videoMuted: message.video_muted,
+    };
+  }
+
+  /* 判断一条原始帧是聊天还是状态自报，供同一个 onmessage 分流。返回 'chat' / 'state' /
+     其他值（无法识别）。分流按 kind 而不按内容猜。
+     Classifies a raw frame as chat or a state report for the single onmessage. Returns 'chat',
+     'state', or anything else for an unrecognisable frame. It branches on kind, never guesses
+     from the content. */
+  function frameKind(raw) {
+    if (typeof raw !== 'string' || raw === '') return null;
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.kind === 'chat') return 'chat';
+    if (parsed.kind === 'state') return 'state';
+    return null;
+  }
+
   return {
     MAX_TEXT_LENGTH: MAX_TEXT_LENGTH,
     initialState: initialState,
@@ -187,5 +259,8 @@
     titleFor: titleFor,
     parseIncoming: parseIncoming,
     outgoing: outgoing,
+    outgoingState: outgoingState,
+    parseState: parseState,
+    frameKind: frameKind,
   };
 });

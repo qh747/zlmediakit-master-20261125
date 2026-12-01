@@ -219,6 +219,61 @@ test('outgoing keeps internal whitespace and newlines intact', () => {
   assert.deepStrictEqual(chat.outgoing('a\nb'), { kind: 'chat', text: 'a\nb' });
 });
 
+/* ---------------- 状态自报 ---------------- */
+
+test('outgoing state carries the two booleans and no from', () => {
+  // 与聊天共用一条通道（design.md §7.6.1）。字段名与服务端读的一致，不带 from。
+  // Shares the channel with chat (design.md §7.6.1). Field names match what the server reads,
+  // with no from.
+  assert.deepStrictEqual(chat.outgoingState(true, false),
+    { kind: 'state', audio_muted: true, video_muted: false });
+});
+
+test('outgoing state coerces truthiness to real booleans', () => {
+  // 服务端对类型不对的帧直接丢弃，所以这里必须是布尔而不是 undefined 或任意真值。
+  // The server drops a frame with wrong types, so these must be booleans rather than undefined
+  // or arbitrary truthy values.
+  const framed = chat.outgoingState(undefined, 'yes');
+  assert.strictEqual(framed.audio_muted, false);
+  assert.strictEqual(framed.video_muted, true);
+});
+
+test('a well-formed state report is accepted', () => {
+  const got = chat.parseState(JSON.stringify({
+    kind: 'state', from: 'bob', audio_muted: true, video_muted: false,
+  }));
+  assert.deepStrictEqual(got, { from: 'bob', audioMuted: true, videoMuted: false });
+});
+
+test('a state report with a non-boolean field is dropped', () => {
+  // 服务端也会丢，但客户端不该依赖服务端一定拦得住（它也走同一条转发路径，版本可能不齐）。
+  // The server drops it too, but the client must not rely on the server always catching it (it
+  // goes through the same forwarding path and versions may differ).
+  for (const framed of [
+    JSON.stringify({ kind: 'state', from: 'a', audio_muted: 1, video_muted: false }),
+    JSON.stringify({ kind: 'state', from: 'a', audio_muted: true }),
+    JSON.stringify({ kind: 'state', from: 'a', audio_muted: true, video_muted: 'no' }),
+    JSON.stringify({ kind: 'state', audio_muted: true, video_muted: false }),
+    JSON.stringify({ kind: 'state', from: '', audio_muted: true, video_muted: false }),
+  ]) {
+    assert.strictEqual(chat.parseState(framed), null, 'must be dropped: ' + framed);
+  }
+});
+
+test('frames are classified by kind, never by content', () => {
+  // 一条通道两种载荷，分流按 kind。靠「有没有 text 字段」猜会在将来加第三种载荷时悄悄
+  // 走错分支。
+  // One channel, two payloads, branched by kind. Guessing from "has a text field" would
+  // silently take the wrong branch once a third payload is added.
+  assert.strictEqual(chat.frameKind(JSON.stringify({ kind: 'chat', from: 'a', text: 'x' })), 'chat');
+  assert.strictEqual(chat.frameKind(JSON.stringify({ kind: 'state', from: 'a',
+    audio_muted: true, video_muted: false })), 'state');
+  assert.strictEqual(chat.frameKind(JSON.stringify({ kind: 'other' })), null);
+  assert.strictEqual(chat.frameKind('not json'), null);
+  assert.strictEqual(chat.frameKind(''), null);
+  assert.strictEqual(chat.frameKind(null), null);
+});
+
 /* ---------------- 转移的纯粹性 ---------------- */
 
 test('the transitions never mutate their input', () => {

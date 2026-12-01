@@ -465,6 +465,72 @@ h1, p { margin: 0; }
 
 .chat-send:hover { background: #6ea9ff; }
 
+/* ---------------- 说话高亮 ---------------- */
+
+/* 谁在说话：描边。同一个 is-speaking 类，强度按容器区分——主舞台本来就大，用更宽的
+   环；网格与胶片条里的细一点，否则 9 个窗格一起亮会像整体在闪。 */
+/* Who is speaking: an outline. One is-speaking class, strength per container — the stage is
+   already large and takes a wider ring, while grid and strip tiles take a thin one; otherwise
+   nine tiles lighting together read as a global flicker. */
+.tile.is-speaking {
+  box-shadow: 0 0 0 2px #5b9dff, 0 0 0 5px rgba(91, 157, 255, .18);
+}
+
+.stage .tile.is-speaking {
+  box-shadow: 0 0 0 3px #5b9dff, 0 0 0 8px rgba(91, 157, 255, .22);
+}
+
+/* 描边用 box-shadow 而不是 border：border 会改变盒模型尺寸，网格里每一格的高度会
+   跟着跳一次，9 人房里整屏抖一下。shadow 不参与布局。 */
+/* The outline uses box-shadow rather than border: a border changes the box model, the height of
+   every grid cell jumps once, and a 9-seat room twitches as a whole. Shadows do not affect
+   layout. */
+
+/* ---------------- 连接质量 ---------------- */
+
+/* 窗格角上的质量点。三档 + unknown，颜色是唯一区分手段，所以 aria-label 与 title 必须
+   同时设（见 paintQuality）。 */
+/* The quality dot in a tile corner. Three levels plus unknown, distinguished by colour alone, so
+   aria-label and title are both set (see paintQuality). */
+.tile-quality {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, .45);
+  pointer-events: none;
+}
+
+.tile-quality.good { background: #3fc27f; }
+.tile-quality.fair { background: #e0a341; }
+.tile-quality.poor { background: #e0574b; }
+
+/* 未知用空心环而不是灰色实心点：灰点看起来像「差但没红」，空心环才是「还没有数据」。
+   差别在于它不表达任何评价。 */
+/* Unknown is a hollow ring rather than a grey filled dot: a grey dot reads as "poor but not
+   red", while a hollow ring reads as "no data yet". The difference is that it carries no
+   verdict. */
+.tile-quality.unknown {
+  background: transparent;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, .45), inset 0 0 0 1.5px rgba(255, 255, 255, .35);
+}
+
+/* ---------------- 设备选择 ---------------- */
+
+/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CS S 里顶栏已经是 flex，
+   这里只保证 select 不会被压成 0 宽。 */
+/* The top bar shrinks by priority when space runs out: resolution and devices on the right, the
+   room name on the left. The top bar is already flex; this only keeps a select from collapsing
+   to zero width. */
+.meeting-field[hidden] { display: none; }
+
+.meeting-select {
+  min-width: 92px;
+  max-width: 150px;
+}
+
 /* ---------------- 窗格 ---------------- */
 
 .tile {

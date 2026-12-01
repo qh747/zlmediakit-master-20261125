@@ -73,6 +73,20 @@
           <select id="select-tier" class="meeting-select" aria-label="分辨率"></select>
         </label>
 
+        <!-- 设备选择。会中切换走重新取流 + replaceTrack，不产生 SDP。选项来自
+             enumerateDevices，设备被拔掉时由 clients.js 的回落逻辑改回系统默认并提示。 -->
+        <!-- Device selection. A mid-meeting switch re-acquires and replaceTracks, producing no
+             SDP. The options come from enumerateDevices; an unplugged device is reverted to the
+             system default by the fallback logic in client.js, with a notice. -->
+        <label class="meeting-field">
+          <span class="meeting-field-label">麦克风</span>
+          <select id="select-mic" class="meeting-select" aria-label="麦克风设备"></select>
+        </label>
+        <label class="meeting-field">
+          <span class="meeting-field-label">摄像头</span>
+          <select id="select-cam" class="meeting-select" aria-label="摄像头设备"></select>
+        </label>
+
         <button id="btn-mic" type="button" class="meeting-btn" aria-pressed="false">
           <span class="meeting-btn-text">麦克风</span>
         </button>
@@ -140,6 +154,9 @@
 
 <script src="layout.js"></script>
 <script src="chat.js"></script>
+<script src="speech.js"></script>
+<script src="devices.js"></script>
+<script src="quality.js"></script>
 <script src="client.js"></script>
 </body>
 </html>

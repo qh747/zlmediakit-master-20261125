@@ -18,6 +18,7 @@ Usage: test_web_frontend.py --media-server <MediaServer binary> \
                             --signaling <signaling service binary>
 """
 import argparse
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -1390,6 +1391,264 @@ async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
     print("ok Enter sends and Shift+Enter breaks the line", flush=True)
 
 
+async def test_a_muted_participant_is_not_highlighted(page, stack):
+    """Assertion: a muted participant is never outlined, even while their stream is loud.
+
+    This is the ticket's own seam item. The filter lives in client.js, so the state machine's
+    unit tests cannot cover it: they prove the machine rejects a muted level, not that the page
+    passes the mute table in.
+
+    The mute fact arrives as a `state` report over the data channel, which is the only path
+    it takes in production, so it is injected in that frame shape rather than set directly.
+    """
+    await join_as(page, stack, USER_ID + "-speech")
+    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    assert seat is not None, "precondition: a downlink Seat exists"
+
+    await page.evaluate(
+        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
+        seat)
+
+    # 断开信令：服务器随时可能推一份「那个座位其实是空的」的快照，把 occupants 里的 bob
+    # 抹掉，于是静音表查不到这个人，断言就随机失败（实测 1/2 概率）。state 帧走的是
+    # datachannel 的函数路径而不是 WebSocket，所以断开不影响下面这条要验的东西。
+    # Disconnect signalling: the server may push a snapshot saying "that Seat is empty" at any
+    # moment, wiping bob from occupants, so the mute table cannot find the person and the
+    # assertion fails at random (measured: 1 in 2). State frames take the data channel's function
+    # path rather than the WebSocket, so disconnecting does not affect what is under test.
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await asyncio.sleep(0.2)
+
+    # 先确认没静音时高亮是成立的，否则「静音后不高亮」可能只是因为高亮本来就不work。
+    # First confirm the highlight works when unmuted, or "not highlighted when muted" could just
+    # mean the highlight never works.
+    unmuted = await page.evaluate(
+        """s => window.__sfuTestFeedSpeechFiltered([{id: s, rms: 0.5}], 1000)""", seat)
+    assert unmuted["speaking"] == [seat], \
+        "precondition: a loud unmuted participant is highlighted: %r" % (unmuted,)
+
+    # 收到 bob 的静音自报（生产路径：datachannel 的 state 帧）。
+    # Receive bob's mute report (the production path: a state frame on the data channel).
+    await page.evaluate(
+        """() => window.__sfuTestReceiveState(
+          {kind:'state', from:'bob', audio_muted:true, video_muted:false})""")
+    assert await page.evaluate("() => window.__sfuTestMutedUser('bob')") is True, \
+        "the state report must land in the mute table"
+
+    # 同一份响度再喂一次，这次必须不高亮。
+    # Feed the same loudness again; this time it must not highlight.
+    muted = await page.evaluate(
+        """s => window.__sfuTestFeedSpeechFiltered([{id: s, rms: 0.5}], 2000)""", seat)
+    assert muted["speaking"] == [], \
+        "a muted participant must not be highlighted: %r" % (muted,)
+
+    classes = await page.evaluate("""s => {
+      const el = document.querySelector('.tile[data-seat-id="' + s + '"]');
+      return el ? el.className : null;
+    }""", seat)
+    assert "is-speaking" not in classes, \
+        "the outline class must be gone: %r" % (classes,)
+    print("ok a muted participant is not highlighted", flush=True)
+
+
+async def test_the_quality_dot_is_unknown_before_the_stream(page, stack):
+    """Assertion: a fresh tile reads unknown, not poor.
+
+    "Unknown" and "poor" look alike in a naive implementation that defaults to the worst level,
+    and the difference matters: poor accuses the other side of a problem before any packet has
+    been counted.
+    """
+    await join_as(page, stack, USER_ID + "-quality")
+    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    await page.evaluate(
+        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: false}])""",
+        seat)
+    # 同 test_a_muted_participant_is_not_highlighted：先断开信令，免得服务器快照把注入的
+    # 座位抹掉。
+    # As in test_a_muted_participant_is_not_highlighted: disconnect first so a server snapshot
+    # cannot wipe the injected Seat.
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await asyncio.sleep(0.2)
+
+    dots = await page.evaluate("() => window.__sfuTestQuality()")
+    dot = dots[str(seat)]
+
+    assert "unknown" in dot["className"], \
+        "a fresh tile must read unknown: %r" % (dot,)
+    assert "poor" not in dot["className"], \
+        "unknown must not borrow poor: %r" % (dot,)
+    assert dot["label"] == "连接未知", \
+        "an unknown dot is labelled as unknown: %r" % (dot,)
+
+    # 三档各自落到正确的类名与文案：文案不共用「差」。
+    # The three levels reach their own class names and labels; the wording does not share "poor".
+    expect = {"good": "连接良好", "fair": "连接一般", "poor": "连接较差"}
+    for level, label in expect.items():
+        await page.evaluate("a => window.__sfuTestPaintQuality(a[0], a[1])", [seat, level])
+        painted = (await page.evaluate("() => window.__sfuTestQuality()"))[str(seat)]
+        assert level in painted["className"], \
+            "%s must reach its class: %r" % (level, painted,)
+        assert painted["label"] == label, \
+            "%s must carry its own label: %r" % (level, painted,)
+    print("ok the quality dot is unknown before the stream", flush=True)
+
+
+async def test_each_tile_has_a_hidden_playable_audio_element(page, stack):
+    """Assertion: audio lives in a hidden element of its own, and the video element carries no
+    audio.
+
+    Hiding the audio element must not stop the sound (hidden affects rendering, not audio), and
+    the analyser must hang off the same stream without echoing.
+
+    The audio track is injected explicitly rather than waited for: whether a real onttrack
+    arrives before this assertion reads the DOM is a race (measured — one run had the stream,
+    the next did not), and an assertion that depends on that race passes for the wrong reason.
+    Injecting the stream is exactly what __sfuTestRemoteStream exists for, and what is under
+    test is the attach decision, not where the packets come from.
+    """
+    await join_as(page, stack, USER_ID + "-audio")
+    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    await page.evaluate(
+        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
+        seat)
+    # 同上：先断开信令，保持注入的座位不被服务器快照覆盖。
+    # Same as above: disconnect so a server snapshot cannot overwrite the injected Seat.
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await asyncio.sleep(0.2)
+
+    # 造一条同时含视频轨与音频轨的流，挂到该座位的 video mid 上。生产路径里 ontrack 给
+    # 的 event.streams[0] 正是这个形状（一条流含两条轨），所以这不是编造的形状。
+    # Build a stream carrying both a video and an audio track and attach it to the Seat's video
+    # mid. In production ontrack's event.streams[0] is exactly this shape (one stream, two
+    # tracks), so the shape is not invented.
+    injected = await page.evaluate("""s => {
+      const mid = window.__sfuTestSeatVideoMid(s);
+      if (!mid) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = 16; canvas.height = 16;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#123456';
+      ctx.fillRect(0, 0, 16, 16);
+      const videoStream = canvas.captureStream(5);
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = audioCtx.createOscillator();
+      const dest = audioCtx.createMediaStreamDestination();
+      osc.connect(dest);
+      osc.start();
+      const stream = new MediaStream([
+        ...videoStream.getVideoTracks(),
+        ...dest.stream.getAudioTracks(),
+      ]);
+      window.__sfuTestRemoteStream(mid, stream);
+      return { mid: mid, video: videoStream.getVideoTracks().length,
+               audio: dest.stream.getAudioTracks().length };
+    }""", seat)
+    assert injected and injected["video"] == 1 and injected["audio"] == 1, \
+        "precondition: the injected stream carries one of each: %r" % (injected,)
+
+    shape = await page.evaluate("""s => {
+      const tile = document.querySelector('.tile[data-seat-id="' + s + '"]');
+      if (!tile) return null;
+      const audio = tile.querySelector('audio');
+      const video = tile.querySelector('video');
+      return {
+        hasAudio: !!audio,
+        audioHidden: audio ? audio.hidden : null,
+        audioControls: audio ? audio.controls : null,
+        videoTracks: video && video.srcObject && video.srcObject.getVideoTracks
+          ? video.srcObject.getVideoTracks().length : 0,
+        /* 这一项就是回声的来源：video 元素若也挂了音频轨，声音会播两遍。 */
+        videoAudioTracks: video && video.srcObject && video.srcObject.getAudioTracks
+          ? video.srcObject.getAudioTracks().length : 0,
+      };
+    }""", seat)
+
+    assert shape["hasAudio"] is True, "each tile needs an audio element: %r" % (shape,)
+    assert shape["audioHidden"] is True, "the audio element is hidden: %r" % (shape,)
+    assert shape["audioControls"] is False, \
+        "the audio element must show no controls: %r" % (shape,)
+    assert shape["videoTracks"] >= 1, \
+        "the picture must still be attached: %r" % (shape,)
+    assert shape["videoAudioTracks"] == 0, \
+        "the video element must carry no audio, or the sound plays twice: %r" % (shape,)
+    print("ok each tile has a hidden playable audio element", flush=True)
+
+
+async def test_device_switching_does_not_renegotiate(page, stack):
+    """Assertion: switching the microphone and camera keeps the negotiation count at 1.
+
+    The ticket's seam item. A switch goes through replaceTrack, which produces no SDP; an
+    implementation that recreated the peer connection would show up here as 2.
+    """
+    await join_as(page, stack, USER_ID + "-devswitch")
+    before = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert before == 1, "precondition: one negotiation: %r" % (before,)
+
+    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    # 至少要有两个麦克风选项（系统默认 + 一颗真实设备）才谈得上切换。
+    # At least two microphone options (the default plus one real device) are needed to switch.
+    assert len(devices_state["micOptions"]) >= 2, \
+        "precondition: a microphone to switch to: %r" % (devices_state,)
+
+    # 挑一个非空且不等于当前值的麦克风。
+    # Choose a non-empty microphone that is not the current value.
+    target = None
+    for option in devices_state["micOptions"]:
+        if option["value"] and option["value"] != devices_state["micValue"]:
+            target = option["value"]
+            break
+    assert target, "precondition: another microphone exists: %r" % (devices_state,)
+
+    await page.select_option("#select-mic", target)
+    # 等切换落定：下拉被禁用过，恢复即可视为完成。
+    # Wait for the switch to settle: the select is disabled during it, and re-enabled means done.
+    await page.wait_for_function(
+        "() => { const s = document.querySelector('#select-mic'); return s && !s.disabled; }",
+        timeout=30000)
+
+    after = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert after == 1, \
+        "switching a device must not renegotiate, got %r" % (after,)
+    print("ok device switching does not renegotiate", flush=True)
+
+
+async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, stack):
+    """Assertion: a remembered device that vanished falls back to the default and says so.
+
+    The decision is unit-tested; what this covers is that it reaches the UI — the dropdown
+    shows the default and the notice is on screen.
+    """
+    await join_as(page, stack, USER_ID + "-fallback")
+
+    # 先记下一颗不存在的设备，再让界面按它刷新：这正是「上次选的设备被拔掉了」。
+    # Remember a device that does not exist and let the UI refresh against it: exactly "the device
+    # picked last time was unplugged".
+    await page.evaluate("""() => {
+      window.localStorage.setItem('sfu.devices',
+        JSON.stringify({ audio: 'ghost-mic-id', video: null }));
+    }""")
+    await page.evaluate("() => window.__sfuTestRefreshDevices()")
+    await page.wait_for_function(
+        """() => {
+          const t = document.querySelector('#meeting-toast');
+          return t && !t.hidden && t.textContent.indexOf('麦克风') >= 0;
+        }""",
+        timeout=10000)
+
+    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    assert devices_state["micValue"] == "", \
+        "the dropdown must move to the system default: %r" % (devices_state,)
+
+    # 记忆也要更新，否则下次入会仍旧指着那颗不存在的设备并再提示一遍。
+    # The memory must update too, or the next join points at the vanished device again and
+    # repeats the notice.
+    remembered = await page.evaluate(
+        "() => JSON.parse(window.localStorage.getItem('sfu.devices') || '{}').audio")
+    assert remembered in (None, ""), \
+        "the stale memory must be cleared: %r" % (remembered,)
+    print("ok the device fallback is visible and reaches the dropdown", flush=True)
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -1438,6 +1697,11 @@ async def run(media_binary, signaling_binary, headless):
                         test_the_send_button_explains_an_unready_channel,
                         test_a_malformed_frame_is_dropped_without_breaking_the_ui,
                         test_enter_sends_and_shift_enter_breaks_the_line,
+                        test_a_muted_participant_is_not_highlighted,
+                        test_the_quality_dot_is_unknown_before_the_stream,
+                        test_each_tile_has_a_hidden_playable_audio_element,
+                        test_device_switching_does_not_renegotiate,
+                        test_the_device_fallback_is_visible_and_reaches_the_dropdown,
                     ):
                         context = await browser.new_context()
                         page = await context.new_page()

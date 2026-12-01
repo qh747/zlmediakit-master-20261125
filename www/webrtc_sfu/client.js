@@ -65,6 +65,8 @@
   var btnMic = document.getElementById('btn-mic');
   var btnCam = document.getElementById('btn-cam');
   var selectTier = document.getElementById('select-tier');
+  var selectMic = document.getElementById('select-mic');
+  var selectCam = document.getElementById('select-cam');
   var btnChat = document.getElementById('btn-chat');
   var chatDot = document.getElementById('chat-dot');
   var chatPanel = document.getElementById('chat-panel');
@@ -368,6 +370,9 @@
        session, and skipping this leaves the track muted while the button still says
        "microphone" — a split state that was measured. */
     renderMediaControls();
+    /* 静音状态要广播出去：别人据此把你的窗格从说话高亮里排除。
+       Broadcast the mute state: others exclude your tile from the speech highlight with it. */
+    sendSelfState();
   }
 
   async function setCamEnabled(enabled) {
@@ -391,6 +396,7 @@
          track when the camera comes back. In between, the uplink sends nothing, which is
          exactly what "camera off" means. */
       renderLocalTile();
+      sendSelfState();
       return;
     }
 
@@ -407,6 +413,7 @@
     await swapVideoTrack(acquired.track, acquired.stream);
     session.camOn = true;
     renderLocalTile();
+    sendSelfState();
   }
 
   /* 把新 video track 换进上行 sender。replaceTrack 不产生 SDP，是切档与重开摄像头
@@ -755,6 +762,560 @@
     renderChatState();
   }
 
+  /* ---------------- 说话检测 ---------------- */
+
+  /*
+   * 说话高亮。判定全在 SfuSpeech 里（滞回、静默超时、主舞台抢占与锁定），这里只做三件
+   * 事：从每路远端音频流算 RMS、按固定节奏喂给状态机、把结果画成描边。
+   *
+   * Speaking highlights. Every decision lives in SfuSpeech (hysteresis, silence timeout, stage
+   * takeover and lockout); this only computes RMS from each remote audio stream, feeds the
+   * machine on a fixed cadence, and paints the result as outlines.
+   */
+  var speechState = SfuSpeech.initial();
+
+  /*
+   * 每个远端音频流的分析节点，键是 seat_id。AudioContext 一个会议只有一个：多开会浪费
+   * 硬件资源，且 Chrome 对同时存在的 context 数量有上限。
+   *
+   * An analysis node per remote audio stream, keyed by seat_id. One AudioContext for the whole
+   * meeting: several waste hardware and Chrome caps how many may exist at once.
+   */
+  var audioContext = null;
+
+  /*
+   * 分析节奏。50ms（20Hz）是折中：更密只是更费 CPU，更疏会让「200ms 内响应」变得勉强。
+   * FFT 取 256：只需要一个总体 RMS，不需要频率分辨率，而 fftSize 越小每帧越便宜。
+   *
+   * 20Hz. Denser only costs CPU; sparser makes the sub-200ms response marginal. fftSize 256:
+   * only an overall RMS is needed, no frequency resolution, and a smaller fftSize is cheaper per
+   * frame.
+   */
+  var SPEECH_TICK_MS = 50;
+
+  /* 懒建 AudioContext。无视频、只听、或浏览器不给 WebAudio 时返回 null，调用方据此跳过。
+     不在这里 new AudioContext() 是因为它在某些浏览器里需要用户手势，提前建会得到一个
+     suspended 的 context 且不报错。
+     Lazily created. Returns null with listen-only mode or no WebAudio, and the caller skips
+     accordingly. Not created eagerly because some browsers require a user gesture, which would
+     yield a suspended context without an error. */
+  function ensureAudioContext() {
+    if (audioContext) return audioContext;
+    var Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      audioContext = new Ctor();
+    } catch (err) {
+      return null;
+    }
+    return audioContext;
+  }
+
+  /*
+   * 为某个座位的远端音频流挂一个分析器。
+   *
+   * 音频元素被隐藏但仍在播放：不使用 audio 元素播远端声音的话，用户什么都听不到。
+   * 分析用的 AnalyserNode 接在同一个 source 上，不额外接 destination——接上会把自己
+   * 听到的声音再放一遍，产生回声。
+   *
+   * Attaches an analyser to a Seat's remote audio stream.
+   *
+   * The audio element is hidden but still plays: without it the user hears nothing. The
+   * AnalyserNode hangs off the same source and does not connect to destination — connecting it
+   * would play the sound back a second time and echo.
+   */
+  function attachSpeechAnalyser(seatID, stream) {
+    var context = ensureAudioContext();
+    if (!context || !stream) return;
+    var track = stream.getAudioTracks()[0];
+    if (!track || track.readyState === 'ended') return;
+
+    var entry = session.speech && session.speech[seatID];
+    if (entry && entry.track === track) return;
+    if (entry) detachSpeechAnalyser(seatID);
+
+    try {
+      var source = context.createMediaStreamSource(stream);
+      var analyser = context.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.3;
+      source.connect(analyser);
+      /* 不 connect 到 destination：见上，会回声。 */
+      /* Not connected to destination: see above, it echoes. */
+      if (!session.speech) session.speech = Object.create(null);
+      session.speech[seatID] = {
+        source: source,
+        analyser: analyser,
+        track: track,
+        buffer: new Float32Array(analyser.fftSize),
+      };
+    } catch (err) {
+      /* 某些实现（例如流里的音频轨已结束）会让 createMediaStreamSource 抛。描边缺失
+         不该影响会议，静默跳过。 */
+      /* Some implementations throw from createMediaStreamSource (an ended audio track, for
+         one). A missing outline must not affect the meeting, so skip quietly. */
+    }
+  }
+
+  function detachSpeechAnalyser(seatID) {
+    if (!session || !session.speech) return;
+    var entry = session.speech[seatID];
+    if (!entry) return;
+    try {
+      if (entry.source) entry.source.disconnect();
+      if (entry.analyser) entry.analyser.disconnect();
+    } catch (err) { /* 已断开 */ }
+    delete session.speech[seatID];
+  }
+
+  /*
+   * 一帧 RMS。时域数据的均方根就是音量，不需要 FFT 后的频域数据。
+   * time-domain RMS is the volume; the frequency-domain data is not needed.
+   */
+  function rmsOf(entry) {
+    entry.analyser.getFloatTimeDomainData(entry.buffer);
+    var sum = 0;
+    for (var i = 0; i < entry.buffer.length; i++) {
+      sum += entry.buffer[i] * entry.buffer[i];
+    }
+    return Math.sqrt(sum / entry.buffer.length);
+  }
+
+  /*
+   * 采样一次并重画描边。
+   *
+   * 参与者的筛选在这里做，因为两件事只有调用方知道：谁被静音了（session 里的状态），
+   * 以及本人是哪一位。状态机自己也检查 muted，但那是第二道防线。
+   *
+   * Samples once and repaints the outlines. The participant filter is applied here because two
+   * facts only the caller knows: who is muted (session state) and which one is you. The machine
+   * checks muted too, as a second line of defence.
+   */
+  function tickSpeech() {
+    if (!session || !session.pc) return;
+    var levels = [];
+
+    if (session.speech) {
+      Object.keys(session.speech).forEach(function (seatID) {
+        var entry = session.speech[seatID];
+        if (!entry || !entry.track || entry.track.readyState === 'ended') {
+          /* 轨没了就拆掉：留着会让一个走了的人永远占着一个分析器，而且 RMS 恒为 0
+             但对象还在，看起来像「设备静音」。 */
+          /* A dead track is detached: keeping it leaves a departed person holding an analyser,
+             and RMS would be a constant 0 while the object persists, looking like a muted
+             device. */
+          detachSpeechAnalyser(seatID);
+          return;
+        }
+        /* 静音者的 RMS 不采：对方静音时设备可能仍在送环境噪声。 */
+        /* A muted participant's RMS is not sampled: the device may still send room noise. */
+        var occupant = session.occupants[seatID];
+        var muted = false;
+        if (occupant && session.mutedUsers) muted = !!session.mutedUsers[occupant];
+        levels.push({ id: seatID, rms: rmsOf(entry), muted: muted });
+      });
+    }
+
+    /* 本人不参与：自己说话时自己的窗格不该亮，那只会分散注意力，而且本地预览本来就有
+       自己的反馈。本地窗格用 'local' 作 id，这里不把它放进 levels 即可。
+       Yourself takes no part: your own tile lighting up only distracts, and the local preview
+       already gives feedback. The local tile's id is 'local', and simply not adding it to
+       levels is enough. */
+    speechState = SfuSpeech.update(speechState, levels, performance.now());
+    paintSpeaking();
+  }
+
+  /*
+   * 把说话状态画到描边上。
+   *
+   * 主舞台上的窗格用更强的高亮（它本来就在大窗里），网格与胶片条里的用细描边。同一个
+   * `is-speaking` 类，强度交给 CSS 按容器区分——在 JS 里分两套类名会让「谁在说话」出现
+   * 两份真相。
+   *
+   * Paints speech state onto outlines. The stage tile gets a stronger ring (it is already the
+   * big tile) while grid and strip tiles get a thin one. One `is-speaking` class, with strength
+   * left to CSS per container — two class names in JS would make "who is speaking" a duplicate
+   * source of truth.
+   */
+  function paintSpeaking() {
+    if (!session) return;
+    var speaking = SfuSpeech.speakingIDs(speechState);
+    var byID = Object.create(null);
+    speaking.forEach(function (id) { byID[id] = true; });
+
+    Object.keys(session.tiles).forEach(function (seatID) {
+      session.tiles[seatID].element.classList.toggle('is-speaking', !!byID[seatID]);
+    });
+  }
+
+  function startSpeechLoop() {
+    if (!session || session.speechTimer) return;
+    session.speechTimer = setInterval(tickSpeech, SPEECH_TICK_MS);
+  }
+
+  function stopSpeechLoop() {
+    if (session && session.speechTimer) {
+      clearInterval(session.speechTimer);
+      session.speechTimer = null;
+    }
+    speechState = SfuSpeech.initial();
+  }
+
+  /* ---------------- 静音状态自报 ---------------- */
+
+  /*
+   * 收到别人的状态自报。这张表只用来判断「谁静音了所以不参与说话高亮」，不用它决定
+   * 任何远端画面或声音——那些是 seat_update 与 track 的事。
+   *
+   * A received state report from someone else. This table only answers "who is muted and
+   * therefore takes no part in the speech highlight"; it decides nothing about remote pictures
+   * or sound, which belong to seat_update and the tracks.
+   */
+  function receiveState(raw) {
+    if (!session) return;
+    var state = SfuChat.parseState(raw);
+    if (!state) return;
+    if (!session.mutedUsers) session.mutedUsers = Object.create(null);
+    session.mutedUsers[state.from] = state.audioMuted;
+  }
+
+  /*
+   * 把自己的静音状态广播出去。
+   *
+   * 通道没开时静默跳过：状态是「补充信息」，丢了不会让人听不见，而弹一条提示会打扰
+   * 用户按下静音这个动作。聊天发送失败要提示，因为那条消息会真的丢失。
+   *
+   * Broadcasts your own mute state. A closed channel is skipped silently: state is supplementary
+   * and losing it costs nothing audible, while a notice would interrupt the very action of
+   * muting. A failed chat message is announced because that text is genuinely lost.
+   */
+  function sendSelfState() {
+    if (!session || !session.chatChannel) return;
+    if (session.chatChannel.readyState !== 'open') return;
+    try {
+      session.chatChannel.send(JSON.stringify(
+        SfuChat.outgoingState(!session.micOn, !session.camOn)));
+    } catch (err) { /* 通道在发送瞬间关闭，无补救动作 */ }
+  }
+
+  /* ---------------- 连接质量 ---------------- */
+
+  /*
+   * 质量点的刷新节奏。5 秒一次：丢包率是缓变量，更密只是更费 CPU 且读数更抖；更疏则
+   * 网络刚变差时红点迟迟不变。
+   *
+   * The dot's refresh cadence. Once per 5 seconds: packet loss changes slowly, denser sampling
+   * only costs CPU and jitters the reading, sparser leaves a red dot stale after the network
+   * degrades.
+   */
+  var QUALITY_TICK_MS = 5000;
+
+  /*
+   * 取一次全部统计并为每个窗格更新质量点。
+   *
+   * 判据只看**入站**报告，按 mid 精确匹配（见 SfuQuality.inboundFor）：顺序随 Layout 变，
+   * mid 稳定。流还没到时该 mid 没有报告，质量保持 unknown —— 这正是票面要求的「未知而不是
+   * 差」。
+   *
+   * Takes one stats snapshot and updates every tile's dot.
+   *
+   * Only inbound reports count, matched by mid (see SfuQuality.inboundFor): order follows the
+   * Layout while mid is stable. Before a stream arrives its mid has no report and the quality
+   * stays unknown — exactly the "unknown rather than poor" the ticket requires.
+   */
+  async function tickQuality() {
+    if (!session || !session.pc) return;
+    var reports;
+    try {
+      var result = await session.pc.getStats();
+      reports = [];
+      result.forEach(function (report) { reports.push(report); });
+    } catch (err) {
+      return;
+    }
+    /* 请求期间可能已经退会：session 被置空后继续写窗格会抛。 */
+    /* The meeting may have been left during the await; writing tiles with a null session
+       would throw. */
+    if (!session || !session.seatMids) return;
+
+    Object.keys(session.tiles).forEach(function (seatID) {
+      var mids = session.seatMids.bySeat[seatID];
+      if (!mids) return;
+      var tile = session.tiles[seatID];
+
+      /* 视频优先：用户看着的画面就是视频流，音频丢包对「画面是否流畅」帮助不大。没有
+         视频报告时退回音频报告，而不是直接判 unknown —— 有的设备只推音频。 */
+      /* Video first: the picture the user watches is the video stream, and audio loss says
+         little about smoothness. With no video report it falls back to audio rather than
+         declaring unknown — some devices publish audio only. */
+      var report = mids.video_mid ? SfuQuality.inboundFor(reports, mids.video_mid) : null;
+      if (!report) report = mids.audio_mid ? SfuQuality.inboundFor(reports, mids.audio_mid) : null;
+
+      var level = SfuQuality.fromInbound(report);
+      paintQuality(tile, level);
+    });
+  }
+
+  /*
+   * 画一枚质量点。
+   *
+   * 三档 + unknown 各一个类名，颜色交给 CSS。title 与 aria-label 都设：一个只有颜色的
+   * 圆点对色觉障碍与读屏用户等于没有信息。
+   *
+   * Paints one quality dot. Each of the three levels plus unknown has a class name, with colour
+   * left to CSS. Both title and aria-label are set: a coloured circle alone carries no
+   * information for colour-blind or screen-reader users.
+   */
+  function paintQuality(tile, level) {
+    if (!tile.quality) return;
+    tile.quality.className = 'tile-quality ' + level;
+    var label = SfuQuality.labelFor(level);
+    tile.quality.title = label;
+    tile.quality.setAttribute('aria-label', label);
+  }
+
+  function startQualityLoop() {
+    if (!session || session.qualityTimer) return;
+    session.qualityTimer = setInterval(tickQuality, QUALITY_TICK_MS);
+    /* 立刻取一次：等 5 秒再显示第一枚点，用户会以为控件坏了。 */
+    /* Take one at once: waiting 5 seconds for the first dot reads as a broken control. */
+    tickQuality();
+  }
+
+  function stopQualityLoop() {
+    if (session && session.qualityTimer) {
+      clearInterval(session.qualityTimer);
+      session.qualityTimer = null;
+    }
+  }
+
+  /* ---------------- 设备选择 ---------------- */
+
+  /*
+   * 记住上次的选择。用 localStorage：它按 origin 隔离，正好是「同一个会议页面」的范围，
+   * 且不随会话结束消失。
+   *
+   * Remember the last choice in localStorage: isolated per origin, exactly the scope of "this
+   * meeting page", and it survives the session.
+   */
+  var DEVICE_STORE_KEY = 'sfu.devices';
+
+  function readRememberedDevices() {
+    try {
+      var raw = window.localStorage.getItem(DEVICE_STORE_KEY);
+      if (!raw) return { audio: null, video: null };
+      var parsed = JSON.parse(raw);
+      return {
+        audio: parsed && typeof parsed.audio === 'string' ? parsed.audio : null,
+        video: parsed && typeof parsed.video === 'string' ? parsed.video : null,
+      };
+    } catch (err) {
+      /* localStorage 在隐私模式下可能抛。记不住选择不是错误，用默认即可。 */
+      /* localStorage can throw in private mode. Failing to remember is not an error; the
+         default will do. */
+      return { audio: null, video: null };
+    }
+  }
+
+  function rememberDevice(kind, deviceId) {
+    try {
+      var current = readRememberedDevices();
+      current[kind] = deviceId || null;
+      window.localStorage.setItem(DEVICE_STORE_KEY, JSON.stringify(current));
+    } catch (err) { /* 同上 */ }
+  }
+
+  /*
+   * 刷新两个设备下拉框。
+   *
+   * 每个下拉的第一项是「系统默认」，其 value 为空串。它不是一个设备，而是「不指定」——
+   * 用户选了它等于把选择权交回系统。
+   *
+   * Refreshes both device dropdowns. The first entry of each is "system default" with an empty
+   * value: not a device but "unspecified", handing the choice back to the system.
+   */
+  async function refreshDeviceList() {
+    if (!session || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+
+    var listed;
+    try {
+      listed = await navigator.mediaDevices.enumerateDevices();
+    } catch (err) {
+      return;
+    }
+    if (!session) return;
+
+    var remembered = readRememberedDevices();
+
+    fillDeviceSelect(selectMic, SfuDevices.ofKind(listed, 'audioinput'),
+      remembered.audio, '麦克风');
+    fillDeviceSelect(selectCam, SfuDevices.ofKind(listed, 'videoinput'),
+      remembered.video, '摄像头');
+
+    /* 没有视频设备时整个摄像头下拉隐藏：留一个只有「系统默认」的空下拉会让用户点了
+       没反应。与档位控件的处理一致。 */
+    /* With no video device the whole camera dropdown is hidden: an empty dropdown holding only
+       "system default" does nothing when clicked. The same treatment as the tier control. */
+    var camField = selectCam.closest('.meeting-field');
+    if (camField) camField.hidden = SfuDevices.ofKind(listed, 'videoinput').length === 0;
+  }
+
+  function fillDeviceSelect(select, devices, rememberedID, kindLabel) {
+    var decision = SfuDevices.resolve(rememberedID, devices);
+
+    select.textContent = '';
+
+    var fallbackOption = document.createElement('option');
+    fallbackOption.value = '';
+    fallbackOption.textContent = '系统默认';
+    select.appendChild(fallbackOption);
+
+    devices.forEach(function (device, index) {
+      var option = document.createElement('option');
+      option.value = device.deviceId;
+      /* label 为空时给一个可辨的序号：未授权时浏览器会把 label 也留空，而此时
+         enumerateDevices 的条目仍然可用。 */
+      /* A numbered label when label is empty: before permission browsers leave it blank while
+         the entry is still usable. */
+      option.textContent = device.label || (kindLabel + ' ' + (index + 1));
+      select.appendChild(option);
+    });
+
+    if (decision.state === 'kept') select.value = decision.deviceId;
+    else select.value = '';
+
+    /* 记住的设备不在了：这里就提示并更新记忆，不等 getUserMedia 失败。等到那时已经
+       分不清是「设备没了」还是「被别的程序占着」。 */
+    /* The remembered device is gone: say so and update the memory here rather than waiting for
+       getUserMedia to fail, at which point "gone" and "held by another program" are
+       indistinguishable. */
+    if (SfuDevices.needsNotice(decision)) {
+      showToast(SfuDevices.noticeFor(decision, kindLabel));
+      rememberDevice(kindLabel === '麦克风' ? 'audio' : 'video', null);
+    }
+  }
+
+  /*
+   * 切换麦克风。走重新取流 + replaceTrack，不产生 SDP。
+   *
+   * 只取 audio：视频设备没变，重取视频会顺带把摄像头重新打开一次，而用户可能正是为了
+   * 省电才关着它。
+   *
+   * Switches the microphone through re-acquire + replaceTrack, producing no SDP.
+   *
+   * Audio only: the video device has not changed, and re-acquiring video would reopen the
+   * camera as a side effect — which the user may have deliberately turned off to save power.
+   */
+  async function switchMic(deviceId) {
+    if (!session) return;
+    if (!session.audioSender) {
+      showToast('当前没有可切换的麦克风');
+      return;
+    }
+
+    var constraints = SfuDevices.constraintsFor('audio', deviceId, null);
+    var stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+    } catch (err) {
+      /* 失败要说清是哪颗设备。静默改回旧设备会让用户以为切成功了。 */
+      /* Say which device failed. Silently reverting leaves the user believing the switch
+         worked. */
+      showToast('切换麦克风失败：' + (err && err.message ? err.message : '设备不可用'));
+      return;
+    }
+    if (!session) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      return;
+    }
+
+    var track = stream.getAudioTracks()[0];
+    if (!track) {
+      showToast('切换麦克风失败：设备没有音频轨');
+      return;
+    }
+
+    await session.audioSender.replaceTrack(track);
+    if (session.audioTrack) session.audioTrack.stop();
+    session.audioTrack = track;
+    /* 静音状态跟着新设备走：切设备不该顺手把用户静音。
+       The mute state follows the new device: switching must not silently unmute. */
+    track.enabled = session.micOn;
+    session.localStream = rebuildLocalStream();
+    rememberDevice('audio', track.getSettings ? track.getSettings().deviceId : deviceId);
+    refreshDeviceList();
+  }
+
+  /*
+   * 切换摄像头。与切档共用 swapVideoTrack，因此 localStream 的重建规则只有一份。
+   * Switches the camera, sharing swapVideoTrack with a tier change so localStream is rebuilt in
+   * exactly one place.
+   */
+  async function switchCam(deviceId) {
+    if (!session) return;
+    if (!session.videoSender) {
+      showToast('当前没有可切换的摄像头');
+      return;
+    }
+
+    var tier = tierById(session.tier || DEFAULT_TIER);
+    var constraints = SfuDevices.constraintsFor('video', deviceId, tier);
+
+    var stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: constraints });
+    } catch (err) {
+      showToast('切换摄像头失败：' + (err && err.message ? err.message : '设备不可用'));
+      return;
+    }
+    if (!session) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      return;
+    }
+
+    var track = stream.getVideoTracks()[0];
+    if (!track) {
+      showToast('切换摄像头失败：设备没有视频轨');
+      return;
+    }
+
+    /* 用户按了「关摄像头」时换设备不该把画面打开。这时只换 sender 里那条轨（它本来就
+       停着），然后立刻把新轨停掉，保持「关」的语义。
+       When the user has the camera off, switching devices must not turn the picture on. The
+       sender's track is swapped (it is stopped anyway) and the new one is stopped at once,
+       preserving "off". */
+    var wasOn = session.camOn;
+    try {
+      await session.videoSender.replaceTrack(track);
+    } catch (err) {
+      track.stop();
+      showToast('切换摄像头失败：' + (err && err.message ? err.message : '替换轨道失败'));
+      return;
+    }
+    if (session.videoTrack) session.videoTrack.stop();
+    session.videoTrack = track;
+    if (!wasOn) {
+      track.stop();
+      session.camOn = false;
+    }
+    session.localStream = rebuildLocalStream();
+    rememberDevice('video', track.getSettings ? track.getSettings().deviceId : deviceId);
+    if (wasOn) renderLocalTile();
+    refreshDeviceList();
+  }
+
+  /* localStream 由当前两条轨重建。必须重建而不是用新取到的流：那条流只有一半，
+     直接覆盖会漏掉另一半的设备（见 swapVideoTrack 的注释）。
+     localStream is rebuilt from the current two tracks. It must be rebuilt rather than replaced
+     with the freshly acquired stream, which carries only half and would drop the other device
+     (see swapVideoTrack). */
+  function rebuildLocalStream() {
+    var tracks = [];
+    if (session && session.audioTrack) tracks.push(session.audioTrack);
+    if (session && session.videoTrack) tracks.push(session.videoTrack);
+    return tracks.length ? new MediaStream(tracks) : null;
+  }
+
   /* ---------------- 会议内提示 ---------------- */
 
   var toastTimer = null;
@@ -920,6 +1481,134 @@
     renderChatState();
   };
 
+  /* 测试钩子：说话检测的输入输出。滞回的迁移在单测里逐条钉住；浏览器侧要验的是
+     「静音的人不被高亮」这条端到端是否成立，所以这里既能喂 RMS，也能读描边。
+     Speech-detection input and output. The hysteresis transitions are pinned in the unit suite;
+     what the browser side verifies is the end-to-end "a muted participant is not highlighted",
+     so this both feeds RMS and reads the outlines. */
+  window.__sfuTestSpeech = function () {
+    if (!session) return null;
+    return {
+      highlight: speechState.highlight,
+      speaking: SfuSpeech.speakingIDs(speechState),
+      voices: Object.keys(speechState.voices).map(function (id) {
+        return { id: id, speaking: speechState.voices[id].speaking };
+      }),
+    };
+  };
+
+  /* 喂一帧 RMS 给说话检测。直接改 speechState 而不是走分析器：真实 RMS 需要一个真的
+     音频轨与 AudioContext，而沙箱里 ICE 建不起来，没有下行音频。
+     Feeds one frame of RMS to speech detection. It writes speechState rather than going through
+     the analyser, which would need a real audio track and AudioContext — ICE cannot complete in
+     the sandbox, so there is no downlink audio. */
+  window.__sfuTestFeedSpeech = function (levels, now) {
+    if (!session) return null;
+    speechState = SfuSpeech.update(speechState, levels || [], now == null ? performance.now() : now);
+    paintSpeaking();
+    return window.__sfuTestSpeech();
+  };
+
+  /* 测试钩子：某个座位被静音了没有。用于确认 state 自报真的进了 mutedUsers。 */
+  /* Whether a Seat's occupant is recorded as muted; confirms a state report reached mutedUsers. */
+  window.__sfuTestMutedUser = function (userID) {
+    if (!session || !session.mutedUsers) return null;
+    return session.mutedUsers[userID] === true;
+  };
+
+  /*
+   * 测试钩子：按**静音表**筛一遍再喂给状态机，走的是 tickSpeech 里那段筛选。
+   *
+   * 与 __sfuTestFeedSpeech 的区别就是这一点：那个直接喂 levels，绕过筛选，只能验状态机；
+   * 这个先按 session.mutedUsers 与 currentOccupants 过滤，能验「票面要求静音者不被高亮」
+   * 这条端到端是否成立。
+   *
+   * Filters by the mute table before feeding the machine, exactly as tickSpeech does. The
+   * difference from __sfuTestFeedSpeech is that one point: that hook feeds levels directly,
+   * bypassing the filter, so it can only test the machine; this one filters by
+   * session.mutedUsers and the current occupants first, so it can test the end-to-end
+   * "a muted participant is not highlighted".
+   */
+  window.__sfuTestFeedSpeechFiltered = function (seatLevels, now) {
+    if (!session) return null;
+    var levels = [];
+    (seatLevels || []).forEach(function (item) {
+      var occupant = session.occupants[item.id] || null;
+      var muted = !!(occupant && session.mutedUsers && session.mutedUsers[occupant]);
+      levels.push({ id: item.id, rms: item.rms, muted: muted });
+    });
+    speechState = SfuSpeech.update(speechState, levels, now == null ? performance.now() : now);
+    paintSpeaking();
+    return window.__sfuTestSpeech();
+  };
+
+  /* 测试钩子：喂一条 state 自报，走 onmessage 会调的那个函数。 */
+  /* Feeds one state report through the function onmessage would call. */
+  window.__sfuTestReceiveState = function (framed) {
+    receiveState(typeof framed === 'string' ? framed : JSON.stringify(framed));
+  };
+
+  /* 测试钩子：每个窗格的质量点。断言要验的是「未知不等于差」与「按 mid 取数」，
+     前者只能读渲染结果。
+     Each tile's quality dot. The assertions cover "unknown is not poor" and "picked by mid";
+     the first is only observable in the rendering. */
+  window.__sfuTestQuality = function () {
+    if (!session) return null;
+    var out = {};
+    Object.keys(session.tiles).forEach(function (seatID) {
+      var dot = session.tiles[seatID].quality;
+      out[seatID] = {
+        className: dot ? dot.className : null,
+        label: dot ? dot.getAttribute('aria-label') : null,
+        hasAudio: !!session.tiles[seatID].audio,
+        audioHidden: session.tiles[seatID].audio
+          ? session.tiles[seatID].audio.hidden : null,
+        hasAnalyser: !!(session.speech && session.speech[seatID]),
+      };
+    });
+    return out;
+  };
+
+  /* 测试钩子：直接设一枚质量点，绕开 getStats（沙箱里没有真实流水，拿不到入站报告）。 */
+  /* Sets one dot directly, bypassing getStats (no real flow exists in the sandbox, so no inbound
+     report does either). */
+  window.__sfuTestPaintQuality = function (seatID, level) {
+    if (!session || !session.tiles[seatID]) return false;
+    paintQuality(session.tiles[seatID], level);
+    return true;
+  };
+
+  /* 测试钩子：设备下拉的内容与选中值。回落决策在单测里逐条钉住，这里验它有没有真的
+     落到界面上。
+     The device dropdowns' contents and selection. The fallback decision is pinned in the unit
+     suite; this checks whether it actually reached the UI. */
+  window.__sfuTestDevices = function () {
+    if (!session) return null;
+    var micField = selectMic.closest('.meeting-field');
+    var camField = selectCam.closest('.meeting-field');
+    return {
+      micOptions: Array.prototype.map.call(selectMic.options, function (o) {
+        return { value: o.value, label: o.textContent };
+      }),
+      camOptions: Array.prototype.map.call(selectCam.options, function (o) {
+        return { value: o.value, label: o.textContent };
+      }),
+      micValue: selectMic.value,
+      camValue: selectCam.value,
+      micHidden: micField ? micField.hidden : null,
+      camHidden: camField ? camField.hidden : null,
+    };
+  };
+
+  /* 测试钩子：按记忆重刷一次设备下拉。回落决策在单测里逐条钉住，这里验它有没有真的
+     落到界面上——包括记忆被清掉与提示出现。
+     Refreshes the dropdowns from the remembered choice. The fallback decision is pinned in the
+     unit suite; this verifies it reached the UI, including the memory being cleared and the
+     notice appearing. */
+  window.__sfuTestRefreshDevices = function () {
+    return refreshDeviceList();
+  };
+
   window.__sfuTestLayout = function () {
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };
@@ -990,6 +1679,21 @@
   function resetSession() {
     if (!session) return;
     if (session.pingTimer) clearInterval(session.pingTimer);
+    /* 两个循环必须先停：它们持有 session 引用，退会后还会跑一次 tick，
+       那时 session 已空，会抛。 */
+    /* The loops stop first: they hold a session reference and would run one more tick after
+       departure, when session is null, and throw. */
+    stopSpeechLoop();
+    stopQualityLoop();
+    /* AudioContext 也必须关：Chrome 对同时存在的 context 数量有上限，反复入会不关会
+       最终 new 不出来，描边永久失效且不报错。 */
+    /* The AudioContext must close too: Chrome caps how many may exist at once, and repeated
+       joins without closing would eventually fail to create one — outlines permanently dead and
+       no error raised. */
+    if (audioContext) {
+      try { audioContext.close(); } catch (err) { /* 已关闭 */ }
+      audioContext = null;
+    }
     if (session.pc) session.pc.close();
     if (session.ws) {
       session.ws.onclose = null;
@@ -1047,11 +1751,14 @@
        connection or channel. */
     var chatChannel = pc.createDataChannel('chat', { negotiated: true, id: 0 });
 
-    /* 收到的每一帧都可能是聊天或状态自报（kind 区分）。解析在 SfuChat 里做。
-       Every received frame may be chat or a state report (distinguished by kind). Parsing
-       happens in SfuChat. */
+    /* 收到的每一帧都可能是聊天或状态自报（kind 区分）。一条通道两种载荷，分流在这里，
+       具体解析在 SfuChat 里做。
+       Every received frame may be chat or a state report (distinguished by kind). One channel
+       carries both, so the branch lives here and the parsing in SfuChat. */
     chatChannel.onmessage = function (event) {
-      receiveChat(event.data);
+      var kind = SfuChat.frameKind(event.data);
+      if (kind === 'chat') receiveChat(event.data);
+      else if (kind === 'state') receiveState(event.data);
     };
     session.chatChannel = chatChannel;
 
@@ -1106,6 +1813,13 @@
     session.tiers = probeTiers(media.stream);
     session.tier = pickInitialTier(session.tiers);
     renderMediaControls();
+
+    /* 设备下拉与会中循环。设备列表要在这里刷一次：入会时才刚拿到权限，此前
+       enumerateDevices 给出的 label 是空的。
+       Device dropdowns and the in-meeting loops. The list is refreshed here because permission
+       is only granted at join, and enumerateDevices leaves labels blank before that. */
+    refreshDeviceList();
+    startQualityLoop();
 
     /* 上行本地预览：静音，因为同时播放麦克风会啸叫；镜像，因为人看自己期待镜像。 */
     /* Uplink local preview: muted (playing the microphone back howls) and mirrored
@@ -1243,6 +1957,19 @@
     };
     var seatID = session.seatMids && session.seatMids.byMid[mid];
     if (!seatID) return;
+
+    /* 音频轨单独处理：挂到该窗格的 audio 元素，并给它一个分析器。不混进 video 元素的
+       流里，因为那个流只承载画面，混进去会让「有没有画面」的判断（paintTile 数
+       videoTracks）失真。
+       An audio track is handled apart: it goes to the tile's audio element and gets an
+       analyser. It is not mixed into the video element's stream, because that stream carries
+       the picture only and mixing would distort the "is there a picture" check (paintTile
+       counts videoTracks). */
+    if (event.track && event.track.kind === 'audio') {
+      attachRemoteAudio(seatID, session.remoteStreams[mid]);
+      return;
+    }
+
     attachStreamToSeat(mid);
     /* 流到了就重画该窗格：此时才可能有画面，而 resolved 可能早已为真（那一路不会被
        再次推送）。不重画的话窗格会停在「等待画面」上。
@@ -1251,6 +1978,38 @@
        Without the redraw the tile stays on "waiting for the picture". */
     var tile = session.tiles[seatID];
     if (tile) paintTile(tile, tile.element.dataset.resolved === 'true');
+  }
+
+  /*
+   * 把远端音频挂到窗格的 audio 元素并起分析器。
+   *
+   * 元素隐藏但必须真的播放：hidden 只影响渲染，不影响音频。play() 可能被自动播放策略
+   * 拒绝，那时不出声——这是浏览器的选择，不改变「音频元素存在且可被分析」这个事实。
+   *
+   * Attaches remote audio to the tile's audio element and starts its analyser.
+   *
+   * The element is hidden but must really play: hidden affects rendering, not audio. play() may
+   * be refused by autoplay policy, in which case there is no sound — the browser's choice, and
+   * it does not change the fact that the audio element exists and can be analysed.
+   */
+  function attachRemoteAudio(seatID, stream) {
+    var tile = session.tiles[seatID];
+    if (!tile || !stream) return;
+
+    if (tile.audio.srcObject !== stream) {
+      tile.audio.srcObject = stream;
+      if (tile.audio.paused) {
+        var played = tile.audio.play();
+        if (played && played.catch) played.catch(function () { /* 交给浏览器策略 */ });
+      }
+    }
+
+    attachSpeechAnalyser(seatID, stream);
+    /* 音频到了就该起循环。入会时没有远端音频，循环空转会白烧一个定时器；第一路音频
+       到达才是它该开始的时刻。
+       The loop starts once audio exists. At join there is no remote audio and an idle timer
+       would burn for nothing; the first arriving audio is when it should begin. */
+    startSpeechLoop();
   }
 
   /* 某个 mid 是否被测试锁住。锁只由 __sfuTestRemoteStream 设立，生产路径永不设置，
@@ -1348,7 +2107,34 @@
     var stream = session.remoteStreams[videoMid];
     if (!stream) return;
 
-    tile.video.srcObject = stream;
+    /* 只把**视频轨**挂给 video 元素，不用整条流。
+       整条流里有音频轨，而音视频各挂一个元素时，声音会被播放两遍：video 元素播一次、
+       audio 元素播一次，听感上是回声。这不只是「画面判断失真」的问题，是真的出声两次。
+       而 video 元素的音频轨又不能简单 muted——用户可能就靠它听声音（比如某些浏览器里
+       audio 元素被自动播放策略拒绝）。所以显式只挂视频轨，声音唯一的出口是 audio 元素。
+
+       Only the **video track** goes to the video element, never the whole stream. The whole
+       stream carries audio, and with a separate element for each the sound plays twice — once
+       from video, once from audio — which is audible as an echo. It is not merely a distorted
+       picture check. Nor can the video element's audio simply be muted: some browsers refuse
+       autoplay on the audio element, and the video element may be the only way to hear. So the
+       video track is attached explicitly and the audio element is the single audio path. */
+    var videoTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
+    var videoOnly = null;
+    if (videoTracks.length) {
+      /* 复用已有的那一条容器：每帧都 new MediaStream 会让 video 元素每秒重设一次
+         srcObject，画面闪。
+         Reuse an existing container: a new MediaStream each time would reset srcObject on the
+         video element every frame and make the picture flash. */
+      if (tile.videoStream && tile.videoStream.getVideoTracks()[0] === videoTracks[0]) {
+        videoOnly = tile.videoStream;
+      } else {
+        videoOnly = new MediaStream([videoTracks[0]]);
+        tile.videoStream = videoOnly;
+      }
+    }
+
+    tile.video.srcObject = videoOnly;
     renderLayout();
   }
 
@@ -1391,6 +2177,12 @@
         session.tiles[seatID].element.remove();
         delete session.tiles[seatID];
         delete session.occupants[seatID];
+        /* 分析器随窗格一起拆：留着会让一个走了的人永远占着一个 AudioContext 节点，
+           而且它的轨已经 ended，每帧都会被 tickSpeech 判为死轨再拆一次。 */
+        /* The analyser goes with the tile: keeping it leaves a departed person holding an
+           AudioContext node whose track is already ended, detached again every frame by
+           tickSpeech. */
+        detachSpeechAnalyser(seatID);
       }
     });
 
@@ -1416,6 +2208,18 @@
            frame. */
         tile.video.srcObject = null;
         tile.video.hidden = true;
+        /* 只含视频轨的容器也要清：新占用者是另一颗视频轨，沿用旧容器会把上一个
+           人的画面留在里面。
+           The video-only container is cleared too: the new occupant is another video track, and
+           reusing the container would keep the previous person's picture in it. */
+        tile.videoStream = null;
+        /* 音频与它的分析器同样要断开：新占用者是另一条流，继续分析旧流会把上一个
+           人的声音算成新人的说话高亮。 */
+        /* Audio and its analyser must go too: the new occupant is another stream, and
+           analysing the old one would attribute the previous person's voice to the newcomer. */
+        tile.audio.srcObject = null;
+        detachSpeechAnalyser(seatID);
+        if (session.mutedUsers) delete session.mutedUsers[seat.user_id];
       }
 
       /* resolved 决定占位还是画面。resolved 为假表示该占用者的源还没在媒体面注册，
@@ -1445,6 +2249,15 @@
         if (mids && mids.video_mid && !isLockedMid(mids.video_mid)) {
           attachStreamToSeat(mids.video_mid);
         }
+        /* 音频那条也要重挂：同一颗源重连时 ontrack 不再触发，只重挂视频会让画面回来
+           而声音永久消失——这是最难从界面上发现的一类退化。 */
+        /* Audio needs the same retry: ontrack does not fire again for a reconnected source,
+           and reattaching only video would bring the picture back while sound vanished for
+           good — the kind of regression hardest to spot on screen. */
+        if (mids && mids.audio_mid && !isLockedMid(mids.audio_mid)) {
+          var audioStream = session.remoteStreams[mids.audio_mid];
+          if (audioStream) attachRemoteAudio(seatID, audioStream);
+        }
       }
 
       paintTile(tile, seat.resolved === true);
@@ -1464,6 +2277,19 @@
     video.hidden = true;
     element.appendChild(video);
 
+    /* 远端的**声音**必须靠一个 audio 元素播放，不能靠上面那个 video 元素：那个元素的
+       srcObject 只挂视频轨（见 attachStreamToSeat）。元素本身隐藏，但它仍然出声——
+       hidden 不影响音频。分析器接在同一条流上，不接 destination，所以不会回声。
+
+       Remote **sound** must come from an audio element of its own, not the video one above:
+       that one's srcObject carries only the video track (see attachStreamToSeat). The element
+       is hidden and still plays — hidden does not affect audio. The analyser hangs off the same
+       stream and never connects to destination, so there is no echo. */
+    var audio = document.createElement('audio');
+    audio.autoplay = true;
+    audio.hidden = true;
+    element.appendChild(audio);
+
     /* 占位用名字首字母，与原型一致。没有画面时它就是唯一能区分人的东西。 */
     /* The placeholder shows name initials, as in the prototype. With no picture it is
        the only thing telling people apart. */
@@ -1482,7 +2308,30 @@
     hint.className = 'tile-hint';
     element.appendChild(hint);
 
-    return { element: element, video: video, placeholder: placeholder, name: name, hint: hint };
+    /* 连接质量点。初始为 unknown：流还没到就说「差」会让每个窗格一入会就报错。
+       文案统一由 paintQuality 写，不在这里另设一份——title 与 aria-label 分两处写迟早
+       会不一致。
+       The connection-quality dot. Unknown at first: saying "poor" before the stream arrives
+       would put an error on every tile the moment you join. The label is written by
+       paintQuality alone; setting it here as well would eventually disagree.
+     */
+    var qualityDot = document.createElement('span');
+    element.appendChild(qualityDot);
+
+    var tile = {
+      element: element,
+      video: video,
+      audio: audio,
+      placeholder: placeholder,
+      name: name,
+      hint: hint,
+      quality: qualityDot,
+      /* video 元素专用的「只有视频轨」容器，见 attachStreamToSeat。
+         The video element's video-only container; see attachStreamToSeat. */
+      videoStream: null,
+    };
+    paintQuality(tile, 'unknown');
+    return tile;
   }
 
   /* 名字首字母。中文取首字，拉丁取前两个字母大写，与原型一致。 */
@@ -1654,7 +2503,18 @@
                 /* 聊天通道。整场会议只有一条，见 startMeeting。
                    The chat channel. There is exactly one for the whole meeting; see
                    startMeeting. */
-                chatChannel: null };
+                chatChannel: null,
+                /* 远端音频分析节点，键是 seat_id。整场会议共用一个 AudioContext。
+                   Remote audio analysis nodes keyed by seat_id. One AudioContext for the whole
+                   meeting. */
+                speech: null,
+                /* 谁静音了，取自别人的 state 自报，键是 user_id。只用于把静音者从说话
+                   高亮里排除。
+                   Who is muted, from others' state reports, keyed by user_id. Used only to
+                   exclude a muted participant from the speech highlight. */
+                mutedUsers: null,
+                speechTimer: null,
+                qualityTimer: null };
 
     /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
        永远停在「加入中」。 */
@@ -1923,6 +2783,87 @@
       renderMediaControls();
     });
   });
+
+  selectMic.addEventListener('change', function () {
+    if (!session) return;
+    var target = selectMic.value;
+    selectMic.disabled = true;
+    /* 目标是空串时表示「系统默认」：传 null，由 getUserMedia 不指定设备。 */
+    /* An empty target means "system default": null, so getUserMedia specifies no device. */
+    switchMic(target || null).finally(function () {
+      selectMic.disabled = false;
+    });
+  });
+
+  selectCam.addEventListener('change', function () {
+    if (!session) return;
+    var target = selectCam.value;
+    selectCam.disabled = true;
+    switchCam(target || null).finally(function () {
+      selectCam.disabled = false;
+    });
+  });
+
+  /*
+   * 设备插拔。必须接：拔掉耳机后系统默认设备就变了，旧轨会 ended，而界面上那个下拉
+   * 仍指着已经不存在的设备。
+   *
+   * 拔掉的若是当前在用的设备，就地回落到系统默认并重取流——这正是票面「设备被拔掉时
+   * 自动回落到系统默认并给出可见提示」。
+   *
+   * Device plug/unplug must be handled: unplugging headphones changes the system default, the
+   * old track goes ended, and the dropdown still names a device that no longer exists.
+   *
+   * If the unplugged one is in use, fall back to the system default and re-acquire — exactly the
+   * ticket's "an unplugged device falls back to the system default with a visible notice".
+   */
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', function () {
+      if (!session) return;
+      refreshDeviceList();
+      recoverFromUnpluggedDevices();
+    });
+  }
+
+  /*
+   * 当前在用的设备被拔掉后恢复。
+   *
+   * 判据是轨的 readyState：设备被拔出后轨会变成 'ended'，这是唯一可靠的信号（getSettings
+   * 仍会返回旧 deviceId）。不轮询，只在 devicechange 时查一次——设备不会在我们不看的时候
+   * 悄悄结束。
+   *
+   * Recovers after the device in use is unplugged.
+   *
+   * The test is the track's readyState: it becomes 'ended' once the device is removed, and that
+   * is the only reliable signal (getSettings still returns the old deviceId). No polling; it is
+   * checked on devicechange only, because a device does not quietly end while nothing looks.
+   */
+  async function recoverFromUnpluggedDevices() {
+    if (!session) return;
+
+    var audioDead = session.audioTrack && session.audioTrack.readyState === 'ended';
+    var videoDead = session.videoTrack && session.videoTrack.readyState === 'ended';
+    if (!audioDead && !videoDead) return;
+
+    if (audioDead) {
+      showToast('麦克风已断开，已切换到系统默认设备');
+      rememberDevice('audio', null);
+      await switchMic(null);
+    }
+    if (videoDead && session) {
+      /* 摄像头被拔掉时不自动重开：用户可能本来就关着它，而重新取流会点亮指示灯。
+         这里只在它原本开着时回落，否则保持关闭。 */
+      /* An unplugged camera is not reopened unconditionally: the user may have had it off, and
+         re-acquiring would light the indicator. It falls back only if it was on. */
+      if (session.camOn) {
+        showToast('摄像头已断开，已切换到系统默认设备');
+        rememberDevice('video', null);
+        await switchCam(null);
+      } else {
+        session.videoTrack = null;
+      }
+    }
+  }
 
   selectTier.addEventListener('change', function () {
     if (!session) return;
