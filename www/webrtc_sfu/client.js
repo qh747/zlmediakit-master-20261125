@@ -42,6 +42,11 @@
   /* Upper bound on waiting for the WebSocket, so the button cannot spin forever. */
   var CONNECT_TIMEOUT_MS = 10000;
 
+  /* 会中提示的自动消失时间。切档失败的文案要能读完，但不能常驻盖住画面。 */
+  /* How long an in-meeting notice stays. Long enough to read a failed-tier message,
+     short enough not to cover the picture permanently. */
+  var TOAST_TIMEOUT_MS = 6000;
+
   /* ---------------- DOM ---------------- */
 
   var joinScreen = document.getElementById('join-screen');
@@ -55,7 +60,11 @@
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingUserName = document.getElementById('meeting-user-name');
   var meetingFallback = document.getElementById('meeting-fallback');
+  var meetingToast = document.getElementById('meeting-toast');
   var btnLeave = document.getElementById('btn-leave');
+  var btnMic = document.getElementById('btn-mic');
+  var btnCam = document.getElementById('btn-cam');
+  var selectTier = document.getElementById('select-tier');
   var grid = document.getElementById('grid');
 
   /* ---------------- 入会屏校验 ---------------- */
@@ -119,16 +128,51 @@
 
   /* ---------------- 媒体采集 ---------------- */
 
-  /* 权限被拒或没有设备时返回 null，让调用方走只听模式，而不是让入会失败。
-     票面第 11 条：摄像头或麦克风权限被拒时仍以只听模式入会。 */
-  /* Returns null when permission is denied or no device exists, so the caller can fall
-     back to listen-only instead of failing the join. */
+  /*
+   * 三档分辨率。数值是「长边」，比例按 16:9 推另一边，与 spec.md 第 29 条一致。
+   *
+   * 用 ideal 而不是 exact：exact 在不支持的设备上直接抛 OverconstrainedError，而
+   * 三档的意义恰好是「能到哪档就哪档」。真正的档位裁剪由 probeTiers 从 getCapabilities
+   * 读出来，这里的 ideal 只表达意图。
+   *
+   * Three tiers. The number is the long edge; the short edge follows 16:9.
+   *
+   * ideal rather than exact: exact throws OverconstrainedError on an unsupported device,
+   * and the whole point of tiers is "whatever this device can do". Pruning is the job of
+   * probeTiers, which reads getCapabilities; the ideal here only states intent.
+   */
+  var TIERS = [
+    { id: '480', long: 854, width: 854, height: 480, label: '标清 480p' },
+    { id: '720', long: 1280, width: 1280, height: 720, label: '高清 720p' },
+    { id: '1080', long: 1920, width: 1920, height: 1080, label: '超清 1080p' }
+  ];
+  var DEFAULT_TIER = '720';
+  var FALLBACK_TIER = '480';
+
+  /*
+   * 入会时的采集。视频按顶部档位取，因为档位选择是「我要什么分辨率」，而不取档位约束
+   * 会让默认 640x480 的摄像头冒充 720p——实测确认：无约束 getUserMedia 给 640x480，
+   * 而界面标签写着高清 720p，两者不一致。
+   *
+   * 先按 720p 试，失败就退回无约束（摄像头可能连 720p 都不给，那时仍要能入会）。
+   *
+   * Capture at join. Video uses the top tier, because the tier selector states a
+   * resolution: without the constraints a camera defaulting to 640x480 passes itself off
+   * as 720p (measured: unconstrained getUserMedia returns 640x480 while the label says
+   * 720p).
+   *
+   * 720p is tried first, then unconstrained: a camera may not offer even 720p, and joining
+   * must still succeed.
+   */
   async function captureLocalMedia() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       return { stream: null, reason: '浏览器不支持媒体采集' };
     }
+
+    var wantVideo = videoConstraintsFor(tierById(DEFAULT_TIER));
+
     try {
-      var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
       return { stream: stream, reason: '' };
     } catch (err) {
       /* 分别再试一次：只有麦克风、只有摄像头。会议里只听仍然有用。 */
@@ -137,9 +181,120 @@
         var audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
         return { stream: audioOnly, reason: '摄像头不可用，已关闭视频' };
       } catch (e2) {
-        return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+        /* 音频失败后再试「无约束视频」：某些环境里约束本身会导致整体拒绝，但基础流可用。
+           After audio fails, retry with unconstrained video: in some environments the
+           constraints themselves cause the rejection while the plain stream works. */
+        try {
+          var videoOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+          return { stream: videoOnly, reason: '分辨率约束不被支持，已使用默认清晰度' };
+        } catch (e3) {
+          return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+        }
       }
     }
+  }
+
+  /*
+   * 按设备能力裁剪可选档位。入会时调用一次，票面要求「探测一次」。
+   *
+   * 判据是 getCapabilities().height.max：只有它能告出「这个摄像头能不能到 1080p」。
+   * 不能用 getSettings()：默认流是 640x480，用当前尺寸判断会把一台支持 4K 的摄像头
+   * 判成只支持 480p（实测：虚拟摄像头默认 640x480，但 capabilities 声明到 3840）。
+   *
+   * 没有 video track（只听模式）或浏览器不给 capabilities 时返回 null，调用方据此
+   * 隐藏整个控件，而不是显示一个点了没反应的档位列表。
+   *
+   * Prunes the tier list to what the device can do, once at join.
+   *
+   * The test is getCapabilities().height.max: it is the only signal that answers "can
+   * this camera reach 1080p". getSettings() cannot be used — the default stream is
+   * 640x480, so judging by it would rate a 4K camera as 480p-only (measured: the fake
+   * device defaults to 640x480 while its capabilities announce up to 3840).
+   *
+   * Returns null with no video track (listen-only) or when the browser exposes no
+   * capabilities, so the caller hides the whole control instead of showing a list that
+   * does nothing when clicked.
+   */
+  function probeTiers(stream) {
+    if (!stream) return null;
+    var track = stream.getVideoTracks()[0];
+    if (!track || typeof track.getCapabilities !== 'function') return null;
+
+    var caps;
+    try {
+      caps = track.getCapabilities();
+    } catch (err) {
+      return null;
+    }
+    var maxHeight = caps && caps.height && caps.height.max;
+    if (!maxHeight) return null;
+
+    /* 高度上界按档位的短边比。留 5% 余量：很多摄像头声明 1200 这类非标准上界，严格
+       比 1080 大才放行会把「实际上能出 1080」判成不能。
+       Compare against the tier's short edge, with 5% slack: many cameras announce a
+       non-standard ceiling such as 1200, and a strict comparison would reject a device
+       that can in fact deliver 1080. */
+    var tiers = TIERS.filter(function (t) { return maxHeight >= t.height * 0.95; });
+    return tiers.length ? tiers : [TIERS[0]];
+  }
+
+  /* 一档对应的 getUserMedia 约束。ideal 不强制，所以设备做不到时会给出最接近的尺寸，
+     实际尺寸由 verifyDelivery 核对。 */
+  /* The getUserMedia constraints for one tier. ideal does not force, so an incapable
+     device returns its closest size; verifyDelivery checks what was actually delivered. */
+  function videoConstraintsFor(tier) {
+    return {
+      width: { ideal: tier.width },
+      height: { ideal: tier.height },
+      frameRate: { ideal: 20 }
+    };
+  }
+
+  /*
+   * 按档位重新取视频流。返回 { stream, track, error }：失败时 error 是给用户看的文案，
+   * 调用方据此保留原档位。不在这里 stop 旧轨——切成功之后才 stop，见 applyTier。
+   *
+   * Re-acquires video for a tier. Returns { stream, track, error }; on failure error is a
+   * user-facing message and the caller keeps the old tier. The old track is deliberately
+   * not stopped here: that happens only after a successful swap, in applyTier.
+   */
+  async function acquireTierVideo(tier) {
+    try {
+      var stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraintsFor(tier),
+        audio: false
+      });
+      return { stream: stream, track: stream.getVideoTracks()[0] || null, error: '' };
+    } catch (err) {
+      /* NotReadableError 是最常见的一种：摄像头被别的程序占着。把它翻译成人能读的
+         一句话，而不是抛一个 DOMException.name 给用户。
+         NotReadableError is the common one: another program holds the camera. Translate
+         it into a sentence instead of showing a DOMException.name. */
+      var text;
+      if (err && (err.name === 'NotReadableError' || err.name === 'TrackStartError')) {
+        text = '摄像头被其他程序占用，已保留原分辨率';
+      } else if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
+        text = '摄像头权限被拒绝，已保留原分辨率';
+      } else if (err && err.name === 'OverconstrainedError') {
+        text = '该分辨率不被摄像头支持，已保留原分辨率';
+      } else {
+        text = '切换分辨率失败（' + (err && err.name ? err.name : '未知错误') + '），已保留原分辨率';
+      }
+      return { stream: null, track: null, error: text };
+    }
+  }
+
+  /* 交付尺寸是否够得上这一档。摄像头可以接受约束却仍给更小的画面，那时档位标签就是
+     假的，所以要核。容差 10%：编码器与裁剪会带来几像素到几十像素的差，严格相等会误报。
+     Whether the delivered size meets the tier. A camera can accept the constraints and
+     still deliver less, which would make the tier label a lie, so it is checked. 10%
+     tolerance: encoders and cropping make a few to a few dozen pixels of difference, and
+     strict equality would report false failures. */
+  function tierDelivered(tier, track) {
+    var s = track.getSettings ? track.getSettings() : {};
+    if (!s.width || !s.height) return false;
+    var shortEdge = Math.min(s.width, s.height);
+    return shortEdge >= tier.height * 0.9;
   }
 
   /* 按 Layout 把一条 m-line 变成 transceiver。上行用真实 track；没有 track 时
@@ -152,15 +307,338 @@
   function addTransceiverFor(pc, mid, track) {
     if (mid.kind === KIND_UPLINK) {
       if (track) {
-        pc.addTransceiver(track, { direction: DIR_SENDONLY });
-      } else {
-        pc.addTransceiver(mid.type, { direction: DIR_SENDONLY });
+        return pc.addTransceiver(track, { direction: DIR_SENDONLY }).sender;
       }
-      return;
+      return pc.addTransceiver(mid.type, { direction: DIR_SENDONLY }).sender;
     }
     /* 下行：recvonly，不挂 track。方向由 Layout 给出，服务端会镜像成 sendonly。 */
     /* Downlink: recvonly with no track. The server mirrors it to sendonly. */
     pc.addTransceiver(mid.type, { direction: mid.direction });
+    return null;
+  }
+
+  /* ---------------- 媒体控制 ---------------- */
+
+  /*
+   * 静音与关摄像头都只用 track.enabled，不摘 track、不改 SDP。
+   *
+   * 为什么不是 removeTrack / replaceTrack(null)：那会让 m-line 变成 inactive，媒体面
+   * 的方向与 SSRC 随之变化，等价于一次重新协商，而「一次协商固定到会议结束」是本项目
+   * 的地基。track.enabled = false 只是停止编码，m-line 与 SSRC 全都不动。
+   *
+   * 为什么要 stop 而不是 enabled：关摄像头若只设 enabled=false，最后一帧会冻在别人的
+   * 屏幕上，看起来像画面卡住而不是「他关了摄像头」。所以关摄像头走 stop()，重新打开时
+   * 重新取流并 replaceTrack；静音则走 enabled，因为音频不需要「画面」这个概念，且
+   * 重新取麦克风有可感知的延迟与权限抖动。
+   *
+   * Mute and camera-off both use track.enabled only: no track removal, no SDP change.
+   *
+   * Not removeTrack / replaceTrack(null): that turns the m-line inactive, changing the
+   * media plane's direction and SSRC, which is a renegotiation in effect — and "one
+   * negotiation fixes the conference" is this project's foundation. track.enabled = false
+   * only stops encoding; the m-line and SSRC do not move.
+   *
+   * Camera-off stops the track rather than disabling it: a disabled track leaves its last
+   * frame frozen on everyone else's screen, which reads as a stalled picture rather than
+   * "he turned his camera off". Re-opening re-acquires and replaces the track. Mute uses
+   * enabled instead, because audio has no "last frame" and re-acquiring a microphone adds
+   * perceptible delay and permission churn.
+   */
+  function setMicEnabled(enabled) {
+    if (!session) return;
+    session.micOn = enabled;
+    if (session.audioTrack) session.audioTrack.enabled = enabled;
+    /* 本地预览跟着静音：听自己说话没有意义，而且会回授。
+       The local preview follows the mute: hearing yourself is pointless and howls. */
+    if (session.localPreview) session.localPreview.muted = true;
+    renderLocalTile();
+    /* 顶栏必须跟着更新：aria-pressed 与按钮文字都从 session 推导，漏掉这一步会出现
+       「轨道已静音但按钮仍显示麦克风」的分裂状态（实测踩到）。
+       The top bar must follow: aria-pressed and the button text are both derived from
+       session, and skipping this leaves the track muted while the button still says
+       "microphone" — a split state that was measured. */
+    renderMediaControls();
+  }
+
+  async function setCamEnabled(enabled) {
+    if (!session) return;
+    if (enabled === session.camOn) return;
+
+    if (!enabled) {
+      /* 停轨而不是置 enabled=false：只有停掉才不会把最后一帧留在别人屏幕上。
+         Stop the track rather than disabling it: only stopping keeps the last frame off
+         everyone else's screen. */
+      session.camOn = false;
+      if (session.videoTrack) {
+        session.videoTrack.stop();
+        session.videoTrack = null;
+      }
+      /* 上行 sender 里仍留着这条已停的 track。置为 null 会让 m-line 变 inactive，
+         所以改用 replaceTrack(null) 之外的办法：保留 sender 不动，等重新开摄像头时
+         replaceTrack 换上新轨。中间这段时间上行发的是空帧，正是「关了摄像头」。
+         The uplink sender still holds the stopped track. Nulling the sender would make
+         the m-line inactive, so the sender is left alone and replaceTrack swaps in a new
+         track when the camera comes back. In between, the uplink sends nothing, which is
+         exactly what "camera off" means. */
+      renderLocalTile();
+      return;
+    }
+
+    /* 重新打开：先在旧档位取流，成功后 replaceTrack 换上。失败要可见，不能静默。
+       取流前旧轨已经不存在（关摄像头时 stop 掉了），所以这里不需要先停。
+       Re-open: acquire at the current tier, then replaceTrack. A failure must be visible.
+       There is no old track to stop first — camera-off stopped it. */
+    var tier = session.tier || DEFAULT_TIER;
+    var acquired = await acquireTierVideo(tierById(tier));
+    if (!acquired.track) {
+      showToast(acquired.error);
+      return;
+    }
+    await swapVideoTrack(acquired.track, acquired.stream);
+    session.camOn = true;
+    renderLocalTile();
+  }
+
+  /* 把新 video track 换进上行 sender。replaceTrack 不产生 SDP，是切档与重开摄像头
+     共用的唯一路径。
+
+     localStream 必须由「当前音轨 + 当前视频轨」重建，不能直接用新取到的那条视频流：
+     那条流只有视频，直接覆盖会让麦克风从 localStream 里消失，退会时 stop 不到它，
+     摄像头/麦克风指示灯就一直亮着（实测确认过这条路径会导致音轨泄漏）。
+
+     Swaps a new video track into the uplink sender. replaceTrack produces no SDP and is
+     the single path shared by a tier switch and a camera re-open.
+
+     localStream is rebuilt from "current audio track + current video track" rather than
+     replaced with the freshly acquired stream: that one carries video only, so overwriting
+     would drop the microphone out of localStream, leave it unstoppable at departure, and
+     keep the device indicator lit (measured: this path leaks the audio track). */
+  async function swapVideoTrack(newTrack, newStream) {
+    if (session.videoSender) {
+      await session.videoSender.replaceTrack(newTrack);
+    }
+    if (session.videoTrack) session.videoTrack.stop();
+    session.videoTrack = newTrack;
+
+    var tracks = [];
+    if (session.audioTrack) tracks.push(session.audioTrack);
+    tracks.push(newTrack);
+    session.localStream = new MediaStream(tracks);
+    /* 新取到的这条流只借它的轨，容器本身不用了；停容器的轨会连带停掉 newTrack，
+       所以不能 stop 它。 */
+    /* The acquired stream only lends its track; the container is discarded. Stopping its
+       tracks would stop newTrack too, so it is left alone. */
+    void newStream;
+  }
+
+  function tierById(id) {
+    for (var i = 0; i < TIERS.length; i++) {
+      if (TIERS[i].id === id) return TIERS[i];
+    }
+    return TIERS[1];
+  }
+
+  /* 默认 720p，设备不支持时回落到它支持的最高档（480p 档是最后的兜底）。
+     票面要求「默认落在 720p，不支持时回落到 480p」，而中间档位（只有 480p 与 1080p）
+     取最高可用的那一档更符合直觉。
+     Defaults to 720p and falls back to the highest supported tier when absent; the
+     480p tier is the last resort. The ticket says "720p by default, 480p when absent";
+     for the in-between case (480p and 1080p only) the highest available is the sensible
+     choice. */
+  function pickInitialTier(tiers) {
+    if (!tiers || !tiers.length) return null;
+    for (var i = 0; i < tiers.length; i++) {
+      if (tiers[i].id === DEFAULT_TIER) return DEFAULT_TIER;
+    }
+    if (tiers.length === 1) return tiers[0].id;
+    var hasFallback = false;
+    for (var j = 0; j < tiers.length; j++) {
+      if (tiers[j].id === FALLBACK_TIER) hasFallback = true;
+    }
+    return hasFallback && tiers.length === 2 ? FALLBACK_TIER : tiers[tiers.length - 1].id;
+  }
+
+  /* 把媒体的当前状态画到顶栏控件上。三个控件共用一个函数，因为它们的可点性互相依赖：
+     没有麦克风时静音键无意义，没有档位时下拉无意义。 */
+  /* Paints the current media state onto the top bar. One function for all three, because
+     their enabled-ness depends on each other: a mute button means nothing with no
+     microphone, and a select means nothing with no tiers. */
+  function renderMediaControls() {
+    if (!session) return;
+
+    /* 麦克风：没有音轨就禁用并说明。aria-pressed 表达「已静音」，读屏据此播报。
+       Microphone: disabled with no audio track, and aria-pressed carries "muted" so a
+       screen reader announces the state. */
+    btnMic.disabled = !session.audioTrack;
+    btnMic.classList.toggle('on', !session.micOn);
+    btnMic.setAttribute('aria-pressed', session.micOn ? 'false' : 'true');
+    btnMic.querySelector('.meeting-btn-text').textContent = session.micOn ? '麦克风' : '已静音';
+
+    /* 摄像头：没有视频轨就禁用。关掉之后按钮保持可点，用户要能再打开。
+       Camera: disabled with no video track. Once off the button stays clickable so the
+       user can turn it back on. */
+    btnCam.disabled = !session.tiers;
+    btnCam.classList.toggle('on', !session.camOn);
+    btnCam.setAttribute('aria-pressed', session.camOn ? 'false' : 'true');
+    btnCam.querySelector('.meeting-btn-text').textContent = session.camOn ? '摄像头' : '摄像头关';
+
+    /* 档位：选项由能力裁剪，当前档位选中。没有档位就整个隐藏，而不是给一个空下拉。
+       Tiers: options pruned by capability, current tier selected. No tiers means the whole
+       control is hidden rather than left as an empty select. */
+    var field = selectTier.closest('.meeting-field');
+    if (!session.tiers || !session.tiers.length) {
+      if (field) field.hidden = true;
+      return;
+    }
+    if (field) field.hidden = false;
+    selectTier.textContent = '';
+    session.tiers.forEach(function (tier) {
+      var option = document.createElement('option');
+      option.value = tier.id;
+      option.textContent = tier.label;
+      selectTier.appendChild(option);
+    });
+    if (session.tier) selectTier.value = session.tier;
+    /* 摄像头关着时档位只是「下次打开用哪档」，谈不上切换失败，仍可选。
+       With the camera off the tier only says "what to use next time", so it stays
+       selectable. */
+    selectTier.disabled = false;
+  }
+
+  /*
+   * 切换档位。
+   *
+   * 顺序是「停旧轨 → 取新流 → 换轨」，而不是「取新流 → 换轨 → 停旧轨」。后者看起来
+   * 更安全（失败时旧轨还在），但在单摄像头设备上做不到：旧轨占着摄像头，新的
+   * getUserMedia 会被硬件降级。实测确认——旧 720p 轨活着时请求 1920x1080 只能拿到
+   * 1280x720，先停旧轨再请求才拿得到 1920x1080。
+   *
+   * 代价是取流失败时没有旧轨可用，必须回滚：按原档位重新取一次。如果连回滚都失败，
+   * 摄像头就真的不可用了，那时退回「摄像头关」并说明，这是唯一诚实的表示。
+   *
+   * Switches tier.
+   *
+   * The order is "stop old, acquire, swap" rather than "acquire, swap, stop old". The
+   * latter looks safer (the old track survives a failure) but cannot work on a
+   * single-camera device: the old track holds the camera and the new getUserMedia gets
+   * downgraded by the hardware. Measured — with a live 720p track, asking for 1920x1080
+   * yields 1280x720; only after stopping it does 1920x1080 arrive.
+   *
+   * The cost is that a failed acquisition leaves no track, so it must roll back by
+   * re-acquiring at the previous tier. If even that fails the camera is genuinely unusable,
+   * and falling back to "camera off" with an explanation is the only honest state.
+   */
+  async function applyTier(tierID) {
+    if (!session) return false;
+    var previous = session.tier || DEFAULT_TIER;
+
+    if (!session.camOn) {
+      /* 摄像头关着时只记下选择，等重新打开时按新档位取流。开关本身不改档位状态。
+         With the camera off, only record the choice; re-opening acquires at the new tier.
+         Toggling does not change tier state. */
+      session.tier = tierID;
+      return true;
+    }
+
+    var tier = tierById(tierID);
+
+    /* 先停旧轨让出摄像头。停之前先记下 sender 上挂的是哪条，回滚时要用。
+       Release the camera by stopping the old track first, remembering what the sender
+       holds so the rollback can restore it. */
+    var hadTrack = session.videoTrack;
+    if (hadTrack) hadTrack.stop();
+
+    var acquired = await acquireTierVideo(tier);
+
+    /* 交付尺寸不符也算失败：摄像头接受了约束却给更小的画面，档位标签就是假的。
+       A short delivery is a failure too: the camera took the constraints and gave less,
+       which makes the tier label a lie. */
+    if (acquired.track && !tierDelivered(tier, acquired.track)) {
+      var got = acquired.track.getSettings ? acquired.track.getSettings() : {};
+      acquired.stream.getTracks().forEach(function (t) { t.stop(); });
+      acquired = { track: null, stream: null,
+                   error: '摄像头无法交付 ' + tier.label + '（实际 ' +
+                          (got.width || '?') + '×' + (got.height || '?') + '）' };
+    }
+
+    if (!acquired.track) {
+      var rolledBack = await rollbackTier(previous);
+      /* 回滚成功才可以说「已保留原分辨率」。回滚也失败时摄像头已经关掉，必须说清楚，
+         否则用户会以为还有画面。文案里的「保留」由这里决定，不由 acquireTierVideo 决定。
+         Only a successful rollback may claim the old resolution was kept. A failed one
+         has already turned the camera off and must say so, or the user believes there is
+         still a picture. Whether "kept" applies is decided here, not in acquireTierVideo. */
+      var reason = acquired.error.replace('已保留原分辨率', '').replace(/，$/, '');
+      showToast(rolledBack ? reason : reason + '，摄像头已关闭');
+      return false;
+    }
+
+    await swapVideoTrack(acquired.track, acquired.stream);
+    session.tier = tierID;
+    renderLocalTile();
+    showToast('');
+    return true;
+  }
+
+  /*
+   * 档位回滚：按原档位重新取流。旧轨已经停掉，所以这不是「恢复」而是「重取」。
+   *
+   * 重取失败时把状态置为摄像头关，并把提示改成明确的失败。留着 camOn = true 而实际上
+   * 没有轨会让界面显示一个不存在的画面。
+   *
+   * Rolls the tier back by re-acquiring at the previous tier. The old track is already
+   * stopped, so this is a re-acquire, not a restore.
+   *
+   * If even that fails the camera is off and the caller says so. Leaving camOn = true with
+   * no track would show a picture that does not exist.
+   */
+  async function rollbackTier(previousID) {
+    var previous = tierById(previousID);
+    var acquired = await acquireTierVideo(previous);
+    if (acquired.track && tierDelivered(previous, acquired.track)) {
+      await swapVideoTrack(acquired.track, acquired.stream);
+      /* 回滚路径必须自己重画：applyTier 只在成功时重画，而这条路径不经过它。早先漏了
+         这一步，窗格仍引用着旧 srcObject，看起来像摄像头坏了（实测：轨是 live，但
+         video 元素上挂的还是已 ended 的那条）。
+         The rollback path repaints on its own: applyTier only repaints on success and this
+         path does not go through it. Earlier this step was missing and the tile kept the
+         old srcObject, which looks like a broken camera (measured: the track was live while
+         the video element still held the ended one). */
+      renderLocalTile();
+      return true;
+    }
+    if (acquired.stream) acquired.stream.getTracks().forEach(function (t) { t.stop(); });
+    session.camOn = false;
+    session.videoTrack = null;
+    renderLocalTile();
+    return false;
+  }
+
+  /* ---------------- 会议内提示 ---------------- */
+
+  var toastTimer = null;
+
+  /* 空字符串表示清除提示。定时清除而不是让提示常驻：切档失败的信息看过一次就够，
+     常驻会盖住画面。 */
+  /* An empty string clears the notice. It clears on a timer rather than staying: the
+     reason a tier switch failed is worth reading once, and a permanent banner covers the
+     picture. */
+  function showToast(text) {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    if (!text) {
+      meetingToast.hidden = true;
+      meetingToast.textContent = '';
+      return;
+    }
+    meetingToast.textContent = text;
+    meetingToast.hidden = false;
+    toastTimer = setTimeout(function () {
+      meetingToast.hidden = true;
+      meetingToast.textContent = '';
+    }, TOAST_TIMEOUT_MS);
   }
 
   /* ---------------- 会话 ---------------- */
@@ -222,6 +700,23 @@
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };
 
+  /* 测试钩子：媒体控制状态。断言「关摄像头必须释放设备」需要看到轨本身，而关掉之后
+     video 元素的 srcObject 是空的，DOM 上读不到任何痕迹。
+     Media control state. Asserting "camera off releases the device" needs the track
+     itself, and once the camera is off the video element's srcObject is empty — nothing
+     is observable from the DOM. */
+  window.__sfuTestMediaState = function () {
+    if (!session) return null;
+    return {
+      micOn: session.micOn,
+      camOn: session.camOn,
+      tier: session.tier,
+      tiers: session.tiers ? session.tiers.map(function (t) { return t.id; }) : null,
+      audioTrack: session.audioTrack ? session.audioTrack.readyState : null,
+      videoTrack: session.videoTrack ? session.videoTrack.readyState : null,
+    };
+  };
+
   /* 测试钩子：停掉保活与信令连接。渲染类断言需要在没有服务端推送的情况下观察，否则会
      与真实的 seat_update 竞争（伪造的座位表被下一帧覆盖）。先摘掉 onclose，否则它会把
      人送回入会屏并清空网格。
@@ -253,6 +748,15 @@
      from. */
   window.__sfuTestRemoteStream = function (mid, stream) {
     session.remoteStreams[mid] = stream;
+    /* 锁住这个 mid：真实 ontrack 可能比这次注入更晚到达（协商与 ICE 都是异步的），
+       覆盖掉注入的流会让「只有音频轨」的断言变成「有视频轨」而失败（实测 1/3 概率）。
+       断言要观察的是注入的那个形状，所以之后真实 track 不再改写这一路。
+       Lock this mid: a real ontrack can arrive after this injection (negotiation and ICE
+       are both async) and overwrite it, turning the "audio only" assertion into "has
+       video" and failing (measured: 1 in 3 runs). The assertion is about the injected
+       shape, so real tracks stop rewriting this mid afterwards. */
+    if (!session.testLockedMids) session.testLockedMids = Object.create(null);
+    session.testLockedMids[mid] = true;
     var seatID = session.seatMids && session.seatMids.byMid[mid];
     if (!seatID) return;
     attachStreamToSeat(mid);
@@ -281,6 +785,7 @@
     var roomID = session ? session.roomID : '';
     resetSession();
     grid.textContent = '';
+    showToast('');
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
     joinToken.value = '';
@@ -315,9 +820,23 @@
       videoTrack = media.stream.getVideoTracks()[0] || null;
     }
 
+    /* 上行 sender 必须留档：静音改 track.enabled，切档与重开摄像头走 replaceTrack，
+       两条路径都要拿到同一对 sender，不能每次重新查 transceiver 列表——那会在
+       Layout 顺序与列表顺序不一致时静默挑错一条 m-line。
+       The uplink senders are kept: mute sets track.enabled, while a tier switch and a
+       camera re-open call replaceTrack. Both need the same pair, and re-searching the
+       transceiver list each time would silently pick the wrong m-line if its order ever
+       diverged from the Layout's. */
+    var audioSender = null;
+    var videoSender = null;
+
     accept.layout.mids.forEach(function (mid) {
       var track = mid.type === TYPE_AUDIO ? audioTrack : videoTrack;
-      addTransceiverFor(pc, mid, mid.kind === KIND_UPLINK ? track : null);
+      var sender = addTransceiverFor(pc, mid, mid.kind === KIND_UPLINK ? track : null);
+      if (mid.kind === KIND_UPLINK && sender) {
+        if (mid.type === TYPE_AUDIO) audioSender = sender;
+        else if (mid.type === TYPE_VIDEO) videoSender = sender;
+      }
     });
 
     session.localStream = media.stream;
@@ -328,10 +847,24 @@
     session.joined = true;
     session.seatMids = buildSeatMidMap(accept.layout);
 
+    session.audioTrack = audioTrack;
+    session.videoTrack = videoTrack;
+    session.audioSender = audioSender;
+    session.videoSender = videoSender;
+    session.micOn = !!audioTrack;
+    session.camOn = !!videoTrack;
+
+    /* 档位只在入会时探测一次。没有视频轨就没有可裁的档位，整个控件隐藏。
+       Tiers are probed once, at join. With no video track there is nothing to prune, and
+       the whole control is hidden. */
+    session.tiers = probeTiers(media.stream);
+    session.tier = pickInitialTier(session.tiers);
+    renderMediaControls();
+
     /* 上行本地预览：静音，因为同时播放麦克风会啸叫；镜像，因为人看自己期待镜像。 */
     /* Uplink local preview: muted (playing the microphone back howls) and mirrored
        (people expect to see themselves mirrored). */
-    renderLocalTile(audioTrack ? audioTrack.label : '');
+    renderLocalTile();
 
     /* 下行 track 按 mid 索引，不按到达顺序。座位换人时 mid 不变，所以这里挂好的
        绑定在整个会议期间只需要换 srcObject。 */
@@ -352,8 +885,32 @@
     }));
   }
 
+  /*
+   * 本地窗格。与远端窗格共用同一套结构（video + 占位 + 名字 + 提示），只是多一个
+   * mirrored 类，并且不参与 seat_update 的增删。
+   *
+   * 每次重画都重建元素而不是复用：本地窗格只有一个，重建的代价是几次 DOM 操作，而
+   * 复用需要额外记录「上次画的是什么状态」，那份状态一旦不同步就会出现「摄像头关了
+   * 但占位没出来」这类问题。远端窗格必须复用（票 05），本地不必。
+   *
+   * The local tile. Same structure as a remote tile (video + placeholder + name + hint)
+   * plus the mirrored class, and it takes no part in seat_update add/remove.
+   *
+   * It is rebuilt on every repaint rather than reused: there is only one, so a rebuild
+   * costs a few DOM operations, while reuse would need a record of "what was painted
+   * last" — and a stale copy of that state is exactly how "camera off but no placeholder"
+   * happens. Remote tiles must be reused (ticket 05); this one need not be.
+   */
+  /* 本地窗格常驻在 grid 的第一个位置。远端窗格由 renderSeats 增删，两者不能互相清空：
+     早先版本在 renderLocalTile 里写 grid.textContent = ''，一次静音就把所有远端窗格
+     拆掉了。现在只替换本地那一个节点。
+     The local tile lives permanently at the front of the grid. Remote tiles are added and
+     removed by renderSeats, and neither may wipe the other: an earlier version wrote
+     grid.textContent = '' here, so a single mute destroyed every remote tile. Only the
+     local node is replaced now. */
   function renderLocalTile() {
-    grid.textContent = '';
+    if (!session) return;
+
     var tile = document.createElement('div');
     tile.className = 'tile mirrored';
     tile.dataset.mid = 'local';
@@ -361,19 +918,53 @@
     var video = document.createElement('video');
     video.autoplay = true;
     video.playsInline = true;
-    video.muted = true; /* 本地预览必须静音，否则自己的麦克风会回授。 */
-    if (session.localStream) video.srcObject = session.localStream;
+    /* 本地预览必须静音，否则自己的麦克风会回授。这不是可选项。
+       The local preview must be muted, or the microphone feeds back. Not optional. */
+    video.muted = true;
+    if (session.camOn && session.localStream) video.srcObject = session.localStream;
+    video.hidden = !session.camOn;
     tile.appendChild(video);
+
+    var placeholder = document.createElement('div');
+    placeholder.className = 'tile-placeholder';
+    placeholder.textContent = initialsOf(session.userID);
+    placeholder.hidden = !!session.camOn;
+    tile.appendChild(placeholder);
 
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
+
     var name = document.createElement('span');
     name.className = 'tile-name';
     name.textContent = session.userID + '（本地预览）';
     meta.appendChild(name);
+
+    /* 静音状态只标在自己窗格上：别人听不到是真的，但「我按了静音」这件事需要反馈。
+       The mute state is shown on your own tile only: others genuinely cannot hear you, but
+       "I pressed mute" needs feedback. */
+    if (!session.micOn) {
+      var micBadge = document.createElement('span');
+      micBadge.className = 'tile-badge muted';
+      micBadge.textContent = '已静音';
+      meta.appendChild(micBadge);
+    }
+
     tile.appendChild(meta);
 
-    grid.appendChild(tile);
+    var hint = document.createElement('span');
+    hint.className = 'tile-hint';
+    if (!session.camOn) hint.textContent = '摄像头已关';
+    tile.appendChild(hint);
+
+    /* 只在原位置替换本地窗格：insertBefore 认的是「第一条」，而这个元素永远是第一条。
+       远端窗格统一排在它后面，因为 renderSeats 一直用 appendChild。
+       Replace the local tile in place: the element is always first, and remote tiles are
+       appended after it by renderSeats. */
+    var existing = grid.querySelector('.tile[data-mid="local"]');
+    if (existing) grid.replaceChild(tile, existing);
+    else grid.insertBefore(tile, grid.firstChild);
+
+    session.localPreview = video;
     relayoutGrid();
   }
   /* 下行 track 按 mid 索引并留档。窗格本身由 seat_update 建（见 renderSeats），
@@ -390,6 +981,9 @@
   function bindRemoteTrack(event) {
     var mid = event.transceiver && event.transceiver.mid;
     if (!mid) return;
+    /* 被测试锁住的 mid 不接受真实 track，见 __sfuTestRemoteStream。 */
+    /* A locked mid ignores real tracks; see __sfuTestRemoteStream. */
+    if (session.testLockedMids && session.testLockedMids[mid]) return;
 
     session.remoteStreams[mid] = event.streams[0] || new MediaStream([event.track]);
     window.__sfuTrackInfo[mid] = {
@@ -667,7 +1261,17 @@
                    stay, but a mid never carries Seat identity. */
                 tiles: Object.create(null),
                 occupants: Object.create(null),
-                seatMids: null };
+                seatMids: null,
+                testLockedMids: null,
+                /* 媒体控制状态。这里只存「当前是什么」，不存「应该是什么」，没有第二份
+                   真相。 */
+                /* Media control state: what is currently true, never what should be. There
+                   is no second source of truth. */
+                audioTrack: null, videoTrack: null,
+                audioSender: null, videoSender: null,
+                localPreview: null,
+                micOn: true, camOn: true,
+                tier: null, tiers: null };
 
     /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
        永远停在「加入中」。 */
@@ -816,6 +1420,40 @@
 
   btnLeave.addEventListener('click', function () {
     leaveMeeting('');
+  });
+
+  btnMic.addEventListener('click', function () {
+    if (!session || !session.audioTrack) return;
+    setMicEnabled(!session.micOn);
+  });
+
+  btnCam.addEventListener('click', function () {
+    if (!session || !session.tiers) return;
+    /* 切摄像头是异步的（关是同步的，开要重新取流）。禁用按钮避免连点两次并发取流，
+       取流失败时 finally 会恢复。 */
+    /* Toggling the camera is async (off is sync, on re-acquires). The button is disabled
+       to stop a double click from running two acquisitions; finally restores it, so a
+       failure does not leave it stuck. */
+    btnCam.disabled = true;
+    setCamEnabled(!session.camOn).finally(function () {
+      renderMediaControls();
+    });
+  });
+
+  selectTier.addEventListener('change', function () {
+    if (!session) return;
+    var target = selectTier.value;
+    if (target === session.tier) return;
+    selectTier.disabled = true;
+    applyTier(target).finally(function () {
+      renderMediaControls();
+      /* applyTier 在失败时不会改 session.tier，所以这里把下拉拨回真实档位，否则界面
+         会显示一个并未生效的档位。
+         applyTier leaves session.tier alone on failure, so the select is moved back to the
+         real tier; otherwise the UI would show a tier that never took effect. */
+      if (session.tier) selectTier.value = session.tier;
+      selectTier.disabled = false;
+    });
   });
 
   /* 页面被关掉时主动 leave，让服务端立刻释放座位，而不是等读超时。 */

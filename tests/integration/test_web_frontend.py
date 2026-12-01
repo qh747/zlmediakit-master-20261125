@@ -605,6 +605,304 @@ async def test_resolved_without_video_keeps_placeholder(page, stack):
     print("ok resolved without a video track keeps the placeholder", flush=True)
 
 
+async def media_state(page):
+    """The media controls as the page currently presents them."""
+    return await page.evaluate("""() => {
+      const sel = document.querySelector('#select-tier');
+      const field = sel.closest('.meeting-field');
+      const local = document.querySelector('#grid .tile[data-mid="local"]');
+      const video = local ? local.querySelector('video') : null;
+      const track = (video && video.srcObject) ? video.srcObject.getVideoTracks()[0] : null;
+      return {
+        tiers: [...sel.querySelectorAll('option')].map(o => o.value),
+        tier: sel.value,
+        tier_hidden: !!(field && field.hidden),
+        mic_text: document.querySelector('#btn-mic .meeting-btn-text').textContent,
+        mic_disabled: document.querySelector('#btn-mic').disabled,
+        cam_text: document.querySelector('#btn-cam .meeting-btn-text').textContent,
+        cam_disabled: document.querySelector('#btn-cam').disabled,
+        local_video_hidden: video ? video.hidden : null,
+        local_hint: local ? (local.querySelector('.tile-hint') || {}).textContent : null,
+        local_muted_badge: !!(local && local.querySelector('.tile-badge.muted')),
+        track_settings: track ? track.getSettings() : null,
+        toast: (() => { const t = document.querySelector('#meeting-toast');
+                        return t && !t.hidden ? t.textContent : ''; })(),
+        negotiations: window.__sfuNegotiationCount,
+      };
+    }""")
+
+
+async def test_mute_does_not_renegotiate(page, stack):
+    """Assertion: mute toggles track.enabled only — no SDP, no track removal.
+
+    If mute were implemented with removeTrack or by renegotiating, the negotiation count
+    would grow and the whole seat-swap model would break. Asserting the count is the only
+    way to see that from outside.
+    """
+    await join_as(page, stack, USER_ID + "-mic")
+    before = await media_state(page)
+    assert before["mic_disabled"] is False, "the fake device provides a microphone: %r" % (before,)
+    assert before["local_muted_badge"] is False, "should start unmuted: %r" % (before,)
+
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'true'",
+        timeout=5000)
+    muted = await media_state(page)
+
+    assert muted["mic_text"] == "已静音", "expected the muted label, got %r" % (muted,)
+    assert muted["local_muted_badge"] is True, \
+        "the local tile must show the mute badge, got %r" % (muted,)
+    assert muted["negotiations"] == 1, \
+        "muting must not renegotiate, got %r" % (muted,)
+
+    # The track is still attached, just disabled. A removed track would make the uplink
+    # m-line inactive, which is indistinguishable from a renegotiation at the media plane.
+    still_attached = await page.evaluate("""() => {
+      const v = document.querySelector('#grid .tile[data-mid="local"] video');
+      const t = v.srcObject.getAudioTracks()[0];
+      return { exists: !!t, enabled: t ? t.enabled : null };
+    }""")
+    assert still_attached["exists"] is True, "the audio track must stay attached: %r" % (still_attached,)
+    assert still_attached["enabled"] is False, \
+        "mute must disable the track, not remove it: %r" % (still_attached,)
+
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'false'",
+        timeout=5000)
+    unmuted = await media_state(page)
+    assert unmuted["negotiations"] == 1, "unmuting must not renegotiate either: %r" % (unmuted,)
+    print("ok mute toggles the track without renegotiating", flush=True)
+
+
+async def test_camera_off_shows_placeholder(page, stack):
+    """Assertion: camera off hides the video and shows the avatar placeholder, with no
+    frozen frame and no renegotiation."""
+    await join_as(page, stack, USER_ID + "-cam")
+    before = await media_state(page)
+    assert before["local_video_hidden"] is False, "expected a visible preview: %r" % (before,)
+
+    await page.click("#btn-cam")
+    await page.wait_for_function(
+        "() => document.querySelector('#grid .tile[data-mid=\"local\"] video').hidden === true",
+        timeout=15000)
+    off = await media_state(page)
+
+    assert off["local_video_hidden"] is True, \
+        "camera off must hide the video element, got %r" % (off,)
+    assert off["local_hint"] == "摄像头已关", \
+        "camera off must say so under the avatar, got %r" % (off,)
+    assert off["cam_text"] == "摄像头关", "expected the off label, got %r" % (off,)
+    assert off["negotiations"] == 1, \
+        "turning the camera off must not renegotiate, got %r" % (off,)
+
+    # The placeholder carries the initials, which is what makes the tile identifiable
+    # without a picture.
+    placeholder = await page.evaluate("""() => {
+      const p = document.querySelector('#grid .tile[data-mid="local"] .tile-placeholder');
+      return { hidden: p.hidden, text: p.textContent };
+    }""")
+    assert placeholder["hidden"] is False, "the avatar must be visible: %r" % (placeholder,)
+    assert placeholder["text"] != "", "the avatar must carry initials: %r" % (placeholder,)
+
+    # 轨必须真的停掉，而不是只置 enabled=false。置 false 只是不再编码，设备仍被占用，
+    # 且「关摄像头」的语义是释放设备；只置 false 的实现能通过上面所有界面断言（实测），
+    # 因为关掉后 video 元素的 srcObject 本来就是空的。所以这里查的是页面的会话状态，
+    # 不是 DOM。
+    # The track must actually be stopped, not merely disabled. Disabling stops encoding but
+    # keeps the device open, and "camera off" means releasing it; a disable-only
+    # implementation passes every UI assertion above (measured) because the video element's
+    # srcObject is empty once the camera is off anyway. So this inspects the page's session
+    # state, not the DOM.
+    tracks_off = await page.evaluate("""() => {
+      const s = window.__sfuTestMediaState();
+      return { camOn: s.camOn, videoTrack: s.videoTrack };
+    }""")
+    assert tracks_off["camOn"] is False, "camera must be off: %r" % (tracks_off,)
+    assert tracks_off["videoTrack"] in (None, "ended"), \
+        "camera off must stop (not just disable) the video track, got %r" % (tracks_off,)
+
+    await page.click("#btn-cam")
+    await page.wait_for_function(
+        "() => document.querySelector('#grid .tile[data-mid=\"local\"] video').hidden === false",
+        timeout=20000)
+    back = await media_state(page)
+    assert back["negotiations"] == 1, "re-opening the camera must not renegotiate: %r" % (back,)
+    assert back["local_hint"] == "", "the hint must clear once the picture is back: %r" % (back,)
+    print("ok camera off shows the avatar placeholder without renegotiating", flush=True)
+
+
+async def test_tier_switch_delivers_the_tier(page, stack):
+    """Assertion: switching tiers changes the delivered long edge and never renegotiates.
+
+    The long edge is read from the live track's settings, which is what actually reaches
+    the encoder — asserting the select's value would only prove the UI moved.
+    """
+    await join_as(page, stack, USER_ID + "-tier")
+    state = await media_state(page)
+    assert state["tiers"] == ["480", "720", "1080"], \
+        "the fake device supports all three tiers: %r" % (state,)
+    assert state["tier"] == "720", "the default tier is 720p: %r" % (state,)
+
+    expected = {"480": 480, "720": 720, "1080": 1080}
+    for tier in ("1080", "480", "720"):
+        await page.select_option("#select-tier", tier)
+        await page.wait_for_function(
+            "t => document.querySelector('#select-tier').value === t && !document.querySelector('#select-tier').disabled",
+            arg=tier, timeout=25000)
+        await page.wait_for_function(
+            """t => {
+                 const v = document.querySelector('#grid .tile[data-mid="local"] video');
+                 const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+                 if (!tr) return false;
+                 const s = tr.getSettings();
+                 return s && Math.min(s.width, s.height) >= t * 0.9;
+               }""",
+            arg=expected[tier], timeout=25000)
+        got = await media_state(page)
+        settings = got["track_settings"]
+        short_edge = min(settings["width"], settings["height"])
+        assert short_edge >= expected[tier] * 0.9, \
+            "tier %s must deliver at least %d short edge, got %r" % (tier, expected[tier], settings)
+        assert got["negotiations"] == 1, \
+            "switching to %s must not renegotiate, got %r" % (tier, got)
+        print("ok tier %s delivers %dx%d without renegotiating"
+              % (tier, settings["width"], settings["height"]), flush=True)
+
+    # The old track must be stopped, or the camera indicator stays lit.
+    stopped = await page.evaluate("""() => {
+      const v = document.querySelector('#grid .tile[data-mid="local"] video');
+      const tracks = v.srcObject.getVideoTracks();
+      return { count: tracks.length, readyState: tracks[0] ? tracks[0].readyState : null };
+    }""")
+    assert stopped["count"] == 1, \
+        "only the current video track may remain attached, got %r" % (stopped,)
+    assert stopped["readyState"] == "live", \
+        "the current track must be live, got %r" % (stopped,)
+    print("ok the replaced track is gone and the current one is live", flush=True)
+
+
+async def test_failed_tier_switch_keeps_the_old_tier(page, stack):
+    """Assertion: a failed switch keeps the previous tier and says why.
+
+    Failing silently is the dangerous case: the select would show 1080p while the stream
+    is still 480p, and the user would believe they had switched.
+    """
+    await join_as(page, stack, USER_ID + "-tierfail")
+
+    # Make exactly one acquisition fail, the way an occupied camera does. The rollback
+    # re-acquires at 720p and must succeed, so the patch keys on the requested height: a
+    # blanket rejection would also kill the rollback and leave the camera off, which is a
+    # different (also correct) outcome that this assertion is not about.
+    await page.evaluate("""() => {
+      window.__sfuTestOriginalGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = function (constraints) {
+        const wants1080 = constraints && constraints.video &&
+                          constraints.video.height && constraints.video.height.ideal >= 1080;
+        if (wants1080) {
+          return Promise.reject(new DOMException('in use', 'NotReadableError'));
+        }
+        return window.__sfuTestOriginalGetUserMedia(constraints);
+      };
+    }""")
+
+    await page.select_option("#select-tier", "1080")
+    await page.wait_for_function(
+        "() => { const t = document.querySelector('#meeting-toast'); return t && !t.hidden; }",
+        timeout=15000)
+
+    # 回滚是「停旧轨 → 重取原档位」，轨要过一会儿才回来。等它到位再断言，否则读到的是
+    # 中间态（实测：只等 toast 会拿到一条已 ended 的轨，getSettings 里没有尺寸）。
+    # The rollback is "stop old, re-acquire the old tier", so the track takes a moment to
+    # return. Waiting for it avoids asserting on the intermediate state (measured: waiting
+    # only for the toast read a track already ended, with no size in getSettings).
+    await page.wait_for_function(
+        """() => {
+             const v = document.querySelector('#grid .tile[data-mid="local"] video');
+             const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+             if (!tr || tr.readyState !== 'live') return false;
+             const s = tr.getSettings();
+             return !!(s && s.height);
+           }""",
+        timeout=20000)
+    state = await media_state(page)
+
+    assert "占用" in state["toast"], \
+        "the failure must name the reason, got %r" % (state["toast"],)
+    assert state["tier"] == "720", \
+        "a failed switch must keep the old tier in the select, got %r" % (state,)
+    assert state["track_settings"]["height"] == 720, \
+        "a failed switch must keep the old stream, got %r" % (state,)
+    assert state["negotiations"] == 1, \
+        "a failed switch must not renegotiate, got %r" % (state,)
+    print("ok failed tier switch keeps the old tier and explains why", flush=True)
+
+
+async def test_tier_options_are_pruned_by_capability(page, stack):
+    """Assertion: a device that cannot do 1080p never offers it.
+
+    The pruning runs off getCapabilities, which is patched here to mimic a 480p-only
+    camera. Faking the capability rather than the device keeps the rest of the join path
+    real, so the assertion is about the pruning decision and nothing else.
+    """
+    # 必须是裸语句，不能包成 "() => {...}"：add_init_script 只求值这个表达式，不会
+    # 调用箭头函数，补丁于是静默不生效（实测：包上之后 getCapabilities 仍是原生实现）。
+    # Bare statements, not "() => {...}": add_init_script only evaluates the expression
+    # and never calls the arrow function, so the patch silently does nothing (measured:
+    # wrapped, getCapabilities stayed native).
+    await page.add_init_script("""
+      (() => {
+        /* 只保留 480 这一档：getCapabilities 报出的高度上界卡在 480，而实际取流仍按
+           无约束进行（不影响别的断言）。
+           Keep only the 480 tier: getCapabilities reports a 480 ceiling while acquisition
+           stays unconstrained, so no other assertion is affected. */
+        const original = MediaStreamTrack.prototype.getCapabilities;
+        Object.defineProperty(MediaStreamTrack.prototype, 'getCapabilities', {
+          configurable: true, writable: true,
+          value: function () {
+            const caps = original.call(this);
+            if (this.kind === 'video' && caps && caps.height) {
+              caps.height = { max: 480, min: caps.height.min };
+            }
+            return caps;
+          }
+        });
+      })();
+    """)
+    await join_as(page, stack, USER_ID + "-prune")
+    state = await media_state(page)
+
+    assert state["tiers"] == ["480"], \
+        "a 480p-only camera must offer only 480p, got %r" % (state,)
+    assert state["tier"] == "480", \
+        "with only 480p available the default must fall back to it, got %r" % (state,)
+    assert state["tier_hidden"] is False, "the control stays visible: %r" % (state,)
+    print("ok tier options are pruned to the device capability", flush=True)
+
+
+async def test_listen_only_hides_media_controls(page, stack):
+    """Assertion: with no video track there are no tiers and no camera button.
+
+    Listen-only is a supported mode, so the controls must degrade rather than pretend:
+    an empty tier select or a camera button that does nothing is worse than no control.
+    """
+    await page.context.clear_permissions()
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => Promise.reject("
+        "new DOMException('denied', 'NotAllowedError'));")
+    await join_as(page, stack, USER_ID + "-listen")
+    state = await media_state(page)
+
+    assert state["tier_hidden"] is True, \
+        "no video track means no tier control, got %r" % (state,)
+    assert state["cam_disabled"] is True, \
+        "no video track means the camera button is disabled, got %r" % (state,)
+    assert state["mic_disabled"] is True, \
+        "no audio track means the mic button is disabled, got %r" % (state,)
+    print("ok listen-only hides the tier control and disables the device buttons", flush=True)
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -631,6 +929,12 @@ async def run(media_binary, signaling_binary, headless):
                         test_repeated_seat_update_is_idempotent,
                         test_resolution_flip_toggles_placeholder,
                         test_resolved_without_video_keeps_placeholder,
+                        test_mute_does_not_renegotiate,
+                        test_camera_off_shows_placeholder,
+                        test_tier_switch_delivers_the_tier,
+                        test_failed_tier_switch_keeps_the_old_tier,
+                        test_tier_options_are_pruned_by_capability,
+                        test_listen_only_hides_media_controls,
                     ):
                         context = await browser.new_context()
                         page = await context.new_page()

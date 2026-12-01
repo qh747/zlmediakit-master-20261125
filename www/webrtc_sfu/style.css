@@ -168,6 +168,70 @@ h1, p { margin: 0; }
 .meeting-btn.danger { background: #d4483d; color: #fff; }
 .meeting-btn.danger:hover { background: #e0574b; }
 
+/* 已静音 / 摄像头关：用告警色而不是危险色，因为这是正常状态而非错误。
+   Muted / camera off: warn colour rather than danger, because these are normal states,
+   not errors. */
+.meeting-btn.on {
+  background: rgba(230, 178, 60, .18);
+  color: #e6b23c;
+}
+
+.meeting-btn.on:hover { background: rgba(230, 178, 60, .28); }
+
+/* 没有对应设备时禁用，但不要变成看不出文字的一团灰：用户需要知道「这里有一个控件，
+   只是我没有麦克风」。
+   Disabled with no device, but never a grey blob: the user needs to see "there is a
+   control here, I just have no microphone". */
+.meeting-btn:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+
+.meeting-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: #93a2b9;
+}
+
+.meeting-field-label { white-space: nowrap; }
+
+.meeting-select {
+  height: 34px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  background: rgba(255, 255, 255, .06);
+  color: #dde5f2;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.meeting-select:focus { border-color: #5b9dff; }
+.meeting-select:disabled { opacity: .5; cursor: not-allowed; }
+
+/* 会中提示条。浮在舞台上而不是挤进顶栏：顶栏在 9 人房里已经很挤。
+   The in-meeting notice floats over the stage rather than squeezing into the top bar,
+   which is already crowded in a 9-seat room. */
+.meeting-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 40px));
+  padding: 9px 16px;
+  border-radius: 10px;
+  background: rgba(20, 25, 35, .96);
+  border: 1px solid rgba(230, 178, 60, .38);
+  color: #f0d79a;
+  font-size: 12.5px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .5);
+  z-index: 20;
+}
+
 .meeting-stage {
   flex: 1;
   min-height: 0;
@@ -260,4 +324,20 @@ h1, p { margin: 0; }
   border-radius: 999px;
   background: rgba(10, 13, 19, .72);
   color: #dfe6f2;
+}
+
+/* 窗格内的小徽章（目前只有静音）。与名字同排，不另占一行。 */
+/* Small in-tile badge (mute so far). Sits on the name row, not a row of its own. */
+.tile-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(10, 13, 19, .72);
+  color: #b8c6de;
+  white-space: nowrap;
+}
+
+.tile-badge.muted {
+  background: rgba(230, 178, 60, .2);
+  color: #e6b23c;
 }

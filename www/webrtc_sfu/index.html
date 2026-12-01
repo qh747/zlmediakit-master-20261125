@@ -62,6 +62,24 @@
       <div class="meeting-spacer"></div>
       <div class="meeting-actions">
         <span id="meeting-fallback" class="meeting-fallback" hidden>只听模式</span>
+
+        <!-- 分辨率。选项由入会时的能力探测裁剪，顺序固定 480p/720p/1080p；实际不可用的
+             档位不会出现在这里。会中切换走 replaceTrack，不产生 SDP。 -->
+        <!-- Resolution. The options are pruned by the capability probe at join and keep
+             the fixed order 480p/720p/1080p; a tier the device cannot do is absent. A
+             mid-meeting switch goes through replaceTrack and produces no SDP. -->
+        <label class="meeting-field">
+          <span class="meeting-field-label">分辨率</span>
+          <select id="select-tier" class="meeting-select" aria-label="分辨率"></select>
+        </label>
+
+        <button id="btn-mic" type="button" class="meeting-btn" aria-pressed="false">
+          <span class="meeting-btn-text">麦克风</span>
+        </button>
+        <button id="btn-cam" type="button" class="meeting-btn" aria-pressed="false">
+          <span class="meeting-btn-text">摄像头</span>
+        </button>
+
         <button id="btn-leave" type="button" class="meeting-btn danger">离开</button>
       </div>
     </header>
@@ -69,6 +87,13 @@
     <div class="meeting-stage">
       <div id="grid" class="grid"></div>
     </div>
+
+    <!-- 会中提示。切换档位失败必须可见：静默失败会让用户以为已经切到 1080p 而实际还是
+         480p。role="status" 让读屏也能听到。 -->
+    <!-- In-meeting notices. A failed tier switch must be visible: failing silently leaves
+         the user believing they are on 1080p while still on 480p. role="status" also
+         announces it to a screen reader. -->
+    <p id="meeting-toast" class="meeting-toast" role="status" aria-live="polite" hidden></p>
   </section>
 
 </div>

@@ -61,7 +61,7 @@ mid=4 application —         ssrc_lines=0
 mid 连续 0..4，与 Layout 的 `["0","1","2","3"]` 对应，多出的一条 `application` 正是 Lint
 允许的那条（ADR 0005）。
 
-**踩到的一个部署坑，已写进设计文档 §9.3。** 媒体面的 `[rtc] externIP` 不设置时，answer 里的
+**踩到的一个部署坑，已写进设计文档 §9.5。** 媒体面的 `[rtc] externIP` 不设置时，answer 里的
 候选地址是 `1.0.0.127` 这种非法值（`SockUtil::get_local_ip` 读 `SIOCGIFCONF` 结果时的问题），
 浏览器连不上，ICE 永远停在 `new`。表现为**入会成功、本地预览正常、无任何报错，但谁也看不到
 谁**——最坏的一类失败，因为协商本身完全成功。实际部署必须显式写 `externIP`。
