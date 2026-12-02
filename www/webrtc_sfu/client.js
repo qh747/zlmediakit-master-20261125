@@ -2959,6 +2959,13 @@
     closeMenu();
   });
 
+  /* 窗口变窄后底条才放不下：重新量一次，图钉和居中才会跟着出现或消失。
+     A narrower window is when the strip stops fitting. Remeasure so pins and
+     centering follow. */
+  window.addEventListener('resize', function () {
+    if (session) renderLayout();
+  });
+
   btnLeave.addEventListener('click', function () {
     leaveMeeting('');
   });
