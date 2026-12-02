@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>会议</title>
+<link rel="icon" href="../logo.ico">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,8 +15,16 @@
        an invalid field is marked on its own. -->
   <section id="join-screen" class="join-screen">
     <div class="join-card">
-      <h1>加入会议</h1>
-      <p class="join-sub">填好三项即可入会。房间口令由服务端复核，填错会停在当前页。</p>
+      <!-- 通栏贴齐卡片上沿。标志在左，标题和提示叠在右侧。 -->
+      <!-- The band sits flush with the top of the card. The mark is on the left;
+           the title and hint stack on the right. -->
+      <header class="join-band">
+        <img class="join-logo" src="../logo.png" alt="ZLMediaKit">
+        <div class="join-copy">
+          <h1>加入会议</h1>
+          <p class="join-sub">填写房间名称、用户名称和房间口令。</p>
+        </div>
+      </header>
 
       <form id="join-form" novalidate>
         <div class="field">
