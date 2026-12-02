@@ -58,6 +58,10 @@ type Plane struct {
 	// Delete knobs: the bare status shape of delete_webrtc.
 	DeleteStatus int // default 0 → 200 with an empty body
 	DeleteBody   string
+	// HoldDelete, when non-nil, blocks the delete handler until the channel
+	// is closed. Shutdown tests use it to prove a stuck delete is abandoned
+	// at the deadline. Close it before the test returns so the handler exits.
+	HoldDelete <-chan struct{}
 
 	// getServerConfig knobs, all string values like the media plane's.
 	IcePort    string // default "0" (ICE disabled)
@@ -412,6 +416,12 @@ func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 
 func (f *Plane) handleDelete(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	f.mu.Lock()
+	hold := f.HoldDelete
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	// The real endpoint answers bare status codes with plain-text bodies:
 	// 200 with an empty body on success.
 	if f.DeleteStatus != 0 {

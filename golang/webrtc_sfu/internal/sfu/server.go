@@ -5,9 +5,15 @@
 package sfu
 
 import (
+	"context"
 	"crypto/subtle"
+	"errors"
 	"net/http"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -26,10 +32,16 @@ type server struct {
 	binds *bindGate
 	live  *liveness
 
-	// sessionsMu guards sessions: the registered WS delivery targets for
-	// seat_update fan-out, keyed by room_id + user_id.
+	// sessionsMu guards sessions, conns, and draining.
+	// sessions: the registered WS delivery targets for seat_update fan-out,
+	// keyed by room_id + user_id.
+	// conns: every upgraded WebSocket not yet through cleanup, joined or not.
+	// draining: drain has started, so a late upgrade is closed instead of served.
 	sessionsMu sync.Mutex
 	sessions   map[string]*session
+	conns      map[*session]struct{}
+	connsWG    sync.WaitGroup
+	draining   bool
 }
 
 func newServer(cfg config.Config) *server {
@@ -40,6 +52,7 @@ func newServer(cfg config.Config) *server {
 		binds:    newBindGate(),
 		live:     newLiveness(),
 		sessions: make(map[string]*session),
+		conns:    make(map[*session]struct{}),
 	}
 }
 
@@ -95,27 +108,153 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.Infof("ws connected %s", conn.RemoteAddr())
 	sess := &session{conn: conn, srv: s, outbox: newOutbox(outboxLimit)}
+	if !s.track(sess) {
+		conn.Close()
+		logger.Infof("ws rejected during shutdown %s", conn.RemoteAddr())
+		return
+	}
 	go sess.drainOutbox()
 	sess.run()
 }
 
-// Serve 启动服务并阻塞。它把原先 main.go 里的三步——起存活检测、装 handler、
-// 监听——收进库内，让 liveness 与 handler 保持私有。
-// Serve starts the service and blocks, keeping liveness and handler private.
+// shutdownTimeout bounds an intentional stop. The media-plane HTTP client has
+// no timeout of its own, so a stuck delete_webrtc must not keep the process up.
+const shutdownTimeout = 5 * time.Second
+
+// Serve 启动服务并阻塞，直到监听失败，或收到 SIGINT / SIGTERM 后完成退出。
+// 退出会关掉仍活着的 WebSocket，让每条连接自己的 cleanup 走 eager leave。
+// Serve starts the service and blocks until a listener fails or SIGINT /
+// SIGTERM starts shutdown. Shutdown closes live WebSockets so each
+// connection's own cleanup runs eager leave.
 func Serve(cfg config.Config) error {
+	return serve(cfg, nil)
+}
+
+// serve is Serve with an injectable signal source. A nil sigs installs
+// SIGINT and SIGTERM. Tests pass a channel so they never signal the process.
+func serve(cfg config.Config, sigs <-chan os.Signal) error {
 	s := newServer(cfg)
-	go s.live.run()
+	stopLive := make(chan struct{})
+	defer close(stopLive)
+	go s.live.run(stopLive)
+
 	h := s.handler()
+	httpSrv := &http.Server{Addr: cfg.Addr, Handler: h}
+	var tlsSrv *http.Server
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- http.ListenAndServe(cfg.Addr, h)
+		errCh <- httpSrv.ListenAndServe()
 	}()
 	if cfg.SSLAddr != "" {
+		tlsSrv = &http.Server{Addr: cfg.SSLAddr, Handler: h}
 		go func() {
-			errCh <- http.ListenAndServeTLS(cfg.SSLAddr, cfg.SSLPem, cfg.SSLPem, h)
+			errCh <- tlsSrv.ListenAndServeTLS(cfg.SSLPem, cfg.SSLPem)
 		}()
 	}
-	return <-errCh
+
+	if sigs == nil {
+		ch := make(chan os.Signal, 2)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		sigs = ch
+		defer signal.Stop(ch)
+	}
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigs:
+	}
+
+	// The second signal exits immediately. done lets the watcher go away when
+	// shutdown finishes on its own, so a single signal does not leak it.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-sigs:
+			logger.Errorf("shutdown: second signal, exiting")
+			os.Exit(0)
+		case <-done:
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	s.shutdown(ctx, httpSrv, tlsSrv)
+	return nil
+}
+
+// shutdown stops listeners and drains live WebSockets on the same deadline.
+// http.Server.Shutdown does not wait for hijacked WebSockets, so drain is
+// what runs leave.
+func (s *server) shutdown(ctx context.Context, servers ...*http.Server) {
+	var wg sync.WaitGroup
+	for _, srv := range servers {
+		if srv == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(srv *http.Server) {
+			defer wg.Done()
+			if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				logger.Errorf("shutdown: http: %v", err)
+			}
+		}(srv)
+	}
+	s.drain(ctx)
+	wg.Wait()
+}
+
+// track registers an upgraded session. It reports false once drain has
+// started; the caller closes that connection and does not serve it.
+func (s *server) track(sess *session) bool {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if s.draining {
+		return false
+	}
+	s.conns[sess] = struct{}{}
+	s.connsWG.Add(1)
+	return true
+}
+
+// untrack drops a session whose cleanup has finished. A session that was
+// never tracked is a no-op, so a double cleanup cannot unbalance the WaitGroup.
+func (s *server) untrack(sess *session) {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if _, ok := s.conns[sess]; !ok {
+		return
+	}
+	delete(s.conns, sess)
+	s.connsWG.Done()
+}
+
+// drain closes every live WebSocket and waits until each cleanup has
+// finished, or until ctx ends. Closing the socket unblocks that session's
+// read loop; leave runs there, not on the caller.
+func (s *server) drain(ctx context.Context) {
+	s.sessionsMu.Lock()
+	s.draining = true
+	conns := make([]*session, 0, len(s.conns))
+	for sess := range s.conns {
+		conns = append(conns, sess)
+	}
+	s.sessionsMu.Unlock()
+	for _, sess := range conns {
+		sess.conn.Close()
+	}
+	finished := make(chan struct{})
+	go func() {
+		s.connsWG.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		logger.Infof("shutdown: sessions closed")
+	case <-ctx.Done():
+		logger.Errorf("shutdown: deadline exceeded, abandoning remaining sessions")
+	}
 }
 
 // NewHandler 返回服务的 http.Handler，供需要在已绑定 listener 上起服务的调用方

@@ -35,8 +35,14 @@ func main() {
 	}
 	logger.Infof("start config %s http %s https %s zlm %s www %s max_peers %d room_password %s log %s",
 		cfg.Path, cfg.Addr, https, cfg.ZLMURL, cfg.WWW, cfg.MaxPeers, password, cfg.Log.Dir)
-	if err := sfu.Serve(cfg); err != nil {
+	err = sfu.Serve(cfg)
+	if err != nil {
 		logger.Errorf("serve: %v", err)
+	}
+	// os.Exit skips defers, so the file channel is closed on the way out.
+	// A second signal calls os.Exit itself and does not reach this line.
+	logger.Close()
+	if err != nil {
 		os.Exit(1)
 	}
 }

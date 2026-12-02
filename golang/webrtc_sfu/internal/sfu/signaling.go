@@ -60,6 +60,9 @@ func (s *session) run() {
 // whose WebSocket dies without a leave is not held until a read deadline
 // expires unnoticed — and then the connection itself is torn down.
 func (s *session) cleanup() {
+	// untrack runs last, after leave, so a process drain waiting on the
+	// connection set does not return while delete_webrtc is still in flight.
+	defer s.srv.untrack(s)
 	remote := s.conn.RemoteAddr().String()
 	roomID, userID := s.roomID, s.userID
 	s.leave()

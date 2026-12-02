@@ -205,13 +205,18 @@ func (l *liveness) Available() bool {
 	return l.available
 }
 
-// run is the production checker loop: one check per keepaliveInterval, for
-// the process lifetime. Tests never start it; they drive check directly.
-func (l *liveness) run() {
+// run is the production checker loop: one check per keepaliveInterval until
+// stop is closed. Tests never start it; they drive check directly.
+func (l *liveness) run(stop <-chan struct{}) {
 	ticker := time.NewTicker(keepaliveInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		l.check()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			l.check()
+		}
 	}
 }
 
