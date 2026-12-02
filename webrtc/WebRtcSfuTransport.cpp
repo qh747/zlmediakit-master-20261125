@@ -386,12 +386,22 @@ void WebRtcSfuTransport::switchSeatTracksLocked(const SeatBinding &binding, cons
     }
 }
 
+// 拆掉一个座位的两条 reader，并清掉消息中继标记。标记留着的话，reader 已经没了，
+// 下次挂上时会以为中继还在、谁也不装，这条座位上的聊天就停了。
+// Drop both readers of a seat and clear the message-relay flag. Leaving the flag
+// set after the readers are gone makes the next attach believe the relay is still
+// live and install it on nobody, so chat on this seat stops.
+static void dropSeatReaders(WebRtcSfuTransport::SeatBinding &binding) {
+    binding.video_reader.reset();
+    binding.audio_reader.reset();
+    binding.message_relay = false;
+}
+
 void WebRtcSfuTransport::detachSeatLocked(SeatBinding &binding) {
     // 先断读，再通知校正器：下一次绑定源的首包才会被当作“源切换”
     // Detach the readers first, then notify the corrector, so that the first packet of
     // the next bound source is treated as a source switch
-    binding.video_reader.reset();
-    binding.audio_reader.reset();
+    dropSeatReaders(binding);
     binding.source.reset();
     // 声明一并清掉：这是"座位空出去"，与源注销时只清缓存不同（见 reconcileSeatLocked）
     // The declaration goes too: this is "the seat emptied out", unlike a source
@@ -473,32 +483,39 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 strong_self->onSendRtp(out, ++i == pkt->size(), false, track, nullptr, &rtp_id, &mid);
             });
         });
-        // 会议 datachannel：这个人发来的消息就出现在这颗源的 ring 上（design.md
-        // §7.6.1）。与 setReadCB 并排挂同一个 reader，两者互不影响——ring 的 RTP
-        // 与消息走同一套 dispatcher 分发。
-        // Conference datachannel: a message from this person appears on this source's
-        // ring (design.md §7.6.1). Attached alongside setReadCB on the same reader; the
-        // two do not interfere because the ring dispatches RTP and messages through the
-        // same dispatcher.
-        reader->setMessageCB([weak_self](const toolkit::Any &data) {
-            auto strong_self = weak_self.lock();
-            if (!strong_self) {
-                return;
-            }
-            if (!data.is<toolkit::Buffer>()) {
-                WarnL << "datachannel from " << strong_self->_media_info.shortUrl()
-                      << " dropped: unexpected payload type " << data.type_name();
-                return;
-            }
-            auto &buffer = data.get<toolkit::Buffer>();
-            // PPID 51 是 RFC 8832 §8.3 的 string 类型：浏览器据此把 onmessage 的
-            // 载荷当字符串给出，前端才能直接 JSON.parse。仓库里 WebRtcTalk.cpp 与
-            // WebRtcPlayer.cpp 用的是同一个值。
-            // PPID 51 is the string type from RFC 8832 §8.3: the browser uses it to
-            // hand onmessage a string, which the front end can JSON.parse directly.
-            // WebRtcTalk.cpp and WebRtcPlayer.cpp in this repo use the same value.
-            strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
-        });
+        // 会议 datachannel 中继只装在该座位一个活着的 reader 上（design.md §7.6.1）。
+        // sendMessage 会调用每一个 reader 的 onMessage，视频和音频都装就会把同一条
+        // 聊天或状态自报 sendDatachannel 两次。先挂上的 reader 拿走中继；后补上的
+        // 另一条轨不再装，它的 onMessage 保持 RingReader 的默认空函数。RTP 的
+        // setReadCB 仍是两条各管各的。
+        // The conference datachannel relay lives on one live reader of this seat
+        // (design.md §7.6.1). sendMessage invokes every reader's onMessage, so
+        // installing it on both video and audio would sendDatachannel the same chat
+        // or state frame twice. The reader that attaches first takes the relay; a
+        // track attached later does not, and its onMessage stays the RingReader
+        // default no-op. Each track still has its own setReadCB for RTP.
+        if (!binding.message_relay) {
+            binding.message_relay = true;
+            reader->setMessageCB([weak_self](const toolkit::Any &data) {
+                auto strong_self = weak_self.lock();
+                if (!strong_self) {
+                    return;
+                }
+                if (!data.is<toolkit::Buffer>()) {
+                    WarnL << "datachannel from " << strong_self->_media_info.shortUrl()
+                          << " dropped: unexpected payload type " << data.type_name();
+                    return;
+                }
+                auto &buffer = data.get<toolkit::Buffer>();
+                // PPID 51 是 RFC 8831 §8 的 WebRTC String：浏览器据此把 onmessage 的
+                // 载荷当字符串给出，前端才能直接 JSON.parse。仓库里 WebRtcTalk.cpp 与
+                // WebRtcPlayer.cpp 用的是同一个值。
+                // PPID 51 is WebRTC String from RFC 8831 §8: the browser uses it to
+                // hand onmessage a string, which the front end can JSON.parse directly.
+                // WebRtcTalk.cpp and WebRtcPlayer.cpp in this repo use the same value.
+                strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
+            });
+        }
     };
 
     attach_track(TrackVideo, binding.video_mid, binding.video_reader, binding.rtp_id);
@@ -551,8 +568,7 @@ void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBin
         // strong reference, or a reconnecting publisher would find the old object and be
         // told "already publishing". detachSeatLocked is deliberately not used here: it
         // also clears rtp_id, which would read as unbinding a seat that is still declared.
-        binding.video_reader.reset();
-        binding.audio_reader.reset();
+        dropSeatReaders(binding);
         binding.source.reset();
         return;
     }
@@ -586,8 +602,7 @@ void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBin
         // integration tests count as a substring.
         WarnL << "[seat=" << seat_id << "] reconcile source_switch rtp_id=" << binding.rtp_id;
         switchSeatTracksLocked(binding, binding.rtp_id);
-        binding.video_reader.reset();
-        binding.audio_reader.reset();
+        dropSeatReaders(binding);
     }
     binding.source = src;
     attachReadersLocked(binding);

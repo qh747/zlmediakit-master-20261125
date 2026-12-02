@@ -516,12 +516,20 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const std::string &rid, Rt
 | 方向 | 做法 |
 | --- | --- |
 | 发送 | 对自己那颗 `_uplink_src` 调 `broadcastMessage`，房间里其他成员的座位 reader 就会收到 |
-| 接收 | 在座位 reader 上 `setMessageCB`，与已有的 `setReadCB` 并排挂同一个 reader |
+| 接收 | 一个座位只让一个活着的 reader 挂 `setMessageCB`；两条轨的 `setReadCB` 照旧各管各的 |
 
 `RingBuffer::sendMessage` 会遍历每个 poller 上的每个 reader
 （`3rdpart/ZLToolKit/src/Util/RingBuffer.h:406`），而 `_RingStorage` 用 `weak_ptr` 管理
 reader 并自动清理死条目。所以「谁在房间里」「成员断开后不再投递」这两件事**已经实现了**，
 本次不需要重复造。`WebRtcTalk.cpp:116` 与 `WebRtcPlayer.cpp:258` 用的是同一套。
+
+这条遍历也是聊天只装一个回调的原因。一个座位的视频 reader 和音频 reader 挂在同一颗
+ring 上，`sendMessage` 会调用每一个 reader 的 `onMessage`。两条都装 `setMessageCB`
+时，同一条聊天或状态自报会被 `sendDatachannel` 两次，其他客户端的列表里就出现重复的
+两行。所以中继只装在该座位当前活着的一个 reader 上：先挂上的拿走，后补挂的另一条轨
+不再装；没装回调的 reader 保持默认的空 `onMessage`。两条 reader 都被拆掉（离座、源注销、
+换源）时清掉这个标记，否则下一次挂上时会以为中继还在、谁也不装，聊天会停。没有 reader
+的座位不投递。一个远端成员在别人的 Layout 里只占一个座位，所以每个其他客户端看到一行。
 
 用 `broadcastMessage` 前**必须先判 `getRing()` 非空**。`RtspMediaSource::broadcastMessage`
 是 `assert(_ring)`，而 ZLM 的 `assert` 是抛 `AssertFailedException` 的宏，release 下也生效；

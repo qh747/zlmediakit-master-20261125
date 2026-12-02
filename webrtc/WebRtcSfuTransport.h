@@ -65,6 +65,14 @@ public:
         // reconnecting publisher would find the old object and be told "already publishing".
         std::weak_ptr<RtspMediaSource> source;
         RtspMediaSource::RingType::RingReader::Ptr video_reader, audio_reader;
+        // 该座位是否已有一个活着的 reader 带走 datachannel 中继。sendMessage 会走进
+        // 每一个 reader，两条轨都装回调就会把同一条聊天投递两次。只在两条 reader
+        // 都被拆掉时清掉，否则下次挂上时会以为中继还在、谁也不装。
+        // Whether one live reader of this seat already carries the datachannel relay.
+        // sendMessage walks every reader, so a callback on both tracks delivers one
+        // chat line twice. Cleared only when both readers are dropped; otherwise the
+        // next attach would believe the relay is still live and install it on nobody.
+        bool message_relay = false;
     };
 
     /**

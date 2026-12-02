@@ -75,6 +75,10 @@ A Seat Declaration and its Resolution are orthogonal: `bound` reports the former
 A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
 _Avoid_: 参会者对象, peer
 
+**Chat message**
+A line of text one **Member** addresses to the other **Members** of the same **Room**.
+_Avoid_: 消息
+
 **Takeover**
 A Member reconnecting with a `userId` that is still recorded in the Room: their previous transport is deleted, and they are re-joined into the same Seat rather than refused. Takeover is what makes a dropped connection recoverable without leaking a Seat.
 _Avoid_: 重连, DUPLICATE_USER
