@@ -150,11 +150,37 @@
     return { pinned: pinned, stage: pinned, strip: strip, grid: false };
   }
 
+  /*
+   * 底条的显示顺序。frontIDs 是图钉，下标 0 是最新钉上的，排在最前。不在底条里的
+   * id（已经离开，或正占着大窗）直接忽略。其余人保持调用方原来的顺序。
+   *
+   * Strip display order. frontIDs are the pins; index 0 is the most recently pinned and
+   * leads. An id that is not in the strip (they left, or they are on the stage) is
+   * ignored. Everyone else keeps the caller's order.
+   */
+  function orderStrip(stripIDs, frontIDs) {
+    var ids = stripIDs || [];
+    var front = frontIDs || [];
+    var seen = {};
+    var out = [];
+    front.forEach(function (id) {
+      if (ids.indexOf(id) >= 0 && !seen[id]) {
+        seen[id] = true;
+        out.push(id);
+      }
+    });
+    ids.forEach(function (id) {
+      if (!seen[id]) out.push(id);
+    });
+    return out;
+  }
+
   return {
     columnsFor: columnsFor,
     rowsFor: rowsFor,
     gridFor: gridFor,
     nextPinned: nextPinned,
     viewFor: viewFor,
+    orderStrip: orderStrip,
   };
 });

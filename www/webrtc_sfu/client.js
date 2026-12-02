@@ -62,8 +62,14 @@
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
   var btnLeave = document.getElementById('btn-leave');
+  var btnLabels = document.getElementById('btn-labels');
+  var btnTheme = document.getElementById('btn-theme');
   var btnMic = document.getElementById('btn-mic');
   var btnCam = document.getElementById('btn-cam');
+  var btnMicDevice = document.getElementById('btn-mic-device');
+  var btnCamDevice = document.getElementById('btn-cam-device');
+  var btnTier = document.getElementById('btn-tier');
+  var menuPop = document.getElementById('menu-pop');
   var selectTier = document.getElementById('select-tier');
   var selectMic = document.getElementById('select-mic');
   var selectCam = document.getElementById('select-cam');
@@ -490,8 +496,12 @@
     /* 麦克风：没有音轨就禁用并说明。aria-pressed 表达「已静音」，读屏据此播报。
        Microphone: disabled with no audio track, and aria-pressed carries "muted" so a
        screen reader announces the state. */
+    /* 开启：图标整体绿色。关掉：图标整体红色。没有音轨是禁用，不涂红。
+       Live: the icon itself is green. Off: the icon itself is red. No audio track is
+       disabled and stays uncoloured. */
     btnMic.disabled = !session.audioTrack;
-    btnMic.classList.toggle('on', !session.micOn);
+    btnMic.classList.toggle('live', !!session.audioTrack && session.micOn);
+    btnMic.classList.toggle('off', !!session.audioTrack && !session.micOn);
     btnMic.setAttribute('aria-pressed', session.micOn ? 'false' : 'true');
     btnMic.querySelector('.meeting-btn-text').textContent = session.micOn ? '麦克风' : '已静音';
 
@@ -499,7 +509,8 @@
        Camera: disabled with no video track. Once off the button stays clickable so the
        user can turn it back on. */
     btnCam.disabled = !session.tiers;
-    btnCam.classList.toggle('on', !session.camOn);
+    btnCam.classList.toggle('live', !!session.tiers && session.camOn);
+    btnCam.classList.toggle('off', !!session.tiers && !session.camOn);
     btnCam.setAttribute('aria-pressed', session.camOn ? 'false' : 'true');
     btnCam.querySelector('.meeting-btn-text').textContent = session.camOn ? '摄像头' : '摄像头关';
 
@@ -2532,7 +2543,25 @@
     });
 
     var view = SfuLayout.viewFor(order, session.pinned);
-    session.pinned = view.pinned;
+    /* 正好两人且还没点过：默认对方在大窗。不把这个默认写进 pinned，点过之后才记住。
+       Exactly two people and nothing clicked yet: the other person takes the stage.
+       That default is not stored in pinned; a click is what remembers it. */
+    if (order.length === 2 && view.grid) {
+      var fallback = order[0] === 'local' && order.length > 1 ? order[1] : order[0];
+      view = SfuLayout.viewFor(order, fallback);
+    } else {
+      session.pinned = view.pinned;
+    }
+
+    order.forEach(function (id) {
+      byID[id].classList.remove('pip-float');
+      byID[id].style.left = '';
+      byID[id].style.top = '';
+      byID[id].style.right = '';
+      byID[id].style.bottom = '';
+      var oldPin = byID[id].querySelector('.tile-pin');
+      if (oldPin) oldPin.remove();
+    });
 
     if (view.grid) {
       stageView.hidden = true;
@@ -2559,16 +2588,47 @@
     stage.textContent = '';
     strip.textContent = '';
     stage.appendChild(byID[view.stage]);
-    view.strip.forEach(function (id) { strip.appendChild(byID[id]); });
 
-    /* 主舞台只有一个窗格，它是 flex 里撑满的那个；胶片条是一行横向列表，列数按成员数。
-       网格此时是隐藏的，所以不再算网格几何——算了也不会显示，只会让下一份断言读到
-       一个与当前视图无关的列数。
-       The stage holds one tile that fills the flex area; the strip is a single horizontal
-       row whose column count follows its members. The grid is hidden now, so its geometry is
-       no longer computed: it would not show, and it would only make the next assertion read a
-       column count unrelated to what is on screen. */
-    strip.style.gridTemplateColumns = 'repeat(' + Math.max(1, view.strip.length) + ', minmax(0, 1fr))';
+    /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。
+       Two people: the small window sits on the stage's bottom-right (or wherever it was
+       dragged). There is no strip. */
+    if (order.length === 2 && view.strip.length === 1) {
+      var pip = byID[view.strip[0]];
+      pip.classList.add('pip-float');
+      stage.appendChild(pip);
+      if (session.pip) {
+        var bounds = stage.getBoundingClientRect();
+        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - 300 - 8)));
+        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - 169 - 8)));
+        pip.style.left = px + 'px';
+        pip.style.top = py + 'px';
+        pip.style.right = 'auto';
+        pip.style.bottom = 'auto';
+      }
+      strip.hidden = true;
+      return;
+    }
+
+    strip.hidden = false;
+    var stripIDs = SfuLayout.orderStrip(view.strip, session.frontPins);
+    stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
+    /* 小窗固定 360px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
+       Small windows stay 360px. They center when they fit; past that the strip scrolls
+       and each small window grows a pin. */
+    var need = stripIDs.length * 360 + Math.max(0, stripIDs.length - 1) * 10;
+    var scrolling = need > strip.clientWidth + 1;
+    strip.classList.toggle('is-scroll', scrolling);
+    if (scrolling) {
+      stripIDs.forEach(function (id) {
+        var pin = document.createElement('button');
+        pin.type = 'button';
+        pin.className = 'tile-pin' + (session.frontPins.indexOf(id) >= 0 ? ' on' : '');
+        pin.setAttribute('data-pin', id);
+        pin.setAttribute('aria-label', session.frontPins.indexOf(id) >= 0 ? '取消固定' : '固定到最前');
+        pin.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v2l-1 5h3v2h-5.2L12 20l-.8-7H6v-2h3L8 6z"/></svg>';
+        byID[id].appendChild(pin);
+      });
+    }
   }
 
   /* ---------------- 信令 ---------------- */
@@ -2607,6 +2667,14 @@
                    The pinned tile's identity. Purely local: never signalled, never restored
                    on rejoin. */
                 pinned: null,
+                /* 底条图钉，下标 0 是最新钉上的。只影响显示顺序，不进信令。
+                   Strip pins. Index 0 is the most recently pinned. Display order only,
+                   never signalled. */
+                frontPins: [],
+                /* 两人画中画的位置，舞台宽高的比例。null 表示默认右下角。
+                   Two-person picture-in-picture position, as fractions of the stage.
+                   null is the default bottom-right corner. */
+                pip: null,
                 /* 聊天通道。整场会议只有一条，见 startMeeting。
                    The chat channel. There is exactly one for the whole meeting; see
                    startMeeting. */
@@ -2789,6 +2857,108 @@
     connect(roomID, userID, token);
   });
 
+  var pipDrag = null;
+  document.addEventListener('pointerdown', function (event) {
+    var tile = event.target.closest('.pip-float');
+    if (!tile || !session || event.target.closest('.tile-pin')) return;
+    var rect = tile.getBoundingClientRect();
+    pipDrag = {
+      pointer: event.pointerId,
+      dx: event.clientX - rect.left,
+      dy: event.clientY - rect.top,
+      x0: event.clientX,
+      y0: event.clientY,
+      moved: false,
+      tile: tile
+    };
+    try { tile.setPointerCapture(event.pointerId); } catch (err) {}
+  });
+  document.addEventListener('pointermove', function (event) {
+    if (!pipDrag || (event.pointerId && pipDrag.pointer && event.pointerId !== pipDrag.pointer)) return;
+    if (Math.abs(event.clientX - pipDrag.x0) + Math.abs(event.clientY - pipDrag.y0) > 5) pipDrag.moved = true;
+    if (!pipDrag.moved) return;
+    var bounds = stage.getBoundingClientRect();
+    var x = event.clientX - pipDrag.dx - bounds.left;
+    var y = event.clientY - pipDrag.dy - bounds.top;
+    x = Math.max(8, Math.min(x, Math.max(8, bounds.width - pipDrag.tile.offsetWidth - 8)));
+    y = Math.max(8, Math.min(y, Math.max(8, bounds.height - pipDrag.tile.offsetHeight - 8)));
+    session.pip = { x: x / bounds.width, y: y / bounds.height };
+    pipDrag.tile.style.left = x + 'px';
+    pipDrag.tile.style.top = y + 'px';
+    pipDrag.tile.style.right = 'auto';
+    pipDrag.tile.style.bottom = 'auto';
+  });
+  document.addEventListener('pointerup', function (event) {
+    if (!pipDrag || (event.pointerId && pipDrag.pointer && event.pointerId !== pipDrag.pointer)) return;
+    if (pipDrag.moved) pipDrag.tile.dataset.dragged = '1';
+    pipDrag = null;
+  });
+
+  function closeMenu() {
+    menuPop.hidden = true;
+    menuPop.textContent = '';
+    [btnMicDevice, btnCamDevice, btnTier].forEach(function (button) {
+      if (button) button.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function openMenu(button, select) {
+    if (!select || select.disabled) return;
+    if (button.getAttribute('aria-expanded') === 'true') { closeMenu(); return; }
+    closeMenu();
+    Array.prototype.forEach.call(select.options, function (option) {
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'menu-opt' + (option.value === select.value ? ' on' : '');
+      item.textContent = option.textContent;
+      item.addEventListener('click', function () {
+        select.value = option.value;
+        select.dispatchEvent(new Event('change'));
+        closeMenu();
+      });
+      menuPop.appendChild(item);
+    });
+    menuPop.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    var rect = button.getBoundingClientRect();
+    var width = menuPop.offsetWidth || 220;
+    var left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    var top = rect.top - menuPop.offsetHeight - 8;
+    if (top < 8) top = rect.bottom + 8;
+    menuPop.style.left = left + 'px';
+    menuPop.style.top = top + 'px';
+  }
+
+  function remember(key, value) {
+    try { localStorage.setItem(key, value); } catch (err) {}
+  }
+
+  btnLabels.addEventListener('click', function () {
+    var on = document.documentElement.getAttribute('data-labels') !== 'on';
+    document.documentElement.setAttribute('data-labels', on ? 'on' : 'off');
+    btnLabels.setAttribute('aria-pressed', on ? 'true' : 'false');
+    remember('sfu-labels', on ? 'on' : 'off');
+  });
+  btnLabels.setAttribute('aria-pressed', document.documentElement.getAttribute('data-labels') === 'on' ? 'true' : 'false');
+
+  btnTheme.addEventListener('click', function () {
+    var next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    btnTheme.querySelector('.meeting-btn-text').textContent = next === 'light' ? '明亮' : '黑暗';
+    remember('sfu-theme', next);
+  });
+  btnTheme.querySelector('.meeting-btn-text').textContent =
+    document.documentElement.getAttribute('data-theme') === 'light' ? '明亮' : '黑暗';
+
+  btnMicDevice.addEventListener('click', function () { openMenu(btnMicDevice, selectMic); });
+  btnCamDevice.addEventListener('click', function () { openMenu(btnCamDevice, selectCam); });
+  btnTier.addEventListener('click', function () { openMenu(btnTier, selectTier); });
+  document.addEventListener('click', function (event) {
+    if (menuPop.hidden) return;
+    if (event.target.closest('#menu-pop, #btn-mic-device, #btn-cam-device, #btn-tier')) return;
+    closeMenu();
+  });
+
   btnLeave.addEventListener('click', function () {
     leaveMeeting('');
   });
@@ -2877,15 +3047,44 @@
     /* 顶栏、提示条与聊天面板不参与 pin：它们里的按钮点一下不该改变布局。
        The top bar, notice and chat panel take no part in pinning: a click on their controls
        must not change the layout. */
-    if (event.target.closest('.meeting-top, .meeting-toast, .chat-panel')) return;
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .chat-panel, .menu-pop')) return;
+
+    var pin = event.target.closest('[data-pin]');
+    if (pin) {
+      var pinnedID = pin.getAttribute('data-pin');
+      var at = session.frontPins.indexOf(pinnedID);
+      if (at >= 0) session.frontPins.splice(at, 1);
+      else session.frontPins.unshift(pinnedID);
+      renderLayout();
+      strip.scrollLeft = 0;
+      return;
+    }
 
     var tile = event.target.closest('.tile');
     if (!tile || tile.hidden) return;
+    if (tile.dataset.dragged === '1') {
+      delete tile.dataset.dragged;
+      return;
+    }
 
     var id = tileIDOf(tile);
     if (!id) return;
 
-    session.pinned = SfuLayout.nextPinned(session.pinned, id);
+    var visible = visibleTiles();
+    if (visible.length === 2) {
+      var current = session.pinned;
+      if (!current || visible.every(function (t) { return t.id !== current; })) {
+        current = visible[0].id === 'local' && visible[1] ? visible[1].id : visible[0].id;
+      }
+      if (id === current) {
+        var other = visible[0].id === id ? visible[1].id : visible[0].id;
+        session.pinned = other;
+      } else {
+        session.pinned = id;
+      }
+    } else {
+      session.pinned = SfuLayout.nextPinned(session.pinned, id);
+    }
     renderLayout();
   });
 

@@ -191,6 +191,43 @@ test('viewFor keeps the caller\'s order', () => {
   assert.deepStrictEqual(view.strip, ['local', 'alice']);
 });
 
+test('a newly pinned strip id moves to the front and the rest keep their order', () => {
+  // 图钉是显示顺序，不是另一套成员关系。新钉的排到最前，没钉的仍按调用方原来的顺序。
+  // The pin is a display order, not a second membership. The newly pinned id leads; the
+  // unpinned ids stay in the caller's order.
+  assert.deepStrictEqual(
+    layout.orderStrip(['local', 'bob', 'carol', 'dave'], ['carol']),
+    ['carol', 'local', 'bob', 'dave']
+  );
+});
+
+test('unpinning restores the caller order', () => {
+  // 取消固定就是不再把这个 id 放进前置列表，底条回到原来的顺序。
+  // Unpinning is an empty front list: the strip returns to the caller's order.
+  assert.deepStrictEqual(
+    layout.orderStrip(['local', 'bob', 'carol'], []),
+    ['local', 'bob', 'carol']
+  );
+});
+
+test('a front id that is not in the strip is ignored', () => {
+  // 被钉的人可能已经离开底条（比如换成了大窗）。不在底条里的 id 不能占一个空位。
+  // The pinned person may have left the strip (they took the stage). An id absent from
+  // the strip must not leave an empty slot.
+  assert.deepStrictEqual(
+    layout.orderStrip(['local', 'bob'], ['ghost', 'bob']),
+    ['bob', 'local']
+  );
+});
+
+test('orderStrip does not mutate its inputs', () => {
+  const strip = ['local', 'bob'];
+  const front = ['bob'];
+  layout.orderStrip(strip, front);
+  assert.deepStrictEqual(strip, ['local', 'bob']);
+  assert.deepStrictEqual(front, ['bob']);
+});
+
 test('viewFor does not mutate its input', () => {
   // 输入是渲染层持有的数组；改动它会让下一次重排基于被污染的数据。
   // The input is the array the renderer holds; mutating it would poison the next relayout.

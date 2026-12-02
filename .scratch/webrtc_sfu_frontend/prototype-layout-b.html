@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原型 · B 布局细化</title>
+<!--
+  原型，不是产品代码。假人，不连信令，不碰摄像头。双击这个文件就能开。
+
+  在试什么：已经选定的 B（小窗居中）再改一版。舞台规则三套相同，只让标题和底栏的结构不同：
+    A  logo 和标题合成一组居中，底栏占一行
+    B  logo 在左，标题几何居中，底栏是悬浮胶囊
+    C  logo 在标题上方，底栏通栏，按钮居中
+
+  三套共同的规则：
+    右上角只留「是否显示文字」、主题、离开。默认不显示文字，按钮只剩图标。
+    其余按钮在画面下方居中，顺序是麦克风、摄像头、分辨率、设备、聊天。
+    两人时小窗可拖。三人以上大窗和小窗间距 8px，小窗 360×202，不缩小；
+    放不下就出横向滚动条，这时小窗右上角有图钉，钉住的排到最前。
+    聊天窗宽 460。logo 图是白底，所以垫了一块白底圆角。
+
+  切换：?variant=A|B|C ，底部条左右箭头，或键盘 ← →。
+  其他：?n=1..9 &focus=p1 &theme=dark|light &text=1
+-->
+<style>
+  :root { --radius: 20px; --tile-w: 360px; --tile-h: 202px; --gap: 8px; }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b0e14; --bar: #121722; --tile: #1a2130; --tile-2: #232b3b;
+    --text: #e8ecf3; --muted: #93a2b9; --line: rgba(255,255,255,.1);
+    --btn: rgba(255,255,255,.06); --btn-hover: rgba(255,255,255,.12);
+    --pop: #1a2130; --pop-hover: rgba(255,255,255,.08);
+    --danger: #d4483d; --accent: #5b9dff; --accent-soft: rgba(91,157,255,.18);
+    --shadow: 0 16px 40px rgba(0,0,0,.45); --name: rgba(8,10,16,.72);
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #e7edf5; --bar: #ffffff; --tile: #f7f9fc; --tile-2: #e4ebf4;
+    --text: #1b2433; --muted: #5c6b82; --line: rgba(20,32,51,.12);
+    --btn: #eef2f8; --btn-hover: #e2e8f2;
+    --pop: #ffffff; --pop-hover: #f2f5fa;
+    --danger: #d4483d; --accent: #2f6fe0; --accent-soft: rgba(47,111,224,.12);
+    --shadow: 0 16px 36px rgba(28,39,58,.16); --name: rgba(255,255,255,.92);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                 "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.45;
+    background: var(--bg); color: var(--text); overflow: hidden;
+  }
+  button, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; padding: 0; }
+  #root {
+    height: 100%; min-height: 0;
+    display: flex; flex-direction: column;
+    padding-bottom: 112px;
+  }
+  .top {
+    position: relative;
+    flex: 0 0 auto;
+    min-height: 64px;
+    display: flex; align-items: center; justify-content: center;
+    padding: 8px 16px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--line);
+  }
+  body.v-c .top { min-height: 96px; }
+  .top-side {
+    position: absolute; top: 0; bottom: 0;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .top-side.left { left: 16px; }
+  .top-side.right { right: 16px; }
+  .lockup { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .lockup.stack { flex-direction: column; gap: 4px; }
+  .center-title {
+    position: absolute; left: 50%; top: 50%;
+    transform: translate(-50%, -50%);
+    text-align: center; pointer-events: none;
+  }
+  .titles { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
+  .lockup.stack .titles, .center-title .titles { align-items: center; }
+  .title { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .logo-plate {
+    display: inline-flex; align-items: center;
+    height: 40px; padding: 3px 8px; border-radius: 10px; background: #fff;
+  }
+  body.v-c .logo-plate { height: 34px; }
+  .logo-plate img { height: 100%; width: auto; display: block; }
+
+  .host {
+    flex: 1; min-height: 0;
+    display: flex; flex-direction: column;
+    padding: 12px 16px;
+  }
+  body.v-b .host { padding-bottom: 84px; }
+  .host > * { flex: 1; min-height: 0; }
+
+  .foot {
+    flex: 0 0 auto;
+    min-height: 64px;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 10px 16px;
+    background: var(--bar);
+    border-top: 1px solid var(--line);
+    overflow-x: auto;
+  }
+  body.v-b .foot {
+    position: fixed; left: 50%; bottom: 124px;
+    transform: translateX(-50%);
+    width: max-content; max-width: calc(100vw - 24px);
+    min-height: 0; padding: 8px;
+    border: 1px solid var(--line); border-radius: 18px;
+    box-shadow: var(--shadow); z-index: 30;
+  }
+
+  .tool {
+    height: 36px; padding: 0 12px 0 10px; border-radius: 12px;
+    display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
+    background: var(--btn); color: var(--text); white-space: nowrap;
+  }
+  .tool:hover { background: var(--btn-hover); }
+  .tool[aria-expanded="true"], .tool.on { background: var(--accent-soft); color: var(--accent); }
+  .tool.danger { background: var(--danger); color: #fff; }
+  .tool svg, .glyph { flex: 0 0 auto; }
+  .glyph { width: 16px; text-align: center; font-weight: 700; font-size: 13px; }
+  .icons .lab { display: none; }
+  .icons .tool { width: 36px; padding: 0; justify-content: center; }
+  .icons .tool.has-chev { width: auto; padding: 0 8px; }
+
+  .tile {
+    position: relative; min-width: 0; min-height: 0;
+    border-radius: var(--radius); overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--tile); border: 1px solid var(--line); color: inherit; text-align: left;
+  }
+  .tile:hover { border-color: var(--accent); }
+  .tile.speaking { box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft); }
+  .av {
+    width: 72px; height: 72px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 26px; font-weight: 700; background: var(--av); color: #fff;
+  }
+  .tile.small .av { width: 40px; height: 40px; font-size: 15px; }
+  .tile.cam-off .av { opacity: .45; background: transparent; color: var(--muted); box-shadow: inset 0 0 0 1.5px currentColor; }
+  .q {
+    position: absolute; top: 10px; right: 10px; width: 8px; height: 8px; border-radius: 50%;
+    box-shadow: 0 0 0 2px var(--tile);
+  }
+  .tile.has-pin .q { left: 10px; right: auto; }
+  .q.good { background: #3fc27f; } .q.fair { background: #e0a341; } .q.poor { background: #e0574b; }
+  .meta {
+    position: absolute; left: 10px; right: 10px; bottom: 8px;
+    display: flex; align-items: center; gap: 6px; pointer-events: none;
+  }
+  .name, .flag {
+    padding: 2px 8px; border-radius: 999px; background: var(--name); color: var(--text);
+    font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  html[data-theme="light"] .name, html[data-theme="light"] .flag { color: #1b2433; }
+  .flag.mute { background: rgba(230,178,60,.22); color: #a8740d; }
+  html[data-theme="dark"] .flag.mute { color: #e6b23c; }
+  .flag.speak { background: var(--accent-soft); color: var(--accent); }
+  .hint {
+    position: absolute; left: 0; right: 0; bottom: 36px; text-align: center;
+    font-size: 12px; color: var(--muted); opacity: 0; pointer-events: none;
+  }
+  .tile:hover .hint { opacity: 1; }
+  .pin {
+    position: absolute; top: 8px; right: 8px; z-index: 2;
+    width: 26px; height: 26px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--name); color: var(--text);
+  }
+  .pin.on { background: var(--accent); color: #fff; }
+
+  .grid { display: grid; gap: 12px; }
+  .pin-view { display: flex; flex-direction: column; gap: var(--gap); }
+  .pin-view .stage { flex: 1; min-height: 0; display: flex; }
+  .pin-view .stage > .tile { flex: 1; }
+  .strip {
+    flex: 0 0 var(--tile-h); height: var(--tile-h);
+    display: flex; align-items: center; gap: 10px;
+    overflow-x: auto; overflow-y: hidden; min-height: 0;
+    scrollbar-width: thin; scrollbar-color: var(--muted) transparent;
+  }
+  .strip.center { justify-content: center; }
+  .strip.start { justify-content: flex-start; }
+  .strip > .tile { flex: 0 0 var(--tile-w); width: var(--tile-w); height: var(--tile-h); }
+  .pip { position: relative; display: flex; }
+  .pip > .tile.large { flex: 1; }
+  .pip > .float {
+    position: absolute; right: 16px; bottom: 16px; z-index: 2;
+    width: 300px; height: 169px; box-shadow: var(--shadow);
+    touch-action: none; cursor: grab;
+  }
+  .pip > .float:active { cursor: grabbing; }
+
+  .pop { position: fixed; z-index: 40; width: 280px; }
+  .pop.wide { width: 460px; }
+  .pop[hidden] { display: none; }
+  .pop-card {
+    background: var(--pop); color: var(--text);
+    border: 1px solid var(--line); border-radius: 16px;
+    box-shadow: var(--shadow); padding: 8px;
+  }
+  .pop-title { padding: 6px 10px 8px; font-size: 12px; color: var(--muted); }
+  .pop-opt {
+    width: 100%; min-height: 36px; padding: 0 10px; border-radius: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    text-align: left; color: var(--text);
+  }
+  .pop-opt:hover { background: var(--pop-hover); }
+  .pop-opt.on { background: var(--accent-soft); color: var(--accent); }
+  .pop-opt i { font-style: normal; font-size: 11px; }
+  .chat-log { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px; }
+  .bubble { max-width: 86%; padding: 8px 10px; border-radius: 12px; background: var(--btn); font-size: 13px; }
+  .bubble b { display: block; font-size: 11px; color: var(--muted); }
+  .bubble.me { margin-left: auto; background: var(--accent-soft); }
+  .chat-box {
+    display: block; width: 100%; margin-top: 8px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    padding: 8px 10px; resize: none; outline: none;
+  }
+  .chat-box:focus { border-color: var(--accent); }
+
+  #proto-bar {
+    position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
+    z-index: 999; width: max-content; max-width: calc(100vw - 24px);
+    display: flex; flex-direction: column; gap: 6px; padding: 8px;
+    border-radius: 18px; background: #10131a; color: #eef1f6;
+    box-shadow: 0 10px 30px rgba(0,0,0,.35), 0 0 0 1px rgba(255,255,255,.12);
+    user-select: none;
+  }
+  #proto-bar .row { display: flex; align-items: center; gap: 4px; }
+  #proto-bar .nav {
+    width: 32px; height: 32px; border-radius: 50%; color: #eef1f6; font-size: 18px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #proto-bar .nav:hover, #proto-bar .count button:hover { background: rgba(255,255,255,.12); }
+  #proto-bar .label { min-width: 280px; padding: 0 8px; text-align: center; font-size: 13px; white-space: nowrap; }
+  #proto-bar .label b { color: #7fb2ff; }
+  #proto-bar .sep { width: 1px; height: 22px; background: rgba(255,255,255,.15); margin: 0 6px; }
+  #proto-bar .count { display: flex; align-items: center; gap: 4px; font-size: 12.5px; color: #c5d0e2; }
+  #proto-bar .count button { width: 26px; height: 26px; border-radius: 50%; background: rgba(255,255,255,.08); color: #eef1f6; }
+  #proto-bar .count b { min-width: 14px; text-align: center; color: #fff; }
+  #state-line { padding: 2px 10px; font-size: 12px; line-height: 1.45; color: #b7c3d6; max-width: 860px; }
+</style>
+</head>
+<body>
+<div id="root">
+  <header id="top" class="top"></header>
+  <div id="host" class="host"></div>
+  <footer id="foot" class="foot"></footer>
+</div>
+<div id="pop" class="pop" hidden></div>
+<div id="proto-bar" title="键盘 ← → 切换标题和底栏">
+  <div class="row">
+    <button type="button" class="nav" data-act="prev" aria-label="上一套">‹</button>
+    <div class="label" id="variant-label"></div>
+    <button type="button" class="nav" data-act="next" aria-label="下一套">›</button>
+    <div class="sep"></div>
+    <div class="count">
+      <span>人数</span>
+      <button type="button" data-act="dec" aria-label="减少一人">−</button>
+      <b id="n-label">6</b>
+      <button type="button" data-act="inc" aria-label="增加一人">+</button>
+    </div>
+  </div>
+  <div id="state-line" role="status"></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var VARIANTS = [
+    { id: 'A', name: '标题锁组居中，底栏占一行' },
+    { id: 'B', name: '标题绝对居中，底栏悬浮' },
+    { id: 'C', name: 'Logo 在上，底栏通栏' }
+  ];
+  var TILE_W = 360, TILE_H = 202, PIP_W = 300, PIP_H = 169;
+
+  function columnsFor(count) {
+    if (count <= 1) return 1;
+    if (count <= 4) return 2;
+    return 3;
+  }
+
+  var POOL = [
+    { id: 'me', name: '你', initials: '你', self: true, quality: 'good', color: '#3d5a80' },
+    { id: 'p1', name: 'alice', initials: 'AL', quality: 'good', speaking: true, color: '#3f6f56' },
+    { id: 'p2', name: 'bob', initials: 'BO', muted: true, quality: 'fair', color: '#7a4e5a' },
+    { id: 'p3', name: 'carol', initials: 'CA', quality: 'good', color: '#6e6238' },
+    { id: 'p4', name: 'dave', initials: 'DA', quality: 'poor', color: '#3e5878' },
+    { id: 'p5', name: 'erin', initials: 'ER', muted: true, quality: 'good', color: '#5c4578' },
+    { id: 'p6', name: 'frank', initials: 'FR', quality: 'good', color: '#2f615c' },
+    { id: 'p7', name: 'grace', initials: 'GR', quality: 'fair', color: '#7a5436' },
+    { id: 'p8', name: 'helen', initials: 'HE', quality: 'good', color: '#4c4c78' }
+  ];
+  var MENUS = {
+    tier: { title: '分辨率', options: ['480p', '720p', '1080p'] },
+    mic: { title: '麦克风', options: ['系统默认', 'USB 麦克风 (Realtek)', '会议室阵列麦'] },
+    cam: { title: '摄像头', options: ['系统默认', 'FaceTime 高清摄像头', 'USB 摄像头'] }
+  };
+
+  function person(id) {
+    for (var i = 0; i < POOL.length; i++) if (POOL[i].id === id) return POOL[i];
+    return null;
+  }
+  function specOf() {
+    for (var i = 0; i < VARIANTS.length; i++) if (VARIANTS[i].id === state.variant) return VARIANTS[i];
+    return VARIANTS[0];
+  }
+
+  var params = new URLSearchParams(location.search);
+  var firstOpen = !location.search;
+  var initialVariant = params.get('variant');
+  if (initialVariant !== 'A' && initialVariant !== 'B' && initialVariant !== 'C') initialVariant = 'A';
+  var initialN = parseInt(params.get('n'), 10);
+  if (!(initialN >= 1 && initialN <= 9)) initialN = 6;
+  var initialFocus = params.has('focus') ? params.get('focus') : (firstOpen ? 'p1' : null);
+  if (initialFocus && !person(initialFocus)) initialFocus = null;
+
+  var state = {
+    variant: initialVariant,
+    n: initialN,
+    focus: initialFocus,
+    theme: params.get('theme') === 'light' ? 'light' : 'dark',
+    showText: params.get('text') === '1',
+    pop: null,
+    muted: false,
+    camOff: false,
+    choice: { tier: '720p', mic: 'USB 麦克风 (Realtek)', cam: 'FaceTime 高清摄像头' },
+    messages: [
+      { from: 'alice', text: '小窗不缩小，多了就横向滚。' },
+      { from: '你', text: '钉住的会排到最前。' }
+    ],
+    pinned: [],
+    pip: null,
+    scrollFront: false
+  };
+
+  var drag = null;
+  var suppressClick = false;
+
+  function svg(body) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>';
+  }
+  var ICONS = {
+    tier: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 12h8"/>',
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/>',
+    cam: '<rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/>',
+    chat: '<path d="M5 6h14v9H8l-3 3z"/>',
+    leave: '<path d="M10 7V4H4v16h6v-3"/><path d="M10 12h10M17 9l3 3-3 3"/>',
+    sun: '<circle cx="12" cy="12" r="3.5"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6"/>',
+    moon: '<path d="M16 3.2A8.2 8.2 0 1 0 20.8 14 6.4 6.4 0 0 1 16 3.2z"/>',
+    chev: '<path d="M6 9l6 6 6-6"/>',
+    pin: '<path d="M8 4h8v2l-1 5h3v2h-5.2L12 20l-.8-7H6v-2h3L8 6z"/>'
+  };
+
+  function visible() { return POOL.slice(0, state.n); }
+  function inList(list, id) {
+    if (!id) return null;
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+  function stageSize() {
+    var host = document.getElementById('host');
+    var cs = getComputedStyle(host);
+    return {
+      w: host.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
+      h: host.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom)
+    };
+  }
+  function willScroll(count, width) {
+    if (count <= 0) return false;
+    return count * TILE_W + (count - 1) * 10 > width + 1;
+  }
+
+  function viewOf(list) {
+    if (list.length <= 1) return { kind: 'single', large: list[0] || null, small: [] };
+    if (list.length === 2) {
+      var large = inList(list, state.focus);
+      if (!large) large = list[0].self ? list[1] : list[0];
+      var small = list[0].id === large.id ? list[1] : list[0];
+      return { kind: 'pip', large: large, smallOne: small, small: [small] };
+    }
+    var pinned = inList(list, state.focus);
+    if (!pinned) return { kind: 'grid', large: null, small: list.slice() };
+    return {
+      kind: 'strip',
+      large: pinned,
+      small: list.filter(function (p) { return p.id !== pinned.id; })
+    };
+  }
+
+  function ordered(small) {
+    var pins = [];
+    var rest = [];
+    var pinSet = {};
+    state.pinned.forEach(function (id) {
+      var p = inList(small, id);
+      if (p) { pins.push(p); pinSet[id] = true; }
+    });
+    small.forEach(function (p) { if (!pinSet[p.id]) rest.push(p); });
+    return pins.concat(rest);
+  }
+
+  function seen(p) {
+    if (!p.self) return p;
+    return {
+      id: p.id, name: p.name, initials: p.initials, self: true,
+      quality: p.quality, color: p.color, speaking: p.speaking,
+      muted: state.muted, camOff: state.camOff
+    };
+  }
+
+  function tileHTML(p, kind, hint, extra) {
+    var view = seen(p);
+    var pinned = state.pinned.indexOf(view.id) >= 0;
+    var cls = 'tile' + (kind === 'small' || kind === 'float' ? ' small' : '') +
+      (kind === 'large' || kind === 'float' ? ' ' + kind : '') +
+      (view.speaking ? ' speaking' : '') + (view.camOff ? ' cam-off' : '') +
+      (extra && extra.pin ? ' has-pin' : '');
+    var flags = '';
+    if (view.muted) flags += '<span class="flag mute">静音</span>';
+    if (view.speaking) flags += '<span class="flag speak">说话</span>';
+    var pin = '';
+    if (extra && extra.pin) {
+      pin = '<button type="button" class="pin' + (pinned ? ' on' : '') + '" data-pin="' + view.id + '" aria-label="' + (pinned ? '取消固定' : '固定到最前') + '" aria-pressed="' + pinned + '">' + svg(ICONS.pin) + '</button>';
+    }
+    var style = '--av:' + view.color + (extra && extra.css ? ';' + extra.css : '');
+    return '<div class="' + cls + '" data-id="' + view.id + '" role="button" tabindex="0" style="' + style + '">' +
+      '<span class="av">' + view.initials + '</span>' +
+      '<i class="q ' + view.quality + '"></i>' +
+      '<span class="meta"><span class="name">' + view.name + (view.self ? ' · 我' : '') + '</span>' + flags + '</span>' +
+      (hint ? '<span class="hint">' + hint + '</span>' : '') + pin + '</div>';
+  }
+
+  function pipCss(box) {
+    if (!state.pip) return '';
+    var x = state.pip.x * box.w;
+    var y = state.pip.y * box.h;
+    x = Math.max(8, Math.min(x, Math.max(8, box.w - PIP_W - 8)));
+    y = Math.max(8, Math.min(y, Math.max(8, box.h - PIP_H - 8)));
+    return 'left:' + x + 'px;top:' + y + 'px;right:auto;bottom:auto;';
+  }
+
+  function renderStage() {
+    var list = visible();
+    var view = viewOf(list);
+    var box = stageSize();
+    var note = '';
+
+    if (view.kind === 'grid' || view.kind === 'single') {
+      var columns = columnsFor(list.length || 1);
+      var rows = Math.max(1, Math.ceil((list.length || 1) / columns));
+      note = (list.length || 1) + ' 人 · 平等网格 ' + columns + '×' + rows + ' · 点一个窗格变成大窗';
+      return {
+        html: '<div class="grid" style="grid-template-columns:repeat(' + columns + ',minmax(0,1fr));grid-template-rows:repeat(' + rows + ',minmax(0,1fr))">' +
+          list.map(function (p) { return tileHTML(p, 'grid', list.length > 1 ? '放大' : ''); }).join('') + '</div>',
+        note: note
+      };
+    }
+
+    if (view.kind === 'pip') {
+      var where = state.pip ? '已拖到 ' + Math.round(state.pip.x * 100) + '% , ' + Math.round(state.pip.y * 100) + '%' : '默认右下角';
+      note = '2 人 · 画中画 · 大窗 ' + view.large.name + ' · 小窗 ' + view.smallOne.name + ' ' + where +
+        ' · 拖动小窗换位置，再点只互换，位置留着';
+      return {
+        html: '<div class="pip">' +
+          tileHTML(view.large, 'large', '和画中画互换') +
+          tileHTML(view.smallOne, 'float', '拖动，或点一下互换', { css: pipCss(box) }) +
+        '</div>',
+        note: note
+      };
+    }
+
+    var scrolling = willScroll(view.small.length, box.w);
+    var people = ordered(view.small);
+    var tiles = people.map(function (p) {
+      return tileHTML(p, 'small', '换到大窗', { pin: scrolling });
+    }).join('');
+    var pinNames = people.filter(function (p) { return state.pinned.indexOf(p.id) >= 0; }).map(function (p) { return p.name; });
+    note = list.length + ' 人 · 大窗 ' + view.large.name + ' · 与小窗间距 8px · 小窗 ' + people.length +
+      ' 个 ' + TILE_W + '×' + TILE_H + ' 不缩小 · ' +
+      (scrolling ? '横向滚动，图钉在小窗右上角' : '一行居中，没有滚动条') +
+      ' · 固定 ' + (pinNames.length ? pinNames.join('、') + ' 在最前' : '无');
+    return {
+      html: '<div class="pin-view"><div class="stage">' + tileHTML(view.large, 'large', '回到平等网格') + '</div>' +
+        '<div class="strip ' + (scrolling ? 'start' : 'center') + '">' + tiles + '</div></div>',
+      note: note
+    };
+  }
+
+  function tool(icon, label, attrs, extra) {
+    var pop = attrs.indexOf('data-pop') >= 0;
+    return '<button type="button" class="tool' + (extra ? ' ' + extra : '') + (pop ? ' has-chev' : '') + '" ' + attrs + '>' +
+      svg(ICONS[icon]) + '<span class="lab">' + label + '</span>' + (pop ? svg(ICONS.chev) : '') + '</button>';
+  }
+
+  function logoHTML() {
+    return '<span class="logo-plate"><img src="../../www/logo.png" alt="ZLMediaKit"></span>';
+  }
+  function titleHTML() {
+    return '<span class="titles"><span class="title">设计评审</span><span class="sub">你 · ' + state.n + ' 人</span></span>';
+  }
+  function sideClass() { return state.showText ? '' : ' icons'; }
+  function rightHTML() {
+    var themeIcon = state.theme === 'dark' ? 'moon' : 'sun';
+    var themeText = state.theme === 'dark' ? '黑暗' : '明亮';
+    var textOn = state.showText ? ' on' : '';
+    return '<div class="top-side right' + sideClass() + '">' +
+      '<button type="button" class="tool' + textOn + '" data-act="text" aria-pressed="' + state.showText + '" aria-label="显示按钮文字"><span class="glyph">文</span><span class="lab">文字</span></button>' +
+      tool(themeIcon, themeText, 'data-act="theme" aria-label="切换明暗主题"') +
+      tool('leave', '离开', 'data-act="leave"', 'danger') +
+    '</div>';
+  }
+  function bottomHTML() {
+    return tool('mic', state.muted ? '已静音' : '麦克风', 'data-act="mute" aria-pressed="' + state.muted + '"', state.muted ? 'on' : '') +
+      tool('cam', state.camOff ? '已关闭' : '摄像头', 'data-act="cam" aria-pressed="' + state.camOff + '"', state.camOff ? 'on' : '') +
+      tool('tier', '分辨率', 'data-pop="tier" aria-expanded="' + (state.pop === 'tier') + '"') +
+      tool('mic', '麦设备', 'data-pop="mic" aria-label="选择麦克风" aria-expanded="' + (state.pop === 'mic') + '"') +
+      tool('cam', '摄像设备', 'data-pop="cam" aria-label="选择摄像头" aria-expanded="' + (state.pop === 'cam') + '"') +
+      tool('chat', '聊天', 'data-pop="chat" aria-expanded="' + (state.pop === 'chat') + '"');
+  }
+
+  function renderChrome() {
+    var id = specOf().id;
+    var top = '';
+    if (id === 'B') {
+      top = '<div class="top-side left">' + logoHTML() + '</div><div class="center-title">' + titleHTML() + '</div>' + rightHTML();
+    } else if (id === 'C') {
+      top = '<div class="lockup stack">' + logoHTML() + titleHTML() + '</div>' + rightHTML();
+    } else {
+      top = '<div class="lockup">' + logoHTML() + titleHTML() + '</div>' + rightHTML();
+    }
+    document.getElementById('top').innerHTML = top;
+    var foot = document.getElementById('foot');
+    foot.className = 'foot' + sideClass();
+    foot.innerHTML = bottomHTML();
+    document.body.className = 'v-' + id.toLowerCase();
+  }
+
+  function renderPop() {
+    var pop = document.getElementById('pop');
+    if (!state.pop) { pop.hidden = true; pop.innerHTML = ''; pop.className = 'pop'; return; }
+    var wide = state.pop === 'chat';
+    var html;
+    if (wide) {
+      html = '<div class="pop-card"><div class="pop-title">聊天 · 宽 460</div><div class="chat-log">' +
+        state.messages.map(function (m) {
+          return '<div class="bubble' + (m.from === '你' ? ' me' : '') + '"><b>' + m.from + '</b>' + m.text + '</div>';
+        }).join('') + '</div><textarea class="chat-box" id="chat-box" rows="2" placeholder="Enter 发送"></textarea></div>';
+    } else {
+      var menu = MENUS[state.pop];
+      html = '<div class="pop-card" role="menu"><div class="pop-title">' + menu.title + '</div>' +
+        menu.options.map(function (opt) {
+          var on = opt === state.choice[state.pop];
+          return '<button type="button" class="pop-opt' + (on ? ' on' : '') + '" data-opt="' + opt + '" role="menuitemradio" aria-checked="' + on + '"><span>' + opt + '</span>' + (on ? '<i>当前</i>' : '') + '</button>';
+        }).join('') + '</div>';
+    }
+    pop.hidden = false;
+    pop.className = 'pop' + (wide ? ' wide' : '');
+    pop.innerHTML = html;
+    var btn = document.querySelector('[data-pop="' + state.pop + '"]');
+    if (!btn) return;
+    var rect = btn.getBoundingClientRect();
+    var width = pop.offsetWidth || (wide ? 460 : 280);
+    var left = rect.left + rect.width / 2 - width / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+    var top = rect.top - (pop.offsetHeight || 180) - 10;
+    if (top < 70) top = rect.bottom + 8;
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+  }
+
+  function syncURL() {
+    var q = new URLSearchParams();
+    q.set('variant', state.variant);
+    q.set('n', String(state.n));
+    q.set('theme', state.theme);
+    if (state.focus) q.set('focus', state.focus);
+    if (state.showText) q.set('text', '1');
+    var next = '?' + q.toString();
+    if (location.search !== next) history.replaceState(null, '', next);
+  }
+
+  function render() {
+    var list = visible();
+    if (state.focus && !inList(list, state.focus)) state.focus = null;
+    document.documentElement.setAttribute('data-theme', state.theme);
+    renderChrome();
+    var stage = renderStage();
+    document.getElementById('host').innerHTML = stage.html;
+    if (state.scrollFront) {
+      var strip = document.querySelector('.strip');
+      if (strip) strip.scrollLeft = 0;
+      state.scrollFront = false;
+    }
+    renderPop();
+    var meta = specOf();
+    document.getElementById('variant-label').innerHTML = '<b>' + meta.id + '</b> · ' + meta.name;
+    document.getElementById('n-label').textContent = String(list.length);
+    var textMode = state.showText ? '按钮图标+文字' : '按钮仅图标';
+    document.getElementById('state-line').textContent = stage.note + ' · ' + textMode + ' · 主题 ' +
+      (state.theme === 'dark' ? '黑暗' : '明亮') + ' · 聊天窗 460' +
+      (state.pop ? ' · 弹窗已开' : '');
+    document.title = '原型 · ' + meta.id + ' ' + meta.name;
+    syncURL();
+  }
+
+  function cycle(dir) {
+    var index = 0;
+    for (var i = 0; i < VARIANTS.length; i++) if (VARIANTS[i].id === state.variant) index = i;
+    state.variant = VARIANTS[(index + dir + VARIANTS.length) % VARIANTS.length].id;
+    state.pop = null;
+    render();
+  }
+
+  function onTile(id) {
+    var view = viewOf(visible());
+    if (view.kind === 'pip') state.focus = view.large.id === id ? view.smallOne.id : id;
+    else if (view.kind === 'grid') state.focus = id;
+    else if (view.kind === 'strip' && view.large && view.large.id === id) state.focus = null;
+    else if (view.kind === 'strip') state.focus = id;
+    state.pop = null;
+    render();
+  }
+
+  document.addEventListener('click', function (event) {
+    if (suppressClick) { suppressClick = false; return; }
+    var pin = event.target.closest('[data-pin]');
+    if (pin) {
+      var id = pin.getAttribute('data-pin');
+      var at = state.pinned.indexOf(id);
+      if (at >= 0) state.pinned.splice(at, 1);
+      else state.pinned.unshift(id);
+      state.scrollFront = true;
+      state.pop = null;
+      render();
+      return;
+    }
+    var opt = event.target.closest('[data-opt]');
+    if (opt && state.pop && MENUS[state.pop]) {
+      state.choice[state.pop] = opt.getAttribute('data-opt');
+      state.pop = null;
+      render();
+      return;
+    }
+    var popBtn = event.target.closest('[data-pop]');
+    if (popBtn) {
+      var name = popBtn.getAttribute('data-pop');
+      state.pop = state.pop === name ? null : name;
+      render();
+      return;
+    }
+    var act = event.target.closest('[data-act]');
+    if (act) {
+      var action = act.getAttribute('data-act');
+      if (action === 'prev') cycle(-1);
+      else if (action === 'next') cycle(1);
+      else if (action === 'dec') { state.n = Math.max(1, state.n - 1); state.pop = null; render(); }
+      else if (action === 'inc') { state.n = Math.min(9, state.n + 1); state.pop = null; render(); }
+      else if (action === 'text') { state.showText = !state.showText; render(); }
+      else if (action === 'theme') { state.theme = state.theme === 'dark' ? 'light' : 'dark'; render(); }
+      else if (action === 'mute') { state.muted = !state.muted; render(); }
+      else if (action === 'cam') { state.camOff = !state.camOff; render(); }
+      else if (action === 'leave') {
+        state.pop = null;
+        render();
+        document.getElementById('state-line').textContent += ' · 离开只做演示，人还在';
+      }
+      return;
+    }
+    var tile = event.target.closest('[data-id]');
+    if (tile && event.target.closest('#host')) { onTile(tile.getAttribute('data-id')); return; }
+    if (state.pop && !event.target.closest('#pop')) { state.pop = null; render(); }
+  });
+
+  document.addEventListener('pointerdown', function (event) {
+    suppressClick = false;
+    var tile = event.target.closest('.float');
+    if (!tile || event.target.closest('.pin')) return;
+    var stage = tile.parentElement.getBoundingClientRect();
+    var rect = tile.getBoundingClientRect();
+    drag = {
+      pointer: event.pointerId,
+      dx: event.clientX - rect.left,
+      dy: event.clientY - rect.top,
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: false
+    };
+    try { tile.setPointerCapture(event.pointerId); } catch (err) {}
+  });
+  document.addEventListener('pointermove', function (event) {
+    if (!drag) return;
+    if (event.pointerId && drag.pointer && event.pointerId !== drag.pointer) return;
+    if (Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) > 5) drag.moved = true;
+    if (!drag.moved) return;
+    var tile = document.querySelector('.float');
+    if (!tile) return;
+    var stage = tile.parentElement.getBoundingClientRect();
+    var x = event.clientX - drag.dx - stage.left;
+    var y = event.clientY - drag.dy - stage.top;
+    x = Math.max(8, Math.min(x, stage.width - tile.offsetWidth - 8));
+    y = Math.max(8, Math.min(y, stage.height - tile.offsetHeight - 8));
+    state.pip = { x: x / stage.width, y: y / stage.height };
+    tile.style.left = x + 'px';
+    tile.style.top = y + 'px';
+    tile.style.right = 'auto';
+    tile.style.bottom = 'auto';
+  });
+  document.addEventListener('pointerup', function (event) {
+    if (!drag || event.pointerId !== drag.pointer) return;
+    suppressClick = drag.moved;
+    drag = null;
+    if (suppressClick) render();
+  });
+
+  document.addEventListener('keydown', function (event) {
+    var el = document.activeElement;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) {
+      if (event.key === 'Enter' && el.id === 'chat-box' && !event.shiftKey) {
+        var text = el.value.replace(/^\s+|\s+$/g, '');
+        if (text) state.messages.push({ from: '你', text: text });
+        render();
+        event.preventDefault();
+      }
+      return;
+    }
+    if (event.key === 'ArrowLeft') { cycle(-1); event.preventDefault(); }
+    if (event.key === 'ArrowRight') { cycle(1); event.preventDefault(); }
+    if (event.key === 'Escape' && state.pop) { state.pop = null; render(); }
+  });
+
+  window.addEventListener('resize', function () { render(); });
+  render();
+})();
+</script>
+</body>
+</html>

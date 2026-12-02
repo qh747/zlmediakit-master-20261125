@@ -93,6 +93,16 @@ _Avoid_: 信令层, 服务端 (both too broad — the media plane is also a serv
 The official ZLMediaKit commit history this fork tracks.
 _Avoid_: 上游
 
+## Meeting client
+
+**关掉**:
+The user has turned their own microphone or camera off. The control stays usable so they can turn it back on.
+_Avoid_: 禁用, muted-as-error
+
+**禁用**:
+A meeting control that has no device behind it, so it cannot be used.
+_Avoid_: 关掉
+
 ## Naming notes
 
 Avoid these:

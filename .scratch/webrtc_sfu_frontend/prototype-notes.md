@@ -66,3 +66,7 @@ URL 参数可直接打开任意中间态：
 ## 捕获与清理
 
 按 `/prototype` 的要求，原型本身作为**一手材料**保留，不删。选定 A 后其余两套变体的结构不进主分支；`prototype.html` 留在 `.scratch/`（该目录不参与构建，也不被 `[http] rootPath=./www` 托管），作为「为什么是现在这个形态」的凭据。
+
+## layout-b 变体 B
+
+[prototype-layout-b.html](prototype-layout-b.html) 的变体 B 入选，并落进 `www/webrtc_sfu`。相对这份原型只改了三处：文字开关用眼睛图标（隐藏时划掉，显示时睁开）；麦克风和摄像头开关在开启时图标为绿、关掉时为红，没有设备仍然变淡；底栏顺序是麦克风、摄像头、聊天、麦设备、摄像设备、分辨率。主题和文字开关记在 localStorage。
