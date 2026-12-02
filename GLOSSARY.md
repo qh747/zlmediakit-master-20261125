@@ -83,9 +83,16 @@ _Avoid_: 重连, DUPLICATE_USER
 The Go process that owns Room, Seat, and Layout state, and drives the media plane through HTTP. The media plane holds no Room semantics: it only knows which `MediaSource` a `mid` should read from.
 _Avoid_: 信令层, 服务端 (both too broad — the media plane is also a server)
 
+## Repository
+
+**基线**:
+The official ZLMediaKit commit history this fork tracks.
+_Avoid_: 上游
+
 ## Naming notes
 
 Avoid these:
 - "stream" when you mean `MediaSource` — say `MediaSource`.
 - "track" when you mean `RtcMedia` — an `RtcMedia` is the SDP section; a `MediaTrack` is the runtime binding; a `Track` is a codec-level stream inside a `MediaSource`. All three are distinct.
 - "channel" for anything other than `RtpChannel`, which is the receive-side simulcast/RID path.
+- "上游" when you mean **基线**. In the media plane, upstream is the source currently bound through `rtp_id`.
