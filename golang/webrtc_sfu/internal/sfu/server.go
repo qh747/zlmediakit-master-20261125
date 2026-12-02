@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
@@ -92,6 +93,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		// Upgrade has already answered the HTTP request on failure.
 		return
 	}
+	logger.Infof("ws connected %s", conn.RemoteAddr())
 	sess := &session{conn: conn, srv: s, outbox: newOutbox(outboxLimit)}
 	go sess.drainOutbox()
 	sess.run()
@@ -103,7 +105,17 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 func Serve(cfg config.Config) error {
 	s := newServer(cfg)
 	go s.live.run()
-	return http.ListenAndServe(cfg.Addr, s.handler())
+	h := s.handler()
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- http.ListenAndServe(cfg.Addr, h)
+	}()
+	if cfg.SSLAddr != "" {
+		go func() {
+			errCh <- http.ListenAndServeTLS(cfg.SSLAddr, cfg.SSLPem, cfg.SSLPem, h)
+		}()
+	}
+	return <-errCh
 }
 
 // NewHandler 返回服务的 http.Handler，供需要在已绑定 listener 上起服务的调用方

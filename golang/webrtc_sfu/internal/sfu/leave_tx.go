@@ -1,9 +1,8 @@
 package sfu
 
 import (
-	"log"
-
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
@@ -27,14 +26,16 @@ func (s *session) leave() {
 	if !s.joined {
 		return
 	}
+	roomID, userID := s.roomID, s.userID
 	s.joined = false
 	s.negotiated = false
 	s.srv.unregisterSession(s.roomID, s.userID, s)
-	ev := s.srv.rooms.Leave(s.roomID, s.userID)
+	logger.Infof("leave %s/%s", roomID, userID)
+	ev := s.srv.rooms.Leave(roomID, userID)
 	if ev == nil {
 		return
 	}
-	s.srv.leaveFanOut(s.roomID, s.userID, ev)
+	s.srv.leaveFanOut(roomID, userID, ev)
 }
 
 // leaveFanOut performs the media-plane half of a departure: delete the
@@ -47,7 +48,7 @@ func (s *session) leave() {
 func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	if ev.TransportID != "" {
 		if err := s.media.DeleteTransport(ev.TransportID, ev.Token); err != nil {
-			log.Printf("webrtc_sfu: leave %s/%s: delete_webrtc failed (continuing): %v", roomID, userID, err)
+			logger.Errorf("leave %s/%s: delete_webrtc failed (continuing): %v", roomID, userID, err)
 		}
 	}
 	for _, m := range ev.Members {
@@ -59,10 +60,10 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 		err := s.media.Bind(m.TransportID, seats)
 		s.binds.end(m.TransportID)
 		if err != nil {
-			log.Printf("webrtc_sfu: leave %s/%s: rebind for %s failed (continuing): %v", roomID, userID, m.UserID, err)
+			logger.Errorf("leave %s/%s: rebind for %s failed (continuing): %v", roomID, userID, m.UserID, err)
 		}
 	}
 	// Only after the media plane has been updated: the remaining Members
 	// get the same updated table over WS, freed Seat vacant and unresolved.
-	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members)
+	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members, "leave")
 }

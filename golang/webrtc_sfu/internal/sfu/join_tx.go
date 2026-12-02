@@ -3,6 +3,7 @@ package sfu
 import (
 	"fmt"
 
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
@@ -91,7 +92,11 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	// included whether occupied or not, so placeholders come from one message.
 	// The other Members get the same table for their own Seat hole, so the
 	// newcomer shows up on their screens immediately.
-	s.srv.publishSeatTables(s.roomID, s.userID)
+	reason := "join"
+	if s.takeover {
+		reason = "takeover"
+	}
+	s.srv.publishSeatTables(s.roomID, s.userID, reason)
 }
 
 // negotiateForOffer negotiates the Member's offer. Only a takeover retries: the
@@ -125,6 +130,11 @@ func memberOf(members []room.MemberState, userID string) *room.MemberState {
 // their pre-join tables re-pushed as whole-table declarations, which simply
 // overwrite anything partially applied.
 func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn string, cause error) {
+	kind := "join"
+	if s.takeover {
+		kind = "takeover"
+	}
+	logger.Errorf("%s failed %s/%s: %v", kind, s.roomID, s.userID, cause)
 	if neg != nil {
 		s.srv.media.DeleteTransport(neg.TransportID, neg.Token)
 	}

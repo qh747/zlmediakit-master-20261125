@@ -384,8 +384,7 @@ takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，
 ### 6.5 部署前提：五个 hook 必须配置
 
 会议功能不是「编译好就能用」，它依赖 `conf/config.ini` 的 `[hook]` 里五个 URL。这些值在仓库里
-落地为 `http://127.0.0.1:8080/...`（信令服务的默认 `-addr` 是 `:8080`，见
-`internal/config` 的 `defaultAddr`）。部署到别的地址时要一起改。
+落地为 `http://127.0.0.1:8080/...`（信令服务 `sigConf.ini` 的默认 `[http] addr` 是 `:8080`）。部署到别的地址时要一起改。
 
 | 配置 | 作用 | 置空的后果 |
 | --- | --- | --- |
@@ -588,14 +587,17 @@ jsoncpp 解析与序列化。转发前后各做一次编码是有必要的：**�
 ### 8.1 模块结构
 
 Go 的一个目录就是一个包，所以分层靠目录边界落地，不靠文件名约定。依赖是单向的：
-`config` / `protocol` / `layout` 是叶子，`room` 依赖 `media` 与自己，`sfu` 是唯一的组合根。
+`config` / `logger` / `protocol` / `layout` 是叶子，`room` 依赖 `media` 与自己，`sfu` 是唯一的组合根。
 
 ```
 golang/webrtc_sfu/
 ├── go.mod
-├── main.go                 启动与配置加载（薄，只调 config.ParseConfig 与 sfu.Serve）
+├── main.go                 启动与配置加载（薄，只调 config.ParseConfig、logger.Init 与 sfu.Serve）
+├── conf/
+│   └── sigConf.ini         配置模板。运行时读的是可执行文件旁边的那份
 ├── internal/
-│   ├── config/             配置解析与 maxPeers 校验（2 到 9）
+│   ├── config/             sigConf.ini 解析与校验（座位数 2 到 9、证书、日志）
+│   ├── logger/             控制台与 log/sfu 切片
 │   ├── protocol/           wire 契约：method 常量、ErrCode*、消息结构体
 │   ├── layout/             固定 Layout 构造（Build）、mid 描述与方向/类型常量
 │   ├── sdp/                m= 行解析（Parse）与结构检查（Lint）
@@ -642,8 +644,7 @@ func (c Config) Validate() error {
 
 ### 8.3.1 房间口令
 
-`room_password` 是可选配置，flag 与同名环境变量，风格同 `max_peers`。空串表示该部署不做校验，
-行为与引入口令前完全一致，因此既有部署与本地开发无需任何改动。
+`room_password` 是 `sigConf.ini` 的 `[signaling]` 项，与 `max_peers` 一样只来自这份文件。启动参数只剩 `-c`，没有同名 flag，也没有环境变量覆盖。空串表示该部署不做校验，行为与引入口令前完全一致。
 
 校验在 `handleJoin` 的第一步，早于座位分配与 takeover。这个顺序是安全要求而非实现细节：
 takeover 只凭 `user_id` 就能顶掉在线成员的座位并关闭其连接，校验放到它之后就等于没有校验。

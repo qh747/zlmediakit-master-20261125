@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 )
 
 // The five media-plane hook endpoints. The media plane's response parser
@@ -77,13 +79,16 @@ func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
 		Stream string `json:"stream"`
 	}
 	if !decodeHookBody(r, &body) || body.App == "" || body.Stream == "" {
+		logger.Infof("hook on_publish ignored: malformed body")
 		hookOK(w) // unexpected body shape: code zero, no retry
 		return
 	}
 	if reason := s.rooms.PublishGate(body.App, body.Stream); reason != "" {
+		logger.Infof("hook on_publish app %s stream %s: deny %s", body.App, body.Stream, reason)
 		hookDenyPublish(w, reason)
 		return
 	}
+	logger.Infof("hook on_publish app %s stream %s: allow", body.App, body.Stream)
 	hookOK(w)
 }
 
@@ -102,11 +107,13 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 		Stream string `json:"stream"`
 	}
 	if !decodeHookBody(r, &body) || body.Regist == nil || body.App == "" || body.Stream == "" {
+		logger.Infof("hook on_stream_changed ignored: malformed body")
 		hookOK(w)
 		return
 	}
+	logger.Infof("hook on_stream_changed app %s stream %s regist %t", body.App, body.Stream, *body.Regist)
 	if snap := s.rooms.SetResolution(body.App, body.Stream, *body.Regist); snap != nil {
-		s.broadcastSeatUpdate(body.App, snap.MaxPeers, snap.Seats, snap.Members)
+		s.broadcastSeatUpdate(body.App, snap.MaxPeers, snap.Seats, snap.Members, "resolution")
 	}
 	hookOK(w)
 }
@@ -120,13 +127,17 @@ func (s *server) handleHookSfuBind(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 	}
 	if !decodeHookBody(r, &body) || body.ID == "" {
+		logger.Infof("hook on_sfu_bind ignored: malformed body")
 		hookOK(w)
 		return
 	}
 	if !s.binds.InFlight(body.ID) {
-		hookDenyBind(w, fmt.Sprintf("bind for transport %q is not in flight", body.ID))
+		reason := fmt.Sprintf("bind for transport %q is not in flight", body.ID)
+		logger.Infof("hook on_sfu_bind id %s: deny %s", body.ID, reason)
+		hookDenyBind(w, reason)
 		return
 	}
+	logger.Infof("hook on_sfu_bind id %s: allow", body.ID)
 	hookOK(w)
 }
 
@@ -138,6 +149,9 @@ func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request)
 	var body map[string]json.RawMessage
 	if decodeHookBody(r, &body) {
 		s.rooms.Clear()
+		logger.Infof("hook on_server_started: rooms cleared")
+	} else {
+		logger.Infof("hook on_server_started: ignored")
 	}
 	hookOK(w)
 }
@@ -208,6 +222,9 @@ func (s *server) handleHookServerKeepalive(w http.ResponseWriter, r *http.Reques
 	var body map[string]json.RawMessage
 	if decodeHookBody(r, &body) {
 		s.live.note()
+		logger.Debugf("hook on_server_keepalive")
+	} else {
+		logger.Debugf("hook on_server_keepalive ignored")
 	}
 	hookOK(w)
 }

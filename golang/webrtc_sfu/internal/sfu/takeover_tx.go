@@ -2,10 +2,10 @@ package sfu
 
 import (
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
@@ -76,7 +76,7 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 
 	if transportID != "" {
 		if err := s.srv.media.DeleteTransport(transportID, token); err != nil {
-			log.Printf("webrtc_sfu: takeover %s/%s: delete_webrtc failed (continuing): %v",
+			logger.Errorf("takeover %s/%s: delete_webrtc failed (continuing): %v",
 				msg.RoomID, msg.UserID, err)
 		}
 	}

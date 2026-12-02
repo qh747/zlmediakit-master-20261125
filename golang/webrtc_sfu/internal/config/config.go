@@ -1,121 +1,280 @@
 package config
 
 import (
+	"bufio"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Config is the runtime configuration of the Signaling Service. Every flag has
-// a same-named environment variable override (e.g. -max_peers / max_peers),
-// and the environment variable wins over the flag, so the same binary works
-// for local runs and containers without a config file.
+// Config is the runtime configuration of the Signaling Service. It is loaded
+// from one ini file. The only flag is -c.
 type Config struct {
-	// Addr is the HTTP listen address hosting the WebSocket endpoint and the
-	// static front end.
+	// Path is the ini file that was loaded.
+	Path string
+	// Addr is the HTTP listen address. It serves the page, /ws, and the hooks.
 	Addr string
-	// ZLMURL is the media plane base URL. Startup validation requires its
-	// host to be an IP literal or localhost, because a DNS name would never
-	// match the media plane's normalized vhost and every Seat would stay
-	// unresolved.
+	// SSLAddr is the HTTPS listen address for the same routes. Empty means
+	// HTTPS is off.
+	SSLAddr string
+	// SSLPem is the PEM holding both the certificate and the private key.
+	// Empty when HTTPS is off.
+	SSLPem string
+	// ZLMURL is the media plane base URL. Its host must be an IP literal or
+	// localhost, because a DNS name would never match the media plane's
+	// normalized vhost and every Seat would stay unresolved.
 	ZLMURL string
 	// Secret is the media plane API secret; must be non-empty.
 	Secret string
 	// MaxPeers is the Seat count of every Room, in [2, 9].
 	MaxPeers int
-	// RoomPassword gates joining: a Member whose join carries a different
-	// token is refused before a Seat is allocated. Empty means the deployment
-	// does not check, which keeps local runs unchanged.
+	// RoomPassword gates joining. Empty means the deployment does not check.
 	RoomPassword string
 	// WWW is the front-end directory served on the same origin as /ws.
 	WWW string
-	// ReadTimeout is the WebSocket read deadline: a client that stops sending
-	// ping frames is dropped after this long. The server never originates
+	// ReadTimeout is the WebSocket read deadline. The server never originates
 	// pings.
 	ReadTimeout time.Duration
+	// Log is the file channel beside the executable.
+	Log Log
 }
 
-// Default values for the flags.
-const (
-	defaultAddr         = ":8080"
-	defaultZLMURL       = "http://127.0.0.1:80"
-	defaultSecret       = ""
-	defaultMaxPeers     = 9
-	defaultRoomPassword = ""
-	defaultWWW          = "www/webrtc_sfu"
-	defaultReadTimeout  = 75 * time.Second
+// Log is the file-channel retention rule, matching ZLMediaKit's FileChannel.
+type Log struct {
+	// Level is 0 Trace through 4 Error.
+	Level int
+	// Dir is the directory slices are written to.
+	Dir string
+	// MaxDay is how many local days of slices are kept.
+	MaxDay int
+	// FileMaxCount is the maximum number of slices.
+	FileMaxCount int
+	// FileMaxSize is the maximum size of one slice, in megabytes.
+	FileMaxSize int
+}
 
-	// minRoomPasswordLen is the shortest accepted room password. The check
-	// exists to catch a configuration that looks like protection without
-	// being one; it is not a strength policy.
+const (
+	defaultConfigName  = "sigConf.ini"
+	defaultAddr        = ":8080"
+	defaultSSLAddr     = ":8443"
+	defaultSSLPem      = "default.pem"
+	defaultZLMURL      = ""
+	defaultSecret      = ""
+	defaultMaxPeers    = 9
+	defaultWWW         = ""
+	defaultReadTimeout = 75
+	defaultLogLevel    = 1
+	defaultLogDir      = "log/sfu"
+	defaultLogMaxDay   = 7
+	defaultLogCount    = 100
+	defaultLogSize     = 256
+
 	minRoomPasswordLen = 4
 )
 
-// ParseConfig builds a Config from command-line style args and environment
-// lookups, then validates it. args excludes the program name. lookupEnv is
-// typically os.LookupEnv; same-named environment variables override the flags.
-func ParseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
-	cfg := Config{
-		Addr:         defaultAddr,
-		ZLMURL:       defaultZLMURL,
-		Secret:       defaultSecret,
-		MaxPeers:     defaultMaxPeers,
-		RoomPassword: defaultRoomPassword,
-		WWW:          defaultWWW,
-		ReadTimeout:  defaultReadTimeout,
-	}
+// ParseConfig loads the Signaling Service configuration from -c. With no -c,
+// the file is sigConf.ini beside the executable. A relative -c is resolved
+// against the current working directory. Relative paths inside the file are
+// resolved against the executable directory.
+func ParseConfig(args []string) (Config, error) {
+	return parseConfig(args, executableDir)
+}
 
+func executableDir() (string, error) {
+	p, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("executable path: %w", err)
+	}
+	p, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", fmt.Errorf("executable path: %w", err)
+	}
+	return filepath.Dir(p), nil
+}
+
+func parseConfig(args []string, exeDir func() (string, error)) (Config, error) {
 	fs := flag.NewFlagSet("webrtc_sfu", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
-	fs.StringVar(&cfg.ZLMURL, "zlm", cfg.ZLMURL, "media plane base URL")
-	fs.StringVar(&cfg.Secret, "secret", cfg.Secret, "media plane API secret")
-	fs.IntVar(&cfg.MaxPeers, "max_peers", cfg.MaxPeers, "Seat count per Room, in [2, 9]")
-	fs.StringVar(&cfg.RoomPassword, "room_password", cfg.RoomPassword, "Room join password; empty disables the check")
-	fs.StringVar(&cfg.WWW, "www", cfg.WWW, "front-end directory served on the WS origin")
+	configPath := fs.String("c", "", "configuration file")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
-
-	if lookupEnv != nil {
-		if v, ok := lookupEnv("addr"); ok {
-			cfg.Addr = v
-		}
-		if v, ok := lookupEnv("zlm"); ok {
-			cfg.ZLMURL = v
-		}
-		if v, ok := lookupEnv("secret"); ok {
-			cfg.Secret = v
-		}
-		if v, ok := lookupEnv("www"); ok {
-			cfg.WWW = v
-		}
-		if v, ok := lookupEnv("max_peers"); ok {
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return Config{}, fmt.Errorf("max_peers: invalid value %q in environment: %w", v, err)
-			}
-			cfg.MaxPeers = n
-		}
-		if v, ok := lookupEnv("room_password"); ok {
-			cfg.RoomPassword = v
-		}
+	if extra := fs.Args(); len(extra) > 0 {
+		return Config{}, fmt.Errorf("unexpected argument %q", extra[0])
 	}
 
+	exe, err := exeDir()
+	if err != nil {
+		return Config{}, err
+	}
+	path := *configPath
+	if path == "" {
+		path = filepath.Join(exe, defaultConfigName)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config file %s: %w", path, err)
+	}
+	ini, err := parseINI(string(body))
+	if err != nil {
+		return Config{}, fmt.Errorf("config file %s: %w", path, err)
+	}
+
+	cfg := defaults()
+	cfg.Path = path
+	if err := applyINI(&cfg, ini); err != nil {
+		return Config{}, err
+	}
+	resolvePaths(&cfg, exe)
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
 }
 
+func defaults() Config {
+	return Config{
+		Addr:        defaultAddr,
+		SSLAddr:     defaultSSLAddr,
+		SSLPem:      defaultSSLPem,
+		ZLMURL:      defaultZLMURL,
+		Secret:      defaultSecret,
+		MaxPeers:    defaultMaxPeers,
+		WWW:         defaultWWW,
+		ReadTimeout: defaultReadTimeout * time.Second,
+		Log: Log{
+			Level:        defaultLogLevel,
+			Dir:          defaultLogDir,
+			MaxDay:       defaultLogMaxDay,
+			FileMaxCount: defaultLogCount,
+			FileMaxSize:  defaultLogSize,
+		},
+	}
+}
+
+func applyINI(cfg *Config, ini map[string]map[string]string) error {
+	httpSec := ini["http"]
+	if v, ok := httpSec["addr"]; ok {
+		cfg.Addr = v
+	}
+	if v, ok := httpSec["ssl_addr"]; ok {
+		cfg.SSLAddr = v
+	}
+	if v, ok := httpSec["ssl_pem"]; ok && v != "" {
+		cfg.SSLPem = v
+	}
+
+	sig := ini["signaling"]
+	if v, ok := sig["www"]; ok {
+		cfg.WWW = v
+	}
+	if v, ok := sig["room_password"]; ok {
+		cfg.RoomPassword = v
+	}
+	if v, ok := sig["max_peers"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("max_peers: invalid value %q: %w", v, err)
+		}
+		cfg.MaxPeers = n
+	}
+	if v, ok := sig["read_timeout_sec"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("read_timeout_sec: invalid value %q: %w", v, err)
+		}
+		cfg.ReadTimeout = time.Duration(n) * time.Second
+	}
+
+	media := ini["media"]
+	if v, ok := media["url"]; ok {
+		cfg.ZLMURL = v
+	}
+	if v, ok := media["secret"]; ok {
+		cfg.Secret = v
+	}
+
+	logSec := ini["log"]
+	if v, ok := logSec["level"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("level: invalid value %q: %w", v, err)
+		}
+		cfg.Log.Level = n
+	}
+	if v, ok := logSec["dir"]; ok && v != "" {
+		cfg.Log.Dir = v
+	}
+	if err := applyPositive(&cfg.Log.MaxDay, logSec, "max_day"); err != nil {
+		return err
+	}
+	if err := applyPositive(&cfg.Log.FileMaxCount, logSec, "file_max_count"); err != nil {
+		return err
+	}
+	if err := applyPositive(&cfg.Log.FileMaxSize, logSec, "file_max_size"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func applyPositive(dst *int, sec map[string]string, key string) error {
+	v, ok := sec[key]
+	if !ok {
+		return nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fmt.Errorf("%s: invalid value %q: %w", key, v, err)
+	}
+	*dst = n
+	return nil
+}
+
+func resolvePaths(cfg *Config, exe string) {
+	cfg.WWW = resolve(exe, cfg.WWW)
+	cfg.Log.Dir = resolve(exe, cfg.Log.Dir)
+	if cfg.SSLAddr == "" {
+		cfg.SSLPem = ""
+		return
+	}
+	if cfg.SSLPem == "" {
+		cfg.SSLPem = defaultSSLPem
+	}
+	cfg.SSLPem = resolve(exe, cfg.SSLPem)
+}
+
+func resolve(exe, path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(exe, path)
+}
+
 // Validate blocks startup on a bad configuration, with a message naming the
 // offending value.
 func (c Config) Validate() error {
+	if c.Addr == "" {
+		return fmt.Errorf("addr must not be empty")
+	}
+	if _, _, err := net.SplitHostPort(c.Addr); err != nil {
+		return fmt.Errorf("addr %q: %w", c.Addr, err)
+	}
+	if c.SSLAddr != "" {
+		if _, _, err := net.SplitHostPort(c.SSLAddr); err != nil {
+			return fmt.Errorf("ssl_addr %q: %w", c.SSLAddr, err)
+		}
+		if _, err := tls.LoadX509KeyPair(c.SSLPem, c.SSLPem); err != nil {
+			return fmt.Errorf("ssl_pem %q: %w", c.SSLPem, err)
+		}
+	}
 	if c.MaxPeers < 2 || c.MaxPeers > 9 {
 		return fmt.Errorf("max_peers must be in [2, 9], got %d", c.MaxPeers)
 	}
@@ -125,12 +284,31 @@ func (c Config) Validate() error {
 	if c.Secret == "" {
 		return fmt.Errorf(`api secret must not be empty, got ""`)
 	}
-	// A short password is not a weak password warning: it is a configuration
-	// that looks like protection but is guessable, so startup is the place to
-	// stop it. Empty stays legal because it means "no check".
 	if c.RoomPassword != "" && len(c.RoomPassword) < minRoomPasswordLen {
 		return fmt.Errorf("room_password must be at least %d characters when set, got %d",
 			minRoomPasswordLen, len(c.RoomPassword))
+	}
+	if c.WWW == "" {
+		return fmt.Errorf(`www "" is not a directory`)
+	}
+	info, err := os.Stat(c.WWW)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("www %q is not a directory", c.WWW)
+	}
+	if c.ReadTimeout < time.Second {
+		return fmt.Errorf("read_timeout_sec must be >= 1, got %d", int(c.ReadTimeout/time.Second))
+	}
+	if c.Log.Level < 0 || c.Log.Level > 4 {
+		return fmt.Errorf("level must be in [0, 4], got %d", c.Log.Level)
+	}
+	if c.Log.MaxDay < 1 {
+		return fmt.Errorf("max_day must be >= 1, got %d", c.Log.MaxDay)
+	}
+	if c.Log.FileMaxCount < 1 {
+		return fmt.Errorf("file_max_count must be >= 1, got %d", c.Log.FileMaxCount)
+	}
+	if c.Log.FileMaxSize < 1 {
+		return fmt.Errorf("file_max_size must be >= 1, got %d", c.Log.FileMaxSize)
 	}
 	return nil
 }
@@ -151,4 +329,45 @@ func validateZLMURL(raw string) error {
 		return fmt.Errorf("media-plane URL %q: host %q must be an IP literal or localhost", raw, host)
 	}
 	return nil
+}
+
+// parseINI reads ZLMediaKit-style ini: [section], key=value, # or ; comments.
+// The value is everything after the first '='. A trailing CR is stripped.
+func parseINI(text string) (map[string]map[string]string, error) {
+	out := make(map[string]map[string]string)
+	section := ""
+	s := bufio.NewScanner(strings.NewReader(text))
+	for s.Scan() {
+		line := strings.TrimRight(s.Text(), "\r")
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") || strings.HasPrefix(trim, ";") {
+			continue
+		}
+		if strings.HasPrefix(trim, "[") {
+			if !strings.HasSuffix(trim, "]") {
+				return nil, fmt.Errorf("invalid section %q", trim)
+			}
+			section = strings.TrimSpace(trim[1 : len(trim)-1])
+			if out[section] == nil {
+				out[section] = make(map[string]string)
+			}
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid line %q", trim)
+		}
+		key = strings.TrimSpace(key)
+		if section == "" {
+			return nil, fmt.Errorf("key %q is outside a section", key)
+		}
+		if out[section] == nil {
+			out[section] = make(map[string]string)
+		}
+		out[section][key] = val
+	}
+	if err := s.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

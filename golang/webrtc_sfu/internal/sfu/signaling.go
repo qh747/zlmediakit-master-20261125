@@ -9,6 +9,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
@@ -59,10 +60,13 @@ func (s *session) run() {
 // whose WebSocket dies without a leave is not held until a read deadline
 // expires unnoticed — and then the connection itself is torn down.
 func (s *session) cleanup() {
+	remote := s.conn.RemoteAddr().String()
+	roomID, userID := s.roomID, s.userID
 	s.leave()
 	s.srv.unregisterSession(s.roomID, s.userID, s)
 	s.outbox.close()
 	s.conn.Close()
+	logger.Infof("ws closed %s room %s user %s", remote, roomID, userID)
 }
 
 func (s *session) handle(payload []byte) {
@@ -104,6 +108,7 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 	// after it would let anyone holding a user_id (not a password) hijack a
 	// live Member's Seat.
 	if !s.srv.roomPasswordOK(msg.Token) {
+		logger.Infof("join rejected %s/%s: %s", msg.RoomID, msg.UserID, authFailureReason)
 		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
 			Code:   protocol.ErrCodeAuthFailed,
 			Reason: authFailureReason,
@@ -133,6 +138,7 @@ func (s *session) rejectJoin(msg protocol.ClientMessage, err error) {
 	if je, ok := err.(*room.JoinError); ok {
 		code, reason = je.Code, je.Reason
 	}
+	logger.Infof("join rejected %s/%s: %s", msg.RoomID, msg.UserID, reason)
 	s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
 		Code:   code,
 		Reason: reason,
@@ -147,6 +153,11 @@ func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout
 	s.roomID = roomID
 	s.userID = msg.UserID
 	s.srv.registerSession(roomID, msg.UserID, s)
+	kind := "join"
+	if s.takeover {
+		kind = "takeover"
+	}
+	logger.Infof("%s accepted %s/%s", kind, roomID, msg.UserID)
 	s.writeJSON(protocol.JoinAccept{Header: protocol.Header{Method: protocol.MethodJoinAccept, TransactionID: msg.TransactionID},
 		RoomID:     roomID,
 		UserID:     msg.UserID,

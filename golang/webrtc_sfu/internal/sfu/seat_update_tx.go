@@ -1,8 +1,11 @@
 package sfu
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
@@ -95,7 +98,8 @@ func (s *session) drainOutbox() {
 // broadcastSeatUpdate delivers each remaining Member their whole-Room
 // snapshot. Every remaining Member is updated, negotiated or not: the table
 // is what the client renders from.
-func (s *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState) {
+func (s *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState, reason string) {
+	logSeatUpdate(roomID, reason, maxPeers, seats)
 	s.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, "")
 }
 
@@ -120,11 +124,12 @@ func (s *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats ma
 // is then excluded from the broadcast, so nobody receives the same table twice
 // — which is also what makes a takeover's return exactly one update per Member
 // (story 19).
-func (s *server) publishSeatTables(roomID, userID string) {
+func (s *server) publishSeatTables(roomID, userID, reason string) {
 	snap := s.rooms.RoomState(roomID)
 	if snap == nil {
 		return
 	}
+	logSeatUpdate(roomID, reason, snap.MaxPeers, snap.Seats)
 	me := memberOf(snap.Members, userID)
 	if me == nil {
 		return
@@ -136,6 +141,20 @@ func (s *server) publishSeatTables(roomID, userID string) {
 }
 
 // sessionKey addresses one Member's registered session.
+func logSeatUpdate(roomID, reason string, maxPeers int, seats map[int]room.SeatState) {
+	var b strings.Builder
+	for k := 1; k <= maxPeers; k++ {
+		user := "-"
+		resolved := false
+		if st := seats[k]; st.UserID != "" {
+			user = st.UserID
+			resolved = st.Resolved
+		}
+		fmt.Fprintf(&b, " %d:%s/%t", k, user, resolved)
+	}
+	logger.Infof("seat_update %s reason %s%s", roomID, reason, b.String())
+}
+
 func sessionKey(roomID, userID string) string { return roomID + "\x00" + userID }
 
 // registerSession installs the session as the WS delivery target for its

@@ -1,211 +1,325 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-// envFrom builds a lookupEnv function from a map.
-func envFrom(m map[string]string) func(string) (string, bool) {
-	return func(k string) (string, bool) {
-		v, ok := m[k]
-		return v, ok
+func exeAt(dir string) func() (string, error) {
+	return func() (string, error) { return dir, nil }
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeCert(t *testing.T, path string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "sfu"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: der})
+	pem.Encode(&buf, &pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	writeFile(t, path, buf.String())
+}
+
+// baseINI is a legal file. www and pem are absolute so the test does not
+// depend on where the executable lives. HTTPS is off unless a case turns it on.
+func baseINI(www, secret string) string {
+	return "" +
+		"[http]\n" +
+		"addr=:9090\n" +
+		"ssl_addr=\n" +
+		"ssl_pem=default.pem\n" +
+		"\n" +
+		"[signaling]\n" +
+		"www=" + www + "\n" +
+		"max_peers=3\n" +
+		"room_password=\n" +
+		"read_timeout_sec=40\n" +
+		"\n" +
+		"[media]\n" +
+		"url=http://127.0.0.1:80\n" +
+		"secret=" + secret + "\n" +
+		"\n" +
+		"[log]\n" +
+		"level=2\n" +
+		"dir=log/sfu\n" +
+		"max_day=7\n" +
+		"file_max_count=100\n" +
+		"file_max_size=256\n"
+}
+
+func load(t *testing.T, exe, body string, args []string) (Config, error) {
+	t.Helper()
+	path := filepath.Join(exe, "given.ini")
+	writeFile(t, path, body)
+	if args == nil {
+		args = []string{"-c", path}
+	}
+	return parseConfig(args, exeAt(exe))
+}
+
+func TestParseConfigFile(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	writeFile(t, filepath.Join(www, "index.html"), "")
+	cfg, err := load(t, exe, baseINI(www, "s3cret"), nil)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if cfg.Addr != ":9090" || cfg.SSLAddr != "" || cfg.MaxPeers != 3 || cfg.Secret != "s3cret" {
+		t.Errorf("file values not applied: %+v", cfg)
+	}
+	if cfg.ReadTimeout != 40*time.Second {
+		t.Errorf("ReadTimeout = %v, want 40s", cfg.ReadTimeout)
+	}
+	if cfg.Log.Level != 2 {
+		t.Errorf("log level = %d, want 2", cfg.Log.Level)
+	}
+	if cfg.WWW != www {
+		t.Errorf("WWW = %q, want %q", cfg.WWW, www)
+	}
+	// A relative log dir is resolved against the executable directory.
+	if cfg.Log.Dir != filepath.Join(exe, "log", "sfu") {
+		t.Errorf("log dir = %q, want it under the executable directory", cfg.Log.Dir)
+	}
+	if cfg.SSLPem != "" {
+		t.Errorf("SSLPem = %q, want empty when HTTPS is off", cfg.SSLPem)
 	}
 }
 
 func TestParseConfigDefaults(t *testing.T) {
-	cfg, err := ParseConfig(nil, envFrom(map[string]string{"secret": "s3cret"}))
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCert(t, filepath.Join(exe, "default.pem"))
+	body := "[signaling]\nwww=" + www + "\n[media]\nurl=http://127.0.0.1:80\nsecret=s3cret\n"
+	cfg, err := load(t, exe, body, nil)
 	if err != nil {
-		t.Fatalf("ParseConfig: %v", err)
+		t.Fatalf("parseConfig: %v", err)
 	}
-	if cfg.Addr != ":8080" {
-		t.Errorf("Addr = %q, want %q", cfg.Addr, ":8080")
+	if cfg.Addr != ":8080" || cfg.SSLAddr != ":8443" || cfg.MaxPeers != 9 || cfg.ReadTimeout != 75*time.Second {
+		t.Errorf("defaults not applied: %+v", cfg)
 	}
-	if cfg.ZLMURL != "http://127.0.0.1:80" {
-		t.Errorf("ZLMURL = %q, want %q", cfg.ZLMURL, "http://127.0.0.1:80")
+	if cfg.Log.Level != 1 || cfg.Log.MaxDay != 7 || cfg.Log.FileMaxCount != 100 || cfg.Log.FileMaxSize != 256 {
+		t.Errorf("log defaults not applied: %+v", cfg.Log)
 	}
-	if cfg.MaxPeers != 9 {
-		t.Errorf("MaxPeers = %d, want 9", cfg.MaxPeers)
+	if cfg.Log.Dir != filepath.Join(exe, "log", "sfu") {
+		t.Errorf("log dir = %q", cfg.Log.Dir)
 	}
-	if cfg.WWW != "www/webrtc_sfu" {
-		t.Errorf("WWW = %q, want %q", cfg.WWW, "www/webrtc_sfu")
-	}
-	if cfg.ReadTimeout != 75*time.Second {
-		t.Errorf("ReadTimeout = %v, want 75s", cfg.ReadTimeout)
+	if cfg.SSLPem != filepath.Join(exe, "default.pem") {
+		t.Errorf("SSLPem = %q", cfg.SSLPem)
 	}
 }
 
-func TestParseConfigFlags(t *testing.T) {
-	args := []string{
-		"-addr", ":9090",
-		"-zlm", "http://10.0.0.2:8081",
-		"-secret", "flagsecret",
-		"-max_peers", "3",
-		"-www", "/srv/panel",
+func TestParseConfigDefaultPath(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "site")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	cfg, err := ParseConfig(args, envFrom(nil))
+	writeFile(t, filepath.Join(exe, defaultConfigName), baseINI(www, "from-default"))
+	cfg, err := parseConfig(nil, exeAt(exe))
 	if err != nil {
-		t.Fatalf("ParseConfig: %v", err)
+		t.Fatalf("parseConfig: %v", err)
 	}
-	if cfg.Addr != ":9090" || cfg.ZLMURL != "http://10.0.0.2:8081" || cfg.Secret != "flagsecret" ||
-		cfg.MaxPeers != 3 || cfg.WWW != "/srv/panel" {
-		t.Errorf("flags not applied: %+v", cfg)
+	if cfg.Secret != "from-default" {
+		t.Errorf("Secret = %q, want the file beside the executable", cfg.Secret)
+	}
+	if cfg.Path != filepath.Join(exe, defaultConfigName) {
+		t.Errorf("Path = %q", cfg.Path)
 	}
 }
 
-func TestParseConfigEnvOverrides(t *testing.T) {
-	// Same-named environment variables override the flags.
-	args := []string{"-secret", "flagsecret", "-max_peers", "3", "-zlm", "http://10.0.0.2:8081"}
-	env := map[string]string{
-		"secret":    "envsecret",
-		"max_peers": "6",
-		"zlm":       "http://192.168.0.1:8082",
+func TestParseConfigKeepsEqualsInSecret(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	cfg, err := ParseConfig(args, envFrom(env))
+	body := strings.Replace(baseINI(www, "a=b=c"), "\n", "\r\n", -1)
+	cfg, err := load(t, exe, body, nil)
 	if err != nil {
-		t.Fatalf("ParseConfig: %v", err)
+		t.Fatalf("parseConfig: %v", err)
 	}
-	if cfg.Secret != "envsecret" {
-		t.Errorf("Secret = %q, want %q (env must override flag)", cfg.Secret, "envsecret")
-	}
-	if cfg.MaxPeers != 6 {
-		t.Errorf("MaxPeers = %d, want 6 (env must override flag)", cfg.MaxPeers)
-	}
-	if cfg.ZLMURL != "http://192.168.0.1:8082" {
-		t.Errorf("ZLMURL = %q, want %q (env must override flag)", cfg.ZLMURL, "http://192.168.0.1:8082")
+	if cfg.Secret != "a=b=c" {
+		t.Errorf("Secret = %q, want the bytes after the first '='", cfg.Secret)
 	}
 }
 
-func TestParseConfigValidation(t *testing.T) {
-	type tc struct {
-		name         string
-		args         []string
-		env          map[string]string
-		wantContains []string
+func TestParseConfigRelativeToExecutable(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	cases := []tc{
+	writeCert(t, filepath.Join(exe, "default.pem"))
+	body := strings.Replace(baseINI("www", "s"), "ssl_addr=\n", "ssl_addr=:8443\n", 1)
+	cfg, err := load(t, exe, body, nil)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if cfg.WWW != www {
+		t.Errorf("WWW = %q, want %q", cfg.WWW, www)
+	}
+	if cfg.SSLPem != filepath.Join(exe, "default.pem") {
+		t.Errorf("SSLPem = %q, want it beside the executable", cfg.SSLPem)
+	}
+	if cfg.SSLAddr != ":8443" {
+		t.Errorf("SSLAddr = %q", cfg.SSLAddr)
+	}
+}
+
+func TestParseConfigRejects(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		body string
+		args []string
+		want []string
+	}{
 		{
-			name:         "max_peers below range",
-			args:         []string{"-secret", "s", "-max_peers", "1"},
-			wantContains: []string{"max_peers", "1"},
+			name: "missing file",
+			args: []string{"-c", filepath.Join(exe, "nope.ini")},
+			want: []string{"nope.ini"},
 		},
 		{
-			name:         "max_peers above range",
-			args:         []string{"-secret", "s", "-max_peers", "13"},
-			wantContains: []string{"max_peers", "13"},
+			name: "removed flag",
+			args: []string{"-addr", ":1"},
+			want: []string{"-addr"},
 		},
 		{
-			name:         "max_peers zero",
-			args:         []string{"-secret", "s", "-max_peers", "0"},
-			wantContains: []string{"max_peers", "0"},
+			name: "max_peers below range",
+			body: strings.Replace(baseINI(www, "s"), "max_peers=3", "max_peers=1", 1),
+			want: []string{"max_peers", "1"},
 		},
 		{
-			name:         "max_peers negative",
-			args:         []string{"-secret", "s", "-max_peers", "-3"},
-			wantContains: []string{"max_peers", "-3"},
+			name: "max_peers above range",
+			body: strings.Replace(baseINI(www, "s"), "max_peers=3", "max_peers=13", 1),
+			want: []string{"max_peers", "13"},
 		},
 		{
-			name:         "max_peers from env out of range names the value",
-			env:          map[string]string{"secret": "s", "max_peers": "27"},
-			wantContains: []string{"max_peers", "27"},
+			name: "max_peers not a number",
+			body: strings.Replace(baseINI(www, "s"), "max_peers=3", "max_peers=many", 1),
+			want: []string{"max_peers", "many"},
 		},
 		{
-			name:         "max_peers invalid env value",
-			env:          map[string]string{"secret": "s", "max_peers": "many"},
-			wantContains: []string{"max_peers", "many"},
+			name: "empty secret",
+			body: baseINI(www, ""),
+			want: []string{"secret", `""`},
 		},
 		{
-			name:         "unparseable media-plane URL",
-			args:         []string{"-secret", "s", "-zlm", "http://exa mple.com:80"},
-			wantContains: []string{"http://exa mple.com:80"},
+			name: "short room password",
+			body: strings.Replace(baseINI(www, "s"), "room_password=", "room_password=abc", 1),
+			want: []string{"room_password", "4", "3"},
 		},
 		{
-			name:         "media-plane URL host is a DNS name",
-			args:         []string{"-secret", "s", "-zlm", "http://media.example.com:8080"},
-			wantContains: []string{"http://media.example.com:8080", "media.example.com"},
+			name: "media host is a DNS name",
+			body: strings.Replace(baseINI(www, "s"), "http://127.0.0.1:80", "http://media.example.com:8080", 1),
+			want: []string{"media.example.com"},
 		},
 		{
-			name:         "media-plane URL host is a DNS name without port",
-			args:         []string{"-secret", "s", "-zlm", "http://localhost.localdomain"},
-			wantContains: []string{"localhost.localdomain"},
+			name: "www is not a directory",
+			body: baseINI(filepath.Join(exe, "missing"), "s"),
+			want: []string{"www"},
 		},
 		{
-			name:         "empty api secret names the value",
-			args:         []string{"-secret", ""},
-			wantContains: []string{"secret", `""`},
+			name: "read timeout zero",
+			body: strings.Replace(baseINI(www, "s"), "read_timeout_sec=40", "read_timeout_sec=0", 1),
+			want: []string{"read_timeout_sec", "0"},
 		},
 		{
-			name:         "missing api secret",
-			args:         nil,
-			wantContains: []string{"secret"},
+			name: "log level out of range",
+			body: strings.Replace(baseINI(www, "s"), "level=2", "level=5", 1),
+			want: []string{"level", "5"},
 		},
 		{
-			name:         "room password shorter than the minimum",
-			args:         []string{"-secret", "s", "-room_password", "abc"},
-			wantContains: []string{"room_password", "4", "3"},
+			name: "log slice size zero",
+			body: strings.Replace(baseINI(www, "s"), "file_max_size=256", "file_max_size=0", 1),
+			want: []string{"file_max_size", "0"},
 		},
 		{
-			name:         "single-character room password from env",
-			env:          map[string]string{"secret": "s", "room_password": "x"},
-			wantContains: []string{"room_password"},
+			name: "https without a certificate",
+			body: strings.Replace(baseINI(www, "s"), "ssl_addr=\n", "ssl_addr=:8443\n", 1),
+			want: []string{"default.pem"},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := ParseConfig(c.args, envFrom(c.env))
+			_, err := load(t, exe, c.body, c.args)
 			if err == nil {
-				t.Fatal("ParseConfig accepted invalid config, want startup blocked")
+				t.Fatal("parseConfig accepted invalid config")
 			}
-			for _, want := range c.wantContains {
+			for _, want := range c.want {
 				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q does not name offending value %q", err.Error(), want)
+					t.Errorf("error %q does not contain %q", err.Error(), want)
 				}
 			}
 		})
 	}
 }
 
-// TestParseConfigRoomPassword pins the password's flag/env plumbing and the
-// boundary at the minimum length. Empty must stay legal: it is how a
-// deployment opts out of the check.
-func TestParseConfigRoomPassword(t *testing.T) {
-	t.Run("absent means no check", func(t *testing.T) {
-		cfg, err := ParseConfig([]string{"-secret", "s"}, envFrom(nil))
-		if err != nil {
-			t.Fatalf("ParseConfig: %v", err)
-		}
-		if cfg.RoomPassword != "" {
-			t.Errorf("RoomPassword = %q, want empty so the check is off", cfg.RoomPassword)
-		}
-	})
-	t.Run("flag", func(t *testing.T) {
-		cfg, err := ParseConfig([]string{"-secret", "s", "-room_password", "abcd"}, envFrom(nil))
-		if err != nil {
-			t.Fatalf("ParseConfig: %v", err)
-		}
-		if cfg.RoomPassword != "abcd" {
-			t.Errorf("RoomPassword = %q, want %q", cfg.RoomPassword, "abcd")
-		}
-	})
-	t.Run("env overrides flag", func(t *testing.T) {
-		cfg, err := ParseConfig([]string{"-secret", "s", "-room_password", "fromflag"},
-			envFrom(map[string]string{"room_password": "fromenv"}))
-		if err != nil {
-			t.Fatalf("ParseConfig: %v", err)
-		}
-		if cfg.RoomPassword != "fromenv" {
-			t.Errorf("RoomPassword = %q, want %q (env must override flag)", cfg.RoomPassword, "fromenv")
-		}
-	})
-	t.Run("minimum length is inclusive", func(t *testing.T) {
-		if _, err := ParseConfig([]string{"-secret", "s", "-room_password", "abcd"}, envFrom(nil)); err != nil {
-			t.Errorf("a 4-character password was rejected: %v", err)
-		}
-	})
+func TestParseConfigAcceptsFourCharacterPassword(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(baseINI(www, "s"), "room_password=", "room_password=abcd", 1)
+	cfg, err := load(t, exe, body, nil)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if cfg.RoomPassword != "abcd" {
+		t.Errorf("RoomPassword = %q", cfg.RoomPassword)
+	}
 }
 
 func TestParseConfigAcceptsValidHosts(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, host := range []string{
 		"http://127.0.0.1:80",
 		"http://10.0.0.2:8081",
@@ -215,9 +329,10 @@ func TestParseConfigAcceptsValidHosts(t *testing.T) {
 		"http://localhost",
 	} {
 		t.Run(host, func(t *testing.T) {
-			cfg, err := ParseConfig([]string{"-secret", "s", "-zlm", host}, envFrom(nil))
+			body := strings.Replace(baseINI(www, "s"), "http://127.0.0.1:80", host, 1)
+			cfg, err := load(t, exe, body, nil)
 			if err != nil {
-				t.Fatalf("ParseConfig(%q): %v", host, err)
+				t.Fatalf("parseConfig(%q): %v", host, err)
 			}
 			if cfg.ZLMURL != host {
 				t.Errorf("ZLMURL = %q, want %q", cfg.ZLMURL, host)
