@@ -288,6 +288,17 @@ func TestIceServersCached(t *testing.T) {
 	}
 }
 
+func TestNegotiateErrorOmitsSecret(t *testing.T) {
+	client := media.NewClient("http://127.0.0.1:1", "super-secret-value")
+	_, err := client.Negotiate("room", "alice", "v=0")
+	if err == nil {
+		t.Fatal("Negotiate succeeded against a closed port")
+	}
+	if strings.Contains(err.Error(), "super-secret-value") {
+		t.Fatalf("secret leaked in error: %v", err)
+	}
+}
+
 func TestIceServersEmptyWhenConfigUnreachable(t *testing.T) {
 	// A dead media plane must not break the join: ice_servers comes back
 	// empty rather than erroring the join acceptance.

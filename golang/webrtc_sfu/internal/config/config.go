@@ -213,19 +213,20 @@ func applyINI(cfg *Config, ini map[string]map[string]string) error {
 	if v, ok := logSec["dir"]; ok && v != "" {
 		cfg.Log.Dir = v
 	}
-	if err := applyPositive(&cfg.Log.MaxDay, logSec, "max_day"); err != nil {
+	if err := applyInt(&cfg.Log.MaxDay, logSec, "max_day"); err != nil {
 		return err
 	}
-	if err := applyPositive(&cfg.Log.FileMaxCount, logSec, "file_max_count"); err != nil {
+	if err := applyInt(&cfg.Log.FileMaxCount, logSec, "file_max_count"); err != nil {
 		return err
 	}
-	if err := applyPositive(&cfg.Log.FileMaxSize, logSec, "file_max_size"); err != nil {
+	if err := applyInt(&cfg.Log.FileMaxSize, logSec, "file_max_size"); err != nil {
 		return err
 	}
 	return nil
 }
 
-func applyPositive(dst *int, sec map[string]string, key string) error {
+// applyInt stores an integer from the section. Range checks happen in Validate.
+func applyInt(dst *int, sec map[string]string, key string) error {
 	v, ok := sec[key]
 	if !ok {
 		return nil

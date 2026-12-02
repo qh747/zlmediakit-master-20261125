@@ -61,6 +61,70 @@ func TestFileSliceRetention(t *testing.T) {
 	}
 }
 
+func TestOversizedSliceRotatesBeforeAppend(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 3, 8, 0, 0, 0, time.Local)
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-03_00.log"), []byte(strings.Repeat("x", 1024*1024+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := Init(Options{
+		Level:         Info,
+		Dir:           dir,
+		MaxDay:        7,
+		FileMaxCount:  10,
+		FileMaxSizeMB: 1,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(Close)
+	Infof("fresh-slice")
+	old, err := os.ReadFile(filepath.Join(dir, "2026-12-03_00.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(old), "fresh-slice") {
+		t.Fatal("appended to a slice that was already over the size limit")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "2026-12-03_01.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "fresh-slice") {
+		t.Fatalf("new slice = %q, want the line that did not fit", body)
+	}
+}
+
+func TestSliceCapDeletesOldestByIndex(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.Local)
+	for _, name := range []string{"2026-12-03_99.log", "2026-12-03_100.log"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("slice\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := Init(Options{
+		Level:         Info,
+		Dir:           dir,
+		MaxDay:        30,
+		FileMaxCount:  2,
+		FileMaxSizeMB: 1,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(Close)
+	Infof("today")
+	if _, err := os.Stat(filepath.Join(dir, "2026-12-03_99.log")); !os.IsNotExist(err) {
+		t.Fatalf("older slice _99 still present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "2026-12-03_100.log")); err != nil {
+		t.Fatalf("newer slice _100 was deleted: %v", err)
+	}
+}
+
 func TestFileRotatesOnSizeAndDay(t *testing.T) {
 	dir := t.TempDir()
 	day := time.Date(2026, 12, 3, 1, 0, 0, 0, time.Local)

@@ -96,7 +96,7 @@ func (c *Client) Negotiate(app, stream, offerSDP string) (*NegotiateResult, erro
 
 	resp, err := c.client.Post(c.endpoint("/index/api/webrtc", query), "application/sdp", strings.NewReader(offerSDP))
 	if err != nil {
-		return nil, &Error{Msg: fmt.Sprintf("negotiate: %v", err)}
+		return nil, c.transportErr("negotiate", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -114,6 +114,19 @@ func (c *Client) Negotiate(app, stream, offerSDP string) (*NegotiateResult, erro
 		return nil, &Error{Msg: "negotiate: response is missing sdp, id or token"}
 	}
 	return &NegotiateResult{SDP: body.SDP, TransportID: body.ID, Token: body.Token}, nil
+}
+
+// transportErr reports a failed HTTP call without the API secret. net/http
+// puts the full request URL, query included, into the error text.
+func (c *Client) transportErr(op string, err error) *Error {
+	msg := err.Error()
+	if c.secret != "" {
+		msg = strings.ReplaceAll(msg, c.secret, "redacted")
+		if enc := url.QueryEscape(c.secret); enc != c.secret {
+			msg = strings.ReplaceAll(msg, enc, "redacted")
+		}
+	}
+	return &Error{Msg: op + ": " + msg}
 }
 
 // endpoint joins a path onto the media-plane base URL with an encoded query.
@@ -172,7 +185,7 @@ func (c *Client) Bind(transportID string, seats []BindSeat) error {
 	}
 	resp, err := c.client.Post(c.endpoint("/index/api/webrtc_sfu_bind", nil), "application/json", strings.NewReader(string(payload)))
 	if err != nil {
-		return &Error{Msg: fmt.Sprintf("bind: %v", err)}
+		return c.transportErr("bind", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -223,7 +236,7 @@ func (c *Client) DeleteTransport(id, token string) error {
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return &Error{Msg: fmt.Sprintf("delete: %v", err)}
+		return c.transportErr("delete", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

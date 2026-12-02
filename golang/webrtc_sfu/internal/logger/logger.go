@@ -202,7 +202,11 @@ func (c *channel) write(line string) {
 			fmt.Fprintf(os.Stderr, "webrtc_sfu: log file: %v\n", err)
 			return
 		}
-	} else if c.size() > c.maxSize {
+	}
+	// Rotate before appending, including a slice reopened at startup that is
+	// already over the limit. Otherwise the first line of this process grows
+	// an oversized file.
+	if c.size() > c.maxSize {
 		if err := c.changeFile(now); err != nil {
 			fmt.Fprintf(os.Stderr, "webrtc_sfu: log file: %v\n", err)
 			return
@@ -237,7 +241,14 @@ func (c *channel) changeFile(now time.Time) error {
 
 func (c *channel) clean(now time.Time) {
 	today := localDay(now)
-	sort.Strings(c.files)
+	sort.Slice(c.files, func(i, j int) bool {
+		di, ii := sliceOrder(c.files[i])
+		dj, ij := sliceOrder(c.files[j])
+		if di != dj {
+			return di < dj
+		}
+		return ii < ij
+	})
 	kept := make([]string, 0, len(c.files))
 	for _, p := range c.files {
 		if p != c.path && today >= fileDay(p)+c.maxDay {
@@ -289,6 +300,20 @@ func localDay(t time.Time) int {
 	y, m, d := t.Date()
 	noon := time.Date(y, m, d, 12, 0, 0, 0, time.Local)
 	return int(noon.Unix() / 86400)
+}
+
+// sliceOrder orders slices by local day and then numeric index. A lexical
+// sort of the %02d names deletes _100 before _99.
+func sliceOrder(path string) (day, index int) {
+	day = fileDay(path)
+	base := strings.TrimSuffix(filepath.Base(path), ".log")
+	if i := strings.LastIndex(base, "_"); i >= 0 {
+		n, err := strconv.Atoi(base[i+1:])
+		if err == nil {
+			index = n
+		}
+	}
+	return day, index
 }
 
 func fileDay(path string) int {

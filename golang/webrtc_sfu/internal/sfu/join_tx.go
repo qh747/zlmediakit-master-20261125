@@ -92,11 +92,7 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	// included whether occupied or not, so placeholders come from one message.
 	// The other Members get the same table for their own Seat hole, so the
 	// newcomer shows up on their screens immediately.
-	reason := "join"
-	if s.takeover {
-		reason = "takeover"
-	}
-	s.srv.publishSeatTables(s.roomID, s.userID, reason)
+	s.srv.publishSeatTables(s.roomID, s.userID, s.eventKind())
 }
 
 // negotiateForOffer negotiates the Member's offer. Only a takeover retries: the
@@ -129,14 +125,20 @@ func memberOf(members []room.MemberState, userID string) *room.MemberState {
 // restored in memory (no Seat stays allocated), and the touched Members get
 // their pre-join tables re-pushed as whole-table declarations, which simply
 // overwrite anything partially applied.
-func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn string, cause error) {
-	kind := "join"
+func (s *session) eventKind() string {
 	if s.takeover {
-		kind = "takeover"
+		return "takeover"
 	}
+	return "join"
+}
+
+func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn string, cause error) {
+	kind := s.eventKind()
 	logger.Errorf("%s failed %s/%s: %v", kind, s.roomID, s.userID, cause)
 	if neg != nil {
-		s.srv.media.DeleteTransport(neg.TransportID, neg.Token)
+		if err := s.srv.media.DeleteTransport(neg.TransportID, neg.Token); err != nil {
+			logger.Errorf("%s rollback %s/%s: delete_webrtc failed: %v", kind, s.roomID, s.userID, err)
+		}
 	}
 	if s.takeover {
 		// The Seat was never released, so the ordinary rollback (which frees
@@ -153,7 +155,9 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 	}
 	for _, restore := range s.srv.rooms.RollbackJoin(s.roomID, s.userID, touched) {
 		s.srv.binds.begin(restore.TransportID)
-		s.srv.media.Bind(restore.TransportID, restore.Seats)
+		if err := s.srv.media.Bind(restore.TransportID, restore.Seats); err != nil {
+			logger.Errorf("%s rollback %s/%s: rebind for %s failed: %v", kind, s.roomID, s.userID, restore.UserID, err)
+		}
 		s.srv.binds.end(restore.TransportID)
 	}
 	// Back to the pre-join state: the join is rejected and the client may

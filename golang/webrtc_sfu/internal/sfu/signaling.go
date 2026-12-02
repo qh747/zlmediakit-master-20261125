@@ -97,6 +97,7 @@ const authFailureReason = "room password is missing or incorrect"
 
 func (s *session) handleJoin(msg protocol.ClientMessage) {
 	if s.joined {
+		logger.Infof("join rejected %s/%s: connection has already joined a room", s.roomID, s.userID)
 		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
 			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: "connection has already joined a room",
@@ -153,11 +154,7 @@ func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout
 	s.roomID = roomID
 	s.userID = msg.UserID
 	s.srv.registerSession(roomID, msg.UserID, s)
-	kind := "join"
-	if s.takeover {
-		kind = "takeover"
-	}
-	logger.Infof("%s accepted %s/%s", kind, roomID, msg.UserID)
+	logger.Infof("%s accepted %s/%s", s.eventKind(), roomID, msg.UserID)
 	s.writeJSON(protocol.JoinAccept{Header: protocol.Header{Method: protocol.MethodJoinAccept, TransactionID: msg.TransactionID},
 		RoomID:     roomID,
 		UserID:     msg.UserID,
