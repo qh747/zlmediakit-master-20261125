@@ -20,7 +20,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const layout = require('../../www/webrtc_sfu/layout.js');
+const layout = require('../../www/webrtc_sfu/js/layout.js');
 
 /* ---------------- 列数 ---------------- */
 

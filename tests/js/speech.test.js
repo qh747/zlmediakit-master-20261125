@@ -13,7 +13,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const speech = require('../../www/webrtc_sfu/speech.js');
+const speech = require('../../www/webrtc_sfu/js/speech.js');
 
 /* 一个足够响、足够久的声音。测试只关心状态，不关心真实采样率。
    A loud enough, long enough voice. The tests only care about state, not a real sample rate. */

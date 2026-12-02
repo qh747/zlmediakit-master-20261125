@@ -789,7 +789,7 @@ hidden**：只显示占位而不隐藏 video，最后一帧会冻在屏幕上，
 
 窗格的列数规则与 pin 的映射都是纯算术，但它们原本住在 `client.js` 里，而那个文件一加载就
 `getElementById` 并读 `location.protocol`——Node 里根本 require 不了。票 07 要求这部分可在无
-浏览器环境单测，所以拆成 `www/webrtc_sfu/layout.js`，UMD 包裹，浏览器侧当普通 `<script>` 用
+浏览器环境单测，所以拆成 `www/webrtc_sfu/js/layout.js`，UMD 包裹，浏览器侧当普通 `<script>` 用
 （挂 `window.SfuLayout`），Node 侧 `require`。单测在 `tests/js/layout.test.js`，用内置的
 `node:test`，不引入任何 npm 依赖。
 
@@ -812,7 +812,7 @@ pin。删窗格与重置 pin 因此是同一件事，不会出现「主舞台空
 
 票 08 要「面板关着来消息就加红点」「打开且有焦点就清掉」「打开但失焦不算已读」。这三条一起写进
 渲染函数，会变成一个 `if (open && focused && !something) dot.hidden = ...` 的表达式，没人能逐条
-验证，改动时也看不出改坏了哪条。所以整块抽成 `www/webrtc_sfu/chat.js` 的纯状态机，只四个字段
+验证，改动时也看不出改坏了哪条。所以整块抽成 `www/webrtc_sfu/js/chat.js` 的纯状态机，只四个字段
 `{open, focused, unread}` 与五个迁移：`receive` / `openPanel` / `closePanel` / `setFocus`，
 外加两个只读投影 `showsDot` / `titleFor`。渲染层把返回值原样画出来，不自己再推一遍未读。
 

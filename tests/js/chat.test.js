@@ -17,7 +17,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const chat = require('../../www/webrtc_sfu/chat.js');
+const chat = require('../../www/webrtc_sfu/js/chat.js');
 
 /* ---------------- 初始状态 ---------------- */
 

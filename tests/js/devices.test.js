@@ -13,8 +13,8 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const devices = require('../../www/webrtc_sfu/devices.js');
-const quality = require('../../www/webrtc_sfu/quality.js');
+const devices = require('../../www/webrtc_sfu/js/devices.js');
+const quality = require('../../www/webrtc_sfu/js/quality.js');
 
 /* ---------------- 设备回落 ---------------- */
 
