@@ -75,7 +75,6 @@
   var selectCam = document.getElementById('select-cam');
   var btnChat = document.getElementById('btn-chat');
   var chatDot = document.getElementById('chat-dot');
-  var chatPanel = document.getElementById('chat-panel');
   var chatMessages = document.getElementById('chat-messages');
   var chatInput = document.getElementById('chat-input');
   var btnChatSend = document.getElementById('btn-chat-send');
@@ -88,6 +87,36 @@
   var stageView = document.getElementById('stage-view');
   var stage = document.getElementById('stage');
   var strip = document.getElementById('strip');
+
+  /* 右侧常驻栏。聊天不再是浮层，而是右栏里的一个 tab，所以「聊天开着」这件事由
+     chatState.tab 记着，右栏自己只管显示哪个面板。 */
+  /* The persistent column on the right. The chat is no longer an overlay but one tab of
+     that column, so "the chat is showing" lives in chatState.tab and the column itself
+     only decides which pane to display. */
+  var sidebar = document.getElementById('sidebar');
+  var tabPeople = document.getElementById('tab-people');
+  var tabChat = document.getElementById('tab-chat');
+  var panePeople = document.getElementById('pane-people');
+  var paneChat = document.getElementById('pane-chat');
+  var peopleList = document.getElementById('people-list');
+  var peopleCount = document.getElementById('people-count');
+  var chatTabDot = document.getElementById('chat-tab-dot');
+  var layoutSeg = document.querySelector('.layout-seg');
+  var btnLayoutGrid = document.getElementById('btn-layout-grid');
+  var btnLayoutFocus = document.getElementById('btn-layout-focus');
+  var btnPeople = document.getElementById('btn-people');
+  var btnSidebarClose = document.getElementById('btn-sidebar-close');
+
+  /*
+   * 窄窗口下侧栏收成抽屉。阈值 900px：低于它，常驻的 320px 会把磁贴区压到 580px，
+   * 两列 16:9 每格只剩 285px，画面就挤了。
+   *
+   * Below 900px the column collapses into a drawer. Under that threshold a docked 320px
+   * column leaves the tile area 580px wide, where two 16:9 columns give each tile only
+   * 285px and the picture gets cramped.
+   */
+  var narrowQuery = window.matchMedia('(max-width: 900px)');
+  var sidebarOpen = false;
 
   /* ---------------- 入会屏校验 ---------------- */
 
@@ -658,20 +687,31 @@
    */
   var chatState = SfuChat.initialState();
 
-  /* 渲染未读的两种表现：按钮上的红点与页面标题前缀。两者永远同进同退，因为它们读的是
-     同一个 chatState.unread。
-     Renders the two faces of unread: the dot on the button and the title prefix. They always
-     move together because both read the same chatState.unread. */
+  /* 渲染未读的三种表现：坞里聊天按钮上的红点、右栏聊天 tab 上的点、页面标题前缀。
+     三者永远同进同退，因为它们读的是同一个 chatState.unread。
+     Renders the three faces of unread: the dot on the dock's chat button, the dot on the
+     sidebar's chat tab, and the title prefix. They always move together because all three
+     read the same chatState.unread. */
   function renderChatState() {
     if (!session) return;
 
-    chatDot.hidden = !SfuChat.showsDot(chatState);
+    var unread = SfuChat.showsDot(chatState);
+    chatDot.hidden = !unread;
+    chatTabDot.hidden = !unread;
     document.title = SfuChat.titleFor(chatState, session.roomID || '会议');
 
-    var open = chatState.open === 'open';
-    chatPanel.classList.toggle('open', open);
-    chatPanel.setAttribute('aria-hidden', open ? 'false' : 'true');
-    btnChat.setAttribute('aria-expanded', open ? 'true' : 'false');
+    /* 聊天面板不再是浮层，所以用 hidden 切换而不是 transform 滑出：侧栏本来就在布局
+       里，「关着不占宽度」那条理由已经不存在了。 */
+    /* The chat pane is no longer an overlay, so it is toggled with hidden rather than
+       sliding out on a transform: the column is already in the layout and the old reason
+       for the transform ("closed, it costs no width") no longer applies. */
+    var onChat = chatState.tab === 'chat';
+    paneChat.hidden = !onChat;
+    panePeople.hidden = onChat;
+    tabChat.setAttribute('aria-selected', onChat ? 'true' : 'false');
+    tabPeople.setAttribute('aria-selected', onChat ? 'false' : 'true');
+    btnChat.setAttribute('aria-expanded', onChat ? 'true' : 'false');
+    btnPeople.setAttribute('aria-expanded', onChat ? 'false' : 'true');
   }
 
   function appendMessage(from, text, isSelf) {
@@ -702,7 +742,7 @@
        弄到一个意料之外的地方。
        Scroll to the bottom only while the user is already looking at the panel. Scrolling
        while it is closed means nothing and would land the view somewhere unexpected on open. */
-    if (chatState.open === 'open') chatMessages.scrollTop = chatMessages.scrollHeight;
+    if (chatState.tab === 'chat') chatMessages.scrollTop = chatMessages.scrollHeight;
   }
 
   /*
@@ -808,19 +848,78 @@
     chatInput.style.height = 'auto';
   }
 
-  function openChat() {
-    chatState = SfuChat.openPanel(chatState);
+  /*
+   * 切到某个面板。聊天搬进右栏之后，「聊天是不是开着」就是「右栏选中哪个面板」，
+   * 所以这里只有一种动作：切到某个面板。
+   *
+   * 窄窗口下侧栏是抽屉：切面板的同时把抽屉拉开，让用户看得见自己切到了哪。
+   *
+   * Switch to a pane. Once the chat moved into the column, "is the chat showing" is
+   * "which pane is the column showing", so there is only one action here: switch panes.
+   *
+   * Below the breakpoint the column is a drawer: switching a pane also opens the drawer so
+   * the user can see where they landed.
+   */
+  function selectSidebarTab(tab) {
+    chatState = SfuChat.selectTab(chatState, tab);
     renderChatState();
-    chatInput.focus();
+    if (tab === 'chat') chatInput.focus();
+  }
+
+  function isNarrow() {
+    return narrowQuery.matches;
+  }
+
+  function openSidebar() {
+    sidebarOpen = true;
+    sidebar.classList.add('open');
+  }
+
+  /*
+   * 收起抽屉。**同时把选中态退回参会者页**：抽屉关着的时候聊天页不在屏幕上，
+   * 留着「聊天开着」会让新消息被当成已读，而用户其实根本没看见。
+   *
+   * Close the drawer. The selected pane goes back to participants at the same time: with
+   * the drawer closed the chat pane is not on screen, and leaving "the chat is showing"
+   * would make new messages count as read while the user cannot see them.
+   */
+  function closeSidebar() {
+    sidebarOpen = false;
+    sidebar.classList.remove('open');
+    if (chatState.tab === 'chat') selectSidebarTab('people');
+  }
+
+  function openChat() {
+    if (isNarrow()) openSidebar();
+    selectSidebarTab('chat');
   }
 
   function closeChat() {
-    chatState = SfuChat.closePanel(chatState);
-    renderChatState();
+    if (isNarrow()) {
+      closeSidebar();
+      return;
+    }
+    selectSidebarTab('people');
   }
 
+  function openPeople() {
+    if (isNarrow()) openSidebar();
+    selectSidebarTab('people');
+  }
+
+  /* 坞里的聊天按钮是个开关：在聊天页上再点一次回到参会者页。 */
+  /* The dock's chat button is a toggle: clicking it again on the chat page goes back to the
+     participants pane. */
   function toggleChat() {
-    if (chatState.open === 'open') closeChat();
+    if (isNarrow()) {
+      if (sidebarOpen && chatState.tab === 'chat') {
+        closeSidebar();
+        return;
+      }
+      openChat();
+      return;
+    }
+    if (chatState.tab === 'chat') closeChat();
     else openChat();
   }
 
@@ -1519,12 +1618,13 @@
   window.__sfuTestChat = function () {
     if (!session) return null;
     return {
-      open: chatState.open,
+      tab: chatState.tab,
       focused: chatState.focused,
       unread: chatState.unread,
       dotHidden: chatDot.hidden,
+      tabDotHidden: chatTabDot.hidden,
       title: document.title,
-      panelOpen: chatPanel.classList.contains('open'),
+      panelOpen: !paneChat.hidden,
       messages: Array.prototype.map.call(
         chatMessages.querySelectorAll('.chat-msg'),
         function (el) {
@@ -1553,6 +1653,36 @@
      the transport. */
   window.__sfuTestReceiveChat = function (framed) {
     receiveChat(typeof framed === 'string' ? framed : JSON.stringify(framed));
+  };
+
+  /*
+   * 测试钩子：右侧栏的状态。断言要能回答「名单里有谁」「谁静音了」「网络质量是几档」
+   * 「窄窗口下抽屉开没开」，所以这里把名单按行读出来，而不是让人去数 DOM。
+   *
+   * The column's state. Assertions need to answer "who is on the list", "who is muted",
+   * "what quality level" and "is the drawer open on a narrow window", so the rows are read
+   * out here instead of making the test count DOM nodes.
+   */
+  window.__sfuTestSidebar = function () {
+    if (!session) return null;
+    return {
+      tab: chatState.tab,
+      narrow: isNarrow(),
+      drawerOpen: sidebarOpen,
+      peopleCount: peopleCount.textContent,
+      rows: Array.prototype.map.call(
+        peopleList.querySelectorAll('.people-row'),
+        function (row) {
+          var name = row.querySelector('.people-name');
+          var mic = row.querySelector('.people-icon');
+          return {
+            id: row.dataset.id || '',
+            name: name ? name.textContent : '',
+            self: !!row.querySelector('.people-you'),
+            muted: !!(mic && mic.classList.contains('off')),
+          };
+        }),
+    };
   };
 
   /* 测试钩子：模拟焦点变化。真实焦点由 window 事件驱动，而无头浏览器里 document.hasFocus()
@@ -1829,9 +1959,17 @@
     chatMessages.textContent = '';
     chatInput.value = '';
     chatInput.style.height = 'auto';
-    chatPanel.classList.remove('open');
-    chatPanel.setAttribute('aria-hidden', 'true');
+    /* 侧栏也一起复位：换房间后不该还挂着上一个房间的参会者名单，抽屉也不该留着开着。 */
+    /* The column resets too: a new room must not inherit the previous room's participant
+       list, and the drawer must not be left open. */
+    peopleList.textContent = '';
+    peopleCount.textContent = '';
+    paneChat.hidden = true;
+    panePeople.hidden = false;
+    sidebarOpen = false;
+    sidebar.classList.remove('open');
     chatDot.hidden = true;
+    chatTabDot.hidden = true;
     /* 聊天可用性回到默认（可发送）。resetSession 已把 session 置空，canSendChat 因此返回
        可发送；显式调用是为了让输入框与提示复位，不依赖"下次入会时总会重算"这个假设。
        Chat availability returns to its default (sendable). resetSession already cleared
@@ -2464,18 +2602,43 @@
   /* 只把可见窗格计入网格：hidden 的窗格仍占 grid 单元格，不排除会让单人房间空出
      两块位置。
 
-     几何本身由 layout.js 的纯函数给出，这里只把它写成 CSS。列数与行数的规则（1 人
-     1 列、3–4 人 2 列、5–6 人 3 列……）全部在那边，单测也在那边。
+     几何本身由 layout.js 的纯函数给出，这里只负责量容器并把它写成 CSS。**列数不再
+     写死**：磁贴区的宽度跟着右栏是否常驻而变（常驻时视口减 320px，抽屉时全宽），
+     所以列数必须由容器尺寸与人数算出来。规则与单测都在 layout.js 那边。
+
+     量容器用 getBoundingClientRect 而不是 clientWidth：clientWidth 取整，磁贴区
+     宽度是分数像素时两者会差半像素，算出来的行高与浏览器实际排出来的对不上。
+
      Only visible tiles count: a hidden tile still occupies a grid cell, and not excluding
      it would leave two empty slots in a single-person room.
 
-     The geometry itself comes from layout.js's pure functions; this only writes it as CSS.
-     The column and row rules all live over there, and so do the unit tests. */
+     The geometry itself comes from layout.js's pure functions; this only measures the
+     container and writes the result as CSS. The **column count is no longer hardcoded**:
+     the tile area's width follows whether the column on the right is docked (the viewport
+     minus 320px) or a drawer (the full width), so the count has to come from the container
+     size and the head count. The rule and its unit tests live over there in layout.js.
+
+     The container is measured with getBoundingClientRect rather than clientWidth:
+     clientWidth rounds, and the tile area's width is fractional, so the two differ by half
+     a pixel and the row height the arithmetic produces would not match the one the browser
+     lays out. */
   function relayoutGrid() {
     var visible = visibleTiles();
-    var geometry = SfuLayout.gridFor(visible.length);
+    var box = grid.getBoundingClientRect();
+    var geometry = SfuLayout.gridFor(visible.length, box.width, box.height, {
+      gap: SfuLayout.TILE_GAP,
+      aspect: SfuLayout.TILE_ASPECT,
+    });
     grid.style.gridTemplateColumns = 'repeat(' + geometry.columns + ', minmax(0, 1fr))';
-    grid.style.gridTemplateRows = 'repeat(' + geometry.rows + ', minmax(0, 1fr))';
+    /* 行高是 auto：磁贴保持 16:9，高度由宽度推出来，写死 1fr 会把磁贴拉成别的比例。 */
+    /* The row height is auto: the tiles keep 16:9 and their height follows from their width,
+       while a fixed 1fr would stretch them into a different ratio. */
+    grid.style.gridTemplateRows = 'repeat(' + geometry.rows + ', auto)';
+    /* 比例与间隙只有一份来源：写进自定义属性，CSS 从那儿读。 */
+    /* The ratio and the gap have exactly one source: they are written out as custom
+       properties and the CSS reads them from there. */
+    grid.style.setProperty('--sfu-tile-aspect', String(SfuLayout.TILE_ASPECT));
+    grid.style.setProperty('--sfu-tile-gap', SfuLayout.TILE_GAP + 'px');
   }
 
   /*
@@ -2543,6 +2706,17 @@
     });
 
     var view = SfuLayout.viewFor(order, session.pinned);
+    /* 被 pin 的人走了：pin 状态必须一起清掉。viewFor 已经把「不在可见集合里」当成没有
+       pin（所以画面上不会留着空主舞台），但 session.pinned 本身还记着那个已经不在的人。
+       状态留着会有两个后果：__sfuTestView 报出来的 pinned 不是 null，而且下一个人进来
+       时 viewFor 要先把这个陈旧身份判掉，多绕一圈。
+       The pinned person left: the pin state has to go with them. viewFor already treats
+       "absent from the visible set" as "not pinned" (so no empty big window is left on
+       screen), but session.pinned itself still remembers someone who is gone. Leaving it
+       behind has two consequences: __sfuTestView reports a pinned that is not null, and the
+       next person to join makes viewFor discard the stale identity first, one extra round
+       trip. */
+    if (session.pinned && view.pinned === null) session.pinned = null;
     /* 正好两人且还没点过：默认对方在大窗。不把这个默认写进 pinned，点过之后才记住。
        Exactly two people and nothing clicked yet: the other person takes the stage.
        That default is not stored in pinned; a click is what remembers it. */
@@ -2575,6 +2749,8 @@
       /* appendChild on an element already in the grid moves it, never copies it. */
       order.forEach(function (id) { grid.appendChild(byID[id]); });
       relayoutGrid();
+      renderLayoutSwitch(order, view);
+      renderSidebar();
       return;
     }
 
@@ -2606,16 +2782,18 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = true;
+      renderLayoutSwitch(order, view);
+      renderSidebar();
       return;
     }
 
     strip.hidden = false;
     var stripIDs = SfuLayout.orderStrip(view.strip, session.frontPins);
     stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
-    /* 小窗固定 360px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
-       Small windows stay 360px. They center when they fit; past that the strip scrolls
-       and each small window grows a pin. */
-    var need = stripIDs.length * 360 + Math.max(0, stripIDs.length - 1) * 10;
+    /* 小窗固定 200px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
+       Small windows stay 200px. They center when they fit; past that the row scrolls and
+       each small window grows a pin. */
+    var need = stripIDs.length * 200 + Math.max(0, stripIDs.length - 1) * 8;
     var scrolling = need > strip.clientWidth + 1;
     strip.classList.toggle('is-scroll', scrolling);
     if (scrolling) {
@@ -2629,6 +2807,165 @@
         byID[id].appendChild(pin);
       });
     }
+    renderLayoutSwitch(order, view);
+    renderSidebar();
+  }
+
+  /*
+   * 布局切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
+   * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
+   *
+   * 两个人时整个控件藏起来：那时候布局固定成「一个大窗 + 一个角落小窗」，没有第二种
+   * 排法可切，留一个按了没反应的按钮比没有更糟。
+   *
+   * The layout switch. It shows the one state that is "who is pinned" rather than a second
+   * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
+   * pin, so the pressed state always agrees with what is on screen.
+   *
+   * With two people the whole control is hidden: the arrangement is then fixed (one big
+   * window plus one corner window) and there is nothing to switch between. A button that
+   * does nothing is worse than no button.
+   */
+  function renderLayoutSwitch(order, view) {
+    if (order.length === 2) {
+      layoutSeg.hidden = true;
+      return;
+    }
+    layoutSeg.hidden = false;
+    var speaker = !view.grid;
+    btnLayoutGrid.setAttribute('aria-pressed', speaker ? 'false' : 'true');
+    btnLayoutFocus.setAttribute('aria-pressed', speaker ? 'true' : 'false');
+  }
+
+  /*
+   * 参会者列表。只读。
+   *
+   * 每一行显示：名字、麦克风状态、网络质量；本地那个标「你」。
+   *
+   * **不显示「主持」与「共享屏幕」**：模型里没有这两个概念。房间没有主持人身份，
+   * 也没有屏幕共享，写上去只能是编的。
+   *
+   * 麦克风状态来自别人自报的静音表（session.mutedUsers，由 datachannel 上的状态帧
+   * 维护）。表里没有这个人，说明他还没自报过——那是「不知道」，不是「开着」，
+   * 所以图标画成灰的。
+   *
+   * The participants list. Read-only.
+   *
+   * Each row shows the name, the mute state and the connection quality; the local one is
+   * marked "you".
+   *
+   * **No "host" and no "sharing" markers**: the model has neither concept. The room has no
+   * host identity and no screen sharing, so showing them would be inventing information.
+   *
+   * The mute state comes from the table other people report (session.mutedUsers, kept from
+   * the state frames on the datachannel). Somebody missing from that table has not reported
+   * yet — that is "unknown", not "unmuted", so the icon is drawn grey.
+   */
+  function renderSidebar() {
+    if (!session) return;
+
+    var rows = [];
+    rows.push(peopleRow({
+      id: 'local',
+      name: session.userID,
+      self: true,
+      muted: !session.micOn,
+      quality: null,
+    }));
+
+    Object.keys(session.occupants).forEach(function (seatID) {
+      var userID = session.occupants[seatID];
+      if (!userID) return;
+      var tile = session.tiles[seatID];
+      rows.push(peopleRow({
+        id: seatID,
+        name: userID,
+        self: false,
+        muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
+        quality: tile ? qualityLevelOf(tile) : null,
+      }));
+    });
+
+    peopleList.textContent = '';
+    rows.forEach(function (row) { peopleList.appendChild(row); });
+    peopleCount.textContent = String(rows.length);
+  }
+
+  /* 名字首字母做头像，中文取首字，拉丁取前两个字母大写，与窗格里的占位一致。 */
+  /* The avatar shows the name's initials, the first character for CJK and the first two
+     letters upper-cased for Latin, matching the placeholder on the tiles. */
+  function avatarHue(name) {
+    var sum = 0;
+    for (var i = 0; i < name.length; i++) sum += name.charCodeAt(i);
+    return sum % 360;
+  }
+
+  /* 窗格上的质量点用的是颜色区分档位，侧栏里改用柱状：色觉障碍的人也能读出档位。 */
+  /* The tile's quality dot distinguishes the levels by colour alone; the column uses bars
+     instead, so the level is readable without colour vision. */
+  var QUALITY_COLORS = { good: '#3fc27f', fair: '#e0a341', poor: '#e0574b', unknown: '#7d8aa3' };
+  var QUALITY_FILLED = { good: 4, fair: 3, poor: 2, unknown: 0 };
+
+  function qualityLevelOf(tile) {
+    if (!tile.quality) return null;
+    var level = String(tile.quality.className || '').replace('tile-quality', '').trim();
+    return QUALITY_COLORS[level] ? level : null;
+  }
+
+  function qualityIcon(level) {
+    var filled = QUALITY_FILLED[level] === undefined ? 0 : QUALITY_FILLED[level];
+    var color = QUALITY_COLORS[level] || QUALITY_COLORS.unknown;
+    var heights = [4, 7, 10, 13];
+    var bars = '';
+    for (var i = 0; i < 4; i++) {
+      bars += '<rect x="' + (i * 4.4) + '" y="' + (14 - heights[i]) + '" width="3" height="' +
+        heights[i] + '" rx="1" fill="' + (i < filled ? color : 'currentColor') +
+        '" opacity="' + (i < filled ? '1' : '.28') + '"/>';
+    }
+    return '<svg viewBox="0 0 17 14" width="15" height="12" aria-hidden="true">' + bars + '</svg>';
+  }
+
+  function peopleRow(person) {
+    var item = document.createElement('li');
+    item.className = 'people-row';
+    item.dataset.id = person.id;
+
+    var avatar = document.createElement('span');
+    avatar.className = 'people-avatar';
+    avatar.textContent = initialsOf(person.name);
+    avatar.style.setProperty('--people-avatar',
+      'hsl(' + avatarHue(person.name) + ' 45% 55%)');
+    item.appendChild(avatar);
+
+    var name = document.createElement('span');
+    name.className = 'people-name';
+    name.textContent = person.name;
+    item.appendChild(name);
+
+    if (person.self) {
+      var you = document.createElement('span');
+      you.className = 'people-you';
+      you.textContent = '你';
+      item.appendChild(you);
+    }
+
+    var mic = document.createElement('span');
+    mic.className = 'people-icon' + (person.muted ? ' off' : '');
+    mic.setAttribute('aria-label', person.muted ? '已静音' : '麦克风开着');
+    mic.innerHTML = person.muted
+      ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>';
+    item.appendChild(mic);
+
+    if (person.quality) {
+      var quality = document.createElement('span');
+      quality.className = 'people-icon';
+      quality.setAttribute('aria-label', SfuQuality.labelFor(person.quality));
+      quality.innerHTML = qualityIcon(person.quality);
+      item.appendChild(quality);
+    }
+
+    return item;
   }
 
   /* ---------------- 信令 ---------------- */
@@ -2966,6 +3303,25 @@
     if (session) renderLayout();
   });
 
+  /*
+   * 跨过 900px 时侧栏在「常驻」与「抽屉」之间换形态，磁贴区的宽度随之从「视口减 320」
+   * 变成全宽（或反过来），所以列数要重算。宽下来的时候顺手把抽屉关掉——常驻的侧栏
+   * 不需要「关」这个动作。
+   *
+   * Crossing 900px switches the column between docked and drawer, and the tile area's
+   * width goes from "the viewport minus 320" to the full width (or back), so the column
+   * count has to be recomputed. Coming back up, the drawer is closed on the way: a docked
+   * column has no "close" action.
+   */
+  narrowQuery.addEventListener('change', function () {
+    if (!session) return;
+    if (!isNarrow()) {
+      sidebarOpen = false;
+      sidebar.classList.remove('open');
+    }
+    renderLayout();
+  });
+
   btnLeave.addEventListener('click', function () {
     leaveMeeting('');
   });
@@ -2973,6 +3329,55 @@
   btnChat.addEventListener('click', function () {
     if (!session) return;
     toggleChat();
+  });
+
+  btnPeople.addEventListener('click', function () {
+    if (!session) return;
+    openPeople();
+  });
+
+  tabPeople.addEventListener('click', function () {
+    if (!session) return;
+    selectSidebarTab('people');
+  });
+
+  tabChat.addEventListener('click', function () {
+    if (!session) return;
+    selectSidebarTab('chat');
+  });
+
+  btnSidebarClose.addEventListener('click', function () {
+    if (!session) return;
+    closeSidebar();
+    /* 焦点回到按钮：抽屉收起后焦点留在已隐藏的输入框里会让键盘用户困住。
+       Return focus to the button: leaving it inside a hidden textarea traps keyboard users. */
+    btnPeople.focus();
+  });
+
+  /*
+   * 布局切换。它改的是「谁被钉住了」这一个状态：网格 = 取消钉住，演讲 = 钉住正在说话
+   * 的那个人（没人说话就钉住第一个可见的人）。所以按下的状态跟画面永远一致。
+   *
+   * The layout switch. It changes the one state that is "who is pinned": grid clears the
+   * pin, speaker pins whoever is talking (or the first visible person when nobody is). The
+   * pressed state therefore always agrees with what is on screen.
+   */
+  btnLayoutGrid.addEventListener('click', function () {
+    if (!session) return;
+    session.pinned = null;
+    renderLayout();
+  });
+
+  btnLayoutFocus.addEventListener('click', function () {
+    if (!session) return;
+    var order = visibleTiles().map(function (t) { return t.id; });
+    if (!order.length) return;
+    var speaker = null;
+    Object.keys(session.tiles).forEach(function (seatID) {
+      if (session.tiles[seatID].element.classList.contains('is-speaking')) speaker = seatID;
+    });
+    session.pinned = speaker || order[0];
+    renderLayout();
   });
 
   btnChatClose.addEventListener('click', function () {
@@ -3051,10 +3456,14 @@
    */
   meetingScreen.addEventListener('click', function (event) {
     if (!session) return;
-    /* 顶栏、提示条与聊天面板不参与 pin：它们里的按钮点一下不该改变布局。
-       The top bar, notice and chat panel take no part in pinning: a click on their controls
-       must not change the layout. */
-    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .chat-panel, .menu-pop')) return;
+    /* 顶栏、提示条、侧栏与菜单不参与 pin：它们里的按钮点一下不该改变布局。
+       **侧栏必须在名单里**：参会者列表的每一行都长得像窗格，漏了它，点一行名单就会
+       把那个人钉到大窗上。
+       The top bar, the notice, the column and the menus take no part in pinning: a click on
+       their controls must not change the layout. **The column has to be on the list**: every
+       row of the participants list looks enough like a tile that, left out, clicking a row
+       would pin that person to the big window. */
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {

@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原型 · 大小窗</title>
+<!--
+  原型，不是产品代码。假人，不连信令，不碰摄像头。双击这个文件就能开。
+
+  在试什么：会议舞台上，大窗和小窗怎么排、点一下怎么换。
+  顶栏沿用已经选定的会议页（www/webrtc_sfu），三套变体只换舞台。
+  上一份 prototype.html 问的是控件放哪，这里不再重问。
+
+  A  平等网格 ↔ 底条。未点选时人人一样大；点一个，它进主舞台，其余进底部 108px 胶片条。
+  B  左大右小常驻。没有平等网格。右边一条 160px 宽的小窗，点小窗就和左边互换。
+  C  铺满大窗 + 角上浮层。大窗占满舞台，小窗叠在右下角，可以收起。点小窗互换。
+
+  切换：?variant=A|B|C ，底部条左右箭头，或键盘 ← →。
+  人数：?n=1..9 。点过的人：?focus=p2 。C 收起浮层：?stack=0 。
+-->
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                 "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    background: #0b0e14;
+    color: #e8ecf3;
+    overflow: hidden;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; }
+  h1, p { margin: 0; }
+
+  /* 高度链。每一层都要有确定高度，否则 1fr 行高会算成 0，窗格整屏塌掉。 */
+  #root {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .top {
+    flex: 0 0 60px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 0 18px;
+    background: #0d1118;
+    border-bottom: 1px solid rgba(255, 255, 255, .07);
+  }
+  .brand { font-weight: 600; letter-spacing: .3px; }
+  .room { display: flex; flex-direction: column; line-height: 1.25; }
+  .room small { color: #7d8aa3; font-size: 11.5px; }
+  .spacer { flex: 1; }
+  .actions { display: flex; align-items: center; gap: 8px; }
+  .fake {
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    background: rgba(255, 255, 255, .06);
+    color: #93a2b9;
+    font-size: 13px;
+    cursor: default;
+    user-select: none;
+  }
+  .fake.danger { background: #d4483d; color: #fff; }
+
+  /* 底部留出原型条的位置，避免条挡住底条或浮层。这 120px 不是会议页的一部分。 */
+  .host {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 16px 120px;
+  }
+  .host > * { flex: 1; min-height: 0; }
+
+  .tile {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #171c26;
+    border: 1px solid rgba(255, 255, 255, .07);
+    padding: 0;
+    text-align: left;
+  }
+  .tile:hover { border-color: rgba(91, 157, 255, .5); }
+  .tile:focus-visible { outline: 2px solid #5b9dff; outline-offset: 2px; }
+  .tile.speaking { box-shadow: 0 0 0 2px #5b9dff, 0 0 0 5px rgba(91, 157, 255, .18); }
+  .tile.large.speaking { box-shadow: 0 0 0 3px #5b9dff, 0 0 0 8px rgba(91, 157, 255, .22); }
+  .av {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 26px;
+    font-weight: 600;
+    background: var(--av, #232b3a);
+    color: #e8eef8;
+    letter-spacing: .4px;
+  }
+  .tile.small .av { width: 36px; height: 36px; font-size: 14px; }
+  .q {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px rgba(0, 0, 0, .45);
+  }
+  .q.good { background: #3fc27f; }
+  .q.fair { background: #e0a341; }
+  .q.poor { background: #e0574b; }
+  .meta {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .name, .flag {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(10, 13, 19, .72);
+    color: #dfe6f2;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tile.small .name, .tile.small .flag { font-size: 11px; padding: 1px 6px; }
+  .flag.mute { background: rgba(230, 178, 60, .2); color: #e6b23c; }
+  .flag.speak { background: rgba(91, 157, 255, .22); color: #9ec2ff; }
+  .hint {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 32px;
+    text-align: center;
+    font-size: 11.5px;
+    color: #9aabC4;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .tile:hover .hint { opacity: 1; }
+
+  /* ---------- A 平等网格 / 主舞台+底条 ---------- */
+  .a-grid {
+    display: grid;
+    gap: 12px;
+  }
+  .a-pin {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .a-stage { flex: 1; min-height: 0; display: flex; }
+  .a-stage > .tile { flex: 1; }
+  .a-strip {
+    flex: 0 0 108px;
+    height: 108px;
+    display: grid;
+    gap: 10px;
+    min-height: 0;
+  }
+  /* 只剩一个人时底条没有窗格，但 108px 仍在。虚线框只为了让这块空位看得见。 */
+  .a-strip:empty {
+    border-radius: 12px;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14);
+  }
+
+  /* ---------- B 左大右小 ---------- */
+  .b-wrap { display: flex; gap: 12px; }
+  .b-stage { flex: 1; min-width: 0; min-height: 0; display: flex; }
+  .b-stage > .tile { flex: 1; }
+  .b-rail {
+    flex: 0 0 160px;
+    width: 160px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+  }
+  .b-rail > .tile { flex: 0 0 90px; height: 90px; }
+
+  /* ---------- C 铺满 + 浮层 ---------- */
+  .c-wrap { position: relative; display: flex; }
+  .c-stage { flex: 1; min-width: 0; min-height: 0; display: flex; }
+  .c-stage > .tile { flex: 1; }
+  .c-float {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    width: 176px;
+    max-height: calc(100% - 24px);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    padding: 8px;
+    border-radius: 16px;
+    background: rgba(8, 10, 14, .62);
+    border: 1px solid rgba(255, 255, 255, .12);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+    z-index: 2;
+  }
+  .c-head {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 4px 0 6px;
+    color: #c5d0e2;
+    font-size: 12px;
+  }
+  .c-head button {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, .1);
+    color: #e8ecf3;
+    font-size: 12px;
+  }
+  .c-head button:hover { background: rgba(255, 255, 255, .18); }
+  .c-list {
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .c-list > .tile { flex: 0 0 90px; height: 90px; }
+  .c-pill {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    z-index: 2;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: rgba(8, 10, 14, .88);
+    color: #e8ecf3;
+    border: 1px solid rgba(255, 255, 255, .16);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
+    font-size: 13px;
+  }
+  .c-pill:hover { background: #1a2130; }
+
+  /* ---------- 原型条。高对比，故意不像会议控件 ---------- */
+  #proto-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    z-index: 999;
+    width: max-content;
+    max-width: calc(100vw - 24px);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 8px 8px;
+    border-radius: 18px;
+    background: #10131a;
+    color: #eef1f6;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .35), 0 0 0 1px rgba(255, 255, 255, .12);
+    user-select: none;
+  }
+  #proto-bar .row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  #proto-bar .nav {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    color: #eef1f6;
+    font-size: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #proto-bar .nav:hover { background: rgba(255, 255, 255, .12); }
+  #proto-bar .label {
+    min-width: 220px;
+    padding: 0 8px;
+    text-align: center;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  #proto-bar .label b { color: #7fb2ff; font-weight: 650; }
+  #proto-bar .sep { width: 1px; height: 22px; background: rgba(255, 255, 255, .15); margin: 0 6px; }
+  #proto-bar .count {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12.5px;
+    color: #c5d0e2;
+  }
+  #proto-bar .count button {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, .08);
+    color: #eef1f6;
+  }
+  #proto-bar .count button:hover { background: rgba(255, 255, 255, .16); }
+  #proto-bar .count b {
+    min-width: 16px;
+    text-align: center;
+    color: #fff;
+    font-variant-numeric: tabular-nums;
+  }
+  #state-line {
+    padding: 4px 10px 2px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #b7c3d6;
+    max-width: 760px;
+  }
+</style>
+</head>
+<body>
+<div id="root">
+  <header class="top">
+    <div class="brand">会议</div>
+    <div class="room">
+      <strong>设计评审</strong>
+      <small id="sub">你 · 6 人</small>
+    </div>
+    <div class="spacer"></div>
+    <div class="actions">
+      <span class="fake">分辨率 720p</span>
+      <span class="fake">麦克风</span>
+      <span class="fake">摄像头</span>
+      <span class="fake">聊天</span>
+      <span class="fake danger">离开</span>
+    </div>
+  </header>
+  <div id="host" class="host"></div>
+</div>
+
+<div id="proto-bar" title="键盘 ← → 切换布局">
+  <div class="row">
+    <button type="button" class="nav" data-act="prev" aria-label="上一套布局">‹</button>
+    <div class="label" id="variant-label"></div>
+    <button type="button" class="nav" data-act="next" aria-label="下一套布局">›</button>
+    <div class="sep"></div>
+    <div class="count">
+      <span>人数</span>
+      <button type="button" data-act="dec" aria-label="减少一人">−</button>
+      <b id="n-label">6</b>
+      <button type="button" data-act="inc" aria-label="增加一人">+</button>
+    </div>
+  </div>
+  <div id="state-line" role="status"></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* 列数与 www/webrtc_sfu/js/layout.js 一致：1 人 1 列，2–4 人 2 列，5 人起 3 列。 */
+  function columnsFor(count) {
+    if (count <= 1) return 1;
+    if (count <= 4) return 2;
+    return 3;
+  }
+  function rowsFor(count) {
+    var columns = columnsFor(count);
+    return Math.max(1, Math.ceil(count / columns));
+  }
+
+  var VARIANTS = [
+    { id: 'A', name: '平等网格 ↔ 底条' },
+    { id: 'B', name: '左大右小常驻' },
+    { id: 'C', name: '铺满大窗 + 角上浮层' }
+  ];
+
+  var POOL = [
+    { id: 'me', name: '你', initials: '你', self: true, muted: false, quality: 'good', color: '#3d5a80' },
+    { id: 'p1', name: 'alice', initials: 'AL', muted: false, quality: 'good', speaking: true, color: '#3f6f56' },
+    { id: 'p2', name: 'bob', initials: 'BO', muted: true, quality: 'fair', color: '#7a4e5a' },
+    { id: 'p3', name: 'carol', initials: 'CA', muted: false, quality: 'good', color: '#6e6238' },
+    { id: 'p4', name: 'dave', initials: 'DA', muted: false, quality: 'poor', color: '#3e5878' },
+    { id: 'p5', name: 'erin', initials: 'ER', muted: true, quality: 'good', color: '#5c4578' },
+    { id: 'p6', name: 'frank', initials: 'FR', muted: false, quality: 'good', color: '#2f615c' },
+    { id: 'p7', name: 'grace', initials: 'GR', muted: false, quality: 'fair', color: '#7a5436' },
+    { id: 'p8', name: 'helen', initials: 'HE', muted: false, quality: 'good', color: '#4c4c78' }
+  ];
+
+  function person(id) {
+    for (var i = 0; i < POOL.length; i++) {
+      if (POOL[i].id === id) return POOL[i];
+    }
+    return null;
+  }
+
+  var params = new URLSearchParams(location.search);
+  var initialVariant = params.get('variant');
+  if (initialVariant !== 'A' && initialVariant !== 'B' && initialVariant !== 'C') initialVariant = 'A';
+  var initialN = parseInt(params.get('n'), 10);
+  if (!(initialN >= 1 && initialN <= 9)) initialN = 6;
+  var initialFocus = params.get('focus');
+  if (initialFocus && !person(initialFocus)) initialFocus = null;
+
+  var state = {
+    variant: initialVariant,
+    n: initialN,
+    focus: initialFocus,
+    stack: params.get('stack') !== '0'
+  };
+
+  function visiblePeople() {
+    return POOL.slice(0, state.n);
+  }
+
+  function idsOf(list) {
+    return list.map(function (p) { return p.id; });
+  }
+
+  /* A 没有点选就是平等网格。B 和 C 总有一个大窗：用点过的人，否则用正在说话的 alice。 */
+  function activeFocus(list) {
+    var ids = idsOf(list);
+    if (state.focus && ids.indexOf(state.focus) >= 0) return state.focus;
+    if (state.variant === 'A') return null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].speaking) return list[i].id;
+    }
+    return list[0].id;
+  }
+
+  function focusSource(list, id) {
+    if (!id) return '';
+    if (state.focus && state.focus === id) return '点选';
+    return '默认，正在说话';
+  }
+
+  function others(list, focusId) {
+    return list.filter(function (p) { return p.id !== focusId; });
+  }
+
+  function names(list) {
+    if (!list.length) return '（无）';
+    return list.map(function (p) { return p.name; }).join('、');
+  }
+
+  function tileHTML(p, kind, hint) {
+    var cls = 'tile';
+    if (kind === 'small') cls += ' small';
+    if (kind === 'large') cls += ' large';
+    if (p.speaking) cls += ' speaking';
+    var flags = '';
+    if (p.muted) flags += '<span class="flag mute">静音</span>';
+    if (p.speaking) flags += '<span class="flag speak">说话</span>';
+    return '' +
+      '<button type="button" class="' + cls + '" data-id="' + p.id + '" style="--av:' + p.color + '">' +
+        '<span class="av">' + p.initials + '</span>' +
+        '<i class="q ' + p.quality + '"></i>' +
+        '<span class="meta"><span class="name">' + p.name + (p.self ? ' · 我' : '') + '</span>' + flags + '</span>' +
+        (hint ? '<span class="hint">' + hint + '</span>' : '') +
+      '</button>';
+  }
+
+  function renderA(list) {
+    var focus = activeFocus(list);
+    if (!focus) {
+      var columns = columnsFor(list.length);
+      var rows = rowsFor(list.length);
+      return '<div class="a-grid" style="grid-template-columns:repeat(' + columns +
+        ',minmax(0,1fr));grid-template-rows:repeat(' + rows + ',minmax(0,1fr))">' +
+        list.map(function (p) { return tileHTML(p, 'grid', '放大'); }).join('') +
+      '</div>';
+    }
+    var rest = others(list, focus);
+    var strip = rest.length
+      ? rest.map(function (p) { return tileHTML(p, 'small', '换到大窗'); }).join('')
+      : '';
+    return '<div class="a-pin">' +
+      '<div class="a-stage">' + tileHTML(person(focus), 'large', '回到平等网格') + '</div>' +
+      '<div class="a-strip" style="grid-template-columns:repeat(' + Math.max(1, rest.length) + ',minmax(0,1fr))">' +
+        strip +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderB(list) {
+    var focus = activeFocus(list);
+    var rest = others(list, focus);
+    var rail = rest.length
+      ? '<div class="b-rail">' + rest.map(function (p) { return tileHTML(p, 'small', '换到大窗'); }).join('') + '</div>'
+      : '';
+    return '<div class="b-wrap">' +
+      '<div class="b-stage">' + tileHTML(person(focus), 'large', '') + '</div>' +
+      rail +
+    '</div>';
+  }
+
+  function renderC(list) {
+    var focus = activeFocus(list);
+    var rest = others(list, focus);
+    var stage = '<div class="c-stage">' + tileHTML(person(focus), 'large', '') + '</div>';
+    if (!rest.length) return '<div class="c-wrap">' + stage + '</div>';
+    var overlay;
+    if (state.stack) {
+      overlay = '<div class="c-float">' +
+        '<div class="c-head"><span>其他人 ' + rest.length + '</span>' +
+          '<button type="button" data-act="collapse">收起</button></div>' +
+        '<div class="c-list">' +
+          rest.map(function (p) { return tileHTML(p, 'small', '换到大窗'); }).join('') +
+        '</div></div>';
+    } else {
+      overlay = '<button type="button" class="c-pill" data-act="expand">展开 ' + rest.length + ' 个小窗</button>';
+    }
+    return '<div class="c-wrap">' + stage + overlay + '</div>';
+  }
+
+  function describe(list) {
+    var focus = activeFocus(list);
+    var who = focus ? person(focus).name : '';
+    var how = focusSource(list, focus);
+    var rest = focus ? others(list, focus) : [];
+    if (state.variant === 'A' && !focus) {
+      return list.length + ' 人 · 平等网格 ' + columnsFor(list.length) + ' 列 × ' + rowsFor(list.length) +
+        ' 行 · 人人一样大 · ' + names(list) + ' · 点一个窗格，它变成大窗，其余进底条';
+    }
+    if (state.variant === 'A') {
+      var stripText = rest.length ? names(rest) : '没有其他人，这一条仍高 108px';
+      return list.length + ' 人 · 主舞台 + 底条高 108px · 大窗 ' + who + '（' + how + '） · 底条 ' +
+        stripText + ' · 点大窗回到平等网格，点底条里的人换大窗';
+    }
+    if (state.variant === 'B') {
+      return list.length + ' 人 · 左大右小 · 右栏宽 160px，小窗高 90px，装不下就在栏内滚动' +
+        ' · 大窗 ' + who + '（' + how + '） · 右栏 ' + names(rest) +
+        ' · 点右栏小窗，那个人到左边';
+    }
+    var stackText = !rest.length ? '没有小窗' : (state.stack ? '浮层展开，叠在大窗右下角' : '浮层已收起，大窗不被挡住');
+    return list.length + ' 人 · 大窗铺满舞台，小窗不占布局 · ' + stackText +
+      ' · 大窗 ' + who + '（' + how + '） · 小窗 ' + names(rest) +
+      ' · 点浮层里的人，那个人铺满画面';
+  }
+
+  function variantMeta() {
+    for (var i = 0; i < VARIANTS.length; i++) {
+      if (VARIANTS[i].id === state.variant) return VARIANTS[i];
+    }
+    return VARIANTS[0];
+  }
+
+  function syncURL() {
+    var q = new URLSearchParams();
+    q.set('variant', state.variant);
+    q.set('n', String(state.n));
+    if (state.focus) q.set('focus', state.focus);
+    if (!state.stack) q.set('stack', '0');
+    var next = '?' + q.toString();
+    if (location.search !== next) history.replaceState(null, '', next);
+  }
+
+  function render() {
+    var list = visiblePeople();
+    if (state.focus && idsOf(list).indexOf(state.focus) < 0) state.focus = null;
+
+    var html;
+    if (state.variant === 'B') html = renderB(list);
+    else if (state.variant === 'C') html = renderC(list);
+    else html = renderA(list);
+
+    document.getElementById('host').innerHTML = html;
+    document.getElementById('sub').textContent = '你 · ' + list.length + ' 人';
+    var meta = variantMeta();
+    document.getElementById('variant-label').innerHTML = '<b>' + meta.id + '</b> · ' + meta.name;
+    document.getElementById('n-label').textContent = String(list.length);
+    document.getElementById('state-line').textContent = describe(list);
+    document.title = '原型 · ' + meta.id + ' ' + meta.name;
+    syncURL();
+  }
+
+  function cycle(dir) {
+    var i = 0;
+    for (var k = 0; k < VARIANTS.length; k++) {
+      if (VARIANTS[k].id === state.variant) i = k;
+    }
+    state.variant = VARIANTS[(i + dir + VARIANTS.length) % VARIANTS.length].id;
+    render();
+  }
+
+  function onTile(id) {
+    var list = visiblePeople();
+    if (state.variant === 'A') {
+      state.focus = state.focus === id ? null : id;
+      render();
+      return;
+    }
+    if (activeFocus(list) === id) return;
+    state.focus = id;
+    render();
+  }
+
+  document.getElementById('host').addEventListener('click', function (event) {
+    var act = event.target.closest('[data-act]');
+    if (act) {
+      var name = act.getAttribute('data-act');
+      if (name === 'collapse') state.stack = false;
+      if (name === 'expand') state.stack = true;
+      render();
+      return;
+    }
+    var tile = event.target.closest('[data-id]');
+    if (tile) onTile(tile.getAttribute('data-id'));
+  });
+
+  document.getElementById('proto-bar').addEventListener('click', function (event) {
+    var act = event.target.closest('[data-act]');
+    if (!act) return;
+    var name = act.getAttribute('data-act');
+    if (name === 'prev') cycle(-1);
+    if (name === 'next') cycle(1);
+    if (name === 'dec') state.n = Math.max(1, state.n - 1);
+    if (name === 'inc') state.n = Math.min(9, state.n + 1);
+    if (name === 'dec' || name === 'inc') render();
+  });
+
+  document.addEventListener('keydown', function (event) {
+    var el = document.activeElement;
+    if (!el) return;
+    var tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable) return;
+    if (event.key === 'ArrowLeft') { cycle(-1); event.preventDefault(); }
+    if (event.key === 'ArrowRight') { cycle(1); event.preventDefault(); }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

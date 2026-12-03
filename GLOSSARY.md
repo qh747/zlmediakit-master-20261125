@@ -103,6 +103,18 @@ _Avoid_: 禁用, muted-as-error
 A meeting control that has no device behind it, so it cannot be used.
 _Avoid_: 关掉
 
+**Tile**:
+The on-screen cell that stands for one **Seat** (or for the local preview). It is a view, not a stream: the same Seat can be moved between the grid, the big window and the row of small ones without anything being rebuilt.
+_Avoid_: 窗格, 磁贴
+
+**Sidebar**:
+The column on the right of the meeting screen, holding the participants list and the chat. It is always there; below 900px it collapses into a drawer over the tile area.
+_Avoid_: 侧栏, 右栏
+
+**Pinned**:
+The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own.
+_Avoid_: pin, 置顶, 焦点
+
 ## Naming notes
 
 Avoid these:

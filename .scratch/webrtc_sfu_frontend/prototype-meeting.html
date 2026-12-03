@@ -1,0 +1,1638 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" data-labels="off">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原型 · 会议主界面与窗格</title>
+<link rel="stylesheet" href="../../www/webrtc_sfu/css/style.css">
+<!--
+  原型，不是产品代码。假人，不连信令，不碰摄像头。双击这个文件就能开。
+
+  在试什么：会议主界面与视频窗格长什么样。上两份原型分别问了「控件放哪」（prototype.html）
+  和「大窗小窗怎么排」（prototype-window.html），这两问已经定了，不再重问。这次同时问两件
+  还没有答案的事：
+
+    1. 会议主界面：顶栏、参会者列表、聊天、控件坞分别在哪儿。
+    2. 视频窗格：窗格本体长什么样（底色、圆角、名字条、角标、悬停动作）。
+
+  两个维度各自可切，所以能单独比较：
+    ?variant=A|B|C   主界面结构
+    ?skin=1|2|3     窗格皮肤
+    ?n=1..9         人数
+    ?pin=<id>       谁被放大
+    ?panel=none|people|chat
+    ?theme=dark|light
+
+  三套主界面结构（互斥，不是配色差异）：
+    A  焦点舞台 + 右侧竖胶片。视频占满左边，竖排小窗在右，文字面板浮在画面上。
+    B  磁贴网格 + 常驻右栏。左边是自适应 16:9 磁贴，右边 320px 常驻栏，与 LiveKit 演示
+       应用同构。
+    C  媒体墙。画面顶天立地铺满，控件浮在画面上，静止时整条坞自动隐藏。
+
+  三套窗格皮肤（同一套人，用来只比皮肤）：
+    1  悬浮卡：圆角 14、暗底、细描边、名字胶囊。
+    2  媒体墙：直角、四周出血、名字纯字加阴影、没有底衬。
+    3  描边卡：2px 描边、底部一条实心页脚条、显式写出「正在说话」。
+
+  底部那条带斜纹的横条是原型切换条，不是界面的一部分。
+
+  数据全 mock。所有视频画面是内联 SVG 画的（渐变 + 剪影 + 颗粒），不是位图。
+-->
+<style>
+  * { box-sizing: border-box; }
+
+  /* 高度链。#root 是竖排 flex：上面是应用，下面是原型条。每一层都要有确定高度，
+     否则 1fr 轨道算不出行高，磁贴会塌成 0。 */
+  html, body, #root { height: 100%; }
+  #root { display: flex; flex-direction: column; min-height: 0; }
+
+  .p-app {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  /* ===================== 通用零件 ===================== */
+
+  /* ---- 顶栏 ---- */
+  .p-top {
+    flex: 0 0 56px;
+    height: 56px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 14px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--line);
+    z-index: 5;
+  }
+  .p-top .logo-plate { height: 32px; border-radius: 8px; padding: 2px 6px; }
+  .p-room { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .p-room strong { font-size: 14px; font-weight: 600; }
+  .p-room .p-timer {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+  .p-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: var(--btn);
+    color: var(--muted);
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .p-chip .icon { opacity: .85; }
+  .p-spacer { flex: 1; min-width: 0; }
+  .p-top-actions { display: flex; align-items: center; gap: 6px; }
+
+  /* 分段控件。放在顶栏或坞里都行，看变体。 */
+  .p-seg {
+    display: inline-flex;
+    padding: 3px;
+    gap: 2px;
+    border-radius: 10px;
+    background: var(--btn);
+  }
+  .p-seg button {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .p-seg button.on { background: var(--accent); color: #fff; }
+  .p-seg button:hover:not(.on) { background: var(--btn-hover); color: var(--text); }
+
+  /* ---- 坞（控件条） ---- */
+  .p-app .meeting-dock {
+    position: absolute;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    background: color-mix(in srgb, var(--bar) 82%, transparent);
+    backdrop-filter: blur(16px) saturate(1.3);
+    -webkit-backdrop-filter: blur(16px) saturate(1.3);
+  }
+  .p-app .meeting-dock .meeting-btn { background: transparent; }
+  .p-app .meeting-dock .meeting-btn:hover { background: var(--btn-hover); }
+  .p-dock-sep { width: 1px; height: 24px; background: var(--line); margin: 0 2px; }
+  .p-round {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--btn);
+    color: var(--text);
+  }
+  .p-round:hover { background: var(--btn-hover); }
+  .p-round.on { color: var(--live); }
+  .p-round.off { color: var(--off); }
+  .p-round.danger { background: #d4483d; color: #fff; }
+  .p-round.danger:hover { background: #e0574b; }
+  .p-round .p-dot {
+    position: absolute;
+    transform: translate(13px, -13px);
+    min-width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    background: #e0574b;
+    box-shadow: 0 0 0 2px var(--bar);
+  }
+
+  /* ---- 窗格 ---- */
+  .p-tile {
+    position: relative;
+    overflow: hidden;
+    background: #0f131b;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+  }
+  .p-tile .p-scene {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .p-tile .p-scene-wrap { position: absolute; inset: 0; overflow: hidden; }
+
+  /* 摄像头关掉时的头像 */
+  .p-av {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .p-av i {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: .5px;
+    font-style: normal;
+    color: #0c1118;
+    background: linear-gradient(145deg, hsl(var(--h) 62% 64%), hsl(var(--h) 52% 44%));
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .4), inset 0 0 0 1px rgba(255, 255, 255, .16);
+  }
+  .p-tile.p-sm .p-av i { width: 34px; height: 34px; font-size: 13px; }
+
+  /* 名字条 */
+  .p-name {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    pointer-events: none;
+    max-width: calc(100% - 16px);
+  }
+  .p-name b {
+    font-weight: 500;
+    font-size: 12px;
+    color: #e6ecf6;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .p-name .p-tag {
+    font-size: 10.5px;
+    color: #cfd9ea;
+    background: rgba(255, 255, 255, .16);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+  .p-name .p-mic {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    background: rgba(224, 87, 75, .92);
+    color: #fff;
+    flex: none;
+  }
+
+  /* 角标 */
+  .p-corner {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .p-share {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 11px;
+    background: rgba(91, 157, 255, .92);
+    color: #fff;
+  }
+  .p-hand {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    background: rgba(230, 178, 60, .92);
+    font-size: 12px;
+  }
+  .p-q { display: block; }
+  .p-q .bar { fill: #cfd8e6; }
+  .p-q .bar.off { fill: rgba(255, 255, 255, .22); }
+
+  /* 悬停动作 */
+  .p-acts {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 130ms cubic-bezier(.2, .8, .3, 1), transform 130ms cubic-bezier(.2, .8, .3, 1);
+  }
+  .p-tile:hover .p-acts { opacity: 1; transform: none; }
+  .p-acts button {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: rgba(8, 11, 17, .74);
+    backdrop-filter: blur(8px);
+    color: #e6ecf6;
+  }
+  .p-acts button:hover { background: rgba(255, 255, 255, .18); }
+  .p-acts button.on { background: var(--accent); color: #fff; }
+
+  /* 说话描边。放在皮肤规则之后：皮肤 1 自己也有 box-shadow（投影），同优先级下
+     后写的赢，不加这个顺序的话说话环会被投影吃掉。 */
+  /* The speaking outline. It comes after the skin rules: skin 1 sets a box-shadow of
+     its own (the drop shadow), and at equal specificity the later rule wins, so without
+     this order the outline would be eaten by the shadow. */
+  .p-app .p-tile.p-speaking {
+    box-shadow: 0 0 0 2px #5b9dff, 0 0 0 6px rgba(91, 157, 255, .16);
+  }
+  .p-app .p-tile.p-pinned {
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px rgba(91, 157, 255, .2);
+  }
+  .p-app.p-skin3 .p-tile.p-speaking { border-color: #5b9dff; }
+  .p-app.p-skin3 .p-tile.p-pinned { border-color: var(--accent); }
+
+  /* ---- 皮肤 1：悬浮卡 ---- */
+  .p-skin1 .p-tile {
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, .09);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
+  }
+  .p-skin1 .p-name b,
+  .p-skin1 .p-name .p-tag {
+    background: rgba(6, 9, 14, .62);
+    backdrop-filter: blur(6px);
+    padding: 3px 8px;
+    border-radius: 999px;
+  }
+  .p-skin1 .p-name b { border-radius: 999px; }
+
+  /* ---- 皮肤 2：媒体墙 ---- */
+  .p-skin2 .p-tile { border-radius: 0; border: 0; }
+  .p-skin2 .p-name { left: 6px; bottom: 5px; }
+  .p-skin2 .p-name b {
+    background: none;
+    padding: 0;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
+    font-size: 12px;
+  }
+  .p-skin2 .p-name .p-tag {
+    background: rgba(0, 0, 0, .55);
+    text-shadow: none;
+  }
+  .p-skin2 .p-acts { bottom: 6px; right: 6px; }
+  .p-skin2 .p-corner { top: 6px; right: 6px; }
+
+  /* ---- 皮肤 3：描边卡 ---- */
+  .p-skin3 .p-tile {
+    border-radius: 18px;
+    border: 2px solid rgba(255, 255, 255, .14);
+    background: #121722;
+  }
+  .p-skin3 .p-tile.p-speaking { border-color: #5b9dff; }
+  .p-skin3 .p-foot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 30px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: linear-gradient(to top, rgba(4, 6, 10, .88), rgba(4, 6, 10, 0));
+    font-size: 12px;
+  }
+  .p-skin3 .p-foot .p-speaking-label {
+    margin-left: auto;
+    font-size: 11px;
+    color: #9ec2ff;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .p-skin3 .p-name { display: none; }
+  .p-skin3 .p-av i { width: 58px; height: 58px; font-size: 21px; }
+
+  /* ---- 右侧文字栏（参会者 / 聊天） ---- */
+  .p-side {
+    width: 320px;
+    flex: 0 0 320px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bar);
+    border-left: 1px solid var(--line);
+    min-height: 0;
+  }
+  .p-side-tabs {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 2px;
+    padding: 10px 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .p-side-tabs button {
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 10px 10px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .p-side-tabs button.on { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+  .p-side-tabs .p-count {
+    font-size: 11px;
+    background: var(--btn-hover);
+    border-radius: 999px;
+    padding: 1px 6px;
+    color: var(--muted);
+  }
+  .p-side-body { flex: 1; min-height: 0; overflow-y: auto; }
+  .p-people { padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+  .p-person {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 8px;
+    border-radius: 10px;
+  }
+  .p-person:hover { background: var(--btn); }
+  .p-person .p-pav {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-size: 11.5px;
+    font-weight: 600;
+    flex: none;
+    color: #0c1118;
+    background: linear-gradient(145deg, hsl(var(--h) 62% 64%), hsl(var(--h) 52% 44%));
+  }
+  .p-person .p-pname {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .p-person .p-prole {
+    font-size: 10.5px;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 5px;
+  }
+  .p-person .p-picon { color: var(--muted); display: inline-flex; }
+  .p-person .p-picon.off { color: var(--off); }
+  .p-side-foot {
+    flex: 0 0 auto;
+    padding: 10px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    gap: 8px;
+  }
+  .p-side-foot .meeting-btn { flex: 1; justify-content: center; }
+
+  /* 聊天 */
+  .p-chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .p-chat-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .p-msg { display: flex; flex-direction: column; gap: 3px; max-width: 92%; }
+  .p-msg .p-who { font-size: 11px; color: var(--muted); }
+  .p-msg .p-body {
+    padding: 8px 11px;
+    border-radius: 12px;
+    background: var(--btn-hover);
+    font-size: 13px;
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .p-msg.self { align-self: flex-end; align-items: flex-end; }
+  .p-msg.self .p-body { background: #2b4a80; color: #eaf1ff; }
+  .p-chat-composer {
+    flex: 0 0 auto;
+    padding: 10px;
+    display: flex;
+    gap: 8px;
+    border-top: 1px solid var(--line);
+  }
+  .p-chat-composer input {
+    flex: 1;
+    min-width: 0;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 10px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--line);
+    outline: none;
+    font: inherit;
+    font-size: 13px;
+  }
+  .p-chat-composer input:focus { border-color: var(--accent); }
+  .p-chat-composer button {
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  /* 浮层面板（盖住画面，不占宽度） */
+  .p-overlay {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 340px;
+    z-index: 20;
+    background: var(--bar);
+    border-left: 1px solid var(--line);
+    box-shadow: -20px 0 50px rgba(0, 0, 0, .4);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    transform: translateX(100%);
+    transition: transform 200ms cubic-bezier(.2, .8, .3, 1);
+  }
+  .p-overlay.open { transform: none; }
+  .p-overlay-head {
+    flex: 0 0 auto;
+    height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px 0 16px;
+    border-bottom: 1px solid var(--line);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .p-overlay-head button { color: var(--muted); font-size: 18px; line-height: 1; padding: 4px 8px; border-radius: 8px; }
+  .p-overlay-head button:hover { background: var(--btn); color: var(--text); }
+
+  /* ===================== 变体 A：焦点舞台 + 右侧竖胶片 ===================== */
+  .p-a-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 10px;
+    padding: 10px 10px 74px;
+  }
+  .p-a-stage {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .p-a-stage .p-tile { flex: 1; }
+  /* 右栏是一个竖列：标题 + 胶片条。胶片条自己撑满剩下的高度并纵向滚动。 */
+  .p-a-rail {
+    flex: 0 0 176px;
+    width: 176px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .p-a-strip {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-right: 2px;
+    scrollbar-width: thin;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+  }
+  .p-a-strip .p-tile { width: 100%; aspect-ratio: 16 / 9; }
+  /* 网格模式：整块区域就是一张自适应磁贴图。 */
+  .p-a-grid {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  .p-a-strip-head {
+    font-size: 11.5px;
+    color: var(--muted);
+    padding: 0 2px 2px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .p-a-strip-head button { color: var(--muted); font-size: 11.5px; }
+  .p-a-strip-head button:hover { color: var(--text); }
+
+  /* ===================== 变体 B：磁贴网格 + 常驻右栏 ===================== */
+  .p-b-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+  /* 左边这一大块是磁贴区，坞浮在它自己底下，不压到右栏。 */
+  .p-b-main {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 74px;
+  }
+  .p-b-grid {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  .p-b-grid .p-tile { border-radius: 14px; }
+  .p-b-featured {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 14px 0;
+  }
+  .p-b-featured .p-hero { flex: 1; min-height: 0; display: flex; }
+  .p-b-featured .p-hero .p-tile { flex: 1; }
+  .p-b-sub {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+  .p-b-sub .p-tile { width: 168px; aspect-ratio: 16 / 9; }
+
+  /* ===================== 变体 C：媒体墙 ===================== */
+  .p-c-wall {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    gap: 4px;
+    padding: 0;
+    background: #05070b;
+  }
+  .p-c-wall .p-tile { border-radius: 0; }
+  /* 演讲模式：大窗铺满，其余横排在底部，也是铺到边。 */
+  .p-c-focus {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 78px;
+  }
+  .p-c-hero { flex: 1; min-height: 0; display: flex; }
+  .p-c-hero .p-tile { flex: 1; }
+  .p-c-strip {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 4px;
+    padding-top: 4px;
+  }
+  .p-c-strip .p-tile { flex: 1 1 0; min-width: 0; aspect-ratio: 16 / 9; }
+  .p-c-dockzone {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 88px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 14px;
+    z-index: 15;
+    pointer-events: none;
+    background: linear-gradient(to top, rgba(3, 5, 9, .78), transparent);
+  }
+  .p-c-dockzone > * { pointer-events: auto; }
+  /* 坞在 C 里是浮在画面上的容器内的一排，不是绝对定位的条。 */
+  .p-c-dockzone .meeting-dock {
+    position: static;
+    transform: none;
+    bottom: auto;
+    left: auto;
+  }
+  .p-idle .p-c-dockzone { opacity: 0; transform: translateY(12px); transition: opacity 220ms, transform 220ms; }
+  .p-c-people {
+    position: absolute;
+    left: 14px;
+    bottom: 14px;
+    z-index: 16;
+    width: 250px;
+    max-height: 60%;
+    background: color-mix(in srgb, var(--bar) 88%, transparent);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow);
+  }
+  .p-c-people .p-people { overflow-y: auto; }
+
+  /* ===================== 磁贴打包（16:9，尽量大） ===================== */
+  /* 在给定容器里挑列数，让磁贴尽量大又都放得下。列数由人数与容器尺寸算出，
+     不是写死的 1/2/3。 */
+  .p-pack { display: flex; flex-wrap: wrap; align-content: center; justify-content: center; gap: 10px; }
+
+  /* ===================== 原型条 ===================== */
+  #proto-bar {
+    flex: 0 0 auto;
+    background: repeating-linear-gradient(135deg, #171b26 0 10px, #1b2030 10px 20px);
+    border-top: 2px solid #5b9dff;
+    padding: 6px 12px;
+    color: #eef1f6;
+    user-select: none;
+    font-size: 12.5px;
+  }
+  #proto-bar .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  #proto-bar .nav {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    color: #eef1f6;
+    font-size: 17px;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 255, 255, .08);
+  }
+  #proto-bar .nav:hover { background: rgba(255, 255, 255, .18); }
+  #proto-bar .label { min-width: 210px; font-weight: 600; }
+  #proto-bar .label b { color: #7fb2ff; }
+  #proto-bar .group { display: flex; align-items: center; gap: 5px; }
+  #proto-bar .group > span { color: #97a5bd; }
+  #proto-bar .toggle {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, .08);
+    color: #eef1f6;
+    font-size: 12px;
+  }
+  #proto-bar .toggle:hover { background: rgba(255, 255, 255, .18); }
+  #proto-bar .toggle.on { background: #5b9dff; color: #fff; }
+  #proto-bar .count { display: flex; align-items: center; gap: 4px; }
+  #proto-bar .count button {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, .08);
+    color: #eef1f6;
+  }
+  #proto-bar .count b { min-width: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+  #proto-bar .sep { width: 1px; height: 20px; background: rgba(255, 255, 255, .18); }
+  #proto-bar .state {
+    margin-top: 4px;
+    color: #b7c3d6;
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #proto-bar .state em { color: #7fb2ff; font-style: normal; }
+
+  /* 明亮主题下产品 CSS 的底色偏灰，媒体墙要更黑。 */
+  html[data-theme="light"] .p-c-wall { background: #dfe5ee; }
+
+  /* 皮肤 2 在明亮主题下名字要有底。 */
+  html[data-theme="light"] .p-skin2 .p-name b { text-shadow: 0 1px 3px rgba(255, 255, 255, .9); }
+</style>
+</head>
+<body>
+<div id="root">
+  <div id="app" class="p-app"></div>
+
+  <div id="proto-bar" title="键盘 ← → 切换主界面结构">
+    <div class="row">
+      <button type="button" class="nav" data-act="prev" aria-label="上一套主界面">‹</button>
+      <div class="label" id="variant-label"></div>
+      <button type="button" class="nav" data-act="next" aria-label="下一套主界面">›</button>
+
+      <div class="sep"></div>
+
+      <div class="group">
+        <span>窗格皮肤</span>
+        <button type="button" class="toggle" data-act="skin">1 悬浮卡</button>
+      </div>
+
+      <div class="sep"></div>
+
+      <div class="group">
+        <span>人数</span>
+        <div class="count">
+          <button type="button" data-act="dec" aria-label="减少一人">−</button>
+          <b id="n-label">6</b>
+          <button type="button" data-act="inc" aria-label="增加一人">+</button>
+        </div>
+      </div>
+
+      <div class="sep"></div>
+
+      <div class="group">
+        <button type="button" class="toggle" data-act="panel">面板：无</button>
+        <button type="button" class="toggle" data-act="theme">明亮</button>
+        <button type="button" class="toggle" data-act="labels">文字</button>
+      </div>
+
+      <div class="spacer" style="flex:1"></div>
+      <div class="group"><span>← → 切结构</span></div>
+    </div>
+    <div class="state" id="state-line"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ================= 图标 ================= */
+  var ICONS = {
+    mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
+    'mic-off': '<path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/>',
+    cam: '<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><path d="m2 6 13.223 8.889a.5.5 0 0 0 .777-.416V2.528a.5.5 0 0 0-.752-.432L2 5.5"/>',
+    'cam-off': '<path d="M16 16v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><path d="m2 2 20 20"/><path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.248-3.062a.5.5 0 0 1 .777.416V14.5"/>',
+    share: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="M12 12V7"/><path d="m9.5 9.5 2.5-2.5 2.5 2.5"/>',
+    chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    hand: '<path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>',
+    smile: '<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01"/><path d="M15 9h.01"/>',
+    more: '<circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/><circle cx="5" cy="12" r="1.4"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+    grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>',
+    stage: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 20h18"/><path d="M8 20v-4M16 20v-4"/>',
+    leave: '<path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91"/><path d="m2 2 20 20"/>',
+    shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+    sliders: '<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+    userplus: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6"/><path d="M22 11h-6"/>',
+    copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    close: '<path d="M18 6 6 18M6 6l12 12"/>',
+    lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
+  };
+
+  function icon(name, size, filled) {
+    var s = size || 18;
+    return '<svg class="icon" viewBox="0 0 24 24" width="' + s + '" height="' + s + '" ' +
+      (filled
+        ? 'fill="currentColor" stroke="none"'
+        : 'fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"') +
+      ' aria-hidden="true">' + (ICONS[name] || '') + '</svg>';
+  }
+
+  /* ================= 出图：SVG 画面 =================
+     「摄像头开着」的画面用内联 SVG 画：渐变背景 + 窗光 + 人像剪影 + 细颗粒。
+     不是位图，所以任意尺寸都清楚，深浅主题都成立，改颜色只改一个色相。 */
+
+  var seq = 0;
+
+  function sceneSVG(p, zoom) {
+    var u = 's' + (++seq);
+    var h = p.hue;
+    var h2 = (h + 34) % 360;
+    var self = p.self;
+    var z = zoom === undefined ? 0.9 : zoom;
+    /* 人像在画面里的占比。窗格越大，同样的构图会显得人越近，所以大窗要把剪影缩小，
+       才像同一个人的远景，而不是被放大的头像。 */
+    /* How much of the frame the person fills. A bigger tile magnifies the same
+       composition, so large tiles shrink the figure to keep the framing a wide shot
+       rather than a blown-up head. */
+    var ox = ((h % 5) - 2) * 5;          /* 横向偏移，别让每个人的构图一模一样 */
+    var oy = (h % 3) - 1;                 /* 纵向偏移 */
+    var ink = 'rgba(6,9,15,.62)';
+
+    var bust =
+      '<g transform="translate(' + ox + ' ' + (oy * 2) + ')">' +
+        /* 肩与胸：从画面下沿长出来，像真的坐在摄像头前 */
+        '<path d="M80 49 c-15.5 0 -25.5 9.5 -28.5 41 h57 c-3 -31.5 -13 -41 -28.5 -41 z" fill="' + ink + '"/>' +
+        /* 脖子 */
+        '<path d="M74 38 h12 v11 h-12 z" fill="' + ink + '"/>' +
+        /* 头 */
+        '<ellipse cx="80" cy="30" rx="11.2" ry="13.2" fill="' + ink + '"/>' +
+      '</g>';
+
+    return '' +
+      '<svg class="p-scene" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
+        '<defs>' +
+          '<linearGradient id="bg' + u + '" x1="0" y1="0" x2="1" y2="1">' +
+            '<stop offset="0" stop-color="hsl(' + h + ' 40% 30%)"/>' +
+            '<stop offset="1" stop-color="hsl(' + h2 + ' 34% 11%)"/>' +
+          '</linearGradient>' +
+          '<radialGradient id="gl' + u + '" cx="0.26" cy="0.14" r="0.82">' +
+            '<stop offset="0" stop-color="rgba(255,255,255,.34)"/>' +
+            '<stop offset="0.55" stop-color="rgba(255,255,255,.06)"/>' +
+            '<stop offset="1" stop-color="rgba(255,255,255,0)"/>' +
+          '</radialGradient>' +
+          '<filter id="bl' + u + '" x="-25%" y="-25%" width="150%" height="150%">' +
+            '<feGaussianBlur stdDeviation="0.9"/>' +
+          '</filter>' +
+          '<filter id="bl2' + u + '" x="-40%" y="-40%" width="180%" height="180%">' +
+            '<feGaussianBlur stdDeviation="3.2"/>' +
+          '</filter>' +
+          '<filter id="gr' + u + '">' +
+            '<feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="' + (h % 12) + '"/>' +
+            '<feColorMatrix type="saturate" values="0"/>' +
+          '</filter>' +
+        '</defs>' +
+        '<rect width="160" height="90" fill="url(#bg' + u + ')"/>' +
+        /* 背景里的窗光，给画面一个可辨认的层次 */
+        '<g filter="url(#bl2' + u + ')" opacity=".5">' +
+          '<rect x="10" y="4" width="30" height="24" rx="2" fill="rgba(255,255,255,.22)"/>' +
+          '<rect x="118" y="52" width="34" height="10" rx="2" fill="rgba(0,0,0,.2)"/>' +
+        '</g>' +
+        /* 墙与地的分界 */
+        '<path d="M0 63 L160 57 L160 90 L0 90 Z" fill="rgba(0,0,0,.14)"/>' +
+        '<rect width="160" height="90" fill="url(#gl' + u + ')"/>' +
+        /* 人像剪影。self 取近景（自己离摄像头近），别人取中景。 */
+        '<g filter="url(#bl' + u + ')" opacity="' + (self ? '.52' : '.66') + '">' +
+          '<g transform="translate(80 45) scale(' + z + ') translate(-80 -45)">' + bust + '</g>' +
+        '</g>' +
+        /* 颗粒。视频不是纯色，没有颗粒的方块一眼就是假的。 */
+        '<rect width="160" height="90" filter="url(#gr' + u + ')" opacity=".055"/>' +
+        /* 暗角 */
+        '<rect width="160" height="90" fill="none" stroke="rgba(0,0,0,.25)" stroke-width="6"/>' +
+      '</svg>';
+  }
+
+  /* 共享屏幕：画一张假的幻灯片，和人像明显不是一回事。共享屏幕按 letterbox 完整显示，
+     不裁切——真实产品也是这样，裁掉一半的幻灯片没法看。 */
+  /* A shared screen: a fake slide, clearly not a camera frame. Screen shares are
+     letterboxed in full rather than cropped — real products do the same, because a
+     half-cropped slide is unreadable. */
+  function slidesSVG(p) {
+    var u = 'd' + (++seq);
+    var h = p.hue;
+    return '' +
+      '<svg class="p-scene" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid meet" aria-hidden="true">' +
+        '<defs>' +
+          '<linearGradient id="sb' + u + '" x1="0" y1="0" x2="1" y2="1">' +
+            '<stop offset="0" stop-color="hsl(' + h + ' 32% 22%)"/>' +
+            '<stop offset="1" stop-color="hsl(' + ((h + 40) % 360) + ' 28% 12%)"/>' +
+          '</linearGradient>' +
+        '</defs>' +
+        '<rect width="160" height="90" fill="url(#sb' + u + ')"/>' +
+        '<rect x="16" y="12" width="128" height="66" rx="3" fill="#f4f6fa"/>' +
+        '<rect x="24" y="20" width="58" height="5" rx="2.5" fill="#2b3648"/>' +
+        '<rect x="24" y="30" width="94" height="3" rx="1.5" fill="#b9c3d2"/>' +
+        '<rect x="24" y="37" width="76" height="3" rx="1.5" fill="#cbd3df"/>' +
+        /* 柱子图 */
+        '<g fill="#5b9dff">' +
+          '<rect x="24" y="60" width="9" height="10" rx="1.5" opacity=".9"/>' +
+          '<rect x="38" y="52" width="9" height="18" rx="1.5" opacity=".75"/>' +
+          '<rect x="52" y="56" width="9" height="14" rx="1.5" opacity=".85"/>' +
+          '<rect x="66" y="45" width="9" height="25" rx="1.5" opacity=".6"/>' +
+        '</g>' +
+        '<rect x="84" y="46" width="52" height="3" rx="1.5" fill="#cbd3df"/>' +
+        '<rect x="84" y="53" width="44" height="3" rx="1.5" fill="#d6dce6"/>' +
+        '<rect x="84" y="60" width="48" height="3" rx="1.5" fill="#d6dce6"/>' +
+      '</svg>';
+  }
+
+  /* 连接质量：四根柱。空心=还没有数据，跟实心的灰不一样。 */
+  function qualitySVG(level) {
+    var filled = { good: 4, fair: 3, poor: 2, unknown: 0 }[level] || 0;
+    var bars = '';
+    var heights = [4, 7, 10, 13];
+    for (var i = 0; i < 4; i++) {
+      bars += '<rect class="bar' + (i < filled ? '' : ' off') + '" x="' + (i * 4.4) + '" ' +
+        'y="' + (14 - heights[i]) + '" width="3" height="' + heights[i] + '" rx="1"/>';
+    }
+    var label = { good: '网络良好', fair: '网络一般', poor: '网络较差', unknown: '未知' }[level];
+    return '<svg class="p-q" viewBox="0 0 17 14" width="16" height="13" role="img" aria-label="' + label + '">' + bars + '</svg>';
+  }
+
+  /* ================= 人 ================= */
+  var POOL = [
+    { id: 'me',   name: '林一',   self: true,  cam: true,  muted: false, speaking: false, q: 'good',    hue: 212, role: '主持' },
+    { id: 'p1',   name: 'alice', cam: true,  muted: false, speaking: true,  q: 'good',    hue: 158 },
+    { id: 'p2',   name: 'bob',   cam: false, muted: true,  speaking: false, q: 'fair',    hue: 8 },
+    { id: 'p3',   name: 'carol', cam: true,  muted: false, speaking: false, q: 'good',    hue: 282, share: true },
+    { id: 'p4',   name: 'dave',  cam: true,  muted: false, speaking: false, q: 'poor',    hue: 38, hand: true },
+    { id: 'p5',   name: 'erin',  cam: true,  muted: true,  speaking: false, q: 'good',    hue: 192 },
+    { id: 'p6',   name: 'frank', cam: true,  muted: false, speaking: false, q: 'good',    hue: 322 },
+    { id: 'p7',   name: 'grace', cam: false, muted: true,  speaking: false, q: 'unknown', hue: 120 },
+    { id: 'p8',   name: 'helen', cam: true,  muted: false, speaking: false, q: 'good',    hue: 46 }
+  ];
+
+  function person(id) {
+    for (var i = 0; i < POOL.length; i++) if (POOL[i].id === id) return POOL[i];
+    return null;
+  }
+  function initials(p) {
+    if (p.self) return 'LY';
+    return p.name.slice(0, 2).toUpperCase();
+  }
+
+  var CHAT = [
+    { who: 'alice', time: '10:21', body: '这个方案把胶片条竖过来我觉得更清楚' },
+    { who: 'bob',   time: '10:22', body: '+1' },
+    { who: 'carol', time: '10:23', body: '我把共享屏幕换成幻灯片了' },
+    { who: '林一',   time: '10:24', body: '好，我记下了', self: true }
+  ];
+
+  /* ================= 状态 ================= */
+  var VARIANTS = [
+    { id: 'A', name: '焦点舞台 + 右侧竖胶片' },
+    { id: 'B', name: '磁贴网格 + 常驻右栏' },
+    { id: 'C', name: '媒体墙，控件自动隐藏' }
+  ];
+  var SKINS = [
+    { id: 1, name: '悬浮卡' },
+    { id: 2, name: '媒体墙' },
+    { id: 3, name: '描边卡' }
+  ];
+
+  var params = new URLSearchParams(location.search);
+
+  function num(v, lo, hi, dflt) {
+    var n = parseInt(v, 10);
+    if (!(n >= lo && n <= hi)) return dflt;
+    return n;
+  }
+
+  var state = {
+    variant: (params.get('variant') || '').toUpperCase(),
+    skin: num(params.get('skin'), 1, 3, 1),
+    n: num(params.get('n'), 1, 9, 6),
+    pin: params.get('pin'),
+    mode: params.get('mode') === 'focus' ? 'focus' : (params.get('mode') === 'grid' ? 'grid' : ''),
+    panel: params.get('panel') || 'none',
+    theme: params.get('theme') === 'light' ? 'light' : 'dark',
+    labels: params.get('labels') === 'on' ? 'on' : 'off',
+    idle: false
+  };
+  if (['A', 'B', 'C'].indexOf(state.variant) < 0) state.variant = 'A';
+  if (['none', 'people', 'chat'].indexOf(state.panel) < 0) state.panel = 'none';
+  if (state.pin && !person(state.pin)) state.pin = null;
+  /* 每套主界面有自己的默认布局：焦点型默认演讲，网格型默认网格。 */
+  /* Each variant has its own default layout: the focus variant defaults to speaker, the
+     grid variants default to grid. */
+  var MODE_DEFAULT = { A: 'focus', B: 'grid', C: 'grid' };
+  if (!state.mode) state.mode = MODE_DEFAULT[state.variant];
+
+  function people() { return POOL.slice(0, state.n); }
+
+  /* 主舞台上是谁：被 pin 的优先，否则正在说话的，再否则第一个。 */
+  function stageOf(list) {
+    if (state.pin) {
+      for (var i = 0; i < list.length; i++) if (list[i].id === state.pin) return list[i];
+    }
+    for (var j = 0; j < list.length; j++) if (list[j].speaking) return list[j];
+    return list[0] || null;
+  }
+  function others(list, id) {
+    return list.filter(function (p) { return p.id !== id; });
+  }
+
+  /* ================= 窗格 ================= */
+  function tileHTML(p, opts) {
+    opts = opts || {};
+    var cls = 'p-tile';
+    if (opts.sm) cls += ' p-sm';
+    if (p.speaking) cls += ' p-speaking';
+    if (state.pin === p.id) cls += ' p-pinned';
+
+    var art;
+    if (!p.cam) {
+      art = '<div class="p-av"><i style="--h:' + p.hue + '">' + initials(p) + '</i></div>';
+    } else if (p.share) {
+      art = slidesSVG(p);
+    } else {
+      art = sceneSVG(p, opts.z);
+    }
+
+    /* 名字条。皮肤 3 另有页脚，名字条就不重复画。 */
+    var name = '<div class="p-name"><b>' + p.name + '</b>' +
+      (p.self ? '<span class="p-tag">你</span>' : '') +
+      (p.muted ? '<span class="p-mic">' + icon('mic-off', 12) + '</span>' : '') +
+      '</div>';
+
+    /* 角标：共享中、举手、连接质量。 */
+    var corner = '<div class="p-corner">' +
+      (p.share ? '<span class="p-share">' + icon('share', 12) + '共享屏幕</span>' : '') +
+      (p.hand ? '<span class="p-hand">✋</span>' : '') +
+      qualitySVG(p.q) +
+      '</div>';
+
+    /* 悬停动作。 */
+    var acts = '<div class="p-acts">' +
+      '<button type="button" data-act="tile-mic" title="静音">' + icon(p.muted ? 'mic-off' : 'mic', 14) + '</button>' +
+      '<button type="button" data-act="tile-cam" title="开关摄像头">' + icon(p.cam ? 'cam' : 'cam-off', 14) + '</button>' +
+      '<button type="button" data-act="tile-pin" title="放大" class="' + (state.pin === p.id ? 'on' : '') + '">' + icon('pin', 14) + '</button>' +
+      '</div>';
+
+    /* 皮肤 3 的页脚。 */
+    var foot = '';
+    if (state.skin === 3) {
+      foot = '<div class="p-foot">' +
+        '<span>' + p.name + (p.self ? '（你）' : '') + '</span>' +
+        (p.muted ? '<span class="p-mic">' + icon('mic-off', 11) + '</span>' : '') +
+        (p.share ? '<span class="p-share">' + icon('share', 11) + '共享中</span>' : '') +
+        (p.speaking ? '<span class="p-speaking-label">● 正在说话</span>' : '') +
+        '</div>';
+    }
+
+    var style = '';
+    if (opts.w) style = ' style="width:' + opts.w + 'px;height:' + opts.h + 'px"';
+
+    return '<div class="' + cls + '"' + style + ' data-id="' + p.id + '" data-skin="' + state.skin + '">' +
+      art + corner + (state.skin === 3 ? foot : name) + acts +
+      '</div>';
+  }
+
+  /* ================= 打包：16:9，尽量大 =================
+     列数是算出来的，不是写死的 1/2/3。做法跟 LiveKit 一样：枚举列数，对每个列数算出
+     「宽约束」与「高约束」共同允许的最大磁贴宽度，取其中最小的，再从所有列数里挑宽度
+     最大的那个。
+
+     先宽后高的顺序很重要。只按宽度挑列数会漏掉「三列刚好放得下」的情况——早先那版是
+     9 个人排成 4 列，每格只有 263px 宽；按高度重算后 3 列每格 353px，一眼就大一号。
+     */
+  /* Packing: 16:9, as large as possible.
+     The column count is computed, not hardcoded 1/2/3. Same approach as LiveKit: for
+     every candidate column count, work out the largest tile width allowed by both the
+     width constraint and the height constraint, take the smaller, then pick the column
+     count whose width is largest.
+     The order matters. A width-only rule misses the case where three columns just
+     about fit: an earlier version put nine people in four columns at 263px each;
+     recomputing against the height gives three columns at 353px, visibly bigger.
+     */
+  function packTiles(list, container, opts) {
+    opts = opts || {};
+    var gap = opts.gap === undefined ? 10 : opts.gap;
+    var aspect = 16 / 9;
+    var pad = opts.pad === undefined ? 0 : opts.pad;
+    var W = container.clientWidth - pad * 2;
+    var H = container.clientHeight - pad * 2;
+    if (W <= 0 || H <= 0) return;
+
+    var n = list.length;
+    var best = null;
+    for (var c = 1; c <= n; c++) {
+      var rows = Math.ceil(n / c);
+      var byWidth = (W - gap * (c - 1)) / c;
+      var byHeight = ((H - gap * (rows - 1)) / rows) * aspect;
+      var tw = Math.min(byWidth, byHeight);
+      if (tw <= 0) continue;
+      if (!best || tw > best.tw) best = { c: c, tw: tw, th: tw / aspect };
+    }
+    if (!best) return;
+
+    container.innerHTML = '';
+    var html = '';
+    list.forEach(function (p) {
+      html += tileHTML(p, { z: opts.z === undefined ? 0.9 : opts.z, w: best.tw, h: best.th });
+    });
+    container.insertAdjacentHTML('beforeend', html);
+  }
+
+  /* ================= 零件：顶栏 / 坞 / 侧栏 ================= */
+  function topHTML(opts) {
+    opts = opts || {};
+    var left = '';
+    if (opts.logo !== false) {
+      left = '<span class="logo-plate"><img src="../../www/webrtc_sfu/assets/logo.png" alt=""></span>';
+    }
+    var title = '';
+    if (opts.title !== false) {
+      title = '<div class="p-room"><strong>设计评审</strong>' +
+        '<span class="p-timer">12:34</span></div>' +
+        '<span class="p-chip">' + icon('lock', 12) + '口令</span>' +
+        '<span class="p-chip">' + icon('shield', 12) + '媒体已加密</span>';
+    }
+    var right = '';
+    if (opts.layout) {
+      right += '<div class="p-seg">' +
+        '<button type="button" data-act="mode-grid" class="' + (state.mode === 'grid' ? 'on' : '') + '">网格</button>' +
+        '<button type="button" data-act="mode-focus" class="' + (state.mode === 'focus' ? 'on' : '') + '">演讲</button>' +
+        '</div>';
+    }
+    right += '<button type="button" class="meeting-btn icon-btn" data-act="network" aria-label="网络">' +
+      qualitySVG('good') + '</button>';
+    right += '<button type="button" class="meeting-btn danger" data-act="leave">' +
+      icon('leave', 16) + '<span class="meeting-btn-text">离开</span></button>';
+    return '<header class="p-top">' + left + title + '<div class="p-spacer"></div>' +
+      '<div class="p-top-actions">' + right + '</div></header>';
+  }
+
+  function dockHTML(opts) {
+    opts = opts || {};
+    var parts = '';
+    parts += '<button type="button" class="p-round on" title="麦克风">' + icon('mic', 19) + '</button>';
+    parts += '<button type="button" class="p-round on" title="摄像头">' + icon('cam', 19) + '</button>';
+    parts += '<button type="button" class="p-round" title="共享屏幕">' + icon('share', 19) + '</button>';
+    parts += '<div class="p-dock-sep"></div>';
+    if (opts.layout) {
+      parts += '<div class="p-seg">' +
+        '<button type="button" data-act="mode-grid" class="' + (state.mode === 'grid' ? 'on' : '') + '">墙</button>' +
+        '<button type="button" data-act="mode-focus" class="' + (state.mode === 'focus' ? 'on' : '') + '">讲</button>' +
+        '</div>';
+      parts += '<div class="p-dock-sep"></div>';
+    }
+    parts += '<button type="button" class="p-round" data-act="panel-people" title="参会者">' + icon('users', 19) + '</button>';
+    parts += '<button type="button" class="p-round" data-act="panel-chat" title="聊天">' + icon('chat', 19) +
+      (state.panel === 'chat' ? '' : '<span class="p-dot"></span>') + '</button>';
+    parts += '<button type="button" class="p-round" title="表情">' + icon('smile', 19) + '</button>';
+    parts += '<button type="button" class="p-round" title="设置">' + icon('sliders', 19) + '</button>';
+    parts += '<div class="p-dock-sep"></div>';
+    parts += '<button type="button" class="p-round" title="邀请">' + icon('userplus', 19) + '</button>';
+    parts += '<button type="button" class="p-round danger" title="离开">' + icon('leave', 19) + '</button>';
+    if (opts.extra) parts += opts.extra;
+    return '<div class="meeting-dock">' + parts + '</div>';
+  }
+
+  function peopleHTML(list) {
+    var rows = list.map(function (p) {
+      var badges = '';
+      if (p.role) badges += '<span class="p-prole">' + p.role + '</span>';
+      if (p.share) badges += '<span class="p-picon">' + icon('share', 14) + '</span>';
+      badges += '<span class="p-picon' + (p.muted ? ' off' : '') + '">' + icon(p.muted ? 'mic-off' : 'mic', 14) + '</span>';
+      badges += '<span class="p-picon">' + qualitySVG(p.q) + '</span>';
+      return '<div class="p-person">' +
+        '<span class="p-pav" style="--h:' + p.hue + '">' + initials(p) + '</span>' +
+        '<span class="p-pname">' + p.name + (p.self ? '（你）' : '') + '</span>' +
+        badges +
+        '</div>';
+    }).join('');
+    return '<div class="p-people">' + rows + '</div>';
+  }
+
+  function chatHTML() {
+    var msgs = CHAT.map(function (m) {
+      return '<div class="p-msg' + (m.self ? ' self' : '') + '">' +
+        '<span class="p-who">' + m.who + ' · ' + m.time + '</span>' +
+        '<div class="p-body">' + m.body + '</div></div>';
+    }).join('');
+    return '<div class="p-chat"><div class="p-chat-list">' + msgs + '</div>' +
+      '<div class="p-chat-composer"><input type="text" placeholder="发消息…"><button type="button">发送</button></div></div>';
+  }
+
+  function sideHTML(list, tab) {
+    var body = tab === 'chat'
+      ? chatHTML()
+      : '<div class="p-side-body">' + peopleHTML(list) + '</div>';
+    var foot = tab === 'chat' ? '' :
+      '<div class="p-side-foot"><button type="button" class="meeting-btn">' + icon('userplus', 15) + '邀请</button>' +
+      '<button type="button" class="meeting-btn">' + icon('copy', 15) + '复制链接</button></div>';
+    return '<aside class="p-side">' +
+      '<div class="p-side-tabs">' +
+        '<button type="button" data-act="tab-people" class="' + (tab === 'people' ? 'on' : '') + '">' +
+          icon('users', 15) + '参会者 <span class="p-count">' + list.length + '</span></button>' +
+        '<button type="button" data-act="tab-chat" class="' + (tab === 'chat' ? 'on' : '') + '">' +
+          icon('chat', 15) + '聊天</button>' +
+      '</div>' + body + foot + '</aside>';
+  }
+
+  function overlayHTML(kind, list) {
+    var inner = kind === 'chat'
+      ? chatHTML()
+      : '<div class="p-side-body">' + peopleHTML(list) + '</div>';
+    return '<aside class="p-overlay' + (state.panel === kind ? ' open' : '') + '">' +
+      '<div class="p-overlay-head"><span>' + (kind === 'chat' ? '聊天' : '参会者') + '</span>' +
+      '<button type="button" data-act="panel-close" aria-label="关闭">×</button></div>' +
+      inner + '</aside>';
+  }
+
+  /* ================= 变体 A ================= */
+  function renderA(list) {
+    if (state.mode === 'grid') {
+      /* 网格模式：整块区域是一张自适应磁贴图，右栏不出现。 */
+      return topHTML({ layout: true }) +
+        '<div class="p-a-body">' +
+          '<div class="p-a-grid" id="a-grid"></div>' +
+        '</div>' +
+        dockHTML() +
+        overlayHTML('people', list) +
+        overlayHTML('chat', list);
+    }
+    var stage = stageOf(list);
+    var rest = others(list, stage ? stage.id : null);
+    var stageHTML = '<div class="p-a-stage">' + tileHTML(stage, { z: 0.78 }) + '</div>';
+    var strip = rest.map(function (p) { return tileHTML(p, { sm: true, z: 1 }); }).join('');
+    /* 只有自己一个人的时候，右栏不出现——空着一条 176px 的栏是白占地方。 */
+    /* With only yourself in the room the rail disappears: an empty 176px column is
+       just wasted space. */
+    var rail = rest.length
+      ? '<div class="p-a-rail">' +
+          '<div class="p-a-strip-head"><span>其他成员 ' + rest.length + '</span>' +
+            '<button type="button" data-act="panel-people">全部</button></div>' +
+          '<div class="p-a-strip" id="a-strip">' + strip + '</div>' +
+        '</div>'
+      : '';
+
+    return topHTML({ layout: true }) +
+      '<div class="p-a-body">' +
+        stageHTML + rail +
+      '</div>' +
+      dockHTML() +
+      overlayHTML('people', list) +
+      overlayHTML('chat', list);
+  }
+
+  /* ================= 变体 B ================= */
+  function renderB(list) {
+    var tab = state.panel === 'chat' ? 'chat' : 'people';
+    var gridArea;
+
+    if (state.mode === 'focus') {
+      var featured = state.pin ? person(state.pin) : stageOf(list);
+      if (featured && list.indexOf(featured) >= 0) {
+        var sub = others(list, featured.id).map(function (p) { return tileHTML(p, { sm: true, z: 1 }); }).join('');
+        gridArea = '<div class="p-b-featured">' +
+          '<div class="p-hero">' + tileHTML(featured, { z: 0.78 }) + '</div>' +
+          '<div class="p-b-sub" id="b-sub">' + sub + '</div></div>';
+      } else {
+        gridArea = '<div class="p-b-grid" id="b-grid"></div>';
+      }
+    } else {
+      gridArea = '<div class="p-b-grid" id="b-grid"></div>';
+    }
+
+    return topHTML({ layout: true }) +
+      '<div class="p-b-body">' +
+        '<div class="p-b-main">' + gridArea + dockHTML() + '</div>' +
+        sideHTML(list, tab) +
+      '</div>';
+  }
+
+  /* ================= 变体 C ================= */
+  function renderC(list) {
+    var wall;
+    if (state.mode === 'focus') {
+      /* 演讲模式：大窗铺满，其余人横排在底部，同样铺满到边。 */
+      var speaker = state.pin ? person(state.pin) : stageOf(list);
+      var rest = others(list, speaker ? speaker.id : null);
+      var strip = rest.map(function (p) { return tileHTML(p, { sm: true, z: 1 }); }).join('');
+      wall = '<div class="p-c-focus">' +
+        '<div class="p-c-hero" id="c-hero">' + tileHTML(speaker, { z: 0.78 }) + '</div>' +
+        '<div class="p-c-strip" id="c-strip">' + strip + '</div>' +
+        '</div>';
+    } else {
+      wall = '<div class="p-c-wall" id="c-wall"></div>';
+    }
+    var peoplePanel = state.panel === 'people'
+      ? '<div class="p-c-people">' + peopleHTML(list) + '</div>'
+      : '';
+    return wall +
+      '<div class="p-c-dockzone">' + dockHTML({ layout: true }) + '</div>' +
+      peoplePanel +
+      overlayHTML('chat', list);
+  }
+
+  /* ================= 渲染 ================= */
+  var app = document.getElementById('app');
+
+  function render() {
+    var list = people();
+
+    document.documentElement.setAttribute('data-theme', state.theme);
+    document.documentElement.setAttribute('data-labels', state.labels);
+    app.className = 'p-app p-' + state.variant + ' p-skin' + state.skin + (state.idle ? ' p-idle' : '');
+
+    if (state.variant === 'A') app.innerHTML = renderA(list);
+    else if (state.variant === 'B') app.innerHTML = renderB(list);
+    else app.innerHTML = renderC(list);
+
+    if (state.variant === 'A') {
+      var gridA = document.getElementById('a-grid');
+      if (gridA) packTiles(list, gridA, { pad: 10, z: 0.9 });
+    }
+    if (state.variant === 'B') {
+      var gridB = document.getElementById('b-grid');
+      if (gridB) packTiles(list, gridB, { pad: 14, z: 0.9 });
+    }
+    if (state.variant === 'C') {
+      var wall = document.getElementById('c-wall');
+      if (wall) packWall(list, wall);
+    }
+
+    updateBar(list);
+    syncURL();
+  }
+
+  /* 媒体墙：铺满，不留 16:9 的约束。列数按人数定，格子把墙填满。 */
+  function packWall(list, container) {
+    var n = list.length;
+    var cols = n <= 1 ? 1 : (n <= 4 ? 2 : (n <= 9 ? 3 : 4));
+    var rows = Math.ceil(n / cols);
+    container.style.gridTemplateColumns = 'repeat(' + cols + ', 1fr)';
+    container.style.gridTemplateRows = 'repeat(' + rows + ', 1fr)';
+    container.innerHTML = '';
+    var html = '';
+    list.forEach(function (p) { html += tileHTML(p, { z: 0.82 }); });
+    container.insertAdjacentHTML('beforeend', html);
+  }
+
+  /* ================= 原型条 ================= */
+  function variantMeta() {
+    for (var i = 0; i < VARIANTS.length; i++) if (VARIANTS[i].id === state.variant) return VARIANTS[i];
+    return VARIANTS[0];
+  }
+  function skinMeta() {
+    for (var i = 0; i < SKINS.length; i++) if (SKINS[i].id === state.skin) return SKINS[i];
+    return SKINS[0];
+  }
+
+  function updateBar(list) {
+    document.getElementById('variant-label').innerHTML =
+      '<b>' + state.variant + '</b> · ' + variantMeta().name;
+    document.getElementById('n-label').textContent = String(list.length);
+
+    var skinBtn = document.querySelector('#proto-bar [data-act="skin"]');
+    skinBtn.textContent = state.skin + ' ' + skinMeta().name;
+
+    var panelBtn = document.querySelector('#proto-bar [data-act="panel"]');
+    var panelText = { none: '无', people: '参会者', chat: '聊天' }[state.panel];
+    panelBtn.textContent = '面板：' + panelText;
+    panelBtn.classList.toggle('on', state.panel !== 'none');
+
+    var themeBtn = document.querySelector('#proto-bar [data-act="theme"]');
+    themeBtn.textContent = state.theme === 'dark' ? '明亮' : '黑暗';
+    themeBtn.classList.toggle('on', state.theme === 'light');
+
+    var labelsBtn = document.querySelector('#proto-bar [data-act="labels"]');
+    labelsBtn.textContent = state.labels === 'on' ? '隐藏文字' : '文字';
+    labelsBtn.classList.toggle('on', state.labels === 'on');
+
+    document.getElementById('state-line').innerHTML = describe(list);
+    document.title = '原型 · ' + state.variant + ' ' + variantMeta().name + ' / 皮肤' + state.skin;
+  }
+
+  function describe(list) {
+    var stage = stageOf(list);
+    var who = stage ? stage.name : '无';
+    var how = state.pin ? '被点选放大' : (stage && stage.speaking ? '正在说话，自动放大' : '默认第一个');
+    var skin = skinMeta().name;
+    var panel = { none: '无', people: '参会者面板', chat: '聊天面板' }[state.panel];
+
+    if (state.variant === 'A') {
+      if (state.mode === 'grid') {
+        return 'A · ' + list.length + ' 人 · <em>网格模式</em>：整块区域是自适应磁贴，右栏不出现 · 面板：' +
+          panel + ' · 窗格皮肤：' + skin;
+      }
+      return 'A · ' + list.length + ' 人 · <em>演讲模式</em>：大窗 <em>' + who + '</em>（' + how + '） · 右侧竖胶片 ' +
+        (list.length - 1) + ' 个（16:9，竖排，装不下就滚） · 面板：' + panel +
+        '（盖在画面上，不占宽度） · 窗格皮肤：' + skin;
+    }
+    if (state.variant === 'B') {
+      if (state.mode === 'focus') {
+        return 'B · ' + list.length + ' 人 · <em>演讲模式</em>：大窗 <em>' + who + '</em>（' + how + '） + 底部小窗 · 右侧 320px 常驻栏 · 面板：' +
+          panel + ' · 窗格皮肤：' + skin;
+      }
+      return 'B · ' + list.length + ' 人 · <em>网格模式</em>：左侧自适应磁贴（列数按容器算，16:9 尽量大） · 右侧 320px 常驻栏 · 面板：' +
+        panel + ' · 窗格皮肤：' + skin;
+    }
+    if (state.mode === 'focus') {
+      return 'C · ' + list.length + ' 人 · <em>演讲模式</em>：大窗铺满，其余横排铺到边 · 控件浮在画面上，鼠标静止自动隐藏 · 面板：' +
+        panel + ' · 窗格皮肤：' + skin;
+    }
+    return 'C · ' + list.length + ' 人 · <em>媒体墙</em>：画面铺满，不留边 · 控件浮在画面上，鼠标静止自动隐藏 · 面板：' +
+      panel + ' · 窗格皮肤：' + skin;
+  }
+
+  function syncURL() {
+    var q = new URLSearchParams();
+    q.set('variant', state.variant);
+    q.set('skin', String(state.skin));
+    q.set('n', String(state.n));
+    if (state.mode !== MODE_DEFAULT[state.variant]) q.set('mode', state.mode);
+    if (state.pin) q.set('pin', state.pin);
+    if (state.panel !== 'none') q.set('panel', state.panel);
+    if (state.theme !== 'dark') q.set('theme', state.theme);
+    if (state.labels !== 'off') q.set('labels', state.labels);
+    var next = '?' + q.toString();
+    /* file:// 下某些浏览器不允许 replaceState。原型是双击打开的，不能因此报错。 */
+    /* Some browsers refuse replaceState under file://. The prototype is opened by
+       double-clicking, so it must not throw here. */
+    try {
+      if (location.search !== next) history.replaceState(null, '', next);
+    } catch (err) {
+      /* 忽略：URL 参数只是便利，不是必须 */
+      /* Ignore: the URL parameters are a convenience, not a requirement. */
+    }
+  }
+
+  /* ================= 交互 ================= */
+  function cycleVariant(dir) {
+    var i = 0;
+    for (var k = 0; k < VARIANTS.length; k++) if (VARIANTS[k].id === state.variant) i = k;
+    state.variant = VARIANTS[(i + dir + VARIANTS.length) % VARIANTS.length].id;
+    state.mode = MODE_DEFAULT[state.variant];
+    render();
+  }
+
+  app.addEventListener('click', function (event) {
+    var act = event.target.closest('[data-act]');
+    if (act) {
+      var name = act.getAttribute('data-act');
+      if (name === 'panel-people') state.panel = state.panel === 'people' ? 'none' : 'people';
+      else if (name === 'panel-chat') state.panel = state.panel === 'chat' ? 'none' : 'chat';
+      else if (name === 'panel-close') state.panel = 'none';
+      else if (name === 'tab-people') state.panel = 'people';
+      else if (name === 'tab-chat') state.panel = 'chat';
+      else if (name === 'mode-grid') { state.mode = 'grid'; state.pin = null; }
+      else if (name === 'mode-focus') state.mode = 'focus';
+      else if (name === 'tile-pin') {
+        var owner = act.closest('[data-id]');
+        if (owner) togglePin(owner.getAttribute('data-id'));
+        return;
+      }
+      render();
+      return;
+    }
+    var tile = event.target.closest('[data-id]');
+    if (tile) togglePin(tile.getAttribute('data-id'));
+  });
+
+  /* 点一个窗格会做什么。
+
+     这一条是照 LiveKit 与 Jitsi 的实际行为做的：两家都是「点谁谁上主舞台」，主舞台由
+     钉住状态推导出来，不是另一个独立模式。
+
+       网格里点某个人  → 切到演讲模式，把他钉在主舞台上
+       演讲模式点主舞台 → 取消钉住，回到网格
+       演讲模式点小窗   → 换成他
+
+     早先的版本里「网格/演讲」是一个跟钉住无关的开关，于是出现了两套真相：顶栏说网格、
+     画面却是演讲。现在模式由钉住推导，顶栏那个分段控件只是快捷方式。
+  */
+  /* What clicking a tile does.
+
+     This follows what LiveKit and Jitsi actually do: both derive the stage from the pin,
+     and "click someone to put them on stage" is the only way in and out.
+
+     Clicking someone in the grid -> switch to speaker mode and pin them.
+     Clicking the stage in speaker mode -> unpin and go back to the grid.
+     Clicking a small tile in speaker mode -> swap.
+
+     An earlier version had a grid/speaker switch that was independent of the pin, which
+     meant two sources of truth: the top bar said grid while the screen showed speaker.
+     The mode is now derived from the pin; the segmented control is just a shortcut.
+     */
+  function togglePin(id) {
+    if (state.mode === 'grid') {
+      state.mode = 'focus';
+      state.pin = id;
+    } else if (state.pin === id) {
+      state.pin = null;
+      state.mode = 'grid';
+    } else {
+      state.pin = id;
+    }
+    render();
+  }
+
+  document.getElementById('proto-bar').addEventListener('click', function (event) {
+    var act = event.target.closest('[data-act]');
+    if (!act) return;
+    var name = act.getAttribute('data-act');
+    if (name === 'prev') cycleVariant(-1);
+    else if (name === 'next') cycleVariant(1);
+    else if (name === 'skin') { state.skin = state.skin % 3 + 1; render(); }
+    else if (name === 'dec') { state.n = Math.max(1, state.n - 1); render(); }
+    else if (name === 'inc') { state.n = Math.min(9, state.n + 1); render(); }
+    else if (name === 'panel') {
+      var order = ['none', 'people', 'chat'];
+      state.panel = order[(order.indexOf(state.panel) + 1) % order.length];
+      render();
+    }
+    else if (name === 'theme') { state.theme = state.theme === 'dark' ? 'light' : 'dark'; render(); }
+    else if (name === 'labels') { state.labels = state.labels === 'on' ? 'off' : 'on'; render(); }
+  });
+
+  document.addEventListener('keydown', function (event) {
+    var el = document.activeElement;
+    if (el) {
+      var tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable) return;
+    }
+    if (event.key === 'ArrowLeft') { cycleVariant(-1); event.preventDefault(); }
+    if (event.key === 'ArrowRight') { cycleVariant(1); event.preventDefault(); }
+  });
+
+  /* C 的控件在鼠标静止后隐藏。 */
+  var idleTimer = null;
+  function poke() {
+    state.idle = false;
+    app.classList.remove('p-idle');
+    if (idleTimer) clearTimeout(idleTimer);
+    if (state.variant !== 'C') return;
+    idleTimer = setTimeout(function () {
+      state.idle = true;
+      app.classList.add('p-idle');
+    }, 2000);
+  }
+  app.addEventListener('mousemove', poke);
+
+  /* 窗口尺寸变了要重排磁贴。 */
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      if (state.variant === 'B') {
+        var grid = document.getElementById('b-grid');
+        if (grid) packTiles(people(), grid, { pad: 14 });
+      }
+    }, 120);
+  });
+
+  render();
+  poke();
+})();
+</script>
+</body>
+</html>

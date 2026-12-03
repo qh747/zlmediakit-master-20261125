@@ -248,6 +248,37 @@ h1, p { margin: 0; }
   color: #e6b23c;
 }
 
+/* 布局切换（网格 / 演讲）。它显示的是「谁被钉住了」这一个状态，所以按下态跟着
+   pin 走，不另存一份。 */
+.layout-seg {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 11px;
+  background: var(--btn);
+  flex: 0 0 auto;
+}
+
+.layout-seg-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.layout-seg-btn:hover { color: var(--text); }
+
+.layout-seg-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* 两个人时布局固定成「一个大窗 + 一个角落小窗」，没有第二种排法，于是整个切换
+   禁用——留一个按了没反应的按钮比没有更糟。 */
+.layout-seg[hidden] { display: none; }
+
 .meeting-btn {
   height: 36px;
   padding: 0 12px 0 10px;
@@ -320,16 +351,18 @@ html[data-theme="light"] .icon-moon { display: none; }
 .meeting-select:focus { border-color: #5b9dff; }
 .meeting-select:disabled { opacity: .5; cursor: not-allowed; }
 
-/* 会中提示条。浮在舞台上而不是挤进顶栏：顶栏在 9 人房里已经很挤。
-   The in-meeting notice floats over the stage rather than squeezing into the top bar,
-   which is already crowded in a 9-seat room. */
+/* 会中提示条。浮在磁贴区上而不是挤进顶栏：顶栏在 9 人房里已经很挤。绝对定位，
+   参照系是磁贴区，所以它不会跑到右栏底下。
+   The in-meeting notice floats over the tile area rather than squeezing into the top bar,
+   which is already crowded in a 9-seat room. It is absolutely positioned against the tile
+   area, so it does not end up underneath the column. */
 .meeting-toast {
-  position: fixed;
+  position: absolute;
   left: 50%;
   bottom: 78px;
   z-index: 35;
   transform: translateX(-50%);
-  max-width: min(560px, calc(100vw - 40px));
+  max-width: min(560px, calc(100% - 40px));
   padding: 9px 16px;
   border-radius: 10px;
   background: rgba(20, 25, 35, .96);
@@ -337,33 +370,54 @@ html[data-theme="light"] .icon-moon { display: none; }
   color: #f0d79a;
   font-size: 12.5px;
   box-shadow: 0 12px 34px rgba(0, 0, 0, .5);
-  z-index: 20;
 }
 
+/* 会议主体：左边磁贴区，右边常驻栏。左右两块各自撑满剩余高度。 */
 .meeting-stage {
   flex: 1;
   min-height: 0;
-  padding: 12px 16px 88px;
   display: flex;
-  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
 }
 
+/* 磁贴区。坞浮在它自己底下（所以它得是定位参照系），底下留出坞的高度。 */
+.meeting-canvas {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 74px;
+}
+
+/* 网格。列数与行数由 JS 按容器尺寸算好后写进 grid-template-columns / rows，
+   所以这里只负责「照着排」：每格 16:9，高度由宽度推出来，行高因此是 auto。 */
 .grid {
   flex: 1;
   min-height: 0;
   display: grid;
-  gap: 12px;
+  gap: var(--sfu-tile-gap, 12px);
+  align-content: center;
+  /* 算出来的几何留了 1px 余量，但浏览器里的列宽是分数像素，理论上仍可能差出零点几
+     像素。这一层留个滚动兜底：那一点点溢出会变成一条莫名其妙的滚动条。 */
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+/* 磁贴保持 16:9，画面不被裁切。比例与间隙都从 JS 写进来的自定义属性读，两边只有
+   一份来源。 */
+.grid > .tile,
+.strip > .tile {
+  aspect-ratio: var(--sfu-tile-aspect, 16 / 9);
 }
 
 /* ---------------- pin 视图 ---------------- */
 
-/* 主舞台 + 胶片条。作为 flex 子项撑满 stage，内部再竖分：主舞台吃掉剩余高度，胶片条
-   固定高度。两者都要 min-height: 0，否则 grid 轨道算不出确定高度，窗格会塌陷（原型
-   的 C 变体正是这样塌成 0 高的）。 */
-/* Stage plus strip. Fills the stage as a flex child and splits vertically: the stage takes
-   the remaining height, the strip is a fixed-height row. Both need min-height: 0, or the
-   grid tracks cannot resolve a definite height and the tiles collapse — exactly how the
-   prototype's C variant collapsed to zero. */
+/* 大窗 + 底部那一行小窗。作为 flex 子项撑满磁贴区，内部再竖分：大窗吃掉剩余高度，
+   小窗那一行是内容高度。两者都要 min-height: 0，否则 grid 轨道算不出确定高度，窗格
+   会塌陷（票 07 的坑）。 */
 .stage-view {
   flex: 1;
   min-height: 0;
@@ -379,25 +433,19 @@ html[data-theme="light"] .icon-moon { display: none; }
   display: flex;
 }
 
-/* 主舞台里的窗格撑满。它是 .tile，所以圆角与占位样式直接复用。 */
-/* The stage's tile fills it. It is a .tile, so rounded corners and the placeholder come
-   free. */
+/* 大窗里的窗格撑满。它是 .tile，所以圆角与占位样式直接复用。 */
 .stage > .tile {
   flex: 1;
   min-height: 0;
 }
 
-/* 胶片条：小窗固定 360×202，间距 8px 在 .stage-view 上。放得下就居中，放不下才横向
-   滚动，不把小窗拉宽。 */
-/* The strip: small windows stay 360×202. The 8px gap lives on .stage-view. They center
-   when they fit and scroll when they don't; they are never stretched. */
+/* 底部那一行小窗：固定 200×112（16:9），一行排不下就横向滚动，不把小窗拉宽。 */
 .strip {
-  flex: 0 0 202px;
-  height: 202px;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: 8px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
@@ -406,9 +454,9 @@ html[data-theme="light"] .icon-moon { display: none; }
 .strip.is-scroll { justify-content: flex-start; }
 
 .strip > .tile {
-  flex: 0 0 360px;
-  width: 360px;
-  height: 202px;
+  flex: 0 0 200px;
+  width: 200px;
+  height: 112px;
 }
 
 .stage > .tile.pip-float {
@@ -440,17 +488,19 @@ html[data-theme="light"] .icon-moon { display: none; }
 }
 .tile-pin.on { background: var(--accent); }
 
+/* 控件坞。**绝对定位而不是 fixed**：参照系是磁贴区，于是它居中于磁贴区而不是整个
+   视口——右栏占了 320px 之后，按视口居中会偏到右栏底下。 */
 .meeting-dock {
-  position: fixed;
+  position: absolute;
   left: 50%;
-  bottom: 18px;
+  bottom: 16px;
   transform: translateX(-50%);
   z-index: 30;
   display: flex;
   align-items: center;
   gap: 8px;
   width: max-content;
-  max-width: calc(100vw - 24px);
+  max-width: calc(100% - 24px);
   padding: 8px;
   border-radius: 18px;
   background: var(--bar);
@@ -502,10 +552,8 @@ html[data-theme="light"] .icon-moon { display: none; }
   min-width: 0;
 }
 
-/* 胶片条里的窗格比网格小，名字与占位也要跟着缩，否则一个 108px 高的窗格里塞一个
-   72px 的头像圈会溢出。 */
-/* Strip tiles are smaller than grid tiles, so names and placeholders shrink too; a 72px
-   avatar circle inside a 108px tile would overflow otherwise. */
+/* 底部小窗里的占位头像要比网格里的小：那一行的小窗只有 200×112，72px 的头像圈
+   会溢出去。 */
 .strip > .tile .tile-placeholder {
   width: 40px;
   height: 40px;
@@ -528,6 +576,132 @@ html[data-theme="light"] .icon-moon { display: none; }
 .grid > .tile:hover,
 .strip > .tile:hover { border-color: rgba(91, 157, 255, .5); }
 
+/* ---------------- 右侧常驻栏 ---------------- */
+
+/* 侧栏。宽 320px，常驻在磁贴区右边。它**永远占那 320px**：这是票 11 明确选的取舍
+   （原型里的 A 变体把聊天做成覆盖式浮层，靠的就是「关着不占宽度」这条理由）。 */
+.sidebar {
+  flex: 0 0 320px;
+  width: 320px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bar);
+  color: var(--text);
+  border-left: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.sidebar-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 2px;
+  padding: 8px 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.sidebar-tab {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px 10px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  position: relative;
+}
+
+.sidebar-tab:hover { color: var(--text); }
+
+.sidebar-tab[aria-selected="true"] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.sidebar-count {
+  font-size: 11px;
+  background: var(--btn-hover);
+  border-radius: 999px;
+  padding: 1px 6px;
+  color: var(--muted);
+}
+
+.sidebar-tab .dot {
+  min-width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e0574b;
+}
+
+/* 面板本体。聊天那个面板用 hidden 切换，不再靠 transform 滑出——侧栏本来就在布局里，
+   「滑出省宽度」的理由已经不存在了。 */
+.sidebar-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 参会者列表。只读。 */
+.people-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.people-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: 10px;
+}
+
+.people-row:hover { background: var(--btn); }
+
+.people-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  flex: none;
+  display: grid;
+  place-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0c1118;
+  background: var(--people-avatar, #2b3648);
+}
+
+.people-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.people-you {
+  font-size: 10.5px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 5px;
+  flex: none;
+}
+
+.people-icon { color: var(--muted); display: inline-flex; flex: none; }
+.people-icon.off { color: var(--off); }
+
 /* ---------------- 聊天 ---------------- */
 
 /* 聊天按钮上的红点。不带数字（票面要求），position: relative 在 .chat-btn 上。 */
@@ -546,41 +720,54 @@ html[data-theme="light"] .icon-moon { display: none; }
   box-shadow: 0 0 0 2px #0d1118;
 }
 
-/* 覆盖式滑出面板。关着时靠 transform 移出视口，不用 display:none —— 滑出动画需要元素
-   在布局里。也因此它不占宽度：9 人房里永久牺牲 340px 会让每格更小，这是 A 变体相对 B
-   变体的关键取舍。 */
-/* The overlay panel. Closed, it is moved out of the viewport with a transform rather than
-   display:none, because the slide animation needs the element laid out. It therefore costs no
-   width: a permanent 340px column would shrink every tile in a 9-seat room, which is the key
-   trade-off of variant A over variant B. */
-.chat-panel {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(460px, 100vw);
-  display: flex;
-  flex-direction: column;
-  background: var(--bar);
-  color: var(--text);
-  border-left: 1px solid var(--line);
-  box-shadow: -20px 0 50px rgba(0, 0, 0, .4);
-  transform: translateX(100%);
-  transition: transform 220ms cubic-bezier(.2, .8, .3, 1);
-  z-index: 40;
+/* 抽屉的关闭按钮。宽窗口下侧栏常驻，没有「收起」这回事，所以平时不出现。 */
+.sidebar-close {
+  display: none;
+  margin-left: auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
 }
 
-.chat-panel.open { transform: none; }
+.sidebar-close:hover { color: var(--text); background: var(--btn); }
 
+/* 窄窗口下侧栏收成抽屉：从右侧滑出盖在磁贴区上，磁贴区拿回全宽。阈值 900px——
+   低于它，常驻的 320px 会把磁贴区压到 580px，两列 16:9 每格只剩 285px。 */
+@media (max-width: 900px) {
+  .sidebar {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    width: min(340px, 100vw);
+    flex: none;
+    border-radius: 0;
+    border-left: 1px solid var(--line);
+    box-shadow: -20px 0 50px rgba(0, 0, 0, .4);
+    transform: translateX(100%);
+    transition: transform 220ms cubic-bezier(.2, .8, .3, 1);
+  }
+
+  .sidebar.open { transform: none; }
+
+  .sidebar-close { display: grid; place-items: center; }
+}
+
+/* 聊天面板的小标题行。它只放一个「×」，标题已经在上头的 tab 里写着「聊天」，
+   所以这里压到一行的高度。 */
 .chat-head {
   flex: 0 0 auto;
-  height: 56px;
+  height: 30px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, .07);
-  font-weight: 600;
+  justify-content: flex-end;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .chat-close {
@@ -762,9 +949,12 @@ html[data-theme="light"] .icon-moon { display: none; }
 
 /* ---------------- 窗格 ---------------- */
 
+/* 悬浮卡皮肤。圆角 14px、细描边加一层投影——磁贴从底色里浮起来一点，而不是贴在
+   屏幕上。投影用 box-shadow 而不是 border，border 会改盒模型，网格里每格的高度会
+   跟着跳一次，9 人房里整屏抖一下。 */
 .tile {
   position: relative;
-  border-radius: 20px;
+  border-radius: 14px;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -773,6 +963,12 @@ html[data-theme="light"] .icon-moon { display: none; }
   min-width: 0;
   background: var(--tile, #171c26);
   border: 1px solid var(--line, rgba(255, 255, 255, .07));
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
+}
+
+/* 明亮主题下的投影要浅得多，否则每格都带着一圈灰影。 */
+html[data-theme="light"] .tile {
+  box-shadow: 0 2px 8px rgba(28, 39, 58, .12);
 }
 
 .tile video {

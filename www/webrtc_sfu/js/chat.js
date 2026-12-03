@@ -26,77 +26,96 @@
   'use strict';
 
   /*
-   * 初始状态：面板关着，窗口默认认为有焦点（刚入会时确实有），没有未读。
+   * 初始状态：停在「参会者」面板，窗口默认认为有焦点（刚入会时确实有），没有未读。
    *
-   * 关于 open 字段：'closed' / 'open' 而不是布尔值，因为票面第三条要求「默认关闭」，
-   * 而布尔值会让「默认」与「打开」在代码里长得一样，读起来要靠上下文推断。
+   * 关于 tab 字段：'people' / 'chat' 而不是布尔值。聊天搬进右栏成为其中一个面板之后
+   * （票 11），「聊天是不是开着」与「右栏选中哪个面板」成了同一件事，所以这个字段记的
+   * 是**选中哪个面板**，不是「有没有展开」。用布尔值的话，「默认停在参会者」与
+   * 「聊天开着」在代码里会长得一样，读起来要靠上下文推断。
    *
-   * Initial state: panel closed, window assumed focused (it is, right after joining), nothing
-   * unread.
+   * Initial state: the participants pane is selected, the window is assumed focused (it is,
+   * right after joining), nothing unread.
    *
-   * open is 'closed' / 'open' rather than a boolean because the ticket's "closed by default"
-   * would otherwise look identical to "open" in code and have to be inferred from context.
+   * tab is 'people' / 'chat' rather than a boolean. Once the chat moved into the sidebar as
+   * one of its panes (ticket 11), "is the chat open" and "which pane is the sidebar showing"
+   * became the same question, so this field records **which pane is selected** rather than
+   * whether something is expanded. With a boolean, "the participants pane by default" and
+   * "the chat is open" would look identical in code and have to be inferred from context.
    */
   function initialState() {
-    return { open: 'closed', focused: true, unread: false };
+    return { tab: 'people', focused: true, unread: false };
   }
 
   /*
    * 一条消息到达。
    *
-   * 只有在「面板开着且窗口有焦点」时才算已读。面板开着但窗口在后台不算——用户看不到，
-   * 那正是「不能因为面板开着就当作已读」这条要求的内容（票面第 11 条）。
+   * 只有在「聊天面板正显示且窗口有焦点」时才算已读。聊天页开着但窗口在后台不算——用户
+   * 看不到，那正是「不能因为开着就当作已读」这条要求的内容（票面第 11 条）。
    *
    * A message arrives.
    *
-   * It counts as read only when the panel is open *and* the window has focus. An open panel
-   * on a background window does not: the user cannot see it, which is exactly what "an open
-   * panel does not make it read" says (ticket item 11).
+   * It counts as read only when the chat pane is showing *and* the window has focus. A chat
+   * pane on a background window does not: the user cannot see it, which is exactly what
+   * "showing it does not make it read" says (ticket item 11).
    */
   function receive(state) {
-    if (state.open === 'open' && state.focused) {
-      return { open: state.open, focused: state.focused, unread: false };
+    if (state.tab === 'chat' && state.focused) {
+      return { tab: state.tab, focused: state.focused, unread: false };
     }
-    return { open: state.open, focused: state.focused, unread: true };
+    return { tab: state.tab, focused: state.focused, unread: true };
   }
 
-  /* 打开面板。若同时有焦点，未读就地消费。失焦时打开不该清掉红点——看不见的东西
-     不能算读过。
-     Open the panel. With focus, unread is consumed on the spot. Opening while unfocused
-     must not clear it: what cannot be seen has not been read. */
-  function openPanel(state) {
-    var unread = state.focused ? false : state.unread;
-    return { open: 'open', focused: state.focused, unread: unread };
-  }
-
-  /* 收起面板。收起本身不改变未读：已经读过的消息不会因为收起又变回未读。
-     Close the panel. Closing does not change unread: a message already read does not become
-     unread again by closing. */
-  function closePanel(state) {
-    return { open: 'closed', focused: state.focused, unread: state.unread };
+  /*
+   * 切到另一个面板。
+   *
+   * 切到聊天面板时，若同时有焦点，未读就地消费。失焦时切过去不该清掉红点——看不见的
+   * 东西不能算读过。切回参会者面板不清未读：已经读过的消息不会因为切走又变未读。
+   *
+   * 认不出的面板名按没听见处理（状态原样返回）。认下它会让「不是聊天页就算未读」那条
+   * 规则把一个不存在的面板也判成未读。
+   *
+   * Switch to another pane.
+   *
+   * Switching to the chat pane consumes unread on the spot when the window has focus.
+   * Switching while unfocused must not clear it: what cannot be seen has not been read.
+   * Switching back to the participants pane does not clear unread: a message already read
+   * does not become unread again by switching away.
+   *
+   * An unrecognised pane name is ignored (the state comes back unchanged). Accepting it
+   * would make the "anything but the chat pane counts as unread" rule fire for a pane that
+   * does not exist.
+   */
+  function selectTab(state, tab) {
+    if (tab !== 'people' && tab !== 'chat') return state;
+    if (tab === 'chat') {
+      var unread = state.focused ? false : state.unread;
+      return { tab: tab, focused: state.focused, unread: unread };
+    }
+    return { tab: tab, focused: state.focused, unread: state.unread };
   }
 
   /*
    * 焦点变化。
    *
-   * 获得焦点时，如果面板开着就地消费未读——这正是「窗口从后台切回前台且面板已打开时，
+   * 获得焦点时，如果聊天面板正显示就地消费未读——这正是「窗口从后台切回前台且聊天开着时，
    * 红点与标题前缀一起消失」（票面第 10 条）。
    *
    * 失去焦点只记下状态，不动未读：已经读过的消息不会因为窗口到后台又变未读。
    *
    * A focus change.
    *
-   * Gaining focus consumes unread when the panel is open — exactly "switching back to the
-   * foreground with the panel open clears both the dot and the title prefix" (ticket item 10).
+   * Gaining focus consumes unread when the chat pane is showing — exactly "switching back
+   * to the foreground with the chat showing clears both the dot and the title prefix"
+   * (ticket item 10).
    *
    * Losing focus only records it and leaves unread alone: a message already read does not
    * become unread because the window went to the background.
    */
   function setFocus(state, focused) {
-    if (focused && state.open === 'open') {
-      return { open: state.open, focused: true, unread: false };
+    if (focused && state.tab === 'chat') {
+      return { tab: state.tab, focused: true, unread: false };
     }
-    return { open: state.open, focused: focused, unread: state.unread };
+    return { tab: state.tab, focused: focused, unread: state.unread };
   }
 
   /* 是否该显示红点。就是 unread 本身——判断只在一个地方做，渲染层不自己再推一遍。
@@ -252,8 +271,7 @@
     MAX_TEXT_LENGTH: MAX_TEXT_LENGTH,
     initialState: initialState,
     receive: receive,
-    openPanel: openPanel,
-    closePanel: closePanel,
+    selectTab: selectTab,
     setFocus: setFocus,
     showsDot: showsDot,
     titleFor: titleFor,

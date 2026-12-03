@@ -113,6 +113,42 @@ port={rtc_port}
 # 1.0.0.127 (measured). The browser cannot reach it, ICE stays in "new", and the page
 # shows "joined successfully but nothing arrives".
 externIP=127.0.0.1
+# SRT 的默认端口是 9000。不改它的话，机器上只要有别的东西占了 9000，媒体面就会
+# 「Listen on :: 9000 failed」然后整个退出，而失败发生在测试看不到的地方：入会请求
+# 得到的是 connection refused。
+# SRT's default port is 9000. Left alone, anything else on the machine holding 9000 makes
+# the media plane fail with "Listen on :: 9000 failed" and exit, and the failure lands
+# where the test cannot see it: the join request comes back as connection refused.
+[srt]
+port={srt_port}
+"""
+
+# 信令服务的配置。信令服务只从 ini 读配置（ADR-0006），所以这里写的是 ini 而不是
+# 命令行参数。相对路径按可执行文件所在目录解析，所以这里全给绝对路径。
+# The Signaling Service's configuration. It reads an ini file only (ADR-0006), so this is
+# an ini and not a row of command-line flags. Relative paths resolve against the
+# executable's directory, so everything here is absolute.
+SIGNALING_CONFIG = """[http]
+addr={addr}
+ssl_addr=
+ssl_pem=
+
+[signaling]
+www={www}
+max_peers={max_peers}
+room_password={room_password}
+read_timeout_sec=75
+
+[media]
+url={media_url}
+secret=e2e
+
+[log]
+level=1
+dir={log_dir}
+max_day=7
+max_count=100
+max_file_size=256
 """
 
 
@@ -131,6 +167,7 @@ class Stack:
         self.rtsp_port = free_port()
         self.rtmp_port = free_port()
         self.rtc_port = free_port()
+        self.srt_port = free_port()
         self.signal_port = free_port()
         self.hook_base = "http://127.0.0.1:%d" % self.signal_port
         self.media_binary = media_binary
@@ -144,6 +181,7 @@ class Stack:
             rtsp_port=self.rtsp_port,
             rtmp_port=self.rtmp_port,
             rtc_port=self.rtc_port,
+            srt_port=self.srt_port,
             hook=self.hook_base,
         )
         cfg_path = self.work / "config.ini"
@@ -159,16 +197,22 @@ class Stack:
             raise RuntimeError("MediaServer did not start; see %s" % (self.work / "media.log"))
 
         signal_log = open(self.work / "signaling.log", "w")
+        # 信令服务只从 ini 读配置（ADR-0006），启动参数只剩 -c。所以这里写一份
+        # sigConf.ini，而不是往命令行上塞一串 flag——那条路已经没有了。
+        # The Signaling Service reads its configuration from an ini file only (ADR-0006) and
+        # its only flag is -c. So this writes a sigConf.ini rather than passing a row of
+        # flags: that path no longer exists.
+        signal_cfg = self.work / "sigConf.ini"
+        signal_cfg.write_text(SIGNALING_CONFIG.format(
+            addr="127.0.0.1:%d" % self.signal_port,
+            media_url="http://127.0.0.1:%d" % self.media_port,
+            max_peers=str(self.max_peers),
+            room_password=ROOM_PASSWORD,
+            www=str(ROOT / "www" / "webrtc_sfu"),
+            log_dir=str(self.work / "log" / "sfu"),
+        ))
         self.signaling = subprocess.Popen(
-            [
-                self.signaling_binary,
-                "-addr", "127.0.0.1:%d" % self.signal_port,
-                "-zlm", "http://127.0.0.1:%d" % self.media_port,
-                "-secret", "e2e",
-                "-max_peers", str(self.max_peers),
-                "-room_password", ROOM_PASSWORD,
-                "-www", str(ROOT / "www" / "webrtc_sfu"),
-            ],
+            [self.signaling_binary, "-c", str(signal_cfg)],
             cwd=str(ROOT), stdout=signal_log, stderr=signal_log)
         self._signal_log = signal_log
 
@@ -249,21 +293,21 @@ async def test_correct_password_enters_with_one_local_preview(page, stack):
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     # The local preview is rendered before the offer, so its presence proves the
     # media capture path ran; one element proves it did not run twice.
-    await page.wait_for_selector("#grid .tile[data-mid='local'] video", timeout=30000)
+    await page.wait_for_selector(".tile[data-mid='local'] video", timeout=30000)
 
     local_tiles = await page.eval_on_selector_all(
-        "#grid .tile[data-mid='local']", "els => els.length")
+        ".tile[data-mid='local']", "els => els.length")
     assert local_tiles == 1, "expected exactly one local preview, got %d" % local_tiles
 
     local_videos = await page.eval_on_selector_all(
-        "#grid .tile[data-mid='local'] video", "els => els.length")
+        ".tile[data-mid='local'] video", "els => els.length")
     assert local_videos == 1, "expected exactly one local video element, got %d" % local_videos
 
     # A muted local preview is not optional: an unmuted one feeds the microphone back
     # into the speakers, which is the single most common way this page becomes
     # unusable.
     muted = await page.evaluate(
-        "() => document.querySelector(\"#grid .tile[data-mid='local'] video\").muted")
+        "() => document.querySelector(\".tile[data-mid='local'] video\").muted")
     assert muted is True, "the local preview must be muted"
 
     # The room and user names in the top bar prove join_accept was applied, not just
@@ -289,7 +333,7 @@ async def test_correct_password_enters_with_one_local_preview(page, stack):
     # never by mid, so this selector also asserts the key change.
     # A vacant Seat fires ontrack too; without the seat_update gate it produced tiles.
     visible_remote = await page.eval_on_selector_all(
-        "#grid .tile[data-seat-id]", "els => els.length")
+        ".tile[data-seat-id]", "els => els.length")
     assert visible_remote == 0, \
         "a vacant Seat must not show a tile, %d did" % visible_remote
 
@@ -377,7 +421,7 @@ async def seat_tiles(page):
     """
     return await page.evaluate("""() => {
       const out = {};
-      document.querySelectorAll('#grid .tile[data-seat-id]').forEach(t => {
+      document.querySelectorAll('.tile[data-seat-id]').forEach(t => {
         const v = t.querySelector('video');
         const ph = t.querySelector('.tile-placeholder');
         const name = t.querySelector('.tile-name');
@@ -410,7 +454,7 @@ async def test_second_joiner_appears_on_first(page, stack, context, browser):
 
         # The first browser learns about the newcomer from seat_update, not from media.
         await page.wait_for_function(
-            "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 1",
+            "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
             timeout=20000)
 
         tiles = await seat_tiles(page)
@@ -428,7 +472,7 @@ async def test_second_joiner_appears_on_first(page, stack, context, browser):
 
         # And symmetrically: the newcomer sees the first member.
         await other.wait_for_function(
-            "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 1",
+            "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
             timeout=20000)
         other_tiles = await seat_tiles(other)
         assert list(other_tiles.values())[0]["name"] == USER_ID + "-a", \
@@ -447,7 +491,7 @@ async def test_departure_removes_tile(page, stack, context, browser):
     await join_as(other, stack, USER_ID + "-d")
 
     await page.wait_for_function(
-        "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 1",
+        "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
         timeout=20000)
 
     # Close the second browser's context: the WebSocket dies without a leave frame,
@@ -455,7 +499,7 @@ async def test_departure_removes_tile(page, stack, context, browser):
     await other_ctx.close()
 
     await page.wait_for_function(
-        "() => document.querySelectorAll('#grid .tile[data-seat-id]').length === 0",
+        "() => document.querySelectorAll('.tile[data-seat-id]').length === 0",
         timeout=20000)
     tiles = await seat_tiles(page)
     assert tiles == {}, "expected no remote tiles after departure, got %r" % (tiles,)
@@ -475,11 +519,11 @@ async def test_repeated_seat_update_is_idempotent(page, stack):
     count = await page.evaluate("""() => {
       const seats = [{seat_id: '1', user_id: 'ghost', stream: 'ghost', resolved: false}];
       window.__sfuTestSeatUpdate(seats);
-      const first = document.querySelectorAll('#grid .tile[data-seat-id]').length;
+      const first = document.querySelectorAll('.tile[data-seat-id]').length;
       window.__sfuTestSeatUpdate(seats);
-      const second = document.querySelectorAll('#grid .tile[data-seat-id]').length;
+      const second = document.querySelectorAll('.tile[data-seat-id]').length;
       /* 同一份快照重放两次之后，占位与名字不应变化。 */
-      const name = document.querySelector('#grid .tile[data-seat-id] .tile-name');
+      const name = document.querySelector('.tile[data-seat-id] .tile-name');
       return { first, second, name: name ? name.textContent : null };
     }""")
     assert count["first"] == 1, "replaying a seat_update should create one tile, got %r" % count
@@ -518,7 +562,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
          downlink Seat from the Layout. */
       const seatID = window.__sfuTestFirstDownlinkSeat();
       if (seatID === null) return { error: 'no downlink seat in Layout' };
-      const tile = () => document.querySelector('#grid .tile[data-seat-id="' + seatID + '"]');
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
       const waitTile = async () => {
         for (let i = 0; i < 100; i++) {
           if (tile()) return true;
@@ -607,7 +651,7 @@ async def test_resolved_without_video_keeps_placeholder(page, stack):
     result = await page.evaluate("""async () => {
       const seatID = window.__sfuTestFirstDownlinkSeat();
       if (seatID === null) return { error: 'no downlink seat in Layout' };
-      const tile = () => document.querySelector('#grid .tile[data-seat-id="' + seatID + '"]');
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
 
       window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'erin', stream: 'erin', resolved: true}]);
       for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
@@ -647,7 +691,7 @@ async def media_state(page):
     return await page.evaluate("""() => {
       const sel = document.querySelector('#select-tier');
       const field = sel.closest('.meeting-field');
-      const local = document.querySelector('#grid .tile[data-mid="local"]');
+      const local = document.querySelector('.tile[data-mid="local"]');
       const video = local ? local.querySelector('video') : null;
       const track = (video && video.srcObject) ? video.srcObject.getVideoTracks()[0] : null;
       return {
@@ -696,7 +740,7 @@ async def test_mute_does_not_renegotiate(page, stack):
     # The track is still attached, just disabled. A removed track would make the uplink
     # m-line inactive, which is indistinguishable from a renegotiation at the media plane.
     still_attached = await page.evaluate("""() => {
-      const v = document.querySelector('#grid .tile[data-mid="local"] video');
+      const v = document.querySelector('.tile[data-mid="local"] video');
       const t = v.srcObject.getAudioTracks()[0];
       return { exists: !!t, enabled: t ? t.enabled : null };
     }""")
@@ -722,7 +766,7 @@ async def test_camera_off_shows_placeholder(page, stack):
 
     await page.click("#btn-cam")
     await page.wait_for_function(
-        "() => document.querySelector('#grid .tile[data-mid=\"local\"] video').hidden === true",
+        "() => document.querySelector('.tile[data-mid=\"local\"] video').hidden === true",
         timeout=15000)
     off = await media_state(page)
 
@@ -737,7 +781,7 @@ async def test_camera_off_shows_placeholder(page, stack):
     # The placeholder carries the initials, which is what makes the tile identifiable
     # without a picture.
     placeholder = await page.evaluate("""() => {
-      const p = document.querySelector('#grid .tile[data-mid="local"] .tile-placeholder');
+      const p = document.querySelector('.tile[data-mid="local"] .tile-placeholder');
       return { hidden: p.hidden, text: p.textContent };
     }""")
     assert placeholder["hidden"] is False, "the avatar must be visible: %r" % (placeholder,)
@@ -762,7 +806,7 @@ async def test_camera_off_shows_placeholder(page, stack):
 
     await page.click("#btn-cam")
     await page.wait_for_function(
-        "() => document.querySelector('#grid .tile[data-mid=\"local\"] video').hidden === false",
+        "() => document.querySelector('.tile[data-mid=\"local\"] video').hidden === false",
         timeout=20000)
     back = await media_state(page)
     assert back["negotiations"] == 1, "re-opening the camera must not renegotiate: %r" % (back,)
@@ -790,7 +834,7 @@ async def test_tier_switch_delivers_the_tier(page, stack):
             arg=tier, timeout=25000)
         await page.wait_for_function(
             """t => {
-                 const v = document.querySelector('#grid .tile[data-mid="local"] video');
+                 const v = document.querySelector('.tile[data-mid="local"] video');
                  const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
                  if (!tr) return false;
                  const s = tr.getSettings();
@@ -809,7 +853,7 @@ async def test_tier_switch_delivers_the_tier(page, stack):
 
     # The old track must be stopped, or the camera indicator stays lit.
     stopped = await page.evaluate("""() => {
-      const v = document.querySelector('#grid .tile[data-mid="local"] video');
+      const v = document.querySelector('.tile[data-mid="local"] video');
       const tracks = v.srcObject.getVideoTracks();
       return { count: tracks.length, readyState: tracks[0] ? tracks[0].readyState : null };
     }""")
@@ -856,7 +900,7 @@ async def test_failed_tier_switch_keeps_the_old_tier(page, stack):
     # only for the toast read a track already ended, with no size in getSettings).
     await page.wait_for_function(
         """() => {
-             const v = document.querySelector('#grid .tile[data-mid="local"] video');
+             const v = document.querySelector('.tile[data-mid="local"] video');
              const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
              if (!tr || tr.readyState !== 'live') return false;
              const s = tr.getSettings();
@@ -964,12 +1008,17 @@ async def seed_seats(page, seat_ids):
         arg=len(seat_ids), timeout=5000)
 
 
-async def test_grid_columns_follow_the_occupancy_rule(page, stack):
-    """Assertion: the grid's column count matches the ticket's table at every occupancy.
+async def test_grid_columns_follow_the_container(page, stack):
+    """Assertion: the grid's column count follows the container size, not a fixed table.
 
     Measured from the inline grid-template-columns the renderer writes, because that is what
-    actually decides the layout — asserting columnsFor() alone would only re-test the pure
-    function the unit suite already covers.
+    actually decides the layout — asserting the pure function alone would only re-test what
+    the unit suite already covers.
+
+    The expected counts below are the ones the container-driven rule produces at the default
+    1280x720 viewport, where the tile area is 924x558 (the 320px column and the dock both
+    take their share). The second half of the case is the point of ticket 11: the same head
+    count in a smaller area gives a different column count.
     """
     await join_as(page, stack, USER_ID + "-grid")
 
@@ -977,7 +1026,7 @@ async def test_grid_columns_follow_the_occupancy_rule(page, stack):
     # The local preview is itself a visible tile, so take (target - 1) remote Seats.
     cases = [
         (1, 1),  # only the local preview
-        (2, 2),
+        (3, 2),
         (4, 2),
         (6, 3),
         (9, 3),
@@ -992,11 +1041,144 @@ async def test_grid_columns_follow_the_occupancy_rule(page, stack):
         assert len(view["order"]) == total, \
             "%d people should yield %d tiles, got %r" % (total, total, view)
         assert view["columns"] == "repeat(%d, minmax(0px, 1fr))" % expected_columns, \
-            "%d people need %d columns, got %r" % (total, expected_columns, view["columns"])
+            "%d people need %d columns at 1280x720, got %r" % (total, expected_columns, view["columns"])
         assert view["gridHidden"] is False, "unpinned means the plain grid: %r" % (view,)
         assert view["stageViewHidden"] is True, \
             "unpinned must not show a strip, got %r" % (view,)
         print("ok %d people use %d columns" % (total, expected_columns), flush=True)
+
+    # 正好两个人时布局是「一个大窗 + 一个角落小窗」，网格根本不出现，所以没有列数可看。
+    # 断言这一点，而不是去读一个不存在的网格几何。
+    # With exactly two people the layout is one big window plus one corner window; the grid
+    # is not on screen at all and has no column count to read. Assert that instead of
+    # reading a grid geometry that is not there.
+    await seed_seats(page, ["150"])
+    two = await layout_view(page)
+    assert two["gridHidden"] is True, "two people use the PiP view: %r" % (two,)
+    assert two["stageViewHidden"] is False, "the PiP view is on screen: %r" % (two,)
+
+    # 同一串人数，换一个更矮的容器，列数就得跟着变：磁贴区的高度装不下三行了。
+    # The same head count in a shorter area must give a different column count: the tile
+    # area is too short for three rows.
+    await seed_seats(page, ["%d" % (100 + i) for i in range(8)])
+    await page.set_viewport_size({"width": 1280, "height": 480})
+    await page.wait_for_timeout(150)
+    view = await layout_view(page)
+    assert view["columns"] == "repeat(5, minmax(0px, 1fr))", \
+        "9 people in a 480px-tall window need 5 columns, got %r" % (view["columns"],)
+    print("ok the column count follows the container", flush=True)
+
+
+async def test_the_sidebar_lists_the_members(page, stack):
+    """Assertion: the column on the right lists the Members, with their mute state.
+
+    The list is read-only, so what it has to show is the name, the mute state and a marker
+    for the local one. It must not invent a "host" or a "sharing" marker: the model has
+    neither concept.
+    """
+    await join_as(page, stack, USER_ID + "-sidebar")
+    await seed_seats(page, ["801", "802"])
+
+    state = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert state["tab"] == "people", "the participants pane is selected at first: %r" % (state,)
+    assert state["narrow"] is False, "a wide window keeps the column docked: %r" % (state,)
+    assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
+
+    names = [row["name"] for row in state["rows"]]
+    assert len(names) == 3, \
+        "three Members (the local one plus two Seats) must be listed: %r" % (state,)
+    assert names[0] == USER_ID + "-sidebar", "the local one comes first: %r" % (state,)
+    assert state["rows"][0]["self"] is True, "the local one is marked: %r" % (state,)
+    assert state["rows"][0]["muted"] is False, "the local mic is on: %r" % (state,)
+    assert "u801" in names and "u802" in names, \
+        "both remote Members are listed: %r" % (state,)
+
+    # 点名单里的一行不能切换主舞台。
+    # Clicking a row of the list must not change the stage.
+    before = await layout_view(page)
+    await page.click(".people-row:nth-child(2)")
+    after = await layout_view(page)
+    assert after["pinned"] == before["pinned"], \
+        "a click on the list must not pin anybody: %r" % (after,)
+    print("ok the sidebar lists the members and does not steal clicks", flush=True)
+
+
+async def test_the_layout_switch_follows_the_pin(page, stack):
+    """Assertion: the grid/speaker switch shows the pin, and driving it drives the pin.
+
+    The switch is not a second source of truth: what it shows is derived from who is
+    pinned, and pressing it changes that one state.
+    """
+    await join_as(page, stack, USER_ID + "-layout")
+    await seed_seats(page, ["901", "902"])
+
+    grid_state = await page.evaluate(
+        """() => ({
+          grid: document.getElementById('btn-layout-grid').getAttribute('aria-pressed'),
+          focus: document.getElementById('btn-layout-focus').getAttribute('aria-pressed'),
+          pinned: window.__sfuTestView().pinned,
+        })""")
+    assert grid_state["grid"] == "true" and grid_state["focus"] == "false", \
+        "unpinned means the grid: %r" % (grid_state,)
+    assert grid_state["pinned"] is None, "nothing is pinned yet: %r" % (grid_state,)
+
+    await page.click("#btn-layout-focus")
+    speaker_state = await page.evaluate(
+        """() => ({
+          grid: document.getElementById('btn-layout-grid').getAttribute('aria-pressed'),
+          focus: document.getElementById('btn-layout-focus').getAttribute('aria-pressed'),
+          view: window.__sfuTestView(),
+        })""")
+    assert speaker_state["focus"] == "true" and speaker_state["grid"] == "false", \
+        "the switch moves to the speaker view: %r" % (speaker_state,)
+    assert speaker_state["view"]["stageViewHidden"] is False, \
+        "the speaker view is on screen: %r" % (speaker_state["view"],)
+    assert len(speaker_state["view"]["stageIDs"]) == 1, \
+        "the speaker view holds one big window: %r" % (speaker_state["view"],)
+
+    await page.click("#btn-layout-grid")
+    back_state = await page.evaluate(
+        """() => ({
+          grid: document.getElementById('btn-layout-grid').getAttribute('aria-pressed'),
+          view: window.__sfuTestView(),
+        })""")
+    assert back_state["grid"] == "true", "the switch moves back to the grid: %r" % (back_state,)
+    assert back_state["view"]["gridHidden"] is False, \
+        "the plain grid is back: %r" % (back_state["view"],)
+    print("ok the layout switch follows the pin", flush=True)
+
+
+async def test_a_narrow_window_turns_the_column_into_a_drawer(page, stack):
+    """Assertion: below 900px the column becomes a drawer and the tile area takes the
+    full width back."""
+    await join_as(page, stack, USER_ID + "-narrow")
+    await seed_seats(page, ["801", "802"])
+
+    await page.set_viewport_size({"width": 800, "height": 720})
+    await page.wait_for_timeout(200)
+
+    state = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert state["narrow"] is True, "800px is narrow: %r" % (state,)
+    assert state["drawerOpen"] is False, "the drawer starts closed: %r" % (state,)
+
+    # 抽屉关着的时候，磁贴区拿回全宽：磁贴区的宽度就是视口减去舞台的内边距，
+    # 侧栏那 320px 不再从里面扣。
+    # With the drawer closed the tile area has the full width back: its width is the
+    # viewport minus the stage padding, with the 320px column no longer taken out of it.
+    wide = await page.evaluate(
+        """() => Math.round(document.getElementById('grid').getBoundingClientRect().width)""")
+    assert wide == 800 - 24, "the tile area takes the full width with the drawer closed: %r" % (wide,)
+
+    await page.click("#btn-people")
+    await page.wait_for_timeout(150)
+    opened = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert opened["drawerOpen"] is True, "the drawer opens: %r" % (opened,)
+
+    await page.click("#btn-sidebar-close")
+    await page.wait_for_timeout(150)
+    closed = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert closed["drawerOpen"] is False, "the drawer closes: %r" % (closed,)
+    print("ok a narrow window turns the column into a drawer", flush=True)
 
 
 async def test_clicking_a_grid_tile_pins_it(page, stack):
@@ -1072,16 +1254,20 @@ async def test_pinned_member_leaving_restores_the_grid(page, stack):
 
     Leaving a stage holder is the case that would otherwise strand an empty stage: the pin
     state outlives the tile, so the renderer has to notice the identity is gone.
+
+    Three remote Seats, so that one leaving still leaves three people in the room: with
+    exactly two the layout is the PiP view, not the grid, and there would be no grid to
+    come back to.
     """
     await join_as(page, stack, USER_ID + "-leave")
-    await seed_seats(page, ["501", "502"])
+    await seed_seats(page, ["501", "502", "503"])
     await page.evaluate("() => window.__sfuTestClickTile('501')")
     pinned = await layout_view(page)
     assert pinned["stageIDs"] == ["501"], "precondition: 501 on the stage: %r" % (pinned,)
 
     # 整房快照里去掉 501，等价于那个人离开。
     # Drop 501 from the whole-room snapshot: equivalent to that person leaving.
-    await seed_seats(page, ["502"])
+    await seed_seats(page, ["502", "503"])
     await page.wait_for_function(
         "() => window.__sfuTestView().pinned === null", timeout=5000)
     after = await layout_view(page)
@@ -1089,9 +1275,34 @@ async def test_pinned_member_leaving_restores_the_grid(page, stack):
     assert after["pinned"] is None, "a departed stage holder cannot stay pinned: %r" % (after,)
     assert after["gridHidden"] is False, "the grid comes back: %r" % (after,)
     assert after["stageViewHidden"] is True, "no empty stage is left: %r" % (after,)
-    assert sorted(after["gridIDs"]) == ["502", "local"], \
+    assert sorted(after["gridIDs"]) == ["502", "503", "local"], \
         "the survivors are in the grid: %r" % (after,)
     print("ok a departed pinned member restores the grid", flush=True)
+
+
+async def test_a_departured_pin_leaves_no_stale_state(page, stack):
+    """Assertion: when the pinned person leaves, the pin state goes with them.
+
+    The two-person case is where this bites: the layout falls back to the PiP view, and that
+    fallback deliberately does not store its own choice in pinned. So the only thing that can
+    clear the departed identity is the renderer noticing it is gone. Without that, pinned
+    keeps naming somebody who has left the room.
+    """
+    await join_as(page, stack, USER_ID + "-stale")
+    await seed_seats(page, ["601", "602"])
+    await page.evaluate("() => window.__sfuTestClickTile('601')")
+    pinned = await layout_view(page)
+    assert pinned["pinned"] == "601", "precondition: 601 is pinned: %r" % (pinned,)
+
+    # 601 走了，房间里剩下两个人。
+    # 601 left; two people remain.
+    await seed_seats(page, ["602"])
+    await page.wait_for_function(
+        "() => window.__sfuTestView().pinned === null", timeout=5000)
+    after = await layout_view(page)
+    assert after["pinned"] is None, \
+        "a departed pinned member cannot stay in the pin state: %r" % (after,)
+    print("ok a departed pinned member leaves no stale pin state", flush=True)
 
 
 async def test_pin_survives_a_resize_without_collapsing(page, stack):
@@ -1111,7 +1322,7 @@ async def test_pin_survives_a_resize_without_collapsing(page, stack):
         # 网格态
         # Unpinned.
         box = await page.evaluate("""() => {
-          const el = document.querySelector('#grid .tile');
+          const el = document.querySelector('.tile');
           const b = el.getBoundingClientRect();
           return {w: Math.round(b.width), h: Math.round(b.height)};
         }""")
@@ -1197,30 +1408,30 @@ async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
     await join_as(page, stack, USER_ID + "-chat")
     state = await chat_state(page)
 
-    assert state["open"] == "closed", "the panel must start closed: %r" % (state,)
-    assert state["panelOpen"] is False, "no .open class at start: %r" % (state,)
+    assert state["tab"] == "people", "the participants pane must be selected at start: %r" % (state,)
+    assert state["panelOpen"] is False, "the chat pane must be hidden at start: %r" % (state,)
     assert state["dotHidden"] is True, "no dot at start: %r" % (state,)
     assert state["title"] == "e2e-room - 会议", \
         "the title carries the room and no prefix: %r" % (state,)
 
     await page.click("#btn-chat")
     opened = await chat_state(page)
-    assert opened["open"] == "open", "clicking the button opens it: %r" % (opened,)
-    assert opened["panelOpen"] is True, "the .open class is applied: %r" % (opened,)
+    assert opened["tab"] == "chat", "clicking the button switches to the chat pane: %r" % (opened,)
+    assert opened["panelOpen"] is True, "the chat pane becomes visible: %r" % (opened,)
 
     # 再点一次收起（票面：再点或关闭按钮收起）
     # Clicking again collapses it (the ticket: toggling or the close button).
     await page.click("#btn-chat")
     closed = await chat_state(page)
-    assert closed["open"] == "closed", "clicking again collapses it: %r" % (closed,)
+    assert closed["tab"] == "people", "clicking again goes back to the participants pane: %r" % (closed,)
 
     # 关闭按钮那条路径
     # The close-button path.
     await page.click("#btn-chat")
     await page.click("#btn-chat-close")
     viaButton = await chat_state(page)
-    assert viaButton["open"] == "closed", \
-        "the close button collapses it too: %r" % (viaButton,)
+    assert viaButton["tab"] == "people", \
+        "the close button goes back to the participants pane too: %r" % (viaButton,)
     print("ok the chat panel starts closed and toggles on click", flush=True)
 
 
@@ -1237,7 +1448,7 @@ async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
     assert state["title"] == "● e2e-room - 会议", \
         "the title gains the prefix: %r" % (state,)
     assert "1" not in state["title"], "the prefix carries no count: %r" % (state,)
-    assert state["open"] == "closed", "receiving must not open the panel: %r" % (state,)
+    assert state["tab"] == "people", "receiving must not switch the pane: %r" % (state,)
 
     # 再来两条也只给一个点、一个前缀，不带数字。
     # Two more still yield one dot and one prefix, with no number.
@@ -1300,7 +1511,7 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
         "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'while away'})")
     state = await chat_state(page)
 
-    assert state["open"] == "open", "the panel is still open: %r" % (state,)
+    assert state["tab"] == "chat", "the chat pane is still showing: %r" % (state,)
     assert state["unread"] is True, \
         "an open but unfocused panel must not swallow the message: %r" % (state,)
     assert state["dotHidden"] is False, "the dot appears: %r" % (state,)
@@ -1819,12 +2030,16 @@ async def full_room_case(media_binary, signaling_binary, headless):
                             "browser %d must have one local tile, got %r" % (who, counts)
                         assert counts["negs"] == 1, \
                             "browser %d must negotiate once, got %r" % (who, counts)
-                        # 9 人 3 列 3 行。Chromium 把 0 序列化成 `0px`，所以不写死整串。
-                        # Nine people: three columns by three rows. Chromium serialises 0 as
-                        # `0px`, so the whole string is not compared verbatim.
+                        # 9 人 3 列 3 行。磁贴保持 16:9，所以行高是 auto 而不是 1fr：
+                        # 写死 1fr 会把磁贴拉成别的比例。Chromium 把 0 序列化成 `0px`，
+                        # 所以不写死整串。
+                        # Nine people: three columns by three rows. The tiles keep 16:9, so
+                        # the row height is auto rather than 1fr: a fixed 1fr would stretch
+                        # them into a different ratio. Chromium serialises 0 as `0px`, so the
+                        # whole string is not compared verbatim.
                         assert counts["columns"] == "repeat(3, minmax(0px, 1fr))", \
                             "browser %d must be 3 columns, got %r" % (who, counts)
-                        assert counts["rows"] == "repeat(3, minmax(0px, 1fr))", \
+                        assert counts["rows"] == "repeat(3, auto)", \
                             "browser %d must be 3 rows, got %r" % (who, counts)
 
                     # 窗格不能塌陷：9 个都得有真实高度，否则是「9 个窗格全 0 高」这种
@@ -2010,11 +2225,15 @@ async def run(media_binary, signaling_binary, headless):
                         test_failed_tier_switch_keeps_the_old_tier,
                         test_tier_options_are_pruned_by_capability,
                         test_listen_only_hides_media_controls,
-                        test_grid_columns_follow_the_occupancy_rule,
+                        test_grid_columns_follow_the_container,
+                        test_the_sidebar_lists_the_members,
+                        test_the_layout_switch_follows_the_pin,
+                        test_a_narrow_window_turns_the_column_into_a_drawer,
                         test_clicking_a_grid_tile_pins_it,
                         test_clicking_the_stage_unpins,
                         test_clicking_a_strip_tile_swaps_the_stage,
                         test_pinned_member_leaving_restores_the_grid,
+                        test_a_departured_pin_leaves_no_stale_state,
                         test_pin_survives_a_resize_without_collapsing,
                         test_pinning_keeps_the_same_element_and_stream,
                         test_chat_panel_starts_closed_and_opens_on_click,

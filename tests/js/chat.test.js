@@ -21,12 +21,13 @@ const chat = require('../../www/webrtc_sfu/js/chat.js');
 
 /* ---------------- 初始状态 ---------------- */
 
-test('the panel starts closed with a focused window and nothing unread', () => {
-  // 票面第 3 条「面板默认关闭」。有焦点是因为刚入会后窗口确实是前台。
-  // Ticket item 3: closed by default. Focused because the window is in fact foreground after
-  // joining.
+test('the participants pane is selected at the start, focused, nothing unread', () => {
+  // 票 11：聊天搬进右栏成为「聊天」tab，默认停在「参会者」上。有焦点是因为刚入会后
+  // 窗口确实是前台。
+  // Ticket 11: the chat moved into the sidebar as a "chat" tab, and the participants pane is
+  // selected at first. Focused because the window is in fact foreground after joining.
   const s = chat.initialState();
-  assert.strictEqual(s.open, 'closed');
+  assert.strictEqual(s.tab, 'people');
   assert.strictEqual(s.focused, true);
   assert.strictEqual(s.unread, false);
   assert.strictEqual(chat.showsDot(s), false);
@@ -34,91 +35,103 @@ test('the panel starts closed with a focused window and nothing unread', () => {
 
 /* ---------------- 三条要求的转移 ---------------- */
 
-test('closed panel plus a message means unread', () => {
-  // 关闭 + 来消息 → 未读。票面第一条转移。
-  // Closed + a message -> unread. The ticket's first transition.
+test('the participants pane plus a message means unread', () => {
+  // 参会者页 + 来消息 → 未读。票面第一条转移。
+  // Participants pane + a message -> unread. The ticket's first transition.
   const s = chat.receive(chat.initialState());
   assert.strictEqual(s.unread, true);
   assert.strictEqual(chat.showsDot(s), true);
-  assert.strictEqual(s.open, 'closed', 'receiving must not open the panel');
+  assert.strictEqual(s.tab, 'people', 'receiving must not switch the pane');
 });
 
-test('open panel with focus plus a message stays read', () => {
-  // 打开 + 有焦点 + 来消息 → 已读（就地消费，不加红点）。
-  // Open + focused + a message -> read, consumed on the spot with no dot.
-  const open = chat.openPanel(chat.initialState());
-  const s = chat.receive(open);
+test('the chat pane with focus plus a message stays read', () => {
+  // 聊天页 + 有焦点 + 来消息 → 已读（就地消费，不加红点）。
+  // Chat pane + focused + a message -> read, consumed on the spot with no dot.
+  const onChat = chat.selectTab(chat.initialState(), 'chat');
+  const s = chat.receive(onChat);
   assert.strictEqual(s.unread, false);
   assert.strictEqual(chat.showsDot(s), false);
 });
 
-test('open panel without focus plus a message stays unread', () => {
-  // 打开 + 失焦 + 来消息 → 未读。这正是「不能因为面板开着就当作已读」。
-  // Open + unfocused + a message -> unread. Exactly "an open panel does not make it read".
-  const blurred = chat.setFocus(chat.openPanel(chat.initialState()), false);
+test('the chat pane without focus plus a message stays unread', () => {
+  // 聊天页 + 失焦 + 来消息 → 未读。这正是「不能因为开着就当作已读」。
+  // Chat pane + unfocused + a message -> unread. Exactly "showing it does not make it read".
+  const blurred = chat.setFocus(chat.selectTab(chat.initialState(), 'chat'), false);
   const s = chat.receive(blurred);
-  assert.strictEqual(s.unread, true, 'an open but blurred panel must not swallow messages');
+  assert.strictEqual(s.unread, true, 'a chat pane you cannot see must not swallow messages');
   assert.strictEqual(chat.showsDot(s), true);
 });
 
-/* ---------------- 打开与关闭 ---------------- */
+/* ---------------- 切换面板 ---------------- */
 
-test('opening the panel with focus clears unread', () => {
-  // 关闭时攒了未读，打开且在前台 → 清掉。
-  // Unread accumulated while closed; opening in the foreground clears it.
+test('switching to the chat pane with focus clears unread', () => {
+  // 在参会者页攒了未读，切到聊天页且在前台 → 清掉。
+  // Unread accumulated on the participants pane; switching to the chat pane in the
+  // foreground clears it.
   const unread = chat.receive(chat.initialState());
-  const opened = chat.openPanel(unread);
-  assert.strictEqual(opened.open, 'open');
-  assert.strictEqual(opened.unread, false);
+  const onChat = chat.selectTab(unread, 'chat');
+  assert.strictEqual(onChat.tab, 'chat');
+  assert.strictEqual(onChat.unread, false);
 });
 
-test('opening the panel while unfocused keeps unread', () => {
-  // 失焦状态下打开：看不见，不能算读过。
-  // Opening while unfocused: invisible, so not read.
+test('switching to the chat pane while unfocused keeps unread', () => {
+  // 失焦状态下切过去：看不见，不能算读过。
+  // Switching while unfocused: invisible, so not read.
   const blurred = chat.setFocus(chat.initialState(), false);
   const unread = chat.receive(blurred);
-  const opened = chat.openPanel(unread);
-  assert.strictEqual(opened.open, 'open');
-  assert.strictEqual(opened.unread, true, 'opening a panel you cannot see must not mark read');
+  const onChat = chat.selectTab(unread, 'chat');
+  assert.strictEqual(onChat.tab, 'chat');
+  assert.strictEqual(onChat.unread, true, 'a pane you cannot see must not mark read');
 });
 
-test('closing the panel does not resurrect unread', () => {
-  // 读过的消息不会因为收起又变未读。
-  // A read message does not become unread by closing the panel.
-  const read = chat.receive(chat.openPanel(chat.initialState()));
+test('switching back to the participants pane does not resurrect unread', () => {
+  // 读过的消息不会因为切走又变未读。
+  // A read message does not become unread by switching away.
+  const read = chat.receive(chat.selectTab(chat.initialState(), 'chat'));
   assert.strictEqual(read.unread, false);
-  const closed = chat.closePanel(read);
-  assert.strictEqual(closed.open, 'closed');
-  assert.strictEqual(closed.unread, false);
+  const back = chat.selectTab(read, 'people');
+  assert.strictEqual(back.tab, 'people');
+  assert.strictEqual(back.unread, false);
+});
+
+test('an unknown pane name is refused', () => {
+  // 状态机只认「参会者」与「聊天」两个面板。传进来一个别的名字就当没听见——认下它会让
+  // 「不是聊天页就算未读」那条规则把一个不存在的面板也判成未读。
+  // The state machine knows two panes. An unknown name is ignored: accepting it would make
+  // the "anything but the chat pane counts as unread" rule fire for a pane that does not exist.
+  const s = chat.initialState();
+  const after = chat.selectTab(s, 'bogus');
+  assert.strictEqual(after.tab, 'people');
+  assert.deepStrictEqual(after, s, 'an unknown pane must leave the state alone');
 });
 
 /* ---------------- 焦点 ---------------- */
 
-test('regaining focus with the panel open clears unread', () => {
-  // 票面第 10 条：从后台切回前台且面板已打开 → 红点与前缀一起消失。
-  // Ticket item 10: back to the foreground with the panel open clears both.
-  const blurred = chat.setFocus(chat.openPanel(chat.initialState()), false);
+test('regaining focus with the chat pane selected clears unread', () => {
+  // 票面第 10 条：从后台切回前台且聊天页开着 → 红点与前缀一起消失。
+  // Ticket item 10: back to the foreground with the chat pane showing clears both.
+  const blurred = chat.setFocus(chat.selectTab(chat.initialState(), 'chat'), false);
   const unread = chat.receive(blurred);
   assert.strictEqual(unread.unread, true);
 
   const refocused = chat.setFocus(unread, true);
   assert.strictEqual(refocused.unread, false);
-  assert.strictEqual(refocused.open, 'open', 'focus must not close the panel');
+  assert.strictEqual(refocused.tab, 'chat', 'focus must not switch the pane');
 });
 
-test('regaining focus with the panel closed keeps unread', () => {
-  // 面板关着就切回前台：没有可看的东西，红点要留着。
-  // Back to the foreground with the panel closed: nothing was shown, so the dot stays.
+test('regaining focus with the participants pane selected keeps unread', () => {
+  // 停在参会者页就切回前台：没有可看的东西，红点要留着。
+  // Back to the foreground on the participants pane: nothing was shown, so the dot stays.
   const blurred = chat.setFocus(chat.initialState(), false);
   const unread = chat.receive(blurred);
   const refocused = chat.setFocus(unread, true);
-  assert.strictEqual(refocused.unread, true, 'focus alone must not mark a closed panel read');
+  assert.strictEqual(refocused.unread, true, 'focus alone must not mark the chat read');
 });
 
 test('losing focus does not turn a read message unread', () => {
   // 已读的不能因为窗口到后台又变未读。
   // A read message must not become unread because the window went to the background.
-  const read = chat.receive(chat.openPanel(chat.initialState()));
+  const read = chat.receive(chat.selectTab(chat.initialState(), 'chat'));
   const blurred = chat.setFocus(read, false);
   assert.strictEqual(blurred.unread, false);
 });
@@ -135,7 +148,7 @@ test('the title carries no count', () => {
 
 test('the plain title is restored when read', () => {
   const s = chat.receive(chat.initialState());
-  const read = chat.openPanel(s);
+  const read = chat.selectTab(s, 'chat');
   assert.strictEqual(chat.titleFor(read, 'demo'), 'demo - 会议');
 });
 
@@ -283,8 +296,8 @@ test('the transitions never mutate their input', () => {
   const s = chat.initialState();
   const snapshot = JSON.stringify(s);
   chat.receive(s);
-  chat.openPanel(s);
-  chat.closePanel(s);
+  chat.selectTab(s, 'chat');
+  chat.selectTab(s, 'people');
   chat.setFocus(s, false);
   assert.strictEqual(JSON.stringify(s), snapshot);
 });
