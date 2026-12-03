@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -1020,6 +1021,17 @@ async def layout_view(page):
     return await page.evaluate("() => window.__sfuTestView()")
 
 
+def grid_column_count(columns_css):
+    """Parse the N out of `repeat(N, minmax(0px, …))` the renderer writes.
+
+    Tracks are capped at the computed tile width in pixels (letterbox-safe). Assert the
+    column *count*, not the old unbounded `1fr` string.
+    """
+    match = re.match(r"repeat\((\d+),\s*minmax\(0px,", columns_css or "")
+    assert match, "expected repeat(N, minmax(0px, …)), got %r" % (columns_css,)
+    return int(match.group(1))
+
+
 async def seed_seats(page, seat_ids):
     """Fabricate occupied Seats through the real seat_update path.
 
@@ -1071,7 +1083,7 @@ async def test_grid_columns_follow_the_container(page, stack):
         view = await layout_view(page)
         assert len(view["order"]) == total, \
             "%d people should yield %d tiles, got %r" % (total, total, view)
-        assert view["columns"] == "repeat(%d, minmax(0px, 1fr))" % expected_columns, \
+        assert grid_column_count(view["columns"]) == expected_columns, \
             "%d people need %d columns at 1280x720, got %r" % (total, expected_columns, view["columns"])
         assert view["gridHidden"] is False, "unpinned means the plain grid: %r" % (view,)
         assert view["stageViewHidden"] is True, \
@@ -1095,7 +1107,7 @@ async def test_grid_columns_follow_the_container(page, stack):
     await page.set_viewport_size({"width": 1280, "height": 480})
     await page.wait_for_timeout(150)
     view = await layout_view(page)
-    assert view["columns"] == "repeat(5, minmax(0px, 1fr))", \
+    assert grid_column_count(view["columns"]) == 5, \
         "9 people in a 480px-tall window need 5 columns, got %r" % (view["columns"],)
 
     # 算出来的几何要真的放得下：窗格区不能出现纵向滚动条。
@@ -1108,6 +1120,60 @@ async def test_grid_columns_follow_the_container(page, stack):
     assert fits["scroll"] <= fits["client"] + 1, \
         "the tile area must not scroll: %r" % (fits,)
     print("ok the column count follows the container", flush=True)
+
+
+async def test_solo_hides_name_and_letterboxes(page, stack):
+    """Alone: hide the name pill (keep mute badge); short/wide viewport must not scroll."""
+    await join_as(page, stack, USER_ID + "-solo-ui")
+
+    alone = await page.evaluate("""() => {
+      const name = document.querySelector('.tile[data-mid="local"] .tile-name');
+      return { hidden: name ? name.hidden : null, text: name ? name.textContent : null };
+    }""")
+    assert alone["hidden"] is True, "solo room hides the name pill: %r" % (alone,)
+    assert alone["text"] and "本地预览" in alone["text"], \
+        "the pill still carries the local label when shown later: %r" % (alone,)
+
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'true'",
+        timeout=5000)
+    muted = await page.evaluate("""() => {
+      const badge = document.querySelector('.tile[data-mid="local"] .tile-badge.muted');
+      const name = document.querySelector('.tile[data-mid="local"] .tile-name');
+      return {
+        badgeVisible: !!(badge && !badge.hidden),
+        badgeText: badge ? badge.textContent : null,
+        nameHidden: name ? name.hidden : null,
+      };
+    }""")
+    assert muted["badgeVisible"] is True, "mute badge stays visible when alone: %r" % (muted,)
+    assert muted["badgeText"] == "已静音", "expected 已静音, got %r" % (muted,)
+    assert muted["nameHidden"] is True, "name stays hidden while muted alone: %r" % (muted,)
+
+    # 宽而矮：一人 letterbox，窗格区不能滚。
+    await page.set_viewport_size({"width": 1600, "height": 500})
+    await page.wait_for_timeout(150)
+    fits = await page.evaluate("""() => {
+      const g = document.getElementById('grid');
+      return {scroll: g.scrollHeight, client: g.clientHeight, columns: g.style.gridTemplateColumns};
+    }""")
+    assert fits["scroll"] <= fits["client"] + 1, \
+        "solo letterbox must not scroll: %r" % (fits,)
+    assert grid_column_count(fits["columns"]) == 1, \
+        "solo grid is one column: %r" % (fits,)
+
+    # 第三人进网格后名字回来（两人是 PiP，不算网格里的对照）。
+    await seed_seats(page, ["201", "202"])
+    named = await page.evaluate("""() => {
+      return Array.from(document.querySelectorAll('.tile .tile-name')).map(n => ({
+        hidden: n.hidden, text: n.textContent,
+      }));
+    }""")
+    assert len(named) >= 2, "expected name pills once others join: %r" % (named,)
+    assert all(not n["hidden"] for n in named), \
+        "names show once more than one tile is visible: %r" % (named,)
+    print("ok solo hides name, keeps mute badge, and letterboxes", flush=True)
 
 
 async def test_the_sidebar_lists_the_members(page, stack):
@@ -2105,14 +2171,12 @@ async def full_room_case(media_binary, signaling_binary, headless):
                             "browser %d must have one local tile, got %r" % (who, counts)
                         assert counts["negs"] == 1, \
                             "browser %d must negotiate once, got %r" % (who, counts)
-                        # 9 人 3 列 3 行。磁贴保持 16:9，所以行高是 auto 而不是 1fr：
-                        # 写死 1fr 会把磁贴拉成别的比例。Chromium 把 0 序列化成 `0px`，
-                        # 所以不写死整串。
-                        # Nine people: three columns by three rows. The tiles keep 16:9, so
-                        # the row height is auto rather than 1fr: a fixed 1fr would stretch
-                        # them into a different ratio. Chromium serialises 0 as `0px`, so the
-                        # whole string is not compared verbatim.
-                        assert counts["columns"] == "repeat(3, minmax(0px, 1fr))", \
+                        # 9 人 3 列 3 行。列轨是算出来的像素封顶（letterbox 安全），
+                        # 行高是 auto 以保住 16:9。只断言列/行数，不钉死像素值。
+                        # Nine people: three columns by three rows. Column tracks are capped
+                        # at the computed tile width (letterbox-safe); row height stays auto
+                        # for 16:9. Assert counts, not pixel literals.
+                        assert grid_column_count(counts["columns"]) == 3, \
                             "browser %d must be 3 columns, got %r" % (who, counts)
                         assert counts["rows"] == "repeat(3, auto)", \
                             "browser %d must be 3 rows, got %r" % (who, counts)
@@ -2301,6 +2365,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_tier_options_are_pruned_by_capability,
                         test_listen_only_hides_media_controls,
                         test_grid_columns_follow_the_container,
+                        test_solo_hides_name_and_letterboxes,
                         test_the_sidebar_lists_the_members,
                         test_the_layout_switch_follows_the_pin,
                         test_a_narrow_window_turns_the_column_into_a_drawer,

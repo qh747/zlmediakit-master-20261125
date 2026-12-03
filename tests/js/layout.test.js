@@ -114,15 +114,19 @@ test('a degenerate container does not throw', () => {
 /* ---------------- 几何性质 ---------------- */
 
 test('every tile fits inside the container', () => {
-  // 关键性质：磁贴排出来的总宽不超过容器宽，总高不超过容器高。排不下就换更少的列，
-  // 不换更矮的磁贴——磁贴保持 16:9 是这次要保住的东西。
-  // The property that matters: the laid-out tiles fit inside the container, horizontally and
-  // vertically. When they do not fit, fewer columns are used rather than shorter tiles — the
-  // 16:9 aspect is what this change has to preserve.
+  // 关键性质：磁贴排出来的总宽不超过容器宽，总高不超过容器高。先靠加列缩小窗格；
+  // 列数用尽仍放不下时 letterbox（按高度反推宽度），仍保持 16:9，而不是靠滚动。
+  // The property that matters: the laid-out tiles fit inside the container. Extra columns
+  // shrink tiles first; when even that overflows, letterbox by width-from-height, still at
+  // 16:9 — never by scrolling the tile area.
   const cases = [
     [1, 1084, 746], [2, 1084, 746], [3, 1084, 746], [5, 1084, 746],
     [9, 1084, 746], [9, 620, 520], [6, 1200, 200], [4, 260, 700],
     [7, 900, 300], [2, 320, 240],
+    /* 一人 + 宽而矮：列数旋钮用不上，必须 letterbox。 */
+    [1, 1600, 400],
+    /* 多人 + 极矮：最多列仍超高，同样 letterbox。 */
+    [4, 1600, 200],
   ];
   for (const [count, width, height] of cases) {
     const g = layout.gridFor(count, width, height);
@@ -135,11 +139,28 @@ test('every tile fits inside the container', () => {
   }
 });
 
+test('a single tile letterboxes into a short wide container', () => {
+  // 一人时列数只能是 1。宽 1600 的 16:9 窗格高约 900，装不进高 400 的容器；
+  // 必须把宽度压到高度允许的上限，而不是报出会溢出的尺寸。
+  const g = layout.gridFor(1, 1600, 400);
+  assert.strictEqual(g.columns, 1);
+  assert.strictEqual(g.rows, 1);
+  assert.ok(g.tileHeight <= 400,
+    `solo tile height ${g.tileHeight} must fit in 400px`);
+  assert.ok(g.tileWidth < 1600,
+    `solo tile must be narrower than the container when letterboxing, got ${g.tileWidth}`);
+  assert.ok(Math.abs(g.tileWidth / g.tileHeight - ASPECT) < 0.02,
+    `letterboxed tile must stay 16:9, got ${g.tileWidth / g.tileHeight}`);
+});
+
 test('tiles keep the 16:9 aspect', () => {
   // 磁贴保持 16:9，画面不被裁切。这是与「磁贴铺满格子」那条路线的分界线。
   // The tiles keep 16:9 so the picture is not cropped. This is the line against the
   // "tiles fill the cell" alternative.
-  for (const [count, width, height] of [[4, 1084, 746], [9, 1084, 746], [3, 620, 520]]) {
+  for (const [count, width, height] of [
+    [4, 1084, 746], [9, 1084, 746], [3, 620, 520],
+    [1, 1600, 400], [4, 1600, 200],
+  ]) {
     const g = layout.gridFor(count, width, height);
     const ratio = g.tileWidth / g.tileHeight;
     assert.ok(Math.abs(ratio - ASPECT) < 0.02,

@@ -408,10 +408,10 @@ html[data-theme="light"] .icon-moon { display: none; }
   min-height: 0;
   display: grid;
   gap: var(--sfu-tile-gap, 12px);
-  align-content: center;
-  /* 算出来的几何留了 1px 余量，但浏览器里的列宽是分数像素，理论上仍可能差出零点几
-     像素。这一层留个滚动兜底：那一点点溢出会变成一条莫名其妙的滚动条。
-     safe center：内容真的放不下时对齐到顶部而不是居中，居中会把开头那一行顶出视口。 */
+  /* 列轨是「minmax(0, tileWidth px)」：letterbox 时两侧有留白，水平居中；
+     垂直 safe center：放得下就居中，真溢出来时顶对齐，避免把第一行顶出视口。
+     overflow-y 只作亚像素兜底；几何本身应当装进容器。 */
+  justify-content: center;
   align-content: safe center;
   overflow-y: auto;
   scrollbar-width: thin;

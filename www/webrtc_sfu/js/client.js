@@ -2648,7 +2648,13 @@
     var visible = visibleTiles();
     var box = grid.getBoundingClientRect();
     var geometry = SfuLayout.gridFor(visible.length, box.width, box.height);
-    grid.style.gridTemplateColumns = 'repeat(' + geometry.columns + ', minmax(0, 1fr))';
+    /* 列宽用算出来的像素封顶，而不是无界 1fr：letterbox 时 tileWidth 小于「均分容器」，
+       1fr 会把窗格再拉回满宽，高度再次撑破。justify-content: center（CSS）吃掉两侧留白。
+       Cap each track at the computed tileWidth rather than unbounded 1fr: when letterboxing,
+       tileWidth is narrower than an equal share, and 1fr would stretch the tile back to full
+       width and blow the height again. justify-content: center (in CSS) takes the side gaps. */
+    grid.style.gridTemplateColumns =
+      'repeat(' + geometry.columns + ', minmax(0, ' + geometry.tileWidth + 'px))';
     /* 行高是 auto：窗格保持 16:9，高度由宽度推出来，写死 1fr 会把窗格拉成别的比例。 */
     /* The row height is auto: the tiles keep 16:9 and their height follows from their width,
        while a fixed 1fr would stretch them into a different ratio. */
@@ -2658,6 +2664,16 @@
        properties and the CSS reads them from there. */
     grid.style.setProperty('--sfu-tile-aspect', String(SfuLayout.TILE_ASPECT));
     grid.style.setProperty('--sfu-tile-gap', SfuLayout.TILE_GAP + 'px');
+  }
+
+  /* 一人在房时名字胶囊没有对照物，藏掉；「已静音」仍要反馈，只动 .tile-name。
+     With one tile there is no one else to label against, so hide the name pill. The mute
+     badge still has to show feedback, so only .tile-name is touched. */
+  function syncSoloNameVisibility(visibleCount) {
+    var solo = visibleCount <= 1;
+    document.querySelectorAll('.tile .tile-name').forEach(function (el) {
+      el.hidden = solo;
+    });
   }
 
   /*
@@ -2723,6 +2739,7 @@
       byID[t.id] = t.element;
       order.push(t.id);
     });
+    syncSoloNameVisibility(order.length);
 
     var view = SfuLayout.viewFor(order, session.pinned);
     /* 被 pin 的人走了：pin 状态必须一起清掉。viewFor 已经把「不在可见集合里」当成没有

@@ -67,12 +67,12 @@
    * 不是人数决定的。加上 320px 常驻侧栏之后窗格区的宽度成了变量（侧栏常驻时是视口
    * 减 320，侧栏收成抽屉时是全宽），同一串人数在不同宽度下最合适的列数并不相同。
    *
-   * 算法：列数越多，每列越窄、行数越少。CSS Grid 的 `1fr` 列宽是容器宽平均分的，
-   * 也就是**列宽由宽度定死、不能为了塞得下而把窗格压扁**——窗格保持 16:9 是这次要
-   * 保住的东西。所以唯一能动的旋钮是列数：从 1 开始往上试，取第一个「所有行加起来
-   * 不超过容器高度」的列数。列数越少每列越宽，所以第一个放得下的就是窗格最大的。
+   * 算法：列数越多，每列越窄、行数越少。渲染层按算出来的 `tileWidth` 写
+   * `minmax(0, Npx)` 列轨（不是无界 `1fr`），窗格靠 CSS `aspect-ratio` 保 16:9。
+   * 第一旋钮是列数：从 1 往上试，取第一个「行高总和不超过容器」的列数（窗格也最大）。
+   * 列数用尽仍超高时，按剩余高度反推宽度 letterbox，仍保 16:9。
    *
-   * 换句话说：容器越宽越扁，列数越多（排成几行）；容器越窄越高，列数越少（排成一列）。
+   * 换句话说：容器越宽越扁，列数越多；越窄越高，列数越少；再矮就 letterbox。
    *
    * count 是**可见窗格数**，调用方负责把 hidden 的窗格排除掉——hidden 的元素仍占
    * grid 单元格，算进去会让单人房间空出两块位置。
@@ -86,16 +86,14 @@
    * column is docked, the full width while it is a drawer), and the best column count for
    * the same head count differs from one width to the next.
    *
-   * The algorithm: more columns means narrower columns and fewer rows. A CSS Grid `1fr`
-   * column width is the container width shared out equally, so the **column width is fixed
-   * by the width and the tiles cannot be squashed to make them fit** — keeping the tiles
-   * at 16:9 is what this change has to preserve. That leaves the column count as the only
-   * lever: try 1 upwards and take the first count whose rows add up to no more than the
-   * container height. Fewer columns means wider columns, so the first one that fits is
-   * also the one with the biggest tiles.
+   * The algorithm: more columns means narrower columns and fewer rows. The renderer writes
+   * `minmax(0, Npx)` tracks from the computed `tileWidth` (not unbounded `1fr`); CSS
+   * `aspect-ratio` keeps 16:9. The first lever is column count: try 1 upwards and take the
+   * first count whose rows fit (also the biggest tiles). When even that overflows, cap
+   * width from the leftover height (letterbox), still at 16:9.
    *
-   * Put differently: the wider and flatter the container, the more columns (several rows);
-   * the narrower and taller it is, the fewer columns (one column).
+   * Put differently: wider/flatter → more columns; narrower/taller → fewer; shorter still
+   * → letterbox.
    *
    * count is the number of *visible* tiles; the caller excludes hidden ones, which still
    * occupy a grid cell and would leave two empty slots in a single-person room.
@@ -131,19 +129,23 @@
       }
     }
 
-    /* 一个列数都放不下（容器比一块窗格还矮）。取最多的列数，窗格最小，溢出时由窗格区
-       自己滚动，而不是把窗格压成一条。
-       Not even one column fits (the container is shorter than a single tile). Take the
-       most columns, which gives the smallest tiles, and let the tile area scroll rather
-       than squashing the tiles into slivers. */
+    /* 一个列数都放不下（容器比一块满宽窗格还矮）。取最多的列数把窗格压到最窄，再按
+       容器高度反推宽度（letterbox）：保住 16:9，整块装进容器，而不是靠滚动或压扁比例。
+       Not even one column fits (the container is shorter than one full-width tile). Take
+       the most columns (narrowest tiles), then cap width from the leftover height so the
+       stack letterboxes into the container at 16:9 — no scrolling, no squashed aspect. */
     if (!best) {
       var fallbackColumns = visible;
-      var fallbackWidth = Math.max(0, (width - gap * (fallbackColumns - 1)) / fallbackColumns);
+      var fallbackRows = rowsFor(visible, fallbackColumns);
+      var shareWidth = Math.max(0, (width - gap * (fallbackColumns - 1)) / fallbackColumns);
+      var heightBudget = Math.max(0, height - 1 - gap * (fallbackRows - 1));
+      var maxWidthFromHeight = (heightBudget / fallbackRows) * aspect;
+      var columnWidth = Math.min(shareWidth, maxWidthFromHeight);
       best = {
         columns: fallbackColumns,
-        rows: rowsFor(visible, fallbackColumns),
-        columnWidth: fallbackWidth,
-        rowHeight: fallbackWidth / aspect,
+        rows: fallbackRows,
+        columnWidth: columnWidth,
+        rowHeight: columnWidth / aspect,
       };
     }
 
