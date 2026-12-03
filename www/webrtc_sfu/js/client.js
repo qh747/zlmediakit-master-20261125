@@ -1686,6 +1686,8 @@
             name: name ? name.textContent : '',
             self: !!row.querySelector('.people-you'),
             muted: !!(mic && mic.classList.contains('off')),
+            quality: (row.querySelector('.people-icon[data-quality]') || {}).dataset
+              ? row.querySelector('.people-icon[data-quality]').dataset.quality : null,
           };
         }),
     };

@@ -1066,6 +1066,16 @@ async def test_grid_columns_follow_the_container(page, stack):
     view = await layout_view(page)
     assert view["columns"] == "repeat(5, minmax(0px, 1fr))", \
         "9 people in a 480px-tall window need 5 columns, got %r" % (view["columns"],)
+
+    # 算出来的几何要真的放得下：窗格区不能出现纵向滚动条。
+    # The computed geometry has to actually fit: the tile area must not scroll.
+    fits = await page.evaluate(
+        """() => {
+          const g = document.getElementById('grid');
+          return {scroll: g.scrollHeight, client: g.clientHeight};
+        }""")
+    assert fits["scroll"] <= fits["client"] + 1, \
+        "the tile area must not scroll: %r" % (fits,)
     print("ok the column count follows the container", flush=True)
 
 
@@ -1092,6 +1102,14 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert state["rows"][0]["muted"] is False, "the local mic is on: %r" % (state,)
     assert "u801" in names and "u802" in names, \
         "both remote Members are listed: %r" % (state,)
+
+    # 网络质量也在列表里。流还没到时档位是「未知」，不是「差」——所以断言的是「有一档」，
+    # 不是某一档。
+    # The connection quality is on the list too. Before the stream arrives the level is
+    # "unknown", not "poor", so the assertion is "there is a level", not a particular one.
+    for row in state["rows"][1:]:
+        assert row["quality"] is not None, \
+            "every remote Member carries a quality level: %r" % (state,)
 
     # 点名单里的一行不能切换主舞台。
     # Clicking a row of the list must not change the stage.
