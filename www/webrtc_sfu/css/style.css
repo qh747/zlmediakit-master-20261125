@@ -766,9 +766,9 @@ html[data-theme="light"] .icon-moon { display: none; }
 .sidebar-close:hover { color: var(--text); background: var(--btn); }
 
 /* 窄窗口下侧栏收成抽屉：从右侧滑出盖在窗格区上，窗格区拿回全宽。阈值 900px——
-   低于它，常驻的 320px 会把窗格区压到 580px，两列 16:9 每格只剩 285px。
-   Below 900px the column collapses into a drawer that slides in from the right over the
-   tile area, and the tile area takes the full width back. Under that threshold a docked
+   不超过它时，常驻的 320px 会把窗格区压到 580px，两列 16:9 每格只剩 285px。
+   At 900px and below the column collapses into a drawer that slides in from the right over the
+   tile area, and the tile area takes the full width back. At or below that threshold a docked
    320px column leaves the tile area 580px wide, where two 16:9 columns give each tile
    only 285px. */
 @media (max-width: 900px) {

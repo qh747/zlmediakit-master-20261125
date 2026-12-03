@@ -105,6 +105,15 @@ sslport=0
 directProxy=1
 [rtc]
 port={rtc_port}
+# tcpPort 也要给。媒体面默认的 8000 是硬编码在 config.ini 里的，只改 port 不改它，
+# 于是那个 TCP 监听仍然占着 8000：机器上只要有别的东西占了它，媒体面就会
+# 「Listen on :: 8000 failed」然后整个退出，而失败落在用例看不见的地方（入会拿到
+# connection refused）。
+# tcpPort needs one too. The media plane's default 8000 is hardcoded in config.ini, so
+# changing only port leaves that TCP listener on 8000: anything else holding it makes the
+# media plane fail with "Listen on :: 8000 failed" and exit, and the failure lands where
+# the test cannot see it (the join comes back as connection refused).
+tcpPort={rtc_tcp_port}
 # externIP 必须显式给。不给时媒体面从本机网卡推导候选地址，在回环环境下会得出
 # 1.0.0.127 这类无效地址（实测，见 tests/integration/test_web_frontend.py 的注释），
 # 浏览器连不上，ICE 永远停在 new，页面表现为「入会成功但没有任何画面」。
@@ -121,6 +130,8 @@ externIP=127.0.0.1
 # where the test cannot see it: the join request comes back as connection refused.
 [srt]
 port={srt_port}
+[rtp_proxy]
+port={rtp_proxy_port}
 """
 
 # 信令服务的配置。信令服务只从 ini 读配置（ADR-0006），所以这里写的是 ini 而不是
@@ -167,7 +178,9 @@ class Stack:
         self.rtsp_port = free_port()
         self.rtmp_port = free_port()
         self.rtc_port = free_port()
+        self.rtc_tcp_port = free_port()
         self.srt_port = free_port()
+        self.rtp_proxy_port = free_port()
         self.signal_port = free_port()
         self.hook_base = "http://127.0.0.1:%d" % self.signal_port
         self.media_binary = media_binary
@@ -181,7 +194,9 @@ class Stack:
             rtsp_port=self.rtsp_port,
             rtmp_port=self.rtmp_port,
             rtc_port=self.rtc_port,
+            rtc_tcp_port=self.rtc_tcp_port,
             srt_port=self.srt_port,
+            rtp_proxy_port=self.rtp_proxy_port,
             hook=self.hook_base,
         )
         cfg_path = self.work / "config.ini"
@@ -418,6 +433,11 @@ async def seat_tiles(page):
     has_picture is whether a video element is visible, which is the page's own answer
     to "am I showing a picture or a placeholder" — asserting a computed style instead
     would test the CSS rather than the decision.
+
+    The lookup is document-wide, not scoped to #grid: with exactly two people the layout
+    is one big window plus one corner window, so the remote tile is not in the grid at
+    all. "Where the tile sits" is asserted separately, through __sfuTestView()'s
+    gridIDs / stageIDs / stripIDs.
     """
     return await page.evaluate("""() => {
       const out = {};
@@ -462,6 +482,17 @@ async def test_second_joiner_appears_on_first(page, stack, context, browser):
         seat = list(tiles.values())[0]
         assert seat["name"] == USER_ID + "-b", \
             "expected the newcomer's name, got %r" % (seat["name"],)
+
+        # 窗格存在还不够，它得被摆在某个容器里。存在性按文档范围查（两个人时窗格不在
+        # 网格里），位置由视图钩子说。
+        # Existence is not enough: the tile has to be laid out somewhere. Existence is
+        # looked up document-wide (with two people the tile is not in the grid); where it
+        # sits is what the view hook reports.
+        view = await layout_view(page)
+        placed = set(view["gridIDs"]) | set(view["stageIDs"]) | set(view["stripIDs"])
+        assert placed, "the newcomer must be laid out somewhere: %r" % (view,)
+        assert len(placed) == 2, \
+            "the newcomer and the local preview must both be on screen: %r" % (view,)
 
         # A placeholder rather than a black box while the source has not registered or
         # no video has arrived. Either the hint says so or the placeholder is visible.
@@ -1450,6 +1481,7 @@ async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
     assert state["tab"] == "people", "the participants pane must be selected at start: %r" % (state,)
     assert state["panelOpen"] is False, "the chat pane must be hidden at start: %r" % (state,)
     assert state["dotHidden"] is True, "no dot at start: %r" % (state,)
+    assert state["tabDotHidden"] is True, "no dot on the chat tab at start: %r" % (state,)
     assert state["title"] == "e2e-room - 会议", \
         "the title carries the room and no prefix: %r" % (state,)
 
@@ -1484,6 +1516,8 @@ async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
 
     assert state["unread"] is True, "a message on a closed panel is unread: %r" % (state,)
     assert state["dotHidden"] is False, "the dot must appear: %r" % (state,)
+    assert state["tabDotHidden"] is False, \
+        "the chat tab must carry the dot too: %r" % (state,)
     assert state["title"] == "● e2e-room - 会议", \
         "the title gains the prefix: %r" % (state,)
     assert "1" not in state["title"], "the prefix carries no count: %r" % (state,)
@@ -1515,6 +1549,7 @@ async def test_opening_the_panel_clears_the_dot_and_prefix(page, stack):
 
     assert after["unread"] is False, "opening clears unread: %r" % (after,)
     assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
+    assert after["tabDotHidden"] is True, "the tab dot goes away too: %r" % (after,)
     assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
     print("ok opening the panel clears the dot and prefix", flush=True)
 
@@ -1562,6 +1597,7 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
     after = await chat_state(page)
     assert after["unread"] is False, "regaining focus clears it: %r" % (after,)
     assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
+    assert after["tabDotHidden"] is True, "the tab dot goes away too: %r" % (after,)
     assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
     print("ok an open but blurred panel still counts as unread", flush=True)
 

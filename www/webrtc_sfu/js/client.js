@@ -108,10 +108,10 @@
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
 
   /*
-   * 窄窗口下侧栏收成抽屉。阈值 900px：低于它，常驻的 320px 会把窗格区压到 580px，
+   * 窄窗口下侧栏收成抽屉。阈值 900px：不超过它时，常驻的 320px 会把窗格区压到 580px，
    * 两列 16:9 每格只剩 285px，画面就挤了。
    *
-   * Below 900px the column collapses into a drawer. Under that threshold a docked 320px
+   * At 900px and below the column collapses into a drawer. At or below that threshold a docked 320px
    * column leaves the tile area 580px wide, where two 16:9 columns give each tile only
    * 285px and the picture gets cramped.
    */
@@ -1231,6 +1231,14 @@
       var level = SfuQuality.fromInbound(report);
       paintQuality(tile, level);
     });
+
+    /* 侧栏里的质量列跟着一起更新。侧栏只在布局重排时重画，而质量每 5 秒变一次，
+       所以这里必须自己叫一次——否则名单里的档位会一直停在布局重排那一刻的值。
+       The column's quality column is updated here too. The column is only repainted on a
+       layout change while the quality moves every five seconds, so it has to ask for a
+       repaint itself — otherwise the listed level stays frozen at whatever it was when the
+       layout last changed. */
+    renderSidebar();
   }
 
   /*
