@@ -399,6 +399,93 @@ def check_seat_bind_api(work, http_port, secret):
     print('seat bind lifecycle ok (bind/info/replay/rebind/invalid/unbind/token)')
 
 
+def check_sfu_close_stream(http_port, secret, server_proc):
+    """Bound seats + /index/api/close_stream: transport tears down without crashing.
+
+    Covers the shutdown path that clears the seat table after a declarative bind.
+    close_stream already hops onto the owner poller in WebApi; this locks the
+    observable contract (info fails or shows vacant seats; MediaServer stays up).
+    """
+    api_base = 'http://127.0.0.1:%d' % http_port
+    members = {}
+    for user in ('alice', 'bob'):
+        api = '%s/index/api/webrtc?type=sfu&app=room1&stream=%s&secret=%s' % (
+            api_base, user, secret)
+        resp = post_sdp(api, make_sfu_offer())
+        assert resp['code'] == 0, 'type=sfu should succeed for %s: %s' % (user, resp)
+        members[user] = resp
+
+    bind_api = '%s/index/api/webrtc_sfu_bind?secret=%s' % (api_base, secret)
+    info_api = '%s/index/api/webrtc_sfu_info?secret=%s' % (api_base, secret)
+    alice_id = members['alice']['id']
+    echo = post_json(bind_api, {
+        'id': alice_id,
+        'seats': [{'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                   'rtp_id': 'bob', 'stream': 'bob'}],
+    })
+    assert echo['code'] == 0, 'bind before close_stream should succeed: %s' % echo
+
+    close_api = (
+        '%s/index/api/close_stream?schema=rtsp&vhost=__defaultVhost__'
+        '&app=room1&stream=alice&force=1&secret=%s' % (api_base, secret)
+    )
+    with urllib.request.urlopen(close_api, timeout=5) as response:
+        closed = json.load(response)
+    assert closed.get('code') == 0, 'close_stream should succeed: %s' % closed
+
+    # close_stream posts onto the owner poller; wait briefly for onShutdown to run
+    info = None
+    for _ in range(50):
+        assert server_proc.poll() is None, 'MediaServer must stay alive during close_stream'
+        info = post_json(info_api, {'id': alice_id})
+        if info.get('code') != 0:
+            break
+        seats = info.get('seats') or []
+        if not any(s.get('bound') or s.get('rtp_id') for s in seats):
+            break
+        time.sleep(0.05)
+    assert info is not None
+    assert info.get('code') != 0 or not any(
+        s.get('bound') or s.get('rtp_id') for s in (info.get('seats') or [])
+    ), 'after close_stream the seat table must be gone or vacant: %s' % info
+    assert server_proc.poll() is None, 'MediaServer must still be alive after close_stream'
+    # Server still serves API (not a zombie process that merely has not exited)
+    with urllib.request.urlopen(
+            '%s/index/api/getMediaList?secret=%s' % (api_base, secret), timeout=5) as response:
+        assert json.load(response).get('code') == 0, 'getMediaList must still work'
+    print('sfu close_stream ok (bound seats cleared, process alive)')
+
+
+def check_sfu_bad_offer(http_port, secret, server_proc):
+    """Unparseable type=sfu offer: error response, no usable transport left behind."""
+    api_base = 'http://127.0.0.1:%d' % http_port
+    api = ('%s/index/api/webrtc?type=sfu&app=room1&stream=bad_offer_user&secret=%s'
+           % (api_base, secret))
+    # Non-empty body that is not a valid SDP session: hits getAnswerSdp's parse path,
+    # which calls onShutdown from the signaling thread (the cross-thread case in the fix).
+    bad = post_sdp(api, 'this is not a session description\r\n')
+    assert bad.get('code') != 0, 'unparseable offer must fail: %s' % bad
+    assert not bad.get('id'), 'failed negotiate must not expose a transport id: %s' % bad
+    assert not bad.get('sdp'), 'failed negotiate must not expose an answer: %s' % bad
+
+    # Give a deferred safeShutdown (after the fix) one poller turn to finish.
+    for _ in range(50):
+        assert server_proc.poll() is None, 'MediaServer must stay alive on bad offer'
+        time.sleep(0.05)
+        # Same stream must be claimable again: leftover ownership would block re-join.
+        retry = post_sdp(api, make_sfu_offer())
+        if retry.get('code') == 0 and retry.get('id'):
+            # Clean up the successful re-join so later checks are not polluted.
+            delete_api = '%s/index/api/delete_webrtc?id=%s&token=%s' % (
+                api_base, retry['id'], retry['token'])
+            status, _body = request_status(delete_api, 'DELETE')
+            assert status == 200, 'cleanup DELETE after re-join should succeed: %s' % status
+            print('sfu bad offer ok (error response, stream reclaimable)')
+            return
+    raise AssertionError(
+        'after a bad offer the same stream must become joinable again; last retry: %s' % retry)
+
+
 def run_hook_server(state, hits):
     """Minimal on_sfu_bind hook endpoint. `state['err']` decides the verdict, so the
     test can flip deny/allow without restarting the server. Runs in a daemon thread."""
@@ -558,8 +645,11 @@ def main():
 
         try:
             http_port = start_server(server, cfg, work, start)
+            server_proc = processes[-1]
             check_sfu_answer(http_port, secret)
             check_seat_bind_api(work, http_port, secret)
+            check_sfu_close_stream(http_port, secret, server_proc)
+            check_sfu_bad_offer(http_port, secret, server_proc)
             check_sfu_bind_auth(server, cfg, work, start)
         finally:
             for process in processes:
