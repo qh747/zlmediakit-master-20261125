@@ -1103,6 +1103,13 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert "u801" in names and "u802" in names, \
         "both remote Members are listed: %r" % (state,)
 
+    # 列表里不出现「主持」与「共享屏幕」：模型里没有这两个概念，写上去是假信息。
+    # The list carries no "host" and no "sharing" marker: the model has neither concept,
+    # so showing them would be inventing information.
+    for row in state["rows"]:
+        assert "主持" not in row["text"], "no invented host badge: %r" % (state,)
+        assert "共享" not in row["text"], "no invented sharing badge: %r" % (state,)
+
     # 网络质量也在列表里。流还没到时档位是「未知」，不是「差」——所以断言的是「有一档」，
     # 不是某一档。
     # The connection quality is on the list too. Before the stream arrives the level is
@@ -1206,6 +1213,11 @@ async def test_clicking_a_grid_tile_pins_it(page, stack):
     before = await layout_view(page)
     assert before["pinned"] is None, "nothing is pinned at start: %r" % (before,)
 
+    # 入会那一下会发一帧 offer，所以这里比的是「点之前」与「点之后」的差，不是绝对值。
+    # Joining sends one offer frame, so what matters is the difference across the click,
+    # not the absolute count.
+    frames_before = await page.evaluate("() => window.__sfuTestWsSent()")
+
     clicked = await page.evaluate("() => window.__sfuTestClickTile('201')")
     assert clicked is True, "the tile must exist to be clicked"
     after = await layout_view(page)
@@ -1218,6 +1230,15 @@ async def test_clicking_a_grid_tile_pins_it(page, stack):
     assert after["stageViewHidden"] is False, "pinned shows the stage view: %r" % (after,)
     count = await page.evaluate("() => window.__sfuNegotiationCount")
     assert count == 1, "pinning must not renegotiate, got %r" % (count,)
+
+    # pin 是纯本地状态：不发任何报文。光看协商次数不够——pin 完全可能走一条不碰 SDP 的
+    # 报文，所以这里数协议帧。
+    # The pin is local state and sends no message. A steady negotiation count is not
+    # enough: a pin could travel in a frame that never touches the SDP, so the frames are
+    # counted here.
+    frames_after = await page.evaluate("() => window.__sfuTestWsSent()")
+    assert frames_after == frames_before, \
+        "pinning must not send a frame, got %r before and %r after" % (frames_before, frames_after)
     print("ok clicking a grid tile pins it", flush=True)
 
 

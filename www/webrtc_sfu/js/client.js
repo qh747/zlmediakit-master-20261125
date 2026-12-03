@@ -1650,6 +1650,11 @@
     };
   };
 
+  /* 测试钩子：已经发出的协议帧数（不含 ping）。 */
+  window.__sfuTestWsSent = function () {
+    return sentFrames;
+  };
+
   /* 测试钩子：按服务端会发出的帧形状喂一条消息给接收路径。存在的理由是集成测试里两个
      浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上（见设计文档 §9 末尾）。
      这里走的是 onmessage 会走的那条函数，只是绕开了传输层。
@@ -1684,6 +1689,7 @@
           return {
             id: row.dataset.id || '',
             name: name ? name.textContent : '',
+            text: row.textContent || '',
             self: !!row.querySelector('.people-you'),
             muted: !!(mic && mic.classList.contains('off')),
             quality: (row.querySelector('.people-icon[data-quality]') || {}).dataset
@@ -2103,10 +2109,10 @@
     window.__sfuNegotiationCount += 1;
     window.__sfuTrackInfo.offerMids = accept.layout.mids.map(function (m) { return m.mid; });
 
-    session.ws.send(JSON.stringify({
+    sendFrame({
       method: 'offer',
       sdp: pc.localDescription.sdp,
-    }));
+    });
   }
 
   /*
@@ -2961,6 +2967,25 @@
   }
 
   /* ---------------- 信令 ---------------- */
+
+  /*
+   * 发出去的协议帧数（不含保活 ping）。
+   *
+   * 存在的理由是「pin 是纯本地状态，不发送任何报文」这条要求要能验证：光看协商次数
+   * 不增长不够——pin 完全可能走一条不碰 SDP 的报文。计数把这件事变成可断言的。
+   *
+   * The number of protocol frames sent, keepalive pings excluded.
+   *
+   * It exists so that "the pin is local state and sends no message" can be asserted: a
+   * steady negotiation count is not enough, because a pin could perfectly well travel in a
+   * frame that never touches the SDP. The counter makes it observable.
+   */
+  var sentFrames = 0;
+
+  function sendFrame(frame) {
+    sentFrames += 1;
+    session.ws.send(JSON.stringify(frame));
+  }
 
   function connect(roomID, userID, token) {
     var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
