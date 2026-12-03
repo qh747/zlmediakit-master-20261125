@@ -29,7 +29,7 @@ tab）。窄于 900px 时常驻栏收成从右侧滑出的抽屉，窗格区拿�
 ## Consequences
 
 - 窗格区的宽度跟着侧栏是否常驻而变，所以列数必须按容器尺寸算，不能再写死。`layout.js` 的
-  `gridFor` 因此从 `gridFor(count)` 变成 `gridFor(count, width, height, opts)`，纯函数不变，
+  `gridFor` 因此从 `gridFor(count)` 变成 `gridFor(count, width, height)`，纯函数不变，
   但要多读两个数。
 - 行高从 `1fr` 变成 `auto`：窗格保持 16:9，高度由宽度推出来，写死 `1fr` 会把窗格拉成别的比例。
 - 聊天从浮层变成侧栏的一个 tab，于是「聊天是不是开着」这个状态从二值（开/关）变成「侧栏选中

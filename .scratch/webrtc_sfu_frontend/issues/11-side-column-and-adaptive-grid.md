@@ -80,7 +80,7 @@ Blueprint：[prototype-notes.md](../prototype-notes.md) 的 B 变体 + 皮肤 1�
 `.people-list` / `.people-row` 等；`@media (max-width: 900px)` 里 `.sidebar` 变成从右侧滑出的抽屉。
 
 **`www/webrtc_sfu/js/layout.js`** — 删掉写死的 `columnsFor(count)`；`gridFor` 的签名变成
-`gridFor(count, width, height, opts)`，返回 `{columns, rows, tileWidth, tileHeight, emptySlots}`。
+`gridFor(count, width, height)`，返回 `{columns, rows, tileWidth, tileHeight, emptySlots}`。
 算法：从 1 开始往上试列数，取第一个「所有行加起来不超过容器高度」的列数。列数越少每列越宽，
 所以第一个放得下的就是窗格最大的。新增导出 `TILE_ASPECT`（16/9）与 `TILE_GAP`（12）——这两个数
 只有一份来源，渲染层把它们写成 CSS 自定义属性，窗格的 `aspect-ratio` 与网格的 `gap` 从那儿读。
