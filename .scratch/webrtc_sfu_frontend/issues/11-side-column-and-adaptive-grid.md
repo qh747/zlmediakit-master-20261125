@@ -103,6 +103,10 @@ Blueprint：[prototype-notes.md](../prototype-notes.md) 的 B 变体 + 皮肤 1�
 列数用例改名并加了「换矮窗口列数跟着变」；新增四条用例（参会者列表、视图切换、窄窗抽屉、被 pin 者离开后不留陈旧 pin）；
 `rows` 的期望值从 `repeat(3, minmax(0px, 1fr))` 改成 `repeat(3, auto)`。
 
+另外给三条原先只有间接覆盖的验收项补上直接断言：窗格区不出现纵向滚动（比较 `grid` 的
+`scrollHeight` 与 `clientHeight`）；参会者列表每一行都带网络质量档位；名单里不出现「主持」
+与「共享屏幕」。
+
 ## 踩到的坑
 
 **1. 窗格区的宽度是变量，列数不能写死。** 侧栏常驻时窗格区是「视口减 320px」，侧栏收成抽屉
@@ -147,8 +151,12 @@ return 了）。这不是设计，是运气。实测把委托改成认 `.people-
 `window.__sfuTestChat()` 的 `open` 换成 `tab`，`panelOpen` 的含义从「有 .open 类」换成「聊天
 面板可见」，另加 `tabDotHidden`（侧栏 tab 上的红点）。
 
-新增 `window.__sfuTestSidebar()`：`{tab, narrow, drawerOpen, peopleCount, rows:[{id, name, self,
-muted}]}`。断言读它而不是数 DOM：数 DOM 会依赖元素顺序，而顺序是实现细节。
+新增 `window.__sfuTestSidebar()`：`{tab, narrow, drawerOpen, peopleCount, rows:[{id, name, text,
+self, muted, quality}]}`。断言读它而不是数 DOM：数 DOM 会依赖元素顺序，而顺序是实现细节。
+
+新增 `window.__sfuTestWsSent()`：已经发出的协议帧数（不含保活 ping）。存在的理由是「pin 是纯
+本地状态，不发送任何报文」这条要求要能验证：光看协商次数不增长不够——pin 完全可能走一条不碰
+SDP 的报文。断言比的是点窗格前后帧数的差，不是绝对值（入会那一下会发一帧 offer）。
 
 ## 反向验证
 
