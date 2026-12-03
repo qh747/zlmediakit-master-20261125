@@ -308,16 +308,13 @@ void WebRtcSfuTransport::onStartWebRTC() {
     if (canRecvRtp() && _uplink_src) {
         _uplink_src->setSdp(_answer_sdp->toRtspSdp());
     }
-    {
-        // MediaTrack 在上面的基类调用里才建好（需要 DTLS 完成）。座位若在协商后、
-        // DTLS 完成前就绑定，那时挂不上 reader，这里统一补挂。
-        // MediaTrack objects are only created by the base-class call above, which needs
-        // DTLS to complete. A seat bound after negotiation but before DTLS completes could
-        // not attach its readers back then, so they are all attached here.
-        std::lock_guard<std::mutex> lock(_seats_mtx);
-        for (auto &pr : _seats) {
-            attachReadersLocked(pr.second);
-        }
+    // MediaTrack 在上面的基类调用里才建好（需要 DTLS 完成）。座位若在协商后、
+    // DTLS 完成前就绑定，那时挂不上 reader，这里统一补挂。
+    // MediaTrack objects are only created by the base-class call above, which needs
+    // DTLS to complete. A seat bound after negotiation but before DTLS completes could
+    // not attach its readers back then, so they are all attached here.
+    for (auto &pr : _seats) {
+        attachReadersLocked(pr.second);
     }
 }
 
@@ -359,17 +356,25 @@ void WebRtcSfuTransport::OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTra
 }
 
 void WebRtcSfuTransport::onShutdown(const SockException &ex) {
-    {
-        // 连接关闭时解绑全部下行座位：断开 reader 并通知校正器，再清表
-        // On connection close, unbind every downlink seat: detach the readers, notify
-        // the corrector, then clear the table
-        NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
-        std::lock_guard<std::mutex> lock(_seats_mtx);
-        for (auto &pr : _seats) {
-            detachSeatLocked(pr.second);
-        }
-        _seats.clear();
+    // 座位表只在 transport 自己的 poller 线程上读写。基类在 SDP 解析失败时会从信令线程
+    // 直接调用本函数，C API mk_media_source_close 也会从调用方线程经 close() 进来，
+    // 所以不在本线程时先切回 poller。
+    // The seat table is only read and written on this transport's own poller thread. The
+    // base class calls this directly from the signaling thread on SDP parse failure, and
+    // the C API mk_media_source_close reaches close() on the caller's thread, so hop back
+    // onto the poller when we are not already there.
+    if (!getPoller()->isCurrentThread()) {
+        safeShutdown(ex);
+        return;
     }
+    // 连接关闭时解绑全部下行座位：断开 reader 并通知校正器，再清表
+    // On connection close, unbind every downlink seat: detach the readers, notify
+    // the corrector, then clear the table
+    NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
+    for (auto &pr : _seats) {
+        detachSeatLocked(pr.second);
+    }
+    _seats.clear();
     _uplink_src = nullptr;
     WebRtcTransportImp::onShutdown(ex);
 }
@@ -539,7 +544,6 @@ void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, bool regis
     // deregistration detaches the readers and drops the cache. Neither re-logs source_switch,
     // which already happened at bindSeats time. The one exception is resolving a *different*
     // source instance, which is a real source switch; see reconcileSeatLocked.
-    std::lock_guard<std::mutex> lock(_seats_mtx);
     for (auto &pr : _seats) {
         if (pr.second.stream == tuple.stream) {
             reconcileSeatLocked(pr.first, pr.second, regist);
@@ -774,98 +778,94 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
     }
 
     Json::Value result(Json::arrayValue);
-    {
-        std::lock_guard<std::mutex> lock(_seats_mtx);
 
-        // 3. 按差量应用：只动新增/变化/需解绑的座位，未变的座位不触碰
-        // 3. Apply as a diff: only added, changed and to-be-unbound seats are touched;
-        // unchanged seats are left alone
-        std::set<std::string> wanted;
-        for (auto &d : desired) {
-            wanted.insert(d.seat_id);
-            auto it = _seats.find(d.seat_id);
-            // 差量判定只看声明，不看源：源是否已解析由注册事件驱动，与调用方的意图无关。
-            // 若把源纳入比较，一次源注销就会让整张表看起来"变了"，逐座位重打 source_switch。
-            // The diff compares declarations only, never the source: whether a source is
-            // resolved is driven by registration events, not by the caller's intent.
-            // Folding the source into the comparison would make one deregistration look
-            // like a change on every seat and re-log source_switch for each of them.
-            bool unchanged = it != _seats.end()
-                             && it->second.rtp_id == d.rtp_id
-                             && it->second.video_mid == d.video_mid
-                             && it->second.audio_mid == d.audio_mid
-                             && it->second.stream == d.stream;
-            if (unchanged) {
-                // 声明没变，但源可能在此期间注册或重建了。交给与注册事件同一条对账路径，
-                // 免得两处各写一遍"解析 + 挂读"并且规则分叉。
-                // The declaration is unchanged, but the source may have registered or been
-                // recreated meanwhile. Hand it to the same reconciliation path the
-                // registration event uses, so "resolve then attach" is not written twice
-                // with drifting rules.
-                reconcileSeatLocked(it->first, it->second, true);
-                continue;
-            }
-
-            // 先拆旧的，再挂新的；m-line 保持 sendonly，只是不再有包
-            // Tear down the old binding before attaching the new one; the m-line stays
-            // sendonly, it simply stops carrying packets
-            if (it != _seats.end()) {
-                detachSeatLocked(it->second);
-            }
-
-            SeatBinding binding;
-            binding.rtp_id = d.rtp_id;
-            binding.video_mid = d.video_mid;
-            binding.audio_mid = d.audio_mid;
-            binding.stream = d.stream;
-            // 源切换在 bind 时刻生效，不是等首包到达才生效；解绑同样要重置基准，
-            // 这样下一次绑定源的首包才会被当作一次新的源切换。
-            // The switch takes effect at bind time, not when the first packet arrives.
-            // Unbinding resets the baseline the same way, so the first packet of the next
-            // bound source is treated as a fresh source switch.
-            WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
-            switchSeatTracksLocked(binding, binding.rtp_id);
-            binding.source = resolveSeatSource(_media_info, binding.stream);
-            // 先入表再挂读：onRoomSourceChanged 只在表里找座位，
-            // 顺序颠倒会让“源注册时补挂”找不到这个刚绑定的座位
-            // Insert into the table before attaching readers: onRoomSourceChanged only
-            // searches the table, so reversing the order would hide this freshly bound
-            // seat from the late source-registration attach
-            auto &stored = _seats[d.seat_id] = std::move(binding);
-            attachReadersLocked(stored);
+    // 3. 按差量应用：只动新增/变化/需解绑的座位，未变的座位不触碰
+    // 3. Apply as a diff: only added, changed and to-be-unbound seats are touched;
+    // unchanged seats are left alone
+    std::set<std::string> wanted;
+    for (auto &d : desired) {
+        wanted.insert(d.seat_id);
+        auto it = _seats.find(d.seat_id);
+        // 差量判定只看声明，不看源：源是否已解析由注册事件驱动，与调用方的意图无关。
+        // 若把源纳入比较，一次源注销就会让整张表看起来"变了"，逐座位重打 source_switch。
+        // The diff compares declarations only, never the source: whether a source is
+        // resolved is driven by registration events, not by the caller's intent.
+        // Folding the source into the comparison would make one deregistration look
+        // like a change on every seat and re-log source_switch for each of them.
+        bool unchanged = it != _seats.end()
+                         && it->second.rtp_id == d.rtp_id
+                         && it->second.video_mid == d.video_mid
+                         && it->second.audio_mid == d.audio_mid
+                         && it->second.stream == d.stream;
+        if (unchanged) {
+            // 声明没变，但源可能在此期间注册或重建了。交给与注册事件同一条对账路径，
+            // 免得两处各写一遍"解析 + 挂读"并且规则分叉。
+            // The declaration is unchanged, but the source may have registered or been
+            // recreated meanwhile. Hand it to the same reconciliation path the
+            // registration event uses, so "resolve then attach" is not written twice
+            // with drifting rules.
+            reconcileSeatLocked(it->first, it->second, true);
+            continue;
         }
 
-        // 4. 未出现在整表里的已绑定座位视为空置
-        // 4. Any bound seat absent from the declared table is treated as vacant
-        for (auto it = _seats.begin(); it != _seats.end();) {
-            if (wanted.count(it->first)) {
-                ++it;
-                continue;
-            }
+        // 先拆旧的，再挂新的；m-line 保持 sendonly，只是不再有包
+        // Tear down the old binding before attaching the new one; the m-line stays
+        // sendonly, it simply stops carrying packets
+        if (it != _seats.end()) {
             detachSeatLocked(it->second);
-            it = _seats.erase(it);
         }
 
-        // 5. 回显应用结果
-        // 5. Echo the applied result
-        for (auto &d : desired) {
-            auto it = _seats.find(d.seat_id);
-            Json::Value item;
-            if (it != _seats.end()) {
-                fillSeatState(item, d.seat_id, it->second.rtp_id, it->second.stream,
-                              (bool)it->second.source.lock());
-            } else {
-                fillSeatState(item, d.seat_id, "", "", false);
-            }
-            result.append(std::move(item));
+        SeatBinding binding;
+        binding.rtp_id = d.rtp_id;
+        binding.video_mid = d.video_mid;
+        binding.audio_mid = d.audio_mid;
+        binding.stream = d.stream;
+        // 源切换在 bind 时刻生效，不是等首包到达才生效；解绑同样要重置基准，
+        // 这样下一次绑定源的首包才会被当作一次新的源切换。
+        // The switch takes effect at bind time, not when the first packet arrives.
+        // Unbinding resets the baseline the same way, so the first packet of the next
+        // bound source is treated as a fresh source switch.
+        WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
+        switchSeatTracksLocked(binding, binding.rtp_id);
+        binding.source = resolveSeatSource(_media_info, binding.stream);
+        // 先入表再挂读：onRoomSourceChanged 只在表里找座位，
+        // 顺序颠倒会让“源注册时补挂”找不到这个刚绑定的座位
+        // Insert into the table before attaching readers: onRoomSourceChanged only
+        // searches the table, so reversing the order would hide this freshly bound
+        // seat from the late source-registration attach
+        auto &stored = _seats[d.seat_id] = std::move(binding);
+        attachReadersLocked(stored);
+    }
+
+    // 4. 未出现在整表里的已绑定座位视为空置
+    // 4. Any bound seat absent from the declared table is treated as vacant
+    for (auto it = _seats.begin(); it != _seats.end();) {
+        if (wanted.count(it->first)) {
+            ++it;
+            continue;
         }
+        detachSeatLocked(it->second);
+        it = _seats.erase(it);
+    }
+
+    // 5. 回显应用结果
+    // 5. Echo the applied result
+    for (auto &d : desired) {
+        auto it = _seats.find(d.seat_id);
+        Json::Value item;
+        if (it != _seats.end()) {
+            fillSeatState(item, d.seat_id, it->second.rtp_id, it->second.stream,
+                          (bool)it->second.source.lock());
+        } else {
+            fillSeatState(item, d.seat_id, "", "", false);
+        }
+        result.append(std::move(item));
     }
     return result;
 }
 
 Json::Value WebRtcSfuTransport::getSeatInfoListOnTransportThread() {
     Json::Value result(Json::arrayValue);
-    std::lock_guard<std::mutex> lock(_seats_mtx);
     for (auto &pr : _seats) {
         auto &binding = pr.second;
         Json::Value item;

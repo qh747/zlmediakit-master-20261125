@@ -12,7 +12,6 @@
 #define ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
 
 #include <map>
-#include <mutex>
 #include "WebRtcTransport.h"
 #include "Rtsp/RtspMediaSource.h"
 
@@ -154,22 +153,27 @@ private:
                        const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option);
 
 protected:
-    // 下行座位表：seat_id -> 一对 m-line 与当前绑定源
-    // Downlink seat table: seat_id -> an m-line pair and its currently bound source
-    std::mutex _seats_mtx;
+    // 下行座位表：seat_id -> 一对 m-line 与当前绑定源。
+    // 所有读写只在 transport poller 线程进行，不加锁：转发回调在同线程上无锁地读
+    // MediaTrack::rtp_id，串行化靠 poller，不靠互斥量。
+    // Downlink seat table: seat_id -> an m-line pair and its currently bound source.
+    // All reads and writes happen only on the transport poller thread, with no mutex:
+    // the forward callback reads MediaTrack::rtp_id lock-free on that same thread, so
+    // serialization comes from the poller, not a lock.
     std::map<std::string /*seat_id*/, SeatBinding> _seats;
 
 private:
-    // 置一个座位两条 track 的 rtp_id 并通知校正器建立新基准；调用方须持有 _seats_mtx
+    // 置一个座位两条 track 的 rtp_id 并通知校正器建立新基准；调用方须在 transport poller 线程调用
     // Set both tracks' rtp_id for a seat and signal the corrector for a new baseline;
-    // the caller must hold _seats_mtx
+    // the caller must invoke this on the transport poller thread
     void switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id);
-    // 断开一个座位的读取并通知校正器换源；调用方须持有 _seats_mtx
-    // Detach a seat's readers and signal the corrector; the caller must hold _seats_mtx
+    // 断开一个座位的读取并通知校正器换源；调用方须在 transport poller 线程调用
+    // Detach a seat's readers and signal the corrector; the caller must invoke this on
+    // the transport poller thread
     void detachSeatLocked(SeatBinding &binding);
-    // 给一个座位挂上源的 video/audio 读取（源尚未解析或无 ring 时跳过）；调用方须持有 _seats_mtx
+    // 给一个座位挂上源的 video/audio 读取（源尚未解析或无 ring 时跳过）；调用方须在 transport poller 线程调用
     // Attach the source's video/audio readers to a seat (skipped when the source is not
-    // resolved yet or has no ring); the caller must hold _seats_mtx
+    // resolved yet or has no ring); the caller must invoke this on the transport poller thread
     void attachReadersLocked(SeatBinding &binding);
     // 源注册/注销时按 tuple 对账：注册则重新解析并补挂，注销则断开并清缓存
     // Reconcile seats against a source registration/deregistration, matched by tuple:
@@ -181,11 +185,11 @@ private:
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
     Json::Value getSeatInfoListOnTransportThread();
     // 对账单个座位。regist 为 true 表示源刚注册、false 表示源已注销：后者断开并清缓存，
-    // 前者重新解析并在实例变化时按一次换源处理。调用方须持有 _seats_mtx
+    // 前者重新解析并在实例变化时按一次换源处理。调用方须在 transport poller 线程调用
     // Reconcile one seat. regist == true means the source just registered and false means it
     // deregistered: the latter detaches and drops the cache, the former re-resolves and treats
-    // a changed instance as one source switch. The caller must hold _seats_mtx.
-    // seat_id only names the seat in the reconcile source_switch log line.
+    // a changed instance as one source switch. The caller must invoke this on the transport
+    // poller thread. seat_id only names the seat in the reconcile source_switch log line.
     void reconcileSeatLocked(const std::string &seat_id, SeatBinding &binding, bool regist);
 
 private:

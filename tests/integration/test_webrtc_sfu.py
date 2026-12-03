@@ -399,12 +399,14 @@ def check_seat_bind_api(work, http_port, secret):
     print('seat bind lifecycle ok (bind/info/replay/rebind/invalid/unbind/token)')
 
 
-def check_sfu_close_stream(http_port, secret, server_proc):
-    """Bound seats + /index/api/close_stream: transport tears down without crashing.
+def check_sfu_shutdown_with_seats(http_port, secret, server_proc):
+    """Bound seats + DELETE delete_webrtc: seat table is gone, MediaServer stays up.
 
-    Covers the shutdown path that clears the seat table after a declarative bind.
-    close_stream already hops onto the owner poller in WebApi; this locks the
-    observable contract (info fails or shows vacant seats; MediaServer stays up).
+    The SDP-only suite never publishes RTP, so the uplink MediaSource is never
+    regist()'d and /index/api/close_stream cannot find it. The close_stream path
+    is covered in test_webrtc_sfu_dtls.py once real media has registered the
+    source. Here delete_webrtc is the HTTP-reachable shutdown that still clears
+    a populated seat table (safeShutdown → onShutdown).
     """
     api_base = 'http://127.0.0.1:%d' % http_port
     members = {}
@@ -423,37 +425,28 @@ def check_sfu_close_stream(http_port, secret, server_proc):
         'seats': [{'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
                    'rtp_id': 'bob', 'stream': 'bob'}],
     })
-    assert echo['code'] == 0, 'bind before close_stream should succeed: %s' % echo
+    assert echo['code'] == 0, 'bind before shutdown should succeed: %s' % echo
 
-    close_api = (
-        '%s/index/api/close_stream?schema=rtsp&vhost=__defaultVhost__'
-        '&app=room1&stream=alice&force=1&secret=%s' % (api_base, secret)
-    )
-    with urllib.request.urlopen(close_api, timeout=5) as response:
-        closed = json.load(response)
-    assert closed.get('code') == 0, 'close_stream should succeed: %s' % closed
+    delete_api = '%s/index/api/delete_webrtc?id=%s&token=%s' % (
+        api_base, alice_id, members['alice']['token'])
+    status, body = request_status(delete_api, 'DELETE')
+    assert status == 200 and body == '', 'DELETE with bound seats should succeed: %s %s' % (
+        status, body)
 
-    # close_stream posts onto the owner poller; wait briefly for onShutdown to run
     info = None
     for _ in range(50):
-        assert server_proc.poll() is None, 'MediaServer must stay alive during close_stream'
+        assert server_proc.poll() is None, 'MediaServer must stay alive during shutdown'
         info = post_json(info_api, {'id': alice_id})
         if info.get('code') != 0:
             break
-        seats = info.get('seats') or []
-        if not any(s.get('bound') or s.get('rtp_id') for s in seats):
-            break
         time.sleep(0.05)
-    assert info is not None
-    assert info.get('code') != 0 or not any(
-        s.get('bound') or s.get('rtp_id') for s in (info.get('seats') or [])
-    ), 'after close_stream the seat table must be gone or vacant: %s' % info
-    assert server_proc.poll() is None, 'MediaServer must still be alive after close_stream'
-    # Server still serves API (not a zombie process that merely has not exited)
+    assert info is not None and info.get('code') != 0, \
+        'after DELETE the transport must be gone: %s' % info
+    assert server_proc.poll() is None, 'MediaServer must still be alive after DELETE'
     with urllib.request.urlopen(
             '%s/index/api/getMediaList?secret=%s' % (api_base, secret), timeout=5) as response:
         assert json.load(response).get('code') == 0, 'getMediaList must still work'
-    print('sfu close_stream ok (bound seats cleared, process alive)')
+    print('sfu shutdown with seats ok (DELETE clears bound seats, process alive)')
 
 
 def check_sfu_bad_offer(http_port, secret, server_proc):
@@ -648,7 +641,7 @@ def main():
             server_proc = processes[-1]
             check_sfu_answer(http_port, secret)
             check_seat_bind_api(work, http_port, secret)
-            check_sfu_close_stream(http_port, secret, server_proc)
+            check_sfu_shutdown_with_seats(http_port, secret, server_proc)
             check_sfu_bad_offer(http_port, secret, server_proc)
             check_sfu_bind_auth(server, cfg, work, start)
         finally:

@@ -27,7 +27,7 @@ import av
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import AudioStreamTrack
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def reserve_port():
@@ -277,6 +277,71 @@ async def run_late_publisher(http_port, secret, wait_seconds):
         await bob.close()
 
 
+async def run_close_stream(seed, http_port, secret, server_proc, wait_seconds):
+    """Bound seats + /index/api/close_stream after the uplink MediaSource regist()'s.
+
+    Needs real RTP so getMediaList can see alice and close_stream can find her.
+    Asserts the transport disappears and MediaServer stays alive.
+    """
+    pc = RTCPeerConnection()
+    try:
+        seat_count = 2
+        build_offer(pc, seat_count)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=alice&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        alice_id = answer['id']
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': alice_id, 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': seed, 'stream': seed},
+                         ]})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+
+        # Uplink regist() needs the first outbound RTP after DTLS.
+        wait_media_state(http_port, secret, 'alice', True, wait_seconds * 3)
+
+        media = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+            timeout=5).read())
+        alice_src = next(d for d in media.get('data', []) if d.get('stream') == 'alice')
+        close_api = (
+            'http://127.0.0.1:%d/index/api/close_stream?schema=%s&vhost=%s'
+            '&app=%s&stream=%s&force=1&secret=%s' % (
+                http_port, alice_src['schema'], alice_src['vhost'],
+                alice_src['app'], alice_src['stream'], secret))
+        closed = json.loads(urllib.request.urlopen(close_api, timeout=5).read())
+        assert closed.get('code') == 0, 'close_stream should succeed: %s' % closed
+
+        info = None
+        for _ in range(50):
+            assert server_proc.poll() is None, 'MediaServer must stay alive during close_stream'
+            info = post_json(
+                'http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                {'id': alice_id})
+            if info.get('code') != 0:
+                break
+            await asyncio.sleep(0.05)
+        assert info is not None and info.get('code') != 0, \
+            'after close_stream the transport must be gone: %s' % info
+        assert server_proc.poll() is None, 'MediaServer must still be alive after close_stream'
+        print('CLOSE STREAM PATH OK (bound seats cleared, process alive)')
+    finally:
+        await pc.close()
+
+
 async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_seconds):
     """Reconcile-time source replacement must be logged exactly once (ticket 01).
 
@@ -481,6 +546,8 @@ def main():
             print('seed source online')
 
             asyncio.run(run('seed', http_port, secret, args.wait_seconds))
+            print('--- close_stream with bound seats ---')
+            asyncio.run(run_close_stream('seed', http_port, secret, proc, args.wait_seconds))
             print('--- late publisher scenario ---')
             asyncio.run(run_late_publisher(http_port, secret, args.wait_seconds))
             print('--- reconcile source-switch log scenario ---')
