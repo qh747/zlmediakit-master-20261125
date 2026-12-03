@@ -59,8 +59,9 @@ Blueprint：[prototype-notes.md](../prototype-notes.md) 的 B 变体 + 皮肤 1�
 
 ## 术语
 
-- **Tile（窗格）**：屏幕上代表一个 Seat 的那个单元。原型用「窗格」，代码与票面用「窗格」，两者混用
-  是真实的歧义源，已在 `GLOSSARY.md` 里定下 **Tile** 为准。
+- **Tile（窗格）**：屏幕上代表一个 Seat 那个单元。原型那几轮里它叫「磁贴」，代码与票面叫
+  「窗格」，两者混用是真实的歧义源。`GLOSSARY.md` 里定下 **Tile** 为准，「磁贴」列为要避开的
+  说法；本次改动把代码与文档统一到「窗格」。
 - **Sidebar（侧栏）**：会议屏右侧的常驻 320px 窄栏，内含参会者与聊天两个面板。
 - **Pinned（钉住）**：被放大到大窗的 Member。纯本地 UI 状态，不进协议。
 
@@ -82,8 +83,10 @@ Blueprint：[prototype-notes.md](../prototype-notes.md) 的 B 变体 + 皮肤 1�
 **`www/webrtc_sfu/js/layout.js`** — 删掉写死的 `columnsFor(count)`；`gridFor` 的签名变成
 `gridFor(count, width, height)`，返回 `{columns, rows, tileWidth, tileHeight, emptySlots}`。
 算法：从 1 开始往上试列数，取第一个「所有行加起来不超过容器高度」的列数。列数越少每列越宽，
-所以第一个放得下的就是窗格最大的。新增导出 `TILE_ASPECT`（16/9）与 `TILE_GAP`（12）——这两个数
-只有一份来源，渲染层把它们写成 CSS 自定义属性，窗格的 `aspect-ratio` 与网格的 `gap` 从那儿读。
+所以第一个放得下的就是窗格最大的。新增导出 `TILE_ASPECT`（16/9）与 `TILE_GAP`（12）——定义在
+这里，渲染层把它们写成 CSS 自定义属性，窗格的 `aspect-ratio` 与网格的 `gap` 从那儿读。CSS 里
+另有一份兜底默认值（第一次重排之前那一帧要用），所以是两份拷贝：`tests/js/layout.test.js`
+里有一条断言直接读那份 CSS，把两边钉在一起。
 
 **`www/webrtc_sfu/js/chat.js`** — `initialState()` 的 `open: 'closed'|'open'` 换成
 `tab: 'people'|'chat'`；`openPanel` / `closePanel` 合成一个 `selectTab(state, tab)`。字段数与
