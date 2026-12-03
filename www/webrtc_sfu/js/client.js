@@ -2891,9 +2891,9 @@
     peopleCount.textContent = String(rows.length);
   }
 
-  /* 名字首字母做头像，中文取首字，拉丁取前两个字母大写，与窗格里的占位一致。 */
-  /* The avatar shows the name's initials, the first character for CJK and the first two
-     letters upper-cased for Latin, matching the placeholder on the tiles. */
+  /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
+  /* The avatar's hue comes from the name: the same name always gets the same colour, and
+     different names most likely get different ones. */
   function avatarHue(name) {
     var sum = 0;
     for (var i = 0; i < name.length; i++) sum += name.charCodeAt(i);
