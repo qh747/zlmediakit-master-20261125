@@ -10,7 +10,6 @@
 
 #include "WebRtcSfuTransport.h"
 #include "Common/config.h"
-#include "json/json.h"
 #include <set>
 
 using namespace std;
