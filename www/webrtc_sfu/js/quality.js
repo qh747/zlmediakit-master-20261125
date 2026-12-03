@@ -119,6 +119,30 @@
     return '连接未知';
   }
 
+  /*
+   * 质量档位对应的柱状图标。颜色**不在这里**：柱子用 currentColor 画，档位对应的颜色
+   * 由 CSS 给（`.people-icon[data-quality="good"]` 之类）。颜色写在两处就会有一处忘了改，
+   * 而「档位用颜色区分」这件事在色觉障碍下本来就该再给一个形状线索，所以这里只管形状。
+   *
+   * The bars for a quality level. The colour is **not** here: the bars are drawn in
+   * currentColor and the colour per level comes from the CSS (`.people-icon[data-quality=
+   * "good"]` and the like). A colour kept in two places is a colour one of them forgets to
+   * change, and since the levels are told apart by colour in the first place, the shape has
+   * to carry the level on its own anyway.
+   */
+  var QUALITY_FILLED = { good: 4, fair: 3, poor: 2, unknown: 0 };
+
+  function iconFor(level) {
+    var filled = QUALITY_FILLED[level] === undefined ? 0 : QUALITY_FILLED[level];
+    var heights = [4, 7, 10, 13];
+    var bars = '';
+    for (var i = 0; i < 4; i++) {
+      bars += '<rect x="' + (i * 4.4) + '" y="' + (14 - heights[i]) + '" width="3" height="' +
+        heights[i] + '" rx="1" fill="currentColor" opacity="' + (i < filled ? '1' : '.28') + '"/>';
+    }
+    return '<svg viewBox="0 0 17 14" width="15" height="12" aria-hidden="true">' + bars + '</svg>';
+  }
+
   return {
     GOOD_MAX_LOSS: GOOD_MAX_LOSS,
     FAIR_MAX_LOSS: FAIR_MAX_LOSS,
@@ -126,5 +150,6 @@
     fromInbound: fromInbound,
     inboundFor: inboundFor,
     labelFor: labelFor,
+    iconFor: iconFor,
   };
 });

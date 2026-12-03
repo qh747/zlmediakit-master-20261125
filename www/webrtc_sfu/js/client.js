@@ -88,8 +88,8 @@
   var stage = document.getElementById('stage');
   var strip = document.getElementById('strip');
 
-  /* 右侧常驻栏。聊天不再是浮层，而是右栏里的一个 tab，所以「聊天开着」这件事由
-     chatState.tab 记着，右栏自己只管显示哪个面板。 */
+  /* 右侧常驻栏。聊天不再是浮层，而是侧栏里的一个 tab，所以「聊天开着」这件事由
+     chatState.tab 记着，侧栏自己只管显示哪个面板。 */
   /* The persistent column on the right. The chat is no longer an overlay but one tab of
      that column, so "the chat is showing" lives in chatState.tab and the column itself
      only decides which pane to display. */
@@ -101,14 +101,14 @@
   var peopleList = document.getElementById('people-list');
   var peopleCount = document.getElementById('people-count');
   var chatTabDot = document.getElementById('chat-tab-dot');
-  var layoutSeg = document.querySelector('.layout-seg');
-  var btnLayoutGrid = document.getElementById('btn-layout-grid');
-  var btnLayoutFocus = document.getElementById('btn-layout-focus');
+  var viewSeg = document.querySelector('.view-seg');
+  var btnViewGrid = document.getElementById('btn-view-grid');
+  var btnViewFocus = document.getElementById('btn-view-focus');
   var btnPeople = document.getElementById('btn-people');
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
 
   /*
-   * 窄窗口下侧栏收成抽屉。阈值 900px：低于它，常驻的 320px 会把磁贴区压到 580px，
+   * 窄窗口下侧栏收成抽屉。阈值 900px：低于它，常驻的 320px 会把窗格区压到 580px，
    * 两列 16:9 每格只剩 285px，画面就挤了。
    *
    * Below 900px the column collapses into a drawer. Under that threshold a docked 320px
@@ -687,7 +687,7 @@
    */
   var chatState = SfuChat.initialState();
 
-  /* 渲染未读的三种表现：坞里聊天按钮上的红点、右栏聊天 tab 上的点、页面标题前缀。
+  /* 渲染未读的三种表现：坞里聊天按钮上的红点、侧栏聊天 tab 上的点、页面标题前缀。
      三者永远同进同退，因为它们读的是同一个 chatState.unread。
      Renders the three faces of unread: the dot on the dock's chat button, the dot on the
      sidebar's chat tab, and the title prefix. They always move together because all three
@@ -849,7 +849,7 @@
   }
 
   /*
-   * 切到某个面板。聊天搬进右栏之后，「聊天是不是开着」就是「右栏选中哪个面板」，
+   * 切到某个面板。聊天搬进侧栏之后，「聊天是不是开着」就是「侧栏选中哪个面板」，
    * 所以这里只有一种动作：切到某个面板。
    *
    * 窄窗口下侧栏是抽屉：切面板的同时把抽屉拉开，让用户看得见自己切到了哪。
@@ -1246,6 +1246,12 @@
   function paintQuality(tile, level) {
     if (!tile.quality) return;
     tile.quality.className = 'tile-quality ' + level;
+    /* 档位记在窗格对象上，别让渲染层再从 className 里反解一遍——类名是给人看的样式，
+       不是给程序读的字段。
+       The level is kept on the tile object so the renderer never has to parse it back out
+       of the class name: a class name is a styling detail for people, not a field for
+       code. */
+    tile.qualityLevel = level;
     var label = SfuQuality.labelFor(level);
     tile.quality.title = label;
     tile.quality.setAttribute('aria-label', label);
@@ -2603,10 +2609,10 @@
      两块位置。
 
      几何本身由 layout.js 的纯函数给出，这里只负责量容器并把它写成 CSS。**列数不再
-     写死**：磁贴区的宽度跟着右栏是否常驻而变（常驻时视口减 320px，抽屉时全宽），
+     写死**：窗格区的宽度跟着侧栏是否常驻而变（常驻时视口减 320px，抽屉时全宽），
      所以列数必须由容器尺寸与人数算出来。规则与单测都在 layout.js 那边。
 
-     量容器用 getBoundingClientRect 而不是 clientWidth：clientWidth 取整，磁贴区
+     量容器用 getBoundingClientRect 而不是 clientWidth：clientWidth 取整，窗格区
      宽度是分数像素时两者会差半像素，算出来的行高与浏览器实际排出来的对不上。
 
      Only visible tiles count: a hidden tile still occupies a grid cell, and not excluding
@@ -2625,12 +2631,9 @@
   function relayoutGrid() {
     var visible = visibleTiles();
     var box = grid.getBoundingClientRect();
-    var geometry = SfuLayout.gridFor(visible.length, box.width, box.height, {
-      gap: SfuLayout.TILE_GAP,
-      aspect: SfuLayout.TILE_ASPECT,
-    });
+    var geometry = SfuLayout.gridFor(visible.length, box.width, box.height);
     grid.style.gridTemplateColumns = 'repeat(' + geometry.columns + ', minmax(0, 1fr))';
-    /* 行高是 auto：磁贴保持 16:9，高度由宽度推出来，写死 1fr 会把磁贴拉成别的比例。 */
+    /* 行高是 auto：窗格保持 16:9，高度由宽度推出来，写死 1fr 会把窗格拉成别的比例。 */
     /* The row height is auto: the tiles keep 16:9 and their height follows from their width,
        while a fixed 1fr would stretch them into a different ratio. */
     grid.style.gridTemplateRows = 'repeat(' + geometry.rows + ', auto)';
@@ -2749,7 +2752,7 @@
       /* appendChild on an element already in the grid moves it, never copies it. */
       order.forEach(function (id) { grid.appendChild(byID[id]); });
       relayoutGrid();
-      renderLayoutSwitch(order, view);
+      renderViewSwitch(order, view);
       renderSidebar();
       return;
     }
@@ -2782,7 +2785,7 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = true;
-      renderLayoutSwitch(order, view);
+      renderViewSwitch(order, view);
       renderSidebar();
       return;
     }
@@ -2807,7 +2810,7 @@
         byID[id].appendChild(pin);
       });
     }
-    renderLayoutSwitch(order, view);
+    renderViewSwitch(order, view);
     renderSidebar();
   }
 
@@ -2818,7 +2821,7 @@
    * 两个人时整个控件藏起来：那时候布局固定成「一个大窗 + 一个角落小窗」，没有第二种
    * 排法可切，留一个按了没反应的按钮比没有更糟。
    *
-   * The layout switch. It shows the one state that is "who is pinned" rather than a second
+   * The view switch. It shows the one state that is "who is pinned" rather than a second
    * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
    * pin, so the pressed state always agrees with what is on screen.
    *
@@ -2826,15 +2829,15 @@
    * window plus one corner window) and there is nothing to switch between. A button that
    * does nothing is worse than no button.
    */
-  function renderLayoutSwitch(order, view) {
+  function renderViewSwitch(order, view) {
     if (order.length === 2) {
-      layoutSeg.hidden = true;
+      viewSeg.hidden = true;
       return;
     }
-    layoutSeg.hidden = false;
+    viewSeg.hidden = false;
     var speaker = !view.grid;
-    btnLayoutGrid.setAttribute('aria-pressed', speaker ? 'false' : 'true');
-    btnLayoutFocus.setAttribute('aria-pressed', speaker ? 'true' : 'false');
+    btnViewGrid.setAttribute('aria-pressed', speaker ? 'false' : 'true');
+    btnViewFocus.setAttribute('aria-pressed', speaker ? 'true' : 'false');
   }
 
   /*
@@ -2900,29 +2903,15 @@
     return sum % 360;
   }
 
-  /* 窗格上的质量点用的是颜色区分档位，侧栏里改用柱状：色觉障碍的人也能读出档位。 */
-  /* The tile's quality dot distinguishes the levels by colour alone; the column uses bars
-     instead, so the level is readable without colour vision. */
-  var QUALITY_COLORS = { good: '#3fc27f', fair: '#e0a341', poor: '#e0574b', unknown: '#7d8aa3' };
-  var QUALITY_FILLED = { good: 4, fair: 3, poor: 2, unknown: 0 };
-
+  /*
+   * 窗格上的质量点是用颜色区分档位的，侧栏里改用柱状：色觉障碍的人也能读出档位。柱子由
+   * quality.js 画（纯函数），颜色由 CSS 给。
+   * The tile's quality dot tells the levels apart by colour alone; the column uses bars
+   * instead, so the level is readable without colour vision. The bars are drawn by
+   * quality.js (pure) and coloured by the CSS.
+   */
   function qualityLevelOf(tile) {
-    if (!tile.quality) return null;
-    var level = String(tile.quality.className || '').replace('tile-quality', '').trim();
-    return QUALITY_COLORS[level] ? level : null;
-  }
-
-  function qualityIcon(level) {
-    var filled = QUALITY_FILLED[level] === undefined ? 0 : QUALITY_FILLED[level];
-    var color = QUALITY_COLORS[level] || QUALITY_COLORS.unknown;
-    var heights = [4, 7, 10, 13];
-    var bars = '';
-    for (var i = 0; i < 4; i++) {
-      bars += '<rect x="' + (i * 4.4) + '" y="' + (14 - heights[i]) + '" width="3" height="' +
-        heights[i] + '" rx="1" fill="' + (i < filled ? color : 'currentColor') +
-        '" opacity="' + (i < filled ? '1' : '.28') + '"/>';
-    }
-    return '<svg viewBox="0 0 17 14" width="15" height="12" aria-hidden="true">' + bars + '</svg>';
+    return tile.qualityLevel || null;
   }
 
   function peopleRow(person) {
@@ -2961,7 +2950,8 @@
       var quality = document.createElement('span');
       quality.className = 'people-icon';
       quality.setAttribute('aria-label', SfuQuality.labelFor(person.quality));
-      quality.innerHTML = qualityIcon(person.quality);
+      quality.dataset.quality = person.quality;
+      quality.innerHTML = SfuQuality.iconFor(person.quality);
       item.appendChild(quality);
     }
 
@@ -3304,7 +3294,7 @@
   });
 
   /*
-   * 跨过 900px 时侧栏在「常驻」与「抽屉」之间换形态，磁贴区的宽度随之从「视口减 320」
+   * 跨过 900px 时侧栏在「常驻」与「抽屉」之间换形态，窗格区的宽度随之从「视口减 320」
    * 变成全宽（或反过来），所以列数要重算。宽下来的时候顺手把抽屉关掉——常驻的侧栏
    * 不需要「关」这个动作。
    *
@@ -3362,13 +3352,13 @@
    * pin, speaker pins whoever is talking (or the first visible person when nobody is). The
    * pressed state therefore always agrees with what is on screen.
    */
-  btnLayoutGrid.addEventListener('click', function () {
+  btnViewGrid.addEventListener('click', function () {
     if (!session) return;
     session.pinned = null;
     renderLayout();
   });
 
-  btnLayoutFocus.addEventListener('click', function () {
+  btnViewFocus.addEventListener('click', function () {
     if (!session) return;
     var order = visibleTiles().map(function (t) { return t.id; });
     if (!order.length) return;

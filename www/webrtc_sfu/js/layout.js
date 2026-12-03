@@ -31,15 +31,23 @@
   'use strict';
 
   /*
-   * 磁贴的宽高比与间隙。这两个数**只有这一份**：渲染层把它们写成 CSS 自定义属性，
-   * 磁贴的 aspect-ratio 与网格的 gap 都从那儿读。写两遍迟早会对不上，而对不上的
-   * 表现是「算好的几何排下去多出半行」，极难排查。
+   * 窗格的宽高比与间隙。**定义在这里**，渲染层把它们写成 CSS 自定义属性，窗格的
+   * aspect-ratio 与网格的 gap 都从那儿读。
    *
-   * The tile aspect ratio and the gap. There is exactly one copy of each: the renderer
-   * writes them out as CSS custom properties and the tiles' aspect-ratio and the grid's
-   * gap read them from there. Two copies drift apart eventually, and the symptom of
-   * drift is "the geometry that was computed leaves half a row over", which is very hard
-   * to track down.
+   * CSS 里还留着一份兜底默认值（`var(--sfu-tile-aspect, 16 / 9)`），那是两份拷贝。
+   * 之所以留着：第一次重排之前那一帧，磁贴还没有比例。之所以不放心：两份拷贝迟早会对不上，
+   * 而对不上的表现是「算好的几何排下去多出半行」，极难排查。所以 `tests/js/layout.test.js`
+   * 里有一条断言直接读那份 CSS，把两份拷贝钉在一起。
+   *
+   * The tile aspect ratio and the gap. **They are defined here**; the renderer writes them
+   * out as CSS custom properties and the tiles' aspect-ratio and the grid's gap read them
+   * from there.
+   *
+   * The CSS also carries a fallback default (`var(--sfu-tile-aspect, 16 / 9)`), so there
+   * are two copies. The fallback is there because of the frame before the first relayout,
+   * where the tiles have no ratio yet. Two copies drift apart eventually, and the symptom
+   * of drift is "the geometry that was computed leaves half a row over", which is very hard
+   * to track down — so a unit test reads that CSS and pins the two copies together.
    */
   var TILE_ASPECT = 16 / 9;
   var TILE_GAP = 12;
@@ -56,13 +64,13 @@
    * 一整份网格几何。**列数由容器尺寸与人数算出，不再写死。**
    *
    * 为什么不再用票 07 的那张表：那张表的「9 人 → 3 列」是当时的容器尺寸算出来的结论，
-   * 不是人数决定的。加上 320px 常驻右栏之后磁贴区的宽度成了变量（右栏常驻时是视口
-   * 减 320，右栏收成抽屉时是全宽），同一串人数在不同宽度下最合适的列数并不相同。
+   * 不是人数决定的。加上 320px 常驻侧栏之后窗格区的宽度成了变量（侧栏常驻时是视口
+   * 减 320，侧栏收成抽屉时是全宽），同一串人数在不同宽度下最合适的列数并不相同。
    *
    * 算法：列数越多，每列越窄、行数越少。CSS Grid 的 `1fr` 列宽是容器宽平均分的，
-   * 也就是**列宽由宽度定死、不能为了塞得下而把磁贴压扁**——磁贴保持 16:9 是这次要
+   * 也就是**列宽由宽度定死、不能为了塞得下而把窗格压扁**——窗格保持 16:9 是这次要
    * 保住的东西。所以唯一能动的旋钮是列数：从 1 开始往上试，取第一个「所有行加起来
-   * 不超过容器高度」的列数。列数越少每列越宽，所以第一个放得下的就是磁贴最大的。
+   * 不超过容器高度」的列数。列数越少每列越宽，所以第一个放得下的就是窗格最大的。
    *
    * 换句话说：容器越宽越扁，列数越多（排成几行）；容器越窄越高，列数越少（排成一列）。
    *
@@ -92,14 +100,13 @@
    * count is the number of *visible* tiles; the caller excludes hidden ones, which still
    * occupy a grid cell and would leave two empty slots in a single-person room.
    */
-  function gridFor(count, width, height, opts) {
-    opts = opts || {};
-    var gap = opts.gap === undefined ? TILE_GAP : opts.gap;
-    var aspect = opts.aspect === undefined ? TILE_ASPECT : opts.aspect;
+  function gridFor(count, width, height) {
+    var gap = TILE_GAP;
+    var aspect = TILE_ASPECT;
     var visible = Math.max(1, count || 0);
 
     /* 容器还没量出来（宽或高为零）时也得给一个合法几何，否则 grid-template-columns
-       会是非法值，整块塌陷。这个宽度下磁贴多大已经无所谓了。
+       会是非法值，整块塌陷。这个宽度下窗格多大已经无所谓了。
        A container that has not been measured yet (zero width or height) still needs a legal
        geometry, or grid-template-columns is invalid and the whole thing collapses. How big
        the tiles are at that width does not matter. */
@@ -113,7 +120,7 @@
       var columnWidth = (width - gap * (c - 1)) / c;
       var rowHeight = columnWidth / aspect;
       /* 留 1px 余量：CSS 里的列宽是分数像素，算出来的行高与浏览器实际排出来的可能差
-         零点几像素，那一点点溢出会让磁贴区多出一条滚动条。
+         零点几像素，那一点点溢出会让窗格区多出一条滚动条。
          One pixel of slack: the column width in CSS is fractional, so the row height the
          arithmetic produces and the one the browser lays out can differ by a fraction of a
          pixel, and that sliver of overflow would add a scrollbar to the tile area. */
@@ -124,8 +131,8 @@
       }
     }
 
-    /* 一个列数都放不下（容器比一块磁贴还矮）。取最多的列数，磁贴最小，溢出时由磁贴区
-       自己滚动，而不是把磁贴压成一条。
+    /* 一个列数都放不下（容器比一块窗格还矮）。取最多的列数，窗格最小，溢出时由窗格区
+       自己滚动，而不是把窗格压成一条。
        Not even one column fits (the container is shorter than a single tile). Take the
        most columns, which gives the smallest tiles, and let the tile area scroll rather
        than squashing the tiles into slivers. */
@@ -143,7 +150,7 @@
     return {
       columns: best.columns,
       rows: best.rows,
-      /* 磁贴的像素尺寸取整。往小了取是保守的：报出来的尺寸不会比实际排出来的大，
+      /* 窗格的像素尺寸取整。往小了取是保守的：报出来的尺寸不会比实际排出来的大，
          断言「总宽不超过容器」才成立。
          The pixel size of a tile, rounded down. Rounding down is the conservative
          direction: the reported size is never larger than what actually gets laid out, so

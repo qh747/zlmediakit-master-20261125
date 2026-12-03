@@ -34,7 +34,6 @@ const WIDE = { width: 1084, height: 746 };
 const TALL = { width: 400, height: 900 };
 const SHORT = { width: 1600, height: 400 };
 
-const GAP = 12;
 const ASPECT = 16 / 9;
 
 /* ---------------- 列数由容器算，不由人数定 ---------------- */
@@ -47,9 +46,9 @@ test('the column count follows the container, not the head count', () => {
   // drawn from the container size, not from the head count. The same 9 people give three
   // different column counts in three differently shaped tile areas: a wide flat one lays
   // them out in several rows, a narrow tall one in one or two columns.
-  const wide = layout.gridFor(9, WIDE.width, WIDE.height, { gap: GAP });
-  const tall = layout.gridFor(9, TALL.width, TALL.height, { gap: GAP });
-  const short = layout.gridFor(9, SHORT.width, SHORT.height, { gap: GAP });
+  const wide = layout.gridFor(9, WIDE.width, WIDE.height);
+  const tall = layout.gridFor(9, TALL.width, TALL.height);
+  const short = layout.gridFor(9, SHORT.width, SHORT.height);
 
   assert.strictEqual(wide.columns, 3, '9 people in a wide area is 3 columns');
   assert.strictEqual(tall.columns, 2, '9 people in a tall narrow area is 2 columns');
@@ -62,8 +61,8 @@ test('a narrow area gives smaller tiles at the same column count', () => {
   // A narrower area of the same shape may keep the column count while every tile shrinks.
   // The tile area's width follows whether the sidebar is docked, so this is the common
   // case rather than a corner one.
-  const wide = layout.gridFor(9, 1084, 746, { gap: GAP });
-  const narrow = layout.gridFor(9, 620, 520, { gap: GAP });
+  const wide = layout.gridFor(9, 1084, 746);
+  const narrow = layout.gridFor(9, 620, 520);
   assert.strictEqual(narrow.columns, 3);
   assert.ok(narrow.tileWidth < wide.tileWidth,
     `narrow area gave ${narrow.tileWidth}px against ${wide.tileWidth}px`);
@@ -72,13 +71,13 @@ test('a narrow area gives smaller tiles at the same column count', () => {
 test('a wide short area uses one row', () => {
   // 又宽又扁的容器（磁贴区被压扁）应该排成一行，而不是把每格挤成细条。
   // A wide, short area lays out in one row rather than squeezing every tile into a sliver.
-  const g = layout.gridFor(6, 1200, 200, { gap: GAP });
+  const g = layout.gridFor(6, 1200, 200);
   assert.strictEqual(g.columns, 6);
   assert.strictEqual(g.rows, 1);
 });
 
 test('one person is one tile', () => {
-  const g = layout.gridFor(1, WIDE.width, WIDE.height, { gap: GAP });
+  const g = layout.gridFor(1, WIDE.width, WIDE.height);
   assert.strictEqual(g.columns, 1);
   assert.strictEqual(g.rows, 1);
   assert.strictEqual(g.emptySlots, 0);
@@ -88,7 +87,7 @@ test('a narrow area falls back to fewer columns, never to zero', () => {
   // 容器窄到放不下两列时退到一列。零列会让 grid-template-columns 变成非法值，整块塌陷。
   // An area too narrow for two columns falls back to one. Zero columns makes
   // grid-template-columns invalid and the whole thing collapses.
-  const g = layout.gridFor(4, 260, 700, { gap: GAP });
+  const g = layout.gridFor(4, 260, 700);
   assert.ok(g.columns >= 1, 'at least one column');
   assert.ok(g.rows >= 1, 'at least one row');
   assert.ok(g.columns * g.rows >= 4, 'every tile has a slot');
@@ -97,7 +96,7 @@ test('a narrow area falls back to fewer columns, never to zero', () => {
 test('an empty room still has a legal geometry', () => {
   // 空房间也要有一个合法几何，否则 grid-template-columns 是非法值。
   // An empty room still needs a legal geometry, or grid-template-columns is invalid.
-  const g = layout.gridFor(0, WIDE.width, WIDE.height, { gap: GAP });
+  const g = layout.gridFor(0, WIDE.width, WIDE.height);
   assert.ok(g.columns >= 1);
   assert.ok(g.rows >= 1);
   assert.strictEqual(g.emptySlots, 0);
@@ -106,7 +105,7 @@ test('an empty room still has a legal geometry', () => {
 test('a degenerate container does not throw', () => {
   // 容器宽高为零（还没布局完就量了一次）也不能崩。
   // A zero-sized container (measured before layout settled) must not throw.
-  const g = layout.gridFor(4, 0, 0, { gap: GAP });
+  const g = layout.gridFor(4, 0, 0);
   assert.ok(g.columns >= 1);
   assert.ok(g.rows >= 1);
   assert.ok(Number.isFinite(g.tileWidth));
@@ -126,9 +125,9 @@ test('every tile fits inside the container', () => {
     [7, 900, 300], [2, 320, 240],
   ];
   for (const [count, width, height] of cases) {
-    const g = layout.gridFor(count, width, height, { gap: GAP });
-    const usedWidth = g.columns * (g.tileWidth + GAP) - GAP;
-    const usedHeight = g.rows * (g.tileHeight + GAP) - GAP;
+    const g = layout.gridFor(count, width, height);
+    const usedWidth = g.columns * (g.tileWidth + layout.TILE_GAP) - layout.TILE_GAP;
+    const usedHeight = g.rows * (g.tileHeight + layout.TILE_GAP) - layout.TILE_GAP;
     assert.ok(usedWidth <= width,
       `${count} people in ${width}x${height}: ${usedWidth}px wide exceeds the container`);
     assert.ok(usedHeight <= height,
@@ -141,7 +140,7 @@ test('tiles keep the 16:9 aspect', () => {
   // The tiles keep 16:9 so the picture is not cropped. This is the line against the
   // "tiles fill the cell" alternative.
   for (const [count, width, height] of [[4, 1084, 746], [9, 1084, 746], [3, 620, 520]]) {
-    const g = layout.gridFor(count, width, height, { gap: GAP });
+    const g = layout.gridFor(count, width, height);
     const ratio = g.tileWidth / g.tileHeight;
     assert.ok(Math.abs(ratio - ASPECT) < 0.02,
       `${count} people: tile ratio ${ratio} is not 16:9`);
@@ -152,7 +151,7 @@ test('every tile has a slot', () => {
   // columns * rows 必须 >= 人数，否则有窗格排不进网格、溢出或被压成 0 高。
   // columns * rows must cover the count, or a tile overflows or is squeezed to zero height.
   for (let count = 1; count <= 20; count++) {
-    const g = layout.gridFor(count, WIDE.width, WIDE.height, { gap: GAP });
+    const g = layout.gridFor(count, WIDE.width, WIDE.height);
     assert.ok(g.columns * g.rows >= count,
       `${count} people need columns*rows >= count, got ${g.columns}x${g.rows}`);
     assert.strictEqual(g.emptySlots, g.columns * g.rows - count);
@@ -163,8 +162,8 @@ test('more room gives bigger tiles', () => {
   // 同样的 9 个人，容器越大每块越大。列数变多变少是另一回事，块本身不该变小。
   // The same 9 people in a bigger container get bigger tiles. The column count may change;
   // the tile itself must not shrink.
-  const small = layout.gridFor(9, 700, 500, { gap: GAP });
-  const big = layout.gridFor(9, 1400, 900, { gap: GAP });
+  const small = layout.gridFor(9, 700, 500);
+  const big = layout.gridFor(9, 1400, 900);
   assert.ok(big.tileWidth > small.tileWidth,
     `bigger container gave ${big.tileWidth}px against ${small.tileWidth}px`);
 });
@@ -318,6 +317,33 @@ test('viewFor does not mutate its input', () => {
   layout.viewFor(ids, 'alice');
   layout.viewFor(ids, null);
   assert.deepStrictEqual(ids, ['local', 'alice']);
+});
+
+/* ---------------- 两份拷贝 ---------------- */
+
+test('the CSS fallbacks match the constants', () => {
+  // 比例与间隙在 layout.js 里定义，渲染层写进 CSS 自定义属性；CSS 里另有一份兜底默认值
+  // （第一次重排之前那一帧要用）。两份拷贝迟早会对不上，而对不上的表现是「算好的几何排
+  // 下去多出半行」，极难排查，所以这里直接读那份 CSS 把两边钉住。
+  // The ratio and the gap are defined in layout.js and written out as CSS custom
+  // properties; the CSS carries a second copy as the fallback for the frame before the
+  // first relayout. Two copies drift apart eventually, and the symptom of drift is "the
+  // geometry that was computed leaves half a row over", which is very hard to track down.
+  // So this reads that CSS and pins the two sides together.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webrtc_sfu', 'css', 'style.css'), 'utf8');
+
+  const aspect = css.match(/--sfu-tile-aspect,\s*([0-9]+)\s*\/\s*([0-9]+)/);
+  assert.ok(aspect, 'the CSS must carry a fallback for the tile aspect');
+  assert.strictEqual(Number(aspect[1]) / Number(aspect[2]), layout.TILE_ASPECT,
+    'the CSS aspect fallback and layout.js disagree');
+
+  const gap = css.match(/--sfu-tile-gap,\s*([0-9]+)px/);
+  assert.ok(gap, 'the CSS must carry a fallback for the tile gap');
+  assert.strictEqual(Number(gap[1]), layout.TILE_GAP,
+    'the CSS gap fallback and layout.js disagree');
 });
 
 /* ---------------- 常量 ---------------- */

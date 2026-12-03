@@ -1114,19 +1114,19 @@ async def test_the_layout_switch_follows_the_pin(page, stack):
 
     grid_state = await page.evaluate(
         """() => ({
-          grid: document.getElementById('btn-layout-grid').getAttribute('aria-pressed'),
-          focus: document.getElementById('btn-layout-focus').getAttribute('aria-pressed'),
+          grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+          focus: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
           pinned: window.__sfuTestView().pinned,
         })""")
     assert grid_state["grid"] == "true" and grid_state["focus"] == "false", \
         "unpinned means the grid: %r" % (grid_state,)
     assert grid_state["pinned"] is None, "nothing is pinned yet: %r" % (grid_state,)
 
-    await page.click("#btn-layout-focus")
+    await page.click("#btn-view-focus")
     speaker_state = await page.evaluate(
         """() => ({
-          grid: document.getElementById('btn-layout-grid').getAttribute('aria-pressed'),
-          focus: document.getElementById('btn-layout-focus').getAttribute('aria-pressed'),
+          grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+          focus: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
           view: window.__sfuTestView(),
         })""")
     assert speaker_state["focus"] == "true" and speaker_state["grid"] == "false", \
@@ -1136,10 +1136,10 @@ async def test_the_layout_switch_follows_the_pin(page, stack):
     assert len(speaker_state["view"]["stageIDs"]) == 1, \
         "the speaker view holds one big window: %r" % (speaker_state["view"],)
 
-    await page.click("#btn-layout-grid")
+    await page.click("#btn-view-grid")
     back_state = await page.evaluate(
         """() => ({
-          grid: document.getElementById('btn-layout-grid').getAttribute('aria-pressed'),
+          grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
           view: window.__sfuTestView(),
         })""")
     assert back_state["grid"] == "true", "the switch moves back to the grid: %r" % (back_state,)

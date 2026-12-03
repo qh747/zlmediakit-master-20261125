@@ -13,7 +13,7 @@
 | 变体 | 会议页结构 | 聊天位置 | 信息密度取向 |
 | --- | --- | --- | --- |
 | **A** 顶栏 + 胶片条 | 顶栏承载全部控件；未 pin 时全屏网格，pin 后主舞台 + 底部横向胶片条 | 右侧滑出面板 | 视频优先，控件外置到顶部一条 |
-| **B** 右栏常驻 | 顶栏只留房间名与人数 | 常驻右栏，与参会者 tab 切换 | 信息优先，永久牺牲 330px 宽度 |
+| **B** 侧栏常驻 | 顶栏只留房间名与人数 | 常驻侧栏，与参会者 tab 切换 | 信息优先，永久牺牲 330px 宽度 |
 | **C** 全屏 + 工具坞 | 无顶栏，信息压成网格上方一行；控件收进底部浮动胶囊 | 右下浮动抽屉 | 画面优先，控件可隐藏 |
 
 三者在**结构**上互斥，不是配色差异：A 把控件放到画面的上方，B 放到画面的右侧，C 叠在画面上。
@@ -24,7 +24,7 @@
 
 理由（按权重）：
 
-1. 9 人满员时 B 的右栏会永久吃掉 330px，网格每格更小；会议场景的主任务是看人。
+1. 9 人满员时 B 的侧栏会永久吃掉 330px，网格每格更小；会议场景的主任务是看人。
 2. A 的顶栏在未 pin 时与视频区完全分离，网格能拿满剩余高度；C 的浮动坞会压住最下一行窗格的底部。
 3. A 的聊天面板是覆盖式，关掉就完全不占空间，符合「大部分时间不看聊天」。
 
@@ -92,7 +92,7 @@ URL 参数可直接打开任意中间态：
 
 | 维度 | 取值 | 切换方式 |
 | --- | --- | --- |
-| 主界面结构 | A 焦点舞台+右侧竖胶片 / B 磁贴网格+常驻右栏 / C 媒体墙 | `?variant=`、底部条箭头、键盘 ← → |
+| 主界面结构 | A 焦点舞台+右侧竖胶片 / B 窗格网格+常驻侧栏 / C 媒体墙 | `?variant=`、底部条箭头、键盘 ← → |
 | 窗格皮肤 | 1 悬浮卡 / 2 媒体墙 / 3 描边卡 | `?skin=`、底部条按钮 |
 | 布局模式 | 网格 / 演讲 | 顶栏分段控件（`?mode=`） |
 | 人数 | 1–9 | `?n=`、底部条 ± |
@@ -107,7 +107,7 @@ URL 参数可直接打开任意中间态：
 | 变体 | 结构 | 视频在哪 | 文字信息在哪 | 控件在哪 |
 | --- | --- | --- | --- | --- |
 | **A** 焦点舞台 + 右侧竖胶片 | 大窗占满左边，右侧 176px 竖排 16:9 小窗 | 大窗 + 竖胶片 | 面板浮在画面上，不占宽度 | 底部悬浮坞 |
-| **B** 磁贴网格 + 常驻右栏 | 左边自适应磁贴，右边 320px 常驻栏 | 左侧磁贴图 | 右侧常驻栏，与 LiveKit 演示应用同构 | 悬浮在磁贴区底部 |
+| **B** 窗格网格 + 常驻侧栏 | 左边自适应窗格，右边 320px 常驻栏 | 左侧窗格图 | 右侧常驻栏，与 LiveKit 演示应用同构 | 悬浮在窗格区底部 |
 | **C** 媒体墙 | 画面顶天立地铺满，没有顶栏 | 整面墙 | 聊天从右侧滑出，参会者在左下角浮起 | 浮在画面上，鼠标静止自动隐藏 |
 
 三者互斥的地方是**「视频网格在哪一侧」和「文字信息以什么形式存在」**：
@@ -131,14 +131,14 @@ A 的右边也是视频，B 的右边是文字，C 两边都不是。
 两处是踩过坑之后改的：
 
 1. **剪影要按窗格大小缩放。** 同一个 16:9 构图放进大窗，人会被放大成一颗头。
-   剪影因此带一个 zoom：大窗 0.78、胶片小窗 1.0、磁贴 0.9。
+   剪影因此带一个 zoom：大窗 0.78、胶片小窗 1.0、窗格 0.9。
 2. **共享屏幕要 letterbox，不能裁。** 裁掉一半的幻灯片没法看，所以共享屏幕那一格用
    `preserveAspectRatio="xMidYMid meet"`，人物格仍用 `slice`。
 
-### 磁贴打包算法
+### 窗格打包算法
 
 列数是算出来的，不是写死的 1/2/3。枚举列数，对每个列数取「宽约束」与「高约束」共同允许的
-最大磁贴宽度，再挑宽度最大的列数。
+最大窗格宽度，再挑宽度最大的列数。
 
 顺序很重要。**只按宽度挑列数会漏掉「三列刚好放得下」的情况**：早先那版 9 个人排成 4 列，
 每格只有 263px 宽；改成同时受高度约束后是 3 列，每格 353px，一眼就大一号。
@@ -154,30 +154,30 @@ A 的右边也是视频，B 的右边是文字，C 两边都不是。
 **1. 主舞台不是「模式」，是钉住状态推导出来的。** LiveKit 的 `VideoConference.tsx` 里
 只有一条分支：有 `focusTrack`（钉住的轨道）就渲染 `FocusLayout`（主舞台 + 胶片条），
 没有就渲染 `GridLayout`。Jitsi 的 `shouldDisplayTileView()` 同理——钉住某人、
-或自动钉住最新的屏幕共享时，切出磁贴视图，共享结束再恢复原状态。
+或自动钉住最新的屏幕共享时，切出窗格视图，共享结束再恢复原状态。
 
 > 原型早先把「网格/演讲」做成一个跟钉住无关的开关，于是有两套真相：顶栏说网格，
 > 画面却是演讲。**已改成模式由钉住推导**——网格里点某个人就切到演讲并钉住他，
 > 点主舞台取消钉住回到网格。顶栏的分段控件只是快捷方式。
 
-**2. 磁贴排布有两种流派，都要会。**
+**2. 窗格排布有两种流派，都要会。**
 
 | 流派 | 谁在用 | 做法 | 适用 |
 | --- | --- | --- | --- |
 | CSS 网格 + 自定义属性 | LiveKit | JS 写 `--lk-col-count` / `--lk-row-count`，CSS 写 `grid-template-columns: repeat(var(--lk-col-count), minmax(0,1fr))` + `grid-auto-rows: minmax(0,1fr)` | 只需要选「形状」，让浏览器排 |
-| JS 算像素 + flex-wrap | Jitsi | JS 按宽高算出磁贴的像素尺寸，CSS 只负责居中与换行 | 磁贴尺寸还要反过来影响别的决策（分层、订阅优先级） |
+| JS 算像素 + flex-wrap | Jitsi | JS 按宽高算出窗格的像素尺寸，CSS 只负责居中与换行 | 窗格尺寸还要反过来影响别的决策（分层、订阅优先级） |
 
-原型用的是 Jitsi 那一套（保持 16:9、算像素）。**本项目选哪套取决于要不要按磁贴尺寸选分层**：
+原型用的是 Jitsi 那一套（保持 16:9、算像素）。**本项目选哪套取决于要不要按窗格尺寸选分层**：
 ZLMediaKit 这边的分辨率档位是用户手选的，不是自动分层，所以 LiveKit 那一套更轻。
 
 Jitsi 的响应式算法值得抄：枚举列数 `c = 1..min(最大列数, 人数, 25)`，
-算 `rows = ceil(人数/c)` 与磁贴尺寸，取**覆盖面积最大**的那个，还要求可见磁贴不超过 25 个。
+算 `rows = ceil(人数/c)` 与窗格尺寸，取**覆盖面积最大**的那个，还要求可见窗格不超过 25 个。
 比「先按宽度挑、再看放不放得下」稳。想要更简单的版本，Jitsi 也有：
 `columns = min(ceil(sqrt(n)), maxColumns)`。
 
 LiveKit 走的是另一条路：一张**布局表**（1×1、1×2 竖、2×1 横、2×2@560、3×3@700、4×4@960、
 5×5@1100），选「装得下人数的最小一张」，宽度不够就**递归降级**到更小的表——
-宁可少显示几个人，也不让磁贴溢出。
+宁可少显示几个人，也不让窗格溢出。
 
 **3. 聊天是「格子」还是「盖在画面上的抽屉」，是有分歧的地方。**
 
@@ -202,7 +202,7 @@ A 与 C 走的是抽屉/浮层。**这正是三套变体最核心的分歧：文
   `min-height:0; min-width:0`，在 Firefox 上不缩。
 - **`object-fit: cover` 到处都是**，本地预览额外 `transform: scaleX(-1)` 镜像。
 - **容器查询（`container-type: inline-size` + `@container`）是 2026 年的做法**：
-  磁贴网格按**自己所在的容器**而不是视口来重排。聊天一开、侧栏一收，网格自己会重排。
+  窗格网格按**自己所在的容器**而不是视口来重排。聊天一开、侧栏一收，网格自己会重排。
   LiveKit 和 Jitsi 目前都还在用 JS 量尺寸。
 
 ### 现状与遗留
@@ -212,20 +212,20 @@ A 与 C 走的是抽屉/浮层。**这正是三套变体最核心的分歧：文
 
 | # | 决策 | 取值 |
 | --- | --- | --- |
-| 1 | 主界面结构 | B：磁贴网格 + 常驻右栏 |
+| 1 | 主界面结构 | B：窗格网格 + 常驻侧栏 |
 | 2 | 窗格皮肤 | 1 悬浮卡（圆角 14px + 细描边 + 投影 + 名字胶囊） |
 | 3 | 钉住后布局 | 演讲模式：大窗占上方 + 其余人排一行小窗在下方 |
 | 4 | 参会者列表深度 | 只读 |
 | 5 | 参会者列表内容 | 名字 + 麦克风状态 + 网络质量 + 「你」标记（不加主持/共享屏幕——模型里没有这两个概念） |
-| 6 | 窄窗行为 | 右栏变浮层抽屉，阈值 900px |
-| 7 | 列数算法 | CSS Grid `repeat(N, minmax(0,1fr))`，N 按容器宽高算；磁贴 `aspect-ratio:16/9` 不裁切 |
-| 8 | 控件坞 | 浮在磁贴区底部居中（不是视口居中） |
+| 6 | 窄窗行为 | 侧栏变浮层抽屉，阈值 900px |
+| 7 | 列数算法 | CSS Grid `repeat(N, minmax(0,1fr))`，N 按容器宽高算；窗格 `aspect-ratio:16/9` 不裁切 |
+| 8 | 控件坞 | 浮在窗格区底部居中（不是视口居中） |
 | 9 | 顶栏 | 现有顶栏不动，右侧加「网格/演讲」分段控件 |
 | 10 | 聊天状态机 | `open: 'closed'\|'open'` → `tab: 'people'\|'chat'` |
-| 11 | 未读红点 | 坞的聊天按钮 + 右栏聊天 tab 两处都有 |
+| 11 | 未读红点 | 坞的聊天按钮 + 侧栏聊天 tab 两处都有 |
 | 12 | 两人房间 | 保留现有 PiP 特例（大窗 + 角落可拖动小窗） |
 
-另有两项自行决定并说明理由：**右栏底部不加「邀请/复制链接」**（无邀请 API、URL 不带房间名，
+另有两项自行决定并说明理由：**侧栏底部不加「邀请/复制链接」**（无邀请 API、URL 不带房间名，
 两个死按钮比没有更糟）；**底部小窗固定 200×112（16:9），一行排不下横向滚动**。
 
 - 折进产品时连带改了两处：`layout.js` 的列数规则从写死的 1/2/3 改成按容器尺寸算
@@ -247,38 +247,38 @@ A 与 C 走的是抽屉/浮层。**这正是三套变体最核心的分歧：文
 | `packages/core/src/helper/grid-layouts.ts` | 布局表 `GRID_LAYOUTS`：1×1、1×2(竖)、2×1(横)、2×2@560、3×3@700、4×4@960、5×5@1100。`selectGridLayout()` 按 `maxTiles` 排序后选最小的装得下人数的；宽度不够就递归降级到更小的表。竖版与横版分开列，容器是横的就用 2×1 |
 | `packages/react/src/hooks/useGridLayout.ts` | 量出容器尺寸后写 `--lk-col-count` / `--lk-row-count` 两个自定义属性 |
 | `packages/styles/scss/components/layout/_grid-layout.scss` | `grid-template-columns: repeat(var(--lk-col-count), minmax(0,1fr)); grid-auto-rows: minmax(0,1fr);` 两轴都是 `minmax(0,1fr)`，`minmax(0,…)` 是 `<video>` 不撑破轨道的关键 |
-| `packages/react/src/components/layout/GridLayout.tsx` | 分页：`PaginationIndicator`（底部居中一排圆点）、`PaginationControl`（左右箭头）、`useSwipe`（滑动翻页）、`useVisualStableUpdate`（轨道重排时磁贴不乱跳） |
+| `packages/react/src/components/layout/GridLayout.tsx` | 分页：`PaginationIndicator`（底部居中一排圆点）、`PaginationControl`（左右箭头）、`useSwipe`（滑动翻页）、`useVisualStableUpdate`（轨道重排时窗格不乱跳） |
 | `packages/styles/scss/components/layout/_focus-layout.scss` | `grid-template-columns: 1fr 5fr`（胶片条 : 主舞台）；600px 以下换成 `grid-template-rows: 5fr 1fr` 并用 `order` 让主舞台在前。`pip-track` 是**主舞台画面内部的绝对定位小窗**，宽 20%，不是独立 DOM |
 | `packages/styles/scss/components/layout/_carousel-view.scss` | 胶片条：`aspect-ratio: 16/10; scroll-snap-align: start;`，方向按容器宽高推断，`--lk-max-visible-tiles` 由 JS 算 |
 | `packages/react/src/prefabs/ControlBar.tsx` + `prefabs/control-bar.scss` | 底部一条 flex 居中，按钮序：麦克风（带设备菜单）、摄像头（带设备菜单）、屏幕共享、聊天、设置、离开。窄屏收成纯图标；**聊天打开时阈值从 760px 放宽到 1000px** |
 | `packages/styles/scss/prefabs/chat.scss` | 聊天是**并列的一列**不是浮层：`display:grid; grid-template-rows: 头 1fr 工具条; width: clamp(200px, 55ch, 60ch); border-left`，600px 以下才 `position:fixed` |
 | `packages/styles/scss/components/participant/_participant-tile.scss` | 说话高亮是 `::after` 描边，亮起 delay 0s、熄灭 delay .5s；`data-speaking` / `data-video-muted` / `data-quality` 三个数据属性驱动 |
-| `packages/styles/scss/themes/huddle.scss` | 2025 新主题，按钮全圆形、磁贴 `aspect-ratio: 1/1` |
+| `packages/styles/scss/themes/huddle.scss` | 2025 新主题，按钮全圆形、窗格 `aspect-ratio: 1/1` |
 
-**LiveKit 组件库默认没有参会者列表。** 参会者只以磁贴形式存在于网格里，聊天是唯一的侧栏。
+**LiveKit 组件库默认没有参会者列表。** 参会者只以窗格形式存在于网格里，聊天是唯一的侧栏。
 
 ### mediasoup-demo（`versatica/mediasoup-demo`）
 
 | 读到的文件 | 结论 |
 | --- | --- |
-| `app/src/scss/components/Peers.scss` | 磁贴**固定 450×382px**，`flex-flow: row wrap; justify-content:center; align-items:center; align-content:center`。它不做自适应缩放，只靠换行 |
+| `app/src/scss/components/Peers.scss` | 窗格**固定 450×382px**，`flex-flow: row wrap; justify-content:center; align-items:center; align-content:center`。它不做自适应缩放，只靠换行 |
 | `app/src/components/Peers.jsx` | 说话高亮分两级：`.speaking` 1px 白边、`.active-speaker` 2px 黄边。手机端 `.active-speaker { order: 1 }`，主讲人排到最上面 |
 | `app/src/scss/components/PeerView.scss` | `video { object-fit: cover }`，本地预览 `.is-me { transform: scaleX(-1) }`；名字条用一层 `linear-gradient` 压暗；音量是右边一条 10px 的分级条；信息框用 `transform: scale(0)` + `opacity:0` 收起而不是 `display:none`；网络错误时 `filter: grayscale(100%) brightness(135%) blur(5px)` |
 | `app/src/components/Room.jsx` + `Room.scss` | 本地预览是**网格外的独立小窗**（`.me-container`）；聊天是底部输入框；左边一条 36px 的工具竖条（隐藏视频/静音音频/重启 ICE），**不是参会者列表** |
 
-mediasoup-demo 是 demo 级实现：没有钉住、没有主舞台、没有参会者列表、磁贴不缩放。
+mediasoup-demo 是 demo 级实现：没有钉住、没有主舞台、没有参会者列表、窗格不缩放。
 能抄的是**分两级的高亮**和**本地预览放在网格外**。
 
 ### Jitsi Meet（`jitsi/jitsi-meet`）
 
 | 读到的文件 | 结论 |
 | --- | --- |
-| `react/features/video-layout/functions.any.ts` | 四种布局：水平胶片条、磁贴视图、竖胶片条、舞台胶片条。`getCurrentLayout()` 靠 `shouldDisplayTileView()` 决定。**磁贴视图在 3 人以上是默认**；钉住某人、有人在编辑共享文档、在播 YouTube、正在录制、或有屏幕共享且开启了自动钉住时，都切出磁贴视图。**1 对 1 通话永远不是磁贴视图** |
+| `react/features/video-layout/functions.any.ts` | 四种布局：水平胶片条、窗格视图、竖胶片条、舞台胶片条。`getCurrentLayout()` 靠 `shouldDisplayTileView()` 决定。**窗格视图在 3 人以上是默认**；钉住某人、有人在编辑共享文档、在播 YouTube、正在录制、或有屏幕共享且开启了自动钉住时，都切出窗格视图。**1 对 1 通话永远不是窗格视图** |
 | `react/features/video-layout/functions.web.ts` | 响应式列数：`columns = floor(可用宽 / minWidth)`，`minWidth = 比例 * minHeight`。非响应式用 `columns = min(ceil(sqrt(n)), maxColumns)`。响应式版本枚举列数 `c = 1..min(maxColumns, n, 25)`，取**覆盖面积最大**的那个，平手时看可见人数是否更接近 25 |
-| `react/features/filmstrip/constants.ts` | 磁贴 16:9；`TILE_PORTRAIT_ASPECT_RATIO = 1/1.3`；最小高度 150/200；最大列数 5、绝对上限 7；默认可见 25 个；网格间距 14；舞台胶片条最多 6 人、默认高 180；竖胶片条默认宽 120、180 以上开始把主舞台挤开而不是盖住；胶片条 300 以上从一列变网格；工具条高 72/60 |
+| `react/features/filmstrip/constants.ts` | 窗格 16:9；`TILE_PORTRAIT_ASPECT_RATIO = 1/1.3`；最小高度 150/200；最大列数 5、绝对上限 7；默认可见 25 个；网格间距 14；舞台胶片条最多 6 人、默认高 180；竖胶片条默认宽 120、180 以上开始把主舞台挤开而不是盖住；胶片条 300 以上从一列变网格；工具条高 72/60 |
 | `react/features/filmstrip/components/web/StageFilmstrip.tsx` | 舞台胶片条复用普通胶片条组件，只是 `filmstripType = STAGE`，内容只放**活跃参与者**（最近说话或被钉住），上限 6 人，顶部面板可拖动改宽 |
 | `react/features/filmstrip/components/web/MainFilmstrip.tsx` | **布局几何算在 Redux 里**（`tileViewDimensions` / `verticalViewDimensions` / `horizontalViewDimensions` / `stageFilmstripDimensions`），组件只负责渲染。`verticalViewDimensions` 里还嵌了一个 `gridView` 变体 |
-| `css/filmstrip/_tile_view.scss` | 注释直说：磁贴尺寸由 JS 按列数与窗宽算，行由 flex 换行产生。`overflow: hidden auto !important` 处理滚动 |
+| `css/filmstrip/_tile_view.scss` | 注释直说：窗格尺寸由 JS 按列数与窗宽算，行由 flex 换行产生。`overflow: hidden auto !important` 处理滚动 |
 | `css/filmstrip/_vertical_filmstrip.scss` | 胶片条 `position: fixed`，注释解释原因：里面的 popper 菜单要能逃出滚动容器。还有 Firefox 的 `min-height:0; min-width:0` 修正 |
 | `css/_videolayout_default.scss` | `#largeVideoBackgroundContainer { filter: blur(40px) }`——主舞台后面垫一层模糊的自己 |
 | `css/_toolbars.scss` | `.new-toolbox { bottom: calc(size*2*-1) } .visible { bottom: 0 }`，工具条从画面下沿升上来；`pointer-events:none` 外层 + `all` 内层；`env(safe-area-inset-bottom)`；500px 以下全宽 `space-evenly`、圆角归零 |
@@ -297,7 +297,7 @@ Jitsi（钉住/人数推导）、BBB（统一布局按有无演示变形）三�
 ### 现代 CSS（读了 MDN 两页）
 
 - 容器查询：`container-type: inline-size` + `@container (width > 700px)` + `cqi/cqw` 单位。
-  磁贴网格按**自己所在的容器**重排，聊天一开、侧栏一收就自动重排。
+  窗格网格按**自己所在的容器**重排，聊天一开、侧栏一收就自动重排。
   不支持的浏览器用 grid/flex + 媒体查询近似。
 - `:has()`：2023 年 12 月起 Baseline。可以在 CSS 里根据有没有某个子元素切换房间外观，
   不用 JS 维护布局状态。注意不能嵌套、不能用在伪元素上、性能上别拿 `body` 当锚点。

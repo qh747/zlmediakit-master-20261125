@@ -73,7 +73,7 @@
     </div>
   </section>
 
-  <!-- 会议屏。左侧磁贴区 + 右侧常驻栏（参会者 / 聊天两个 tab）。
+  <!-- 会议屏。左侧窗格区 + 右侧常驻栏（参会者 / 聊天两个 tab）。
        四个容器 id（#grid / #stage-view / #stage / #strip）保留不变：client.js 在模块加载时
        抓的就是它们，浏览器接缝用例也按 id 找窗格。改结构不改 id。 -->
   <!-- The meeting screen: a tile area on the left, a persistent column on the right (with
@@ -95,9 +95,9 @@
         <!-- The layout switch. It shows the one state that is "who is pinned" rather than a
              second source of truth: pinned means speaker, unpinned means grid. The buttons
              only change the pin. -->
-        <div class="layout-seg" role="group" aria-label="画面布局">
-          <button id="btn-layout-grid" type="button" class="layout-seg-btn" data-layout="grid" aria-pressed="false">网格</button>
-          <button id="btn-layout-focus" type="button" class="layout-seg-btn" data-layout="focus" aria-pressed="false">演讲</button>
+        <div class="view-seg" role="group" aria-label="画面视图">
+          <button id="btn-view-grid" type="button" class="view-seg-btn" data-view="grid" aria-pressed="false">网格</button>
+          <button id="btn-view-focus" type="button" class="view-seg-btn" data-view="focus" aria-pressed="false">演讲</button>
         </div>
 
         <!-- 显示文字。默认划掉的眼睛；点开后睁开，按钮才带文字。 -->
@@ -120,7 +120,7 @@
     </header>
 
     <div class="meeting-stage">
-      <!-- 磁贴区。坞浮在它自己底下，不压到右栏；高度链每一层都要确定高度，
+      <!-- 窗格区。坞浮在它自己底下，不压到侧栏；高度链每一层都要确定高度，
            否则网格的 1fr/auto 轨道算不出行高，窗格会塌成 0 高。 -->
       <!-- The tile area. The dock floats over it rather than over the whole window, and the
            height chain has a definite height at every level: without one the grid's
@@ -192,7 +192,7 @@
         <p id="meeting-toast" class="meeting-toast" role="status" aria-live="polite" hidden></p>
       </div>
 
-      <!-- 右侧常驻栏。窄于 900px 时它收成从右侧滑出的抽屉，磁贴区拿回全宽。 -->
+      <!-- 右侧常驻栏。窄于 900px 时它收成从右侧滑出的抽屉，窗格区拿回全宽。 -->
       <!-- The persistent right column. Below 900px it collapses into a drawer that slides in
            from the right and the tile area takes the full width back. -->
       <aside id="sidebar" class="sidebar" aria-label="侧栏">
@@ -220,7 +220,7 @@
           <ul id="people-list" class="people-list"></ul>
         </div>
 
-        <!-- 聊天面板。它不再是浮层，而是右栏里的一个 tab，所以「关着不占宽度」那条
+        <!-- 聊天面板。它不再是浮层，而是侧栏里的一个 tab，所以「关着不占宽度」那条
              旧理由不再成立（票 11 选的就是永久牺牲 320px 的那条路）。 -->
         <!-- The chat pane. It is no longer an overlay but one tab of the column, so the old
              reason for hiding it with a transform ("closed, it costs no width") no longer

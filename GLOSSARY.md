@@ -57,7 +57,7 @@ _Avoid_: 上行座位
 
 **Layout**
 The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
-_Avoid_: offer 模板, Layout Slot
+_Avoid_: offer 模板, Layout Slot, 视觉布局（屏幕上的排布叫「视图」；前端 `client.js` 里那个 `renderLayout()` 是旧名遗留）
 
 **Occupant**
 The Member currently bound to a Seat.
@@ -105,11 +105,11 @@ _Avoid_: 关掉
 
 **Tile**:
 The on-screen cell that stands for one **Seat** (or for the local preview). It is a view, not a stream: the same Seat can be moved between the grid, the big window and the row of small ones without anything being rebuilt.
-_Avoid_: 窗格, 磁贴
+_Avoid_: 磁贴
 
 **Sidebar**:
 The column on the right of the meeting screen, holding the participants list and the chat. It is always there; below 900px it collapses into a drawer over the tile area.
-_Avoid_: 侧栏, 右栏
+_Avoid_: 右栏
 
 **Pinned**:
 The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own.

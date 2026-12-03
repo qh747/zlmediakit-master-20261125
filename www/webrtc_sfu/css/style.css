@@ -248,9 +248,11 @@ h1, p { margin: 0; }
   color: #e6b23c;
 }
 
-/* 布局切换（网格 / 演讲）。它显示的是「谁被钉住了」这一个状态，所以按下态跟着
-   pin 走，不另存一份。 */
-.layout-seg {
+/* 视图切换（网格 / 演讲）。它显示的是「谁被钉住了」这一个状态，所以按下态跟着
+   pin 走，不另存一份。
+   The view switch (grid / speaker). It shows the one state that is "who is pinned", so the
+   pressed state follows the pin instead of keeping a copy of it. */
+.view-seg {
   display: inline-flex;
   padding: 3px;
   gap: 2px;
@@ -259,7 +261,7 @@ h1, p { margin: 0; }
   flex: 0 0 auto;
 }
 
-.layout-seg-btn {
+.view-seg-btn {
   height: 28px;
   padding: 0 11px;
   border-radius: 8px;
@@ -268,16 +270,19 @@ h1, p { margin: 0; }
   white-space: nowrap;
 }
 
-.layout-seg-btn:hover { color: var(--text); }
+.view-seg-btn:hover { color: var(--text); }
 
-.layout-seg-btn[aria-pressed="true"] {
+.view-seg-btn[aria-pressed="true"] {
   background: var(--accent);
   color: #fff;
 }
 
-/* 两个人时布局固定成「一个大窗 + 一个角落小窗」，没有第二种排法，于是整个切换
-   禁用——留一个按了没反应的按钮比没有更糟。 */
-.layout-seg[hidden] { display: none; }
+/* 两个人时视图固定成「一个大窗 + 一个角落小窗」，没有第二种排法，于是整个切换
+   禁用——留一个按了没反应的按钮比没有更糟。
+   With two people the arrangement is fixed (one big window plus one corner window) and
+   there is nothing to switch between, so the whole switch is hidden: a button that does
+   nothing is worse than no button. */
+
 
 .meeting-btn {
   height: 36px;
@@ -351,8 +356,8 @@ html[data-theme="light"] .icon-moon { display: none; }
 .meeting-select:focus { border-color: #5b9dff; }
 .meeting-select:disabled { opacity: .5; cursor: not-allowed; }
 
-/* 会中提示条。浮在磁贴区上而不是挤进顶栏：顶栏在 9 人房里已经很挤。绝对定位，
-   参照系是磁贴区，所以它不会跑到右栏底下。
+/* 会中提示条。浮在窗格区上而不是挤进顶栏：顶栏在 9 人房里已经很挤。绝对定位，
+   参照系是窗格区，所以它不会跑到侧栏底下。
    The in-meeting notice floats over the tile area rather than squeezing into the top bar,
    which is already crowded in a 9-seat room. It is absolutely positioned against the tile
    area, so it does not end up underneath the column. */
@@ -372,7 +377,9 @@ html[data-theme="light"] .icon-moon { display: none; }
   box-shadow: 0 12px 34px rgba(0, 0, 0, .5);
 }
 
-/* 会议主体：左边磁贴区，右边常驻栏。左右两块各自撑满剩余高度。 */
+/* 会议主体：左边窗格区，右边常驻栏。左右两块各自撑满剩余高度。
+   The meeting body: the tile area on the left, the column on the right. Each side fills
+   the remaining height. */
 .meeting-stage {
   flex: 1;
   min-height: 0;
@@ -381,7 +388,9 @@ html[data-theme="light"] .icon-moon { display: none; }
   padding: 12px;
 }
 
-/* 磁贴区。坞浮在它自己底下（所以它得是定位参照系），底下留出坞的高度。 */
+/* 窗格区。坞浮在它自己底下（所以它得是定位参照系），底下留出坞的高度。
+   The tile area. The dock floats over it rather than over the whole window (so this has
+   to be its positioning ancestor), and the height it reserves at the bottom is the dock's. */
 .meeting-canvas {
   position: relative;
   flex: 1;
@@ -401,13 +410,18 @@ html[data-theme="light"] .icon-moon { display: none; }
   gap: var(--sfu-tile-gap, 12px);
   align-content: center;
   /* 算出来的几何留了 1px 余量，但浏览器里的列宽是分数像素，理论上仍可能差出零点几
-     像素。这一层留个滚动兜底：那一点点溢出会变成一条莫名其妙的滚动条。 */
+     像素。这一层留个滚动兜底：那一点点溢出会变成一条莫名其妙的滚动条。
+     safe center：内容真的放不下时对齐到顶部而不是居中，居中会把开头那一行顶出视口。 */
+  align-content: safe center;
   overflow-y: auto;
   scrollbar-width: thin;
 }
 
-/* 磁贴保持 16:9，画面不被裁切。比例与间隙都从 JS 写进来的自定义属性读，两边只有
-   一份来源。 */
+/* 窗格保持 16:9，画面不被裁切。比例与间隙都从 JS 写进来的自定义属性读；这里的兜底
+   默认值是第二份拷贝，由 tests/js/layout.test.js 的一条断言钉住两边一致。
+   The tiles keep 16:9 so the picture is not cropped. The ratio and the gap are read from
+   the custom properties the renderer writes; the fallback defaults here are the second
+   copy, and a unit test in tests/js/layout.test.js pins the two sides together. */
 .grid > .tile,
 .strip > .tile {
   aspect-ratio: var(--sfu-tile-aspect, 16 / 9);
@@ -415,7 +429,7 @@ html[data-theme="light"] .icon-moon { display: none; }
 
 /* ---------------- pin 视图 ---------------- */
 
-/* 大窗 + 底部那一行小窗。作为 flex 子项撑满磁贴区，内部再竖分：大窗吃掉剩余高度，
+/* 大窗 + 底部那一行小窗。作为 flex 子项撑满窗格区，内部再竖分：大窗吃掉剩余高度，
    小窗那一行是内容高度。两者都要 min-height: 0，否则 grid 轨道算不出确定高度，窗格
    会塌陷（票 07 的坑）。 */
 .stage-view {
@@ -439,7 +453,9 @@ html[data-theme="light"] .icon-moon { display: none; }
   min-height: 0;
 }
 
-/* 底部那一行小窗：固定 200×112（16:9），一行排不下就横向滚动，不把小窗拉宽。 */
+/* 底部那一行小窗：固定 200×112（16:9），一行排不下就横向滚动，不把小窗拉宽。
+   The row of small tiles along the bottom: a fixed 200x112 (16:9). When they do not fit
+   in one row the row scrolls; a small tile is never stretched. */
 .strip {
   flex: 0 0 auto;
   display: flex;
@@ -488,8 +504,8 @@ html[data-theme="light"] .icon-moon { display: none; }
 }
 .tile-pin.on { background: var(--accent); }
 
-/* 控件坞。**绝对定位而不是 fixed**：参照系是磁贴区，于是它居中于磁贴区而不是整个
-   视口——右栏占了 320px 之后，按视口居中会偏到右栏底下。 */
+/* 控件坞。**绝对定位而不是 fixed**：参照系是窗格区，于是它居中于窗格区而不是整个
+   视口——侧栏占了 320px 之后，按视口居中会偏到侧栏底下。 */
 .meeting-dock {
   position: absolute;
   left: 50%;
@@ -553,7 +569,9 @@ html[data-theme="light"] .icon-moon { display: none; }
 }
 
 /* 底部小窗里的占位头像要比网格里的小：那一行的小窗只有 200×112，72px 的头像圈
-   会溢出去。 */
+   会溢出去。
+   The placeholder avatar in the row of small tiles has to be smaller than the one in the
+   grid: those tiles are only 200x112, and a 72px avatar circle would overflow. */
 .strip > .tile .tile-placeholder {
   width: 40px;
   height: 40px;
@@ -563,7 +581,9 @@ html[data-theme="light"] .icon-moon { display: none; }
 .strip > .tile .tile-hint { display: none; }
 .strip > .tile .tile-meta { bottom: 5px; left: 6px; right: 6px; font-size: 11px; }
 
-/* 网格/主舞台里的窗格可点：pin 的入口。给一个可点的视觉提示，否则用户不知道能点。 */
+/* 网格/主舞台里的窗格可点：pin 的入口。给一个可点的视觉提示，否则用户不知道能点。
+   Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
+   or nobody discovers it. */
 /* Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
    or nobody discovers it. */
 .grid > .tile,
@@ -578,8 +598,11 @@ html[data-theme="light"] .icon-moon { display: none; }
 
 /* ---------------- 右侧常驻栏 ---------------- */
 
-/* 侧栏。宽 320px，常驻在磁贴区右边。它**永远占那 320px**：这是票 11 明确选的取舍
-   （原型里的 A 变体把聊天做成覆盖式浮层，靠的就是「关着不占宽度」这条理由）。 */
+/* 侧栏。宽 320px，常驻在窗格区右边。它**永远占那 320px**：这是票 11 明确选的取舍
+   （原型里的 A 变体把聊天做成覆盖式浮层，靠的就是「关着不占宽度」这条理由）。
+   The column. 320px wide, docked to the right of the tile area. It **always takes that
+   320px**: the trade-off ticket 11 chose deliberately (the A variant of the prototype made
+   the chat an overlay, and its whole argument was "closed, it costs no width"). */
 .sidebar {
   flex: 0 0 320px;
   width: 320px;
@@ -645,7 +668,8 @@ html[data-theme="light"] .icon-moon { display: none; }
   overflow: hidden;
 }
 
-/* 参会者列表。只读。 */
+/* 参会者列表。只读。
+   The participants list. Read-only. */
 .people-list {
   flex: 1;
   min-height: 0;
@@ -699,8 +723,13 @@ html[data-theme="light"] .icon-moon { display: none; }
   flex: none;
 }
 
+/* 质量档位的颜色在这里，图标本身只画形状（见 quality.js 的 iconFor）。两处各写一份
+   颜色就会有一处忘了改。 */
 .people-icon { color: var(--muted); display: inline-flex; flex: none; }
 .people-icon.off { color: var(--off); }
+.people-icon[data-quality="good"] { color: #3fc27f; }
+.people-icon[data-quality="fair"] { color: #e0a341; }
+.people-icon[data-quality="poor"] { color: #e0574b; }
 
 /* ---------------- 聊天 ---------------- */
 
@@ -720,7 +749,9 @@ html[data-theme="light"] .icon-moon { display: none; }
   box-shadow: 0 0 0 2px #0d1118;
 }
 
-/* 抽屉的关闭按钮。宽窗口下侧栏常驻，没有「收起」这回事，所以平时不出现。 */
+/* 抽屉的关闭按钮。宽窗口下侧栏常驻，没有「收起」这回事，所以平时不出现。
+   The drawer's close button. On a wide window the column is docked and there is nothing to
+   close, so the button stays out of the way. */
 .sidebar-close {
   display: none;
   margin-left: auto;
@@ -734,8 +765,12 @@ html[data-theme="light"] .icon-moon { display: none; }
 
 .sidebar-close:hover { color: var(--text); background: var(--btn); }
 
-/* 窄窗口下侧栏收成抽屉：从右侧滑出盖在磁贴区上，磁贴区拿回全宽。阈值 900px——
-   低于它，常驻的 320px 会把磁贴区压到 580px，两列 16:9 每格只剩 285px。 */
+/* 窄窗口下侧栏收成抽屉：从右侧滑出盖在窗格区上，窗格区拿回全宽。阈值 900px——
+   低于它，常驻的 320px 会把窗格区压到 580px，两列 16:9 每格只剩 285px。
+   Below 900px the column collapses into a drawer that slides in from the right over the
+   tile area, and the tile area takes the full width back. Under that threshold a docked
+   320px column leaves the tile area 580px wide, where two 16:9 columns give each tile
+   only 285px. */
 @media (max-width: 900px) {
   .sidebar {
     position: absolute;
@@ -749,16 +784,28 @@ html[data-theme="light"] .icon-moon { display: none; }
     border-left: 1px solid var(--line);
     box-shadow: -20px 0 50px rgba(0, 0, 0, .4);
     transform: translateX(100%);
-    transition: transform 220ms cubic-bezier(.2, .8, .3, 1);
+    /* visibility: hidden 把抽屉里的 tab 与输入框移出 Tab 顺序——只靠 transform 移出屏幕
+       的话，键盘用户还能 Tab 到看不见的东西上。延迟 220ms 是让滑出动画先走完。
+       visibility: hidden takes the drawer's tabs and textarea out of the tab order: a
+       transform alone leaves them focusable off screen. The delay lets the slide finish
+       first. */
+    visibility: hidden;
+    transition: transform 220ms cubic-bezier(.2, .8, .3, 1), visibility 0s linear 220ms;
   }
 
-  .sidebar.open { transform: none; }
+  .sidebar.open {
+    transform: none;
+    visibility: visible;
+    transition: transform 220ms cubic-bezier(.2, .8, .3, 1), visibility 0s;
+  }
 
   .sidebar-close { display: grid; place-items: center; }
 }
 
 /* 聊天面板的小标题行。它只放一个「×」，标题已经在上头的 tab 里写着「聊天」，
-   所以这里压到一行的高度。 */
+   所以这里压到一行的高度。
+   The chat pane's little title row. It holds nothing but an "x": the tab above already says
+   "chat", so this is kept to a single line's height. */
 .chat-head {
   flex: 0 0 auto;
   height: 30px;
@@ -949,7 +996,7 @@ html[data-theme="light"] .icon-moon { display: none; }
 
 /* ---------------- 窗格 ---------------- */
 
-/* 悬浮卡皮肤。圆角 14px、细描边加一层投影——磁贴从底色里浮起来一点，而不是贴在
+/* 悬浮卡皮肤。圆角 14px、细描边加一层投影——窗格从底色里浮起来一点，而不是贴在
    屏幕上。投影用 box-shadow 而不是 border，border 会改盒模型，网格里每格的高度会
    跟着跳一次，9 人房里整屏抖一下。 */
 .tile {
@@ -966,7 +1013,9 @@ html[data-theme="light"] .icon-moon { display: none; }
   box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
 }
 
-/* 明亮主题下的投影要浅得多，否则每格都带着一圈灰影。 */
+/* 明亮主题下的投影要浅得多，否则每格都带着一圈灰影。
+   The shadow has to be much lighter in the light theme, or every tile carries a grey
+   halo. */
 html[data-theme="light"] .tile {
   box-shadow: 0 2px 8px rgba(28, 39, 58, .12);
 }
