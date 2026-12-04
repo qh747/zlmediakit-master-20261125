@@ -203,6 +203,8 @@ func (f *Plane) handler() http.Handler {
 	mux.HandleFunc("/index/api/getServerConfig", f.handleServerConfig)
 	mux.HandleFunc("/index/api/startRecord", f.handleRecord)
 	mux.HandleFunc("/index/api/stopRecord", f.handleRecord)
+	mux.HandleFunc("/index/api/getMP4RecordFile", f.handleListMP4)
+	mux.HandleFunc("/index/api/downloadFile", f.handleDownloadFile)
 	return mux
 }
 
@@ -228,6 +230,34 @@ func (f *Plane) handleRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.writeJSON(w, map[string]any{"code": 0, "result": true, "msg": "success"})
+}
+
+// handleListMP4 records getMP4RecordFile and returns one bare file name.
+// The response body never echoes the API secret.
+func (f *Plane) handleListMP4(w http.ResponseWriter, r *http.Request) {
+	f.record(r)
+	period := r.URL.Query().Get("period")
+	root := "/data/mp4/room-a/bob/"
+	paths := []string{"2020-02-01"}
+	if len(period) == 10 {
+		root = "/data/mp4/room-a/bob/" + period + "/"
+		paths = []string{"12-00-00-0.mp4"}
+	}
+	f.writeJSON(w, map[string]any{
+		"code": 0,
+		"data": map[string]any{
+			"rootPath": root,
+			"paths":    paths,
+		},
+	})
+}
+
+// handleDownloadFile records downloadFile and returns bytes that are not the
+// secret and not a filesystem path.
+func (f *Plane) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
+	f.record(r)
+	w.Header().Set("Content-Type", "video/mp4")
+	_, _ = w.Write([]byte("fake-mp4"))
 }
 
 // firePublishHook consults the Signaling Service's on_publish gate the way the

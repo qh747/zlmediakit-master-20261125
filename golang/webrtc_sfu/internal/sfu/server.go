@@ -41,6 +41,11 @@ type server struct {
 	conns      map[*session]struct{}
 	connsWG    sync.WaitGroup
 	draining   bool
+
+	// recordsMu guards records, the Host-only preview tokens. The value is
+	// the media-plane file path. The token is what the browser is given.
+	recordsMu sync.Mutex
+	records   map[string]string
 }
 
 func newServer(cfg config.Config) *server {
@@ -52,6 +57,7 @@ func newServer(cfg config.Config) *server {
 		live:     newLiveness(),
 		sessions: make(map[string]*session),
 		conns:    make(map[*session]struct{}),
+		records:  make(map[string]string),
 	}
 }
 
@@ -73,6 +79,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/hook/on_server_started", s.handleHookServerStarted)
 	mux.HandleFunc("/hook/on_server_keepalive", s.handleHookServerKeepalive)
 	mux.HandleFunc("/hook/", handleHookPlaceholder)
+	mux.HandleFunc("/record/", s.handleRecordFile)
 	mux.Handle("/", http.FileServer(http.Dir(s.cfg.WWW)))
 	return mux
 }

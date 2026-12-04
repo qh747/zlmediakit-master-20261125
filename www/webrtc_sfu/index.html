@@ -227,20 +227,15 @@
           <button id="btn-sidebar-close" type="button" class="sidebar-close" aria-label="收起侧栏">×</button>
         </div>
 
-        <!-- 参会者面板。只读：名字、麦克风状态、网络质量、本地那个标「你」。
-             不显示「主持」与「共享屏幕」——模型里没有这两个概念，写上去是假信息。 -->
+        <!-- 参会者面板。只读：名字、麦克风状态、网络质量、本地那个标「你」。 -->
         <!-- The participants pane. Read-only: names, mute state, connection quality, and a
-             "you" mark on the local one. No "host" and no "sharing" markers: the model has
-             neither concept, so showing them would be inventing information. -->
+             "you" mark on the local one. -->
         <div id="pane-people" class="sidebar-pane" role="tabpanel" aria-labelledby="tab-people">
           <ul id="people-list" class="people-list"></ul>
         </div>
 
-        <!-- 聊天面板。它不再是浮层，而是侧栏里的一个 tab，所以「关着不占宽度」那条
-             旧理由不再成立（票 11 选的就是永久牺牲 320px 的那条路）。 -->
-        <!-- The chat pane. It is no longer an overlay but one tab of the column, so the old
-             reason for hiding it with a transform ("closed, it costs no width") no longer
-             holds: ticket 11 deliberately took the path that gives up 320px for good. -->
+        <!-- 聊天面板。它不再是浮层，而是侧栏里的一个 tab。 -->
+        <!-- The chat pane. It is one tab of the column. -->
         <div id="pane-chat" class="sidebar-pane" role="tabpanel" aria-labelledby="tab-chat" hidden>
           <div class="chat-head">
             <button id="btn-chat-close" type="button" class="chat-close" aria-label="切回参会者">×</button>
@@ -257,6 +252,15 @@
                       placeholder="Enter 发送，Shift+Enter 换行"
                       aria-label="消息内容"></textarea>
             <button id="btn-chat-send" class="chat-send">发送</button>
+          </div>
+        </div>
+
+        <div id="record-tray" class="record-tray" hidden>
+          <p id="record-tray-copy"></p>
+          <video id="record-tray-video" controls playsinline></video>
+          <div class="record-tray-actions">
+            <a id="record-tray-download" download>下载</a>
+            <button id="record-tray-close" type="button">关闭</button>
           </div>
         </div>
       </aside>

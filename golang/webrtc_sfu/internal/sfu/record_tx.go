@@ -1,7 +1,12 @@
 package sfu
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
@@ -88,7 +93,95 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 	}
 	s.srv.rooms.EndRecording(s.roomID, target)
 	logger.Infof("record stop %s/%s target %s", s.roomID, s.userID, target)
-	s.broadcastRecording(protocol.MethodRecordStop)
+	s.publishStoppedRecording(target)
+}
+
+// publishStoppedRecording tells the room the slot is free, and tells only the
+// Host where to preview the file. The preview path is an opaque /record token.
+// The media-plane path and secret stay on this process.
+func (s *session) publishStoppedRecording(target string) {
+	var note *recordFileNote
+	files, err := s.srv.media.ListMP4(s.roomID, target)
+	if err != nil {
+		logger.Errorf("record list %s/%s target %s: %v", s.roomID, s.userID, target, err)
+	} else if len(files) > 0 {
+		file := files[len(files)-1]
+		token, tokenErr := newRecordToken()
+		if tokenErr != nil {
+			logger.Errorf("record token %s/%s: %v", s.roomID, s.userID, tokenErr)
+		} else {
+			s.srv.keepRecord(token, file.Path)
+			note = &recordFileNote{UserID: target, URL: "/record/" + token, Name: file.Name}
+		}
+	}
+	snap := s.srv.rooms.RoomState(s.roomID)
+	if snap == nil {
+		return
+	}
+	logSeatUpdate(s.roomID, protocol.MethodRecordStop, snap.HostUserID, snap.RecordingUserID, snap.MaxPeers, snap.Seats)
+	s.srv.broadcastSeatUpdateExcept(s.roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, s.userID)
+	me := memberOf(snap.Members, s.userID)
+	if me == nil {
+		return
+	}
+	if sess := s.srv.sessionFor(s.roomID, s.userID); sess != nil {
+		sess.sendSeatUpdateNoted(snap.HostUserID, snap.RecordingUserID, buildSeatUpdate(snap.MaxPeers, me.Seat, snap.Seats), note)
+	}
+}
+
+func (s *server) keepRecord(token, path string) {
+	s.recordsMu.Lock()
+	s.records[token] = path
+	s.recordsMu.Unlock()
+}
+
+func (s *server) recordPath(token string) (string, bool) {
+	s.recordsMu.Lock()
+	defer s.recordsMu.Unlock()
+	path, ok := s.records[token]
+	return path, ok
+}
+
+func newRecordToken() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// handleRecordFile serves one recording to the browser. The path is only an
+// unguessable token. The media-plane secret and file path never appear here.
+func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	token := strings.TrimPrefix(r.URL.Path, "/record/")
+	if token == "" || strings.Contains(token, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	path, ok := s.recordPath(token)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := s.media.DownloadFile(path)
+	if err != nil {
+		logger.Errorf("record file %s: %v", token, err)
+		http.Error(w, "unavailable", http.StatusBadGateway)
+		return
+	}
+	defer body.Close()
+	w.Header().Set("Content-Type", "video/mp4")
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, err := io.Copy(w, body); err != nil {
+		logger.Errorf("record file %s: %v", token, err)
+	}
 }
 
 func (s *session) broadcastRecording(reason string) {

@@ -85,6 +85,11 @@
   var meetingToast = document.getElementById('meeting-toast');
   var recordingCapsule = document.getElementById('recording-capsule');
   var recordingCapsuleText = document.getElementById('recording-capsule-text');
+  var recordTray = document.getElementById('record-tray');
+  var recordTrayCopy = document.getElementById('record-tray-copy');
+  var recordTrayVideo = document.getElementById('record-tray-video');
+  var recordTrayDownload = document.getElementById('record-tray-download');
+  var recordTrayClose = document.getElementById('record-tray-close');
   var hostMuteTip = document.getElementById('host-mute-tip');
   var hostMuteTipText = document.getElementById('host-mute-tip-text');
   var hostMuteTipClose = document.getElementById('host-mute-tip-close');
@@ -1907,6 +1912,7 @@
       /* A whole snapshot. A missing recording_user_id means nothing is recording;
          stop omits the field. */
       session.recordingUserID = seatsOrMsg.recording_user_id || '';
+      showRecordTray(seatsOrMsg.record_file);
     }
     renderSeats(seats || []);
   };
@@ -2741,6 +2747,7 @@
       recordingCapsule.hidden = !target;
       recordingCapsuleText.textContent = target ? ('正在录制 ' + target) : '';
     }
+    if (target) closeRecordTray();
     var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
     if (localRail) localRail.hidden = !isHost;
     document.querySelectorAll('.tile-record').forEach(function (button) {
@@ -2752,6 +2759,26 @@
       button.setAttribute('aria-label', button.title);
     });
   }
+
+  function showRecordTray(file) {
+    if (!recordTray || !file || !file.url) return;
+    var who = file.user_id || '该成员';
+    if (recordTrayCopy) recordTrayCopy.textContent = '这是 ' + who + ' 的上行录像，不是整场混流。';
+    if (recordTrayVideo) recordTrayVideo.src = file.url;
+    if (recordTrayDownload) recordTrayDownload.href = file.url;
+    recordTray.hidden = false;
+  }
+
+  function closeRecordTray() {
+    if (!recordTray || recordTray.hidden) return;
+    recordTray.hidden = true;
+    if (recordTrayVideo) recordTrayVideo.removeAttribute('src');
+    if (recordTrayDownload) recordTrayDownload.removeAttribute('href');
+    if (recordTrayCopy) recordTrayCopy.textContent = '';
+  }
+
+  if (recordTrayClose) recordTrayClose.addEventListener('click', closeRecordTray);
+
   /* 下行 track 按 mid 索引并留档。窗格本身由 seat_update 建（见 renderSeats），
      因为「这个座位有人」的唯一权威来源是 seat_update 的 user_id：空座位同样会触发
      ontrack，且 track.muted 初值就是 false（实测），用它推断会让单人房间出现黑块。
@@ -3930,6 +3957,7 @@
         /* Whole-room snapshot. No recording_user_id means nothing is recording;
            the field is omitted after stop. */
         session.recordingUserID = msg.recording_user_id || '';
+        showRecordTray(msg.record_file);
         renderSeats(msg.seats || []);
         break;
 

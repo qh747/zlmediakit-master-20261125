@@ -43,6 +43,15 @@ type seatUpdateMessage struct {
 	HostUserID      string            `json:"host_user_id"`
 	RecordingUserID string            `json:"recording_user_id,omitempty"`
 	Seats           []seatUpdateEntry `json:"seats"`
+	RecordFile      *recordFileNote   `json:"record_file,omitempty"`
+}
+
+// recordFileNote is the Host-only preview of one stopped uplink.
+// URL is a same-origin path with no query. Name is the file's own name.
+type recordFileNote struct {
+	UserID string `json:"user_id,omitempty"`
+	URL    string `json:"url,omitempty"`
+	Name   string `json:"name,omitempty"`
 }
 
 // buildSeatUpdate builds one recipient's snapshot: every Seat of 1..maxPeers
@@ -71,19 +80,21 @@ func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]room.SeatState) []seat
 // so fan-out cannot block on a slow peer. A full queue means the Member is not
 // keeping up: the session is disconnected, which runs the eager-leave path.
 func (s *session) sendSeatUpdate(hostUserID, recordingUserID string, seats []seatUpdateEntry) {
+	s.sendSeatUpdateNoted(hostUserID, recordingUserID, seats, nil)
+}
+
+// sendSeatUpdateNoted is sendSeatUpdate plus the Host-only preview note.
+func (s *session) sendSeatUpdateNoted(hostUserID, recordingUserID string, seats []seatUpdateEntry, file *recordFileNote) {
 	msg := seatUpdateMessage{
 		Header:          protocol.Header{Method: protocol.MethodSeatUpdate},
 		HostUserID:      hostUserID,
 		RecordingUserID: recordingUserID,
 		Seats:           seats,
+		RecordFile:      file,
 	}
 	if s.outbox.push(msg) {
 		return
 	}
-	// The Member is more than outboxLimit frames behind (or already shutting
-	// down): disconnect rather than queue without bound. Closing the
-	// connection makes the session's read loop return, which funnels into the
-	// same leave path as any other disconnect.
 	s.conn.Close()
 }
 

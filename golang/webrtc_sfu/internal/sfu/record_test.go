@@ -3,6 +3,8 @@ package sfu
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -431,4 +433,134 @@ func TestTargetLeaveStopsRecording(t *testing.T) {
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
 	// Host leave is refused only while the recording is active.
 	leaveAndSync(t, alice)
+}
+
+// After the Host stops, their seat_update names the recorded Member and a
+// same-origin preview URL. The media plane is listed and downloaded with the
+// server secret. That secret, downloadRoot, and the filesystem path stay off
+// the browser URL and off every other Member's frame.
+func TestStopPreviewURLHasNoSecret(t *testing.T) {
+	const secret = "test-secret"
+	fake, ts, alice, bob := readyToRecord(t)
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	expectRecording(t, alice, "alice", "bob")
+	expectRecording(t, bob, "alice", "bob")
+
+	fake.ResetRequests()
+	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
+	aliceRaw := nextFrame(t, alice)
+	bobRaw := nextFrame(t, bob)
+	if got := recordingID(t, aliceRaw); got != "" {
+		t.Fatalf("recording_user_id = %q after stop, want empty", got)
+	}
+	if got := recordingID(t, bobRaw); got != "" {
+		t.Fatalf("bob recording_user_id = %q after stop, want empty", got)
+	}
+
+	user, previewURL, name := hostPreview(t, aliceRaw)
+	if user != "bob" {
+		t.Fatalf("preview user = %q, want bob", user)
+	}
+	assertSafeBrowserURL(t, previewURL)
+	if name != "" && (strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, secret)) {
+		t.Fatalf("preview name = %q, want a bare file name", name)
+	}
+	assertFrameHidesMediaSecret(t, aliceRaw)
+	if strings.Contains(string(bobRaw), "record_file") || strings.Contains(string(bobRaw), "/record/") || strings.Contains(string(bobRaw), secret) {
+		t.Fatalf("non-host received the preview: %s", bobRaw)
+	}
+
+	lists := fakeplane.Filter(fake.Requests(), "GET", "/index/api/getMP4RecordFile")
+	if len(lists) == 0 {
+		t.Fatalf("stop did not list recordings: %+v", fake.Requests())
+	}
+	for _, req := range lists {
+		if req.Query.Get("secret") != secret {
+			t.Fatalf("list secret = %q, want the server secret", req.Query.Get("secret"))
+		}
+		if req.Query.Get("vhost") != "__defaultVhost__" || req.Query.Get("app") != "room-a" || req.Query.Get("stream") != "bob" {
+			t.Fatalf("list tuple = %v", req.Query)
+		}
+	}
+
+	resp, err := http.Get(ts.URL + previewURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", previewURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200", resp.StatusCode)
+	}
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read preview: %v", err)
+	}
+	if len(payload) == 0 {
+		t.Fatal("preview body is empty")
+	}
+	if strings.Contains(string(payload), secret) || strings.Contains(string(payload), "file_path") || strings.Contains(string(payload), "downloadRoot") {
+		t.Fatalf("preview body leaked media-plane details: %q", payload)
+	}
+	for key, values := range resp.Header {
+		joined := key + ": " + strings.Join(values, ",")
+		if strings.Contains(joined, secret) || strings.Contains(joined, "downloadRoot") || strings.Contains(joined, "/data/mp4") {
+			t.Fatalf("preview header leaked media-plane details: %s", joined)
+		}
+	}
+	if resp.Request != nil && strings.Contains(resp.Request.URL.String(), secret) {
+		t.Fatalf("browser request URL contains the secret: %s", resp.Request.URL)
+	}
+
+	downloads := fakeplane.Filter(fake.Requests(), "GET", "/index/api/downloadFile")
+	if len(downloads) != 1 {
+		t.Fatalf("downloadFile calls = %d, want 1: %+v", len(downloads), fake.Requests())
+	}
+	filePath := downloads[0].Query.Get("file_path")
+	if downloads[0].Query.Get("secret") != secret {
+		t.Fatalf("download secret = %q, want the server secret", downloads[0].Query.Get("secret"))
+	}
+	if filePath == "" || strings.Contains(previewURL, filePath) || strings.Contains(string(aliceRaw), filePath) {
+		t.Fatalf("filesystem path %q reached the browser URL %s", filePath, previewURL)
+	}
+	if strings.Contains(previewURL, "secret") || strings.Contains(previewURL, "file_path") || strings.Contains(previewURL, "downloadRoot") {
+		t.Fatalf("browser URL is not safe: %s", previewURL)
+	}
+}
+
+func hostPreview(t *testing.T, raw json.RawMessage) (user, previewURL, name string) {
+	t.Helper()
+	var msg struct {
+		RecordFile *struct {
+			UserID string `json:"user_id"`
+			URL    string `json:"url"`
+			Name   string `json:"name"`
+		} `json:"record_file"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("frame %s: %v", raw, err)
+	}
+	if msg.RecordFile == nil || msg.RecordFile.URL == "" {
+		t.Fatalf("host stop frame has no preview URL: %s", raw)
+	}
+	return msg.RecordFile.UserID, msg.RecordFile.URL, msg.RecordFile.Name
+}
+
+func assertSafeBrowserURL(t *testing.T, previewURL string) {
+	t.Helper()
+	if !strings.HasPrefix(previewURL, "/record/") {
+		t.Fatalf("preview URL = %q, want a same-origin /record/ path", previewURL)
+	}
+	if strings.Contains(previewURL, "://") || strings.Contains(previewURL, "?") || strings.Contains(previewURL, "secret") {
+		t.Fatalf("preview URL = %q, want a path with no secret and no query", previewURL)
+	}
+}
+
+func assertFrameHidesMediaSecret(t *testing.T, raw json.RawMessage) {
+	t.Helper()
+	text := string(raw)
+	for _, forbidden := range []string{"test-secret", "file_path", "downloadRoot", "rootPath", "/data/mp4"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("host frame contains %q: %s", forbidden, text)
+		}
+	}
 }

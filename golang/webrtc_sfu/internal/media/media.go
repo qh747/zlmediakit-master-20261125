@@ -1,6 +1,7 @@
 // Package media is the Signaling Service's HTTP client for the media plane:
 // negotiation, whole-table Seat binding, transport deletion, MP4 record
-// start/stop, and the config read join_accept's ice_servers is assembled from.
+// start/stop/list/download, and the config read join_accept's ice_servers
+// is assembled from.
 package media
 
 import (
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -405,4 +407,164 @@ func recordingDisabled(msg string) bool {
 	}
 	low := strings.ToLower(msg)
 	return strings.Contains(low, "disabled") || strings.Contains(low, "enable_mp4")
+}
+
+// MP4File is one recording the media plane listed. Name is the file name.
+// Path is the server-side file_path for downloadFile. Neither is a browser
+// URL, and neither is allowed to carry the API secret back to a caller that
+// would forward it.
+type MP4File struct {
+	Name string
+	Path string
+}
+
+// mp4ListResponse is the getMP4RecordFile envelope. rootPath is a directory
+// on the media plane. paths are day-folder names, or mp4 file names when
+// period has length 10.
+type mp4ListResponse struct {
+	Code int    `json:"code"`
+	Msg  string `json:"msg"`
+	Data struct {
+		RootPath string   `json:"rootPath"`
+		Paths    []string `json:"paths"`
+	} `json:"data"`
+}
+
+// ListMP4 lists one uplink's MP4 files. app is the room id and stream is the
+// user id. A call with no period returns day folders; each day is listed
+// again with period set so the names are files. The API secret is attached
+// here and is not part of the returned names or paths.
+func (c *Client) ListMP4(app, stream string) ([]MP4File, error) {
+	names, root, err := c.getMP4(app, stream, "")
+	if err != nil {
+		return nil, err
+	}
+	var files []MP4File
+	var days []string
+	for _, name := range names {
+		switch {
+		case isMP4Name(name):
+			files = append(files, MP4File{Name: name, Path: joinRecordPath(root, name)})
+		case isRecordDay(name):
+			days = append(days, name)
+		}
+	}
+	sort.Strings(days)
+	for _, day := range days {
+		dayNames, dayRoot, err := c.getMP4(app, stream, day)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range dayNames {
+			if !isMP4Name(name) {
+				continue
+			}
+			files = append(files, MP4File{Name: name, Path: joinRecordPath(dayRoot, name)})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
+func (c *Client) getMP4(app, stream, period string) ([]string, string, error) {
+	query := url.Values{}
+	query.Set("vhost", defaultVhost)
+	query.Set("app", app)
+	query.Set("stream", stream)
+	query.Set("secret", c.secret)
+	if period != "" {
+		query.Set("period", period)
+	}
+	resp, err := c.client.Get(c.endpoint("/index/api/getMP4RecordFile", query))
+	if err != nil {
+		return nil, "", c.transportErr("listRecord", err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", &Error{Msg: fmt.Sprintf("listRecord: media plane answered HTTP %d", resp.StatusCode)}
+	}
+	var body mp4ListResponse
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		return nil, "", &Error{Msg: fmt.Sprintf("listRecord: response is not valid JSON: %v", err)}
+	}
+	if body.Code != 0 {
+		msg := body.Msg
+		if msg == "" {
+			msg = "listRecord failed"
+		}
+		return nil, "", &Error{Msg: c.redact(msg)}
+	}
+	return body.Data.Paths, c.redact(body.Data.RootPath), nil
+}
+
+// DownloadFile fetches one recording. filePath is the server-side path from
+// ListMP4. The API secret is a query parameter on this hop and is redacted
+// from any error. The returned body is the file bytes.
+func (c *Client) DownloadFile(filePath string) (io.ReadCloser, error) {
+	if filePath == "" || strings.Contains(filePath, "..") {
+		return nil, &Error{Msg: "download: file path is not allowed"}
+	}
+	query := url.Values{}
+	query.Set("file_path", filePath)
+	query.Set("secret", c.secret)
+	resp, err := c.client.Get(c.endpoint("/index/api/downloadFile", query))
+	if err != nil {
+		return nil, c.transportErr("download", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = fmt.Sprintf("download: media plane answered HTTP %d", resp.StatusCode)
+		}
+		return nil, &Error{Msg: c.redact(msg)}
+	}
+	return resp.Body, nil
+}
+
+// redact removes the API secret from a string that might be shown to a client.
+func (c *Client) redact(msg string) string {
+	if c.secret == "" || msg == "" {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, c.secret, "redacted")
+	if enc := url.QueryEscape(c.secret); enc != c.secret {
+		msg = strings.ReplaceAll(msg, enc, "redacted")
+	}
+	return msg
+}
+
+func joinRecordPath(root, name string) string {
+	if strings.HasSuffix(root, "/") {
+		return root + name
+	}
+	return root + "/" + name
+}
+
+// isMP4Name reports a single file name. A slash or ".." would let a listed
+// path escape the directory getMP4RecordFile returned.
+func isMP4Name(name string) bool {
+	if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(name), ".mp4")
+}
+
+// isRecordDay reports a folder name getMP4RecordFile returns when period is
+// omitted. The media plane treats a period of that length as a file listing.
+func isRecordDay(name string) bool {
+	if len(name) != 10 || name[4] != '-' || name[7] != '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
