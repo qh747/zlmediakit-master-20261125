@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Stop recording opens Sidebar bottom tray with preview and download/close actions
 - [ ] Download/list go through Signaling with server-held secret; client gets only a safe URL or proxied bytes
