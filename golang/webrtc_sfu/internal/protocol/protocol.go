@@ -16,6 +16,7 @@ const (
 	MethodOffer        = "offer"
 	MethodLeave        = "leave"
 	MethodTransferHost = "transfer_host"
+	MethodHostMute     = "host_mute"
 	MethodPing         = "ping"
 	MethodJoinAccept   = "join_accept"
 	MethodJoinReject   = "join_reject"
@@ -57,7 +58,8 @@ const (
 	// check failed. Creating a Room with an empty or illegal token is
 	// ErrCodeInvalidArgument instead: there is no password to mismatch yet.
 	ErrCodeAuthFailed = "AUTH_FAILED"
-	// ErrCodeNotHost rejects a transfer from a Member who is not the Host.
+	// ErrCodeNotHost rejects a Host action (transfer or host_mute) from a
+	// Member who is not the Host.
 	ErrCodeNotHost = "NOT_HOST"
 )
 
@@ -74,6 +76,11 @@ type ClientMessage struct {
 	// enter an existing one.
 	Token string `json:"token,omitempty"`
 	SDP   string `json:"sdp,omitempty"`
+	// MuteAudio and MuteVideo select tracks on host_mute. Other methods ignore
+	// them. A host_mute that names neither is rejected rather than treated as
+	// a clear: the target lifts Host-muted from their own dock.
+	MuteAudio bool `json:"audio,omitempty"`
+	MuteVideo bool `json:"video,omitempty"`
 }
 
 // Header is shared by every outbound message and carries the transaction_id
@@ -127,4 +134,15 @@ type Answer struct {
 // Pong answers a ping.
 type Pong struct {
 	Header
+}
+
+// HostMute is the relay a target Member receives. Audio and Video are explicit
+// even when false, so a video-only mute is not mistaken for both. Signaling
+// does not store the mute and does not fan it out: the target's own state
+// report is what the rest of the Room sees.
+type HostMute struct {
+	Header
+	UserID string `json:"user_id"`
+	Audio  bool   `json:"audio"`
+	Video  bool   `json:"video"`
 }

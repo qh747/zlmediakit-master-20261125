@@ -51,6 +51,10 @@
   /* How long an in-meeting notice stays. Long enough to read a failed-tier message,
      short enough not to cover the picture permanently. */
   var TOAST_TIMEOUT_MS = 6000;
+  /* Host-muted 的提示只占标题下一小会儿。禁麦本身不跟着消失，要等自己在底栏再打开。 */
+  /* The Host-muted tip only sits under the title for a moment. The mute itself
+     stays until the Member turns the mic or camera back on from the dock. */
+  var HOST_MUTE_TIP_MS = 5000;
 
   /* 浏览器控制台日志。不写文件；F12 里用 [sfu] 过滤即可。
      Browser console logging. No files; filter F12 on [sfu]. */
@@ -79,6 +83,10 @@
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
+  var hostMuteTip = document.getElementById('host-mute-tip');
+  var hostMuteTipText = document.getElementById('host-mute-tip-text');
+  var hostMuteTipClose = document.getElementById('host-mute-tip-close');
+  var hostMuteTipTimer = null;
   var meetingJoining = document.getElementById('meeting-joining');
   var btnLeave = document.getElementById('btn-leave');
   var btnLabels = document.getElementById('btn-labels');
@@ -448,6 +456,15 @@
    */
   function setMicEnabled(enabled) {
     if (!session) return;
+    /* Host-muted 的麦克风不在这条「只改 enabled」的路上：上行当时换成了静音轨，
+       再打开要先把原来的轨换回去。底栏保持可点，所以这不是禁用。 */
+    /* A Host-muted mic is not this enabled-only path: the uplink was replaced
+       with a silent track, and turning it on puts the real track back. The dock
+       stays clickable, so this is not a disabled control. */
+    if (enabled && session.hostMutedAudio) {
+      restoreHostMutedMic();
+      return;
+    }
     session.micOn = enabled;
     if (session.audioTrack) session.audioTrack.enabled = enabled;
     /* 本地预览跟着静音：听自己说话没有意义，而且会回授。
@@ -503,6 +520,11 @@
       return;
     }
     await swapVideoTrack(acquired.track, acquired.stream);
+    /* 新摄像头已经在 sender 里，黑画布可以停。Host-muted 到这里就算自己解开了。 */
+    /* The new camera is in the sender, so the black canvas can stop. Host-muted
+       is lifted here by the Member themselves. */
+    session.hostMutedVideo = false;
+    stopBlackVideoTrack();
     session.camOn = true;
     renderLocalTile();
     renderSidebar();
@@ -1227,7 +1249,9 @@
    * muting. A failed chat message is announced because that text is genuinely lost.
    */
   function sendSelfState() {
-    if (!session || !session.chatChannel) return;
+    if (!session) return;
+    session.lastSelfState = SfuChat.outgoingState(!session.micOn, !session.camOn);
+    if (!session.chatChannel) return;
     if (session.chatChannel.readyState !== 'open') return;
     try {
       session.chatChannel.send(JSON.stringify(
@@ -1492,6 +1516,13 @@
     /* 静音状态跟着新设备走：切设备不该顺手把用户静音。
        The mute state follows the new device: switching must not silently unmute. */
     track.enabled = session.micOn;
+    /* 切设备不能把 Host-muted 的静音轨换成真麦克风。真轨留着，等底栏再打开时换回。 */
+    /* Switching devices must not replace the Host-muted silent track with the
+       real microphone. The real track stays, and the dock puts it back. */
+    if (session.hostMutedAudio) {
+      track.enabled = false;
+      await replaceUplinkWithSilence();
+    }
     session.localStream = rebuildLocalStream();
     rememberDevice('audio', track.getSettings ? track.getSettings().deviceId : deviceId);
     refreshDeviceList();
@@ -1548,6 +1579,10 @@
     if (!wasOn) {
       track.stop();
       session.camOn = false;
+      /* 摄像头本来就关着时换设备会把 sender 里的黑画布换掉。Host-muted 还在的话补回去。 */
+      /* Switching devices while the camera is off replaces whatever the sender
+         held. If Host-muted is still in effect, put the black canvas back. */
+      if (session.hostMutedVideo) await replaceUplinkWithBlack();
     }
     session.localStream = rebuildLocalStream();
     rememberDevice('video', track.getSettings ? track.getSettings().deviceId : deviceId);
@@ -1592,6 +1627,225 @@
       meetingToast.hidden = true;
       meetingToast.textContent = '';
     }, TOAST_TIMEOUT_MS);
+  }
+
+  /* Host-muted 的提示用会议提示的颜色，但放在标题下面，不占用底部那条 toast。
+     关闭这条提示不会把麦或摄像头打开。 */
+  /* The Host-muted tip uses the meeting notice colours, and sits under the
+     title rather than in the bottom toast. Dismissing it does not turn the
+     mic or camera back on. */
+  function hostMuteTipTextFor(audio, video) {
+    var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
+    return '主持人已禁止你的' + what + '（可自行再打开）';
+  }
+
+  function dismissHostMuteTip() {
+    if (hostMuteTipTimer) {
+      clearTimeout(hostMuteTipTimer);
+      hostMuteTipTimer = null;
+    }
+    if (hostMuteTipText) hostMuteTipText.textContent = '';
+    if (hostMuteTip) hostMuteTip.hidden = true;
+  }
+
+  function showHostMuteTip(audio, video) {
+    if (!hostMuteTip || !hostMuteTipText) return;
+    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
+    hostMuteTipText.textContent = hostMuteTipTextFor(audio, video);
+    hostMuteTip.hidden = false;
+    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+  }
+
+  function ensureSilentAudioTrack() {
+    if (!session) return null;
+    if (session.silentAudioTrack && session.silentAudioTrack.readyState === 'live') {
+      return session.silentAudioTrack;
+    }
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      var ctx = new AudioCtx();
+      var dest = ctx.createMediaStreamDestination();
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      gain.gain.value = 0;
+      osc.connect(gain);
+      gain.connect(dest);
+      osc.start();
+      if (ctx.resume) ctx.resume();
+      var track = dest.stream.getAudioTracks()[0] || null;
+      session.silentAudioContext = ctx;
+      session.silentOscillator = osc;
+      session.silentAudioTrack = track;
+      return track;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function ensureBlackVideoTrack() {
+    if (!session) return null;
+    if (session.blackVideoTrack && session.blackVideoTrack.readyState === 'live') {
+      return session.blackVideoTrack;
+    }
+    try {
+      var canvas = document.createElement('canvas');
+      canvas.width = 160;
+      canvas.height = 90;
+      var g = canvas.getContext('2d');
+      if (g) {
+        g.fillStyle = '#000';
+        g.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      if (!canvas.captureStream) return null;
+      var stream = canvas.captureStream(5);
+      var track = stream.getVideoTracks()[0] || null;
+      session.blackCanvas = canvas;
+      session.blackVideoTrack = track;
+      return track;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function stopBlackVideoTrack() {
+    if (!session || !session.blackVideoTrack) return;
+    var track = session.blackVideoTrack;
+    session.blackVideoTrack = null;
+    session.blackCanvas = null;
+    try { track.stop(); } catch (err) { /* 已经停了 */ }
+  }
+
+  function releaseHostMuteMedia() {
+    if (!session) return;
+    stopBlackVideoTrack();
+    if (session.silentOscillator) {
+      try { session.silentOscillator.stop(); } catch (err) { /* 已经停了 */ }
+      session.silentOscillator = null;
+    }
+    if (session.silentAudioTrack) {
+      try { session.silentAudioTrack.stop(); } catch (err) { /* 已经停了 */ }
+      session.silentAudioTrack = null;
+    }
+    if (session.silentAudioContext) {
+      try { session.silentAudioContext.close(); } catch (err) { /* 已经关了 */ }
+      session.silentAudioContext = null;
+    }
+  }
+
+  function replaceUplinkWithSilence() {
+    if (!session || !session.audioSender || !session.audioSender.replaceTrack) {
+      return Promise.resolve();
+    }
+    var silent = ensureSilentAudioTrack();
+    if (!silent) return Promise.resolve();
+    return Promise.resolve(session.audioSender.replaceTrack(silent));
+  }
+
+  function replaceUplinkWithBlack() {
+    if (!session || !session.videoSender || !session.videoSender.replaceTrack) {
+      return Promise.resolve();
+    }
+    var black = ensureBlackVideoTrack();
+    if (!black) return Promise.resolve();
+    return Promise.resolve(session.videoSender.replaceTrack(black)).then(function () {
+      releaseRealVideoTrack();
+      if (!session) return;
+      session.localStream = rebuildLocalStream();
+    }, function () {
+      /* 换黑画布失败时也停掉真实摄像头，避免界面已经显示关闭、上行却还在出画面。 */
+      /* If the black canvas cannot be installed, still stop the real camera so
+         the uplink does not keep publishing after the dock shows it off. */
+      releaseRealVideoTrack();
+    });
+  }
+
+  function releaseRealVideoTrack() {
+    if (!session || !session.videoTrack || session.videoTrack === session.blackVideoTrack) return;
+    try { session.videoTrack.stop(); } catch (err) { /* 已经停了 */ }
+    session.videoTrack = null;
+  }
+
+  function publishHostMuteTracks(audio, video) {
+    var jobs = [];
+    if (audio) jobs.push(replaceUplinkWithSilence());
+    if (video) jobs.push(replaceUplinkWithBlack());
+    return Promise.all(jobs).then(function () {
+      if (!session) return;
+      renderLocalTile();
+      renderSidebar();
+      renderMediaControls();
+      sendSelfState();
+    }, function () {
+      if (!session) return;
+      renderLocalTile();
+      renderSidebar();
+      renderMediaControls();
+      sendSelfState();
+    });
+  }
+
+  /* 收到 host_mute 之后：被点名的轨换成静音或黑画布，底栏仍可点，并广播现有的
+     state。提示自己会消失；麦和摄像头要等这个人再打开。 */
+  /* After host_mute: the named uplink becomes silence or a black canvas, the
+     dock shows off, and the existing state report goes out. The tip goes away
+     on its own; the mic and camera wait for this person to turn them on. */
+  function applyHostMute(audio, video) {
+    if (!session || (!audio && !video)) return;
+    if (audio) {
+      session.hostMutedAudio = true;
+      session.micOn = false;
+      if (session.audioTrack) session.audioTrack.enabled = false;
+    }
+    if (video) {
+      session.hostMutedVideo = true;
+      session.camOn = false;
+    }
+    showHostMuteTip(audio, video);
+    renderLocalTile();
+    renderSidebar();
+    renderMediaControls();
+    sendSelfState();
+    return publishHostMuteTracks(audio, video);
+  }
+
+  function restoreHostMutedMic() {
+    if (!session) return Promise.resolve();
+    var track = session.audioTrack;
+    if (!track || track.readyState !== 'live' || !session.audioSender || !session.audioSender.replaceTrack) {
+      showToast('打开麦克风失败');
+      return Promise.resolve();
+    }
+    track.enabled = true;
+    return Promise.resolve(session.audioSender.replaceTrack(track)).then(function () {
+      if (!session) return;
+      session.hostMutedAudio = false;
+      session.micOn = true;
+      renderLocalTile();
+      renderSidebar();
+      renderMediaControls();
+      sendSelfState();
+    }, function () {
+      track.enabled = false;
+      showToast('打开麦克风失败');
+    });
+  }
+
+  function readHostMuteProbe() {
+    if (!session) return null;
+    return {
+      tipVisible: !!(hostMuteTip && !hostMuteTip.hidden),
+      tipText: hostMuteTipText ? hostMuteTipText.textContent : '',
+      autoDismissArmed: !!hostMuteTipTimer,
+      micOn: session.micOn,
+      camOn: session.camOn,
+      hostMutedAudio: !!session.hostMutedAudio,
+      hostMutedVideo: !!session.hostMutedVideo,
+      state: session.lastSelfState || null,
+      dockMicDisabled: btnMic.disabled,
+      dockCamDisabled: btnCam.disabled,
+      invitePopover: !!document.getElementById('invite-pop'),
+    };
   }
 
   /* ---------------- 会话 ---------------- */
@@ -1684,6 +1938,15 @@
          their own Tile. A hidden rail does not count. */
       transferTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
+        function (button) { return button.dataset.userId || ''; }),
+      /* 禁麦和禁摄跟转让同一条轨，而且只在别人的 Tile 上。 */
+      /* Mute audio and mute video share the transfer rail, and only on
+         someone else's Tile. */
+      muteAudioTargets: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-audio'),
+        function (button) { return button.dataset.userId || ''; }),
+      muteVideoTargets: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-video'),
         function (button) { return button.dataset.userId || ''; }),
     };
   };
@@ -1979,6 +2242,48 @@
     };
   };
 
+  /* Host-muted 的接缝：标题下提示的出现和关掉、以及底栏自己再打开。
+     apply 立刻能读到提示和麦镜状态；restore 要等 replaceTrack，所以返回 Promise。
+     expire 走和自动消失同一个函数。 */
+  /* Host-muted seam: the tip under the title, dismissing it, and turning the
+     mic or camera back on from the dock. apply can be read at once; restore
+     waits for replaceTrack, so it returns a Promise. expire uses the same
+     function as the auto-dismiss timer. */
+  window.__sfuTestHostMute = function (cmd) {
+    if (!session) return null;
+    cmd = cmd || {};
+    /* install 只给没有摄像头的接缝塞一条假轨，好观察 replaceTrack 和自己再打开。 */
+    /* install only feeds a fake track to a seam that has no camera, so
+       replaceTrack and self-restore can be observed. */
+    if (cmd.action === 'install') {
+      if (cmd.audioTrack) session.audioTrack = cmd.audioTrack;
+      if (cmd.audioSender) session.audioSender = cmd.audioSender;
+      if (cmd.videoTrack) session.videoTrack = cmd.videoTrack;
+      if (cmd.videoSender) session.videoSender = cmd.videoSender;
+      if (cmd.tiers) session.tiers = cmd.tiers;
+      if (cmd.micOn != null) session.micOn = !!cmd.micOn;
+      if (cmd.camOn != null) session.camOn = !!cmd.camOn;
+      return readHostMuteProbe();
+    }
+    if (cmd.action === 'apply') {
+      applyHostMute(!!cmd.audio, !!cmd.video);
+      return readHostMuteProbe();
+    }
+    if (cmd.action === 'dismiss' || cmd.action === 'expire') {
+      dismissHostMuteTip();
+      return readHostMuteProbe();
+    }
+    if (cmd.action === 'restore') {
+      var jobs = [];
+      if (cmd.audio) {
+        jobs.push(session.hostMutedAudio ? restoreHostMutedMic() : Promise.resolve(setMicEnabled(true)));
+      }
+      if (cmd.video) jobs.push(setCamEnabled(true));
+      return Promise.all(jobs).then(function () { return readHostMuteProbe(); });
+    }
+    return readHostMuteProbe();
+  };
+
   /* 测试钩子：媒体控制状态。断言「关摄像头必须释放设备」需要看到轨本身，而关掉之后
      video 元素的 srcObject 是空的，DOM 上读不到任何痕迹。
      Media control state. Asserting "camera off releases the device" needs the track
@@ -2065,6 +2370,8 @@
       session.ws.onclose = null;
       session.ws.close();
     }
+    releaseHostMuteMedia();
+    dismissHostMuteTip();
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
@@ -2232,6 +2539,19 @@
       method: 'offer',
       sdp: pc.localDescription.sdp,
     });
+    /* 取流期间如果已经收到 host_mute，上面会把 micOn 写成「有轨」。这里按记下的
+       标记重新换轨，避免入会把 Host-muted 冲掉。 */
+    /* A host_mute that arrived while media was being captured is overwritten
+       when micOn is set from the new tracks. Re-apply it here so joining does
+       not clear Host-muted. */
+    if (session && (session.hostMutedAudio || session.hostMutedVideo)) {
+      if (session.hostMutedAudio) {
+        session.micOn = false;
+        if (session.audioTrack) session.audioTrack.enabled = false;
+      }
+      if (session.hostMutedVideo) session.camOn = false;
+      publishHostMuteTracks(!!session.hostMutedAudio, !!session.hostMutedVideo);
+    }
   }
 
   /*
@@ -2736,11 +3056,13 @@
     if (!tile || !tile.hostBadge) return;
     tile.hostBadge.hidden = !(session.hostUserID && userID && session.hostUserID === userID);
     if (!tile.rail) return;
-    var canTransfer = !!(session.hostUserID && session.hostUserID === session.userID &&
+    var canAct = !!(session.hostUserID && session.hostUserID === session.userID &&
       userID && userID !== session.userID);
-    tile.rail.hidden = !canTransfer;
-    var button = tile.rail.querySelector('.tile-transfer');
-    if (button) button.dataset.userId = userID || '';
+    tile.rail.hidden = !canAct;
+    var buttons = tile.rail.querySelectorAll('.tile-transfer, .tile-mute-audio, .tile-mute-video');
+    Array.prototype.forEach.call(buttons, function (button) {
+      button.dataset.userId = userID || '';
+    });
   }
 
   function createRemoteTile(seatID) {
@@ -2787,27 +3109,50 @@
     meta.appendChild(name);
     element.appendChild(meta);
 
-    /* 转让只在这条悬停轨上，而且只有本地 Host 看得到别人的 Tile。名单里没有这个按钮。 */
-    /* Transfer lives only on this hover rail, and only the local Host sees it
-       on someone else's Tile. The participant list has no such button. */
+    /* 主持动作只在这条悬停轨上：禁麦、禁摄、转让。名单里没有这些按钮。
+       非 Host 整条轨隐藏。 */
+    /* Host actions live only on this hover rail: mute audio, mute video,
+       transfer. The participant list has none of them. A non-Host never sees
+       the rail. */
     var rail = document.createElement('div');
     rail.className = 'tile-rail';
     rail.hidden = true;
-    var transfer = document.createElement('button');
-    transfer.type = 'button';
-    transfer.className = 'tile-transfer';
-    transfer.textContent = '转让';
-    transfer.title = '转让主持';
-    transfer.setAttribute('aria-label', '转让主持');
-    transfer.addEventListener('click', function (event) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
-      var target = transfer.dataset.userId;
-      if (!target || target === session.userID) return;
+    function railButton(className, label, onClick) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.textContent = label;
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClick(button);
+      });
+      rail.appendChild(button);
+      return button;
+    }
+    function railTarget(button) {
+      if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) return '';
+      var target = button.dataset.userId;
+      if (!target || target === session.userID) return '';
+      return target;
+    }
+    railButton('tile-mute tile-mute-audio', '禁麦', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      sendFrame({ method: 'host_mute', user_id: target, audio: true, video: false });
+    });
+    railButton('tile-mute tile-mute-video', '禁摄', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      sendFrame({ method: 'host_mute', user_id: target, audio: false, video: true });
+    });
+    railButton('tile-transfer', '转让', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
       sendFrame({ method: 'transfer_host', user_id: target });
     });
-    rail.appendChild(transfer);
     element.appendChild(rail);
 
     var hint = document.createElement('span');
@@ -3346,6 +3691,17 @@
                 /* The current Host's user_id, from seat_update's host_user_id. Empty means
                    none yet. */
                 hostUserID: '',
+                /* Host-muted 只记在这个客户端上。信令不保存它，自己打开麦或摄像头就清掉。 */
+                /* Host-muted lives only on this client. Signaling does not store it,
+                   and turning the mic or camera back on clears it. */
+                hostMutedAudio: false,
+                hostMutedVideo: false,
+                silentAudioTrack: null,
+                silentAudioContext: null,
+                silentOscillator: null,
+                blackVideoTrack: null,
+                blackCanvas: null,
+                lastSelfState: null,
                 speechTimer: null,
                 qualityTimer: null };
 
@@ -3465,6 +3821,14 @@
       case 'pong':
         break;
 
+      case 'host_mute':
+        /* 只作用于自己。帧如果指着别人，是信令投错了，不能把自己的麦换掉。 */
+        /* Applies only to this client. A frame aimed at someone else was
+           misdelivered and must not replace this uplink. */
+        if (msg.user_id && session.userID && msg.user_id !== session.userID) break;
+        applyHostMute(!!msg.audio, !!msg.video);
+        break;
+
       default:
         break;
     }
@@ -3498,6 +3862,9 @@
       case 'AUTH_FAILED':
         return '房间口令不正确';
       case 'NOT_HOST':
+        if (reason && reason.indexOf('mute') !== -1) {
+          return '只有 Host 可以把别人的麦或摄像头静音';
+        }
         return '只有 Host 可以转让';
       case 'ROOM_FULL':
         return '房间已满员';
@@ -3586,6 +3953,14 @@
     event.stopPropagation();
     copyInvite();
   });
+
+  if (hostMuteTipClose) {
+    hostMuteTipClose.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissHostMuteTip();
+    });
+  }
 
   var pipDrag = null;
   document.addEventListener('pointerdown', function (event) {
@@ -3847,7 +4222,7 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
+    if (event.target.closest('.meeting-top, .host-mute-tip, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {
