@@ -47,6 +47,14 @@
      short enough not to cover the picture permanently. */
   var TOAST_TIMEOUT_MS = 6000;
 
+  /* 浏览器控制台日志。不写文件；F12 里用 [sfu] 过滤即可。
+     Browser console logging. No files; filter F12 on [sfu]. */
+  function sfuLog(level, event, detail) {
+    var fn = console[level] || console.log;
+    if (detail === undefined) fn.call(console, '[sfu]', event);
+    else fn.call(console, '[sfu]', event, detail);
+  }
+
   /* ---------------- DOM ---------------- */
 
   var joinScreen = document.getElementById('join-screen');
@@ -58,12 +66,11 @@
   var joinUser = document.getElementById('join-user');
   var joinToken = document.getElementById('join-token');
   var meetingRoomName = document.getElementById('meeting-room-name');
-  var meetingUserName = document.getElementById('meeting-user-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
+  var meetingJoining = document.getElementById('meeting-joining');
   var btnLeave = document.getElementById('btn-leave');
   var btnLabels = document.getElementById('btn-labels');
-  var btnTheme = document.getElementById('btn-theme');
   var btnMic = document.getElementById('btn-mic');
   var btnCam = document.getElementById('btn-cam');
   var btnMicDevice = document.getElementById('btn-mic-device');
@@ -1968,12 +1975,14 @@
       try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 连接已在关 */ }
     }
     var roomID = session ? session.roomID : '';
+    sfuLog('info', 'leave', { room: roomID, reason: reason || '' });
     resetSession();
     grid.textContent = '';
     stage.textContent = '';
     strip.textContent = '';
     grid.hidden = false;
     stageView.hidden = true;
+    if (meetingJoining) meetingJoining.hidden = true;
     /* 聊天状态与消息随会话一起清掉：换房间后不该还挂着上一个房间的对话与红点。
        Chat state and messages clear with the session: a new room must not inherit the previous
        room's conversation or unread dot. */
@@ -2249,6 +2258,11 @@
     }
 
     attachStreamToSeat(mid);
+    sfuLog('info', 'ontrack', {
+      mid: mid,
+      seat: seatID,
+      kind: event.track && event.track.kind,
+    });
     /* 流到了就重画该窗格：此时才可能有画面，而 resolved 可能早已为真（那一路不会被
        再次推送）。不重画的话窗格会停在「等待画面」上。
        Redraw the tile once the stream is here: that is the first moment a picture is
@@ -2450,6 +2464,21 @@
    */
   function renderSeats(seats) {
     if (!session) return;
+    /* 第一次座位快照到来后才允许正式排布：此前 renderLocalTile 若先排一人网格，
+       后加入者会先全屏看到自己再切到对端大窗。
+       Formal layout is allowed only after the first seat snapshot: if renderLocalTile
+       laid out a one-person grid earlier, a late joiner would briefly see themselves
+       fullscreen before the remote took the stage. */
+    var firstSeats = !session.seatsReady;
+    session.seatsReady = true;
+    if (firstSeats) {
+      sfuLog('info', 'seat_update first', {
+        seats: (seats || []).filter(function (s) { return !!s.user_id; }).map(function (s) {
+          return { seat: s.seat_id, user: s.user_id, resolved: !!s.resolved };
+        }),
+      });
+    }
+
     var wanted = Object.create(null);
 
     seats.forEach(function (seat) {
@@ -2758,6 +2787,18 @@
   function renderLayout() {
     if (!session) return;
 
+    /* 座位表未到：藏起网格与主舞台，只留「正在进入会议…」，避免后加入者先闪本地全屏。
+       Seats not ready yet: hide grid and stage, show "entering…", so a late joiner does
+       not flash local-fullscreen. */
+    if (!session.seatsReady) {
+      grid.hidden = true;
+      stageView.hidden = true;
+      if (meetingJoining) meetingJoining.hidden = false;
+      sfuLog('info', 'layout deferred', { seatsReady: false });
+      return;
+    }
+    if (meetingJoining) meetingJoining.hidden = true;
+
     var tiles = visibleTiles();
     var byID = Object.create(null);
     var order = [];
@@ -2788,6 +2829,13 @@
     } else {
       session.pinned = view.pinned;
     }
+
+    sfuLog('info', 'layout', {
+      order: order.slice(),
+      stage: view.stage,
+      grid: !!view.grid,
+      pinned: session.pinned,
+    });
 
     order.forEach(function (id) {
       byID[id].classList.remove('pip-float');
@@ -3059,6 +3107,9 @@
                 occupants: Object.create(null),
                 seatMids: null,
                 testLockedMids: null,
+                /* 第一次 seat_update 之前为 false：挡住「仅本地」全屏排布。
+                   False until the first seat_update: blocks a local-only fullscreen layout. */
+                seatsReady: false,
                 /* 媒体控制状态。这里只存「当前是什么」，不存「应该是什么」，没有第二份
                    真相。 */
                 /* Media control state: what is currently true, never what should be. There
@@ -3150,9 +3201,12 @@
         session.roomID = msg.room_id;
         session.userID = msg.user_id;
         meetingRoomName.textContent = msg.room_id;
-        meetingUserName.textContent = msg.user_id;
         joinScreen.hidden = true;
         meetingScreen.hidden = false;
+        if (meetingJoining) meetingJoining.hidden = false;
+        grid.hidden = true;
+        stageView.hidden = true;
+        sfuLog('info', 'join_accept', { room: msg.room_id, user: msg.user_id });
         /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀。
            Reset chat on admission and sync the title once: the previous room may have left an
            unread prefix behind. */
@@ -3172,6 +3226,7 @@
 
       case 'join_reject':
         clearTimeout(connectTimer);
+        sfuLog('warn', 'join_reject', { code: msg.code, reason: msg.reason });
         setStatus(rejectText(msg.code, msg.reason), false);
         joinSubmit.disabled = false;
         resetSession();
@@ -3345,15 +3400,6 @@
     remember('sfu-labels', on ? 'on' : 'off');
   });
   btnLabels.setAttribute('aria-pressed', document.documentElement.getAttribute('data-labels') === 'on' ? 'true' : 'false');
-
-  btnTheme.addEventListener('click', function () {
-    var next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', next);
-    btnTheme.querySelector('.meeting-btn-text').textContent = next === 'light' ? '明亮' : '黑暗';
-    remember('sfu-theme', next);
-  });
-  btnTheme.querySelector('.meeting-btn-text').textContent =
-    document.documentElement.getAttribute('data-theme') === 'light' ? '明亮' : '黑暗';
 
   btnMicDevice.addEventListener('click', function () { openMenu(btnMicDevice, selectMic); });
   btnCamDevice.addEventListener('click', function () { openMenu(btnCamDevice, selectCam); });

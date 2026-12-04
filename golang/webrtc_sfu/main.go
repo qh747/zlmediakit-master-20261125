@@ -33,7 +33,7 @@ func main() {
 	if cfg.RoomPassword != "" {
 		password = "set"
 	}
-	logger.Infof("start config %s http %s https %s zlm %s www %s max_peers %d room_password %s log %s",
+	logger.Infof("start config=%s http=%s https=%s zlm=%s www=%s max_peers=%d room_password=%s log=%s",
 		cfg.Path, cfg.Addr, https, cfg.ZLMURL, cfg.WWW, cfg.MaxPeers, password, cfg.Log.Dir)
 	err = sfu.Serve(cfg)
 	if err != nil {

@@ -6,18 +6,16 @@
 <title>会议</title>
 <link rel="icon" href="assets/logo.ico">
 <script>
-/* 主题和文字开关在画第一帧之前就写上，避免入会页先暗后亮。
-   Theme and label visibility are set before first paint so the join screen does not
-   flash dark and then light. */
+/* 暗色固定；文字开关在画第一帧之前写上，避免入会页闪一下。
+   Dark theme is fixed. Label visibility is set before first paint so the join screen
+   does not flash. */
 (function () {
-  var theme = 'dark';
   var labels = 'on';
   try {
-    if (localStorage.getItem('sfu-theme') === 'light') theme = 'light';
     var storedLabels = localStorage.getItem('sfu-labels');
     if (storedLabels === 'on' || storedLabels === 'off') labels = storedLabels;
   } catch (err) {}
-  document.documentElement.setAttribute('data-theme', theme);
+  document.documentElement.setAttribute('data-theme', 'dark');
   document.documentElement.setAttribute('data-labels', labels);
 })();
 </script>
@@ -86,7 +84,6 @@
       <span class="logo-plate"><img src="assets/logo.png" alt="ZLMediaKit"></span>
       <div class="meeting-title">
         <strong id="meeting-room-name"></strong>
-        <small id="meeting-user-name"></small>
       </div>
       <div class="meeting-top-actions">
         <span id="meeting-fallback" class="meeting-fallback" hidden>只听模式</span>
@@ -109,11 +106,6 @@
           <svg class="icon icon-eye" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
           <span class="meeting-btn-text">文字</span>
         </button>
-        <button id="btn-theme" type="button" class="meeting-btn icon-btn" aria-label="切换明暗主题">
-          <svg class="icon icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3.2A8.2 8.2 0 1 0 20.8 14 6.4 6.4 0 0 1 16 3.2z"/></svg>
-          <svg class="icon icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.5"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4 17 7M7 17l-1.6 1.6"/></svg>
-          <span class="meeting-btn-text">黑暗</span>
-        </button>
         <button id="btn-leave" type="button" class="meeting-btn danger">
           <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 7V4H4v16h6v-3"/><path d="M10 12h10M17 9l3 3-3 3"/></svg>
           <span class="meeting-btn-text">离开</span>
@@ -128,6 +120,10 @@
            height chain has a definite height at every level: without one the grid's
            1fr/auto tracks cannot resolve a row height and the tiles collapse to zero. -->
       <div class="meeting-canvas">
+        <!-- 第一次 seat_update 之前不排本地全屏，避免后加入者先闪自己的大窗。 -->
+        <!-- Until the first seat_update, do not lay out local-fullscreen, or a late joiner
+             briefly sees themselves on the big window. -->
+        <p id="meeting-joining" class="meeting-joining" hidden>正在进入会议…</p>
         <div id="grid" class="grid"></div>
         <div id="stage-view" class="stage-view" hidden>
           <div id="stage" class="stage"></div>
