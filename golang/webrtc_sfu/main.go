@@ -33,8 +33,17 @@ func main() {
 	if cfg.RoomPassword != "" {
 		password = "set"
 	}
-	logger.Infof("start config=%s http=%s https=%s zlm=%s www=%s max_peers=%d room_password=%s log=%s",
-		cfg.Path, cfg.Addr, https, cfg.ZLMURL, cfg.WWW, cfg.MaxPeers, password, cfg.Log.Dir)
+	/* 启动配置一项一行，键对齐；单行 key=value 在长路径下终端折行更难看。
+	   One field per line with aligned keys; a single key=value line wraps worse on long paths. */
+	logger.Infof("signaling started")
+	logger.Infof("  %-14s = %s", "config", cfg.Path)
+	logger.Infof("  %-14s = %s", "http", cfg.Addr)
+	logger.Infof("  %-14s = %s", "https", https)
+	logger.Infof("  %-14s = %s", "zlm", cfg.ZLMURL)
+	logger.Infof("  %-14s = %s", "www", cfg.WWW)
+	logger.Infof("  %-14s = %d", "max_peers", cfg.MaxPeers)
+	logger.Infof("  %-14s = %s", "room_password", password)
+	logger.Infof("  %-14s = %s", "log", cfg.Log.Dir)
 	err = sfu.Serve(cfg)
 	if err != nil {
 		logger.Errorf("serve: %v", err)
