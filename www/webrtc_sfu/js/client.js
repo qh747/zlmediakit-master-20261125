@@ -2332,8 +2332,18 @@
      there is a video track to show. The first means "this person has not arrived", the
      second "there is a picture to look at". */
   function paintTile(tile, resolved) {
+    /* 有没有可播的视频轨，只看 srcObject——不要把 resolved 算进显隐。
+       resolved 会在入会/换源时短暂变假（seat_update 与 stream_changed 的缝），
+       若此时已经出过画，再按 resolved 藏起来就是用户看到的「闪一下 → 黑屏 → 再出画」。
+       resolved 只影响下面的提示文案（接入中 / 等待画面），不决定画面在不在。
+
+       Whether there is a playable video track depends on srcObject alone — do not fold
+       resolved into visibility. resolved can briefly go false during join or a source
+       change (the seam between seat_update and stream_changed); hiding a picture that
+       was already showing is the flash → black → picture the user sees. resolved only
+       drives the hint text below (connecting / waiting), not whether the picture stays. */
     var hasVideo = false;
-    if (resolved && tile.video.srcObject) {
+    if (tile.video.srcObject) {
       hasVideo = tile.video.srcObject.getVideoTracks &&
                 tile.video.srcObject.getVideoTracks().length > 0;
     }
@@ -2354,17 +2364,17 @@
       if (played && played.catch) played.catch(function () { /* 交给浏览器控件 */ });
     }
 
-    if (!resolved) {
+    if (hasVideo) {
+      tile.hint.textContent = '';
+      tile.element.classList.remove('waiting');
+    } else if (!resolved) {
       tile.hint.textContent = '接入中';
       tile.element.classList.add('waiting');
-    } else if (!hasVideo) {
+    } else {
       /* 已注册但画面还没到。文案说清楚是「马上有」，而不是让占位看起来像静止的。 */
       /* Registered but the picture has not arrived. Say "any moment now" rather than
          leaving the placeholder looking static. */
       tile.hint.textContent = '等待画面';
-      tile.element.classList.remove('waiting');
-    } else {
-      tile.hint.textContent = '';
       tile.element.classList.remove('waiting');
     }
   }

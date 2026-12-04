@@ -220,11 +220,16 @@ h1, p { margin: 0; }
   align-items: center;
   gap: 2px;
   line-height: 1.15;
+  /* width: max-content so shrink-wrap + child max-width:100% cannot collapse the
+     username line to an empty box in some engines; max-width still caps long names. */
+  width: max-content;
   max-width: min(40vw, 360px);
   pointer-events: none;
   text-align: center;
+  z-index: 1;
 }
 .meeting-title strong {
+  display: block;
   font-size: 16px;
   font-weight: 700;
   letter-spacing: .2px;
@@ -234,8 +239,11 @@ h1, p { margin: 0; }
   white-space: nowrap;
 }
 .meeting-title small {
+  display: block;
   color: var(--muted);
   font-size: 12px;
+  line-height: 1.2;
+  min-height: 1.2em;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
