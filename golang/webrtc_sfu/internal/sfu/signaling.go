@@ -85,6 +85,8 @@ func (s *session) handle(payload []byte) {
 		s.handleOffer(msg)
 	case protocol.MethodLeave:
 		s.handleLeave()
+	case protocol.MethodTransferHost:
+		s.handleTransferHost(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:

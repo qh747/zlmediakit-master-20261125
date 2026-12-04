@@ -48,9 +48,17 @@ type Room struct {
 	id       string
 	maxPeers int
 
-	// mu guards members. Lock order is always registry mu, then room mu.
+	// mu guards members, joinOrder, and hostUserID. Lock order is always
+	// registry mu, then room mu.
 	mu      sync.Mutex
 	members map[string]*Member // keyed by user_id
+	// joinOrder is user_ids in the order they joined. Seat numbers are the
+	// lowest free integer and are reused, so they are not this order.
+	// Takeover does not append: the Member is already in the list.
+	joinOrder []string
+	// hostUserID is the Room's one Host. Empty when the Room has no Member.
+	// Takeover keeps it, because Takeover does not remove the Member.
+	hostUserID string
 }
 
 // Registry maps room_id to Room. The registry lock guards the map; each Room
@@ -188,18 +196,42 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 		TransportID: me.TransportID,
 		Token:       me.Token,
 		MaxPeers:    r.maxPeers,
-		Seats:       make(map[int]SeatState, len(r.members)),
 	}
-	delete(r.members, userID)
-	for _, m := range r.membersBySeatLocked() {
-		ev.Seats[m.Seat] = SeatState{UserID: m.UserID, Resolved: m.Resolved}
-		ev.Members = append(ev.Members, MemberState{UserID: m.UserID, Seat: m.Seat, TransportID: m.TransportID})
-	}
+	r.removeMemberLocked(userID)
+	ev.HostUserID = r.hostUserID
+	ev.Seats = r.seatStatesLocked()
+	ev.Members = r.memberStatesLocked()
 	if len(r.members) == 0 {
 		delete(reg.rooms, roomID)
 		ev.RoomGone = true
+		ev.HostUserID = ""
 	}
 	return ev
+}
+
+// TransferHost moves Host from callerID to targetID. The caller must be the
+// current Host and the target must be a different Member still in the Room.
+// The returned snapshot is what every client is then sent.
+func (reg *Registry) TransferHost(roomID, callerID, targetID string) (*Snapshot, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.members[callerID] == nil || r.hostUserID != callerID {
+		return nil, &JoinError{Code: protocol.ErrCodeNotHost, Reason: "only the Host can transfer Host"}
+	}
+	if targetID == "" || targetID == callerID || r.members[targetID] == nil {
+		return nil, &JoinError{
+			Code:   protocol.ErrCodeInvalidArgument,
+			Reason: "transfer target must be another Member in the Room",
+		}
+	}
+	r.hostUserID = targetID
+	return r.snapshotLocked(), nil
 }
 
 // MaxPeers reports the Seat count every Room in the registry holds.
@@ -219,8 +251,40 @@ func (r *Room) joinLocked(userID string) (int, error) {
 		}
 	}
 	seat := r.lowestFreeSeatLocked()
+	// The first Member of an empty Room is its Host. A later Member does not
+	// move it; leave and transfer do.
+	if len(r.members) == 0 {
+		r.hostUserID = userID
+	}
 	r.members[userID] = &Member{UserID: userID, Seat: seat}
+	r.joinOrder = append(r.joinOrder, userID)
 	return seat, nil
+}
+
+// removeMemberLocked drops userID from membership and from the join order.
+// If they were Host, Host passes to the next user_id still in joinOrder.
+// An empty Room has no Host. Seat numbers are not consulted: a reused lower
+// Seat belongs to whoever joined later, and that person does not jump the queue.
+func (r *Room) removeMemberLocked(userID string) {
+	delete(r.members, userID)
+	kept := make([]string, 0, len(r.joinOrder))
+	for _, id := range r.joinOrder {
+		if id != userID {
+			kept = append(kept, id)
+		}
+	}
+	r.joinOrder = kept
+	if len(r.members) == 0 {
+		r.hostUserID = ""
+		return
+	}
+	if _, still := r.members[r.hostUserID]; !still {
+		if len(r.joinOrder) == 0 {
+			r.hostUserID = ""
+			return
+		}
+		r.hostUserID = r.joinOrder[0]
+	}
 }
 
 // lowestFreeSeatLocked picks the lowest free Seat, so that a Seat released by
@@ -284,9 +348,20 @@ func (r *Room) memberStatesLocked() []MemberState {
 // Snapshot is one Room's post-transition state, the input every seat_update
 // fan-out is computed from.
 type Snapshot struct {
-	MaxPeers int
-	Seats    map[int]SeatState
-	Members  []MemberState
+	MaxPeers   int
+	Seats      map[int]SeatState
+	Members    []MemberState
+	HostUserID string
+}
+
+// snapshotLocked copies the Room's fan-out state. The caller holds r.mu.
+func (r *Room) snapshotLocked() *Snapshot {
+	return &Snapshot{
+		MaxPeers:   r.maxPeers,
+		Seats:      r.seatStatesLocked(),
+		Members:    r.memberStatesLocked(),
+		HostUserID: r.hostUserID,
+	}
 }
 
 // RoomState returns the Room's current table state for a fan-out, or nil when
@@ -301,11 +376,7 @@ func (reg *Registry) RoomState(roomID string) *Snapshot {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return &Snapshot{
-		MaxPeers: r.maxPeers,
-		Seats:    r.seatStatesLocked(),
-		Members:  r.memberStatesLocked(),
-	}
+	return r.snapshotLocked()
 }
 
 // SetResolution flips one Member's Seat Resolution state and returns the Room's
@@ -327,11 +398,7 @@ func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapsh
 		return nil
 	}
 	m.Resolved = resolved
-	return &Snapshot{
-		MaxPeers: r.maxPeers,
-		Seats:    r.seatStatesLocked(),
-		Members:  r.memberStatesLocked(),
-	}
+	return r.snapshotLocked()
 }
 
 // PlannedBind is one Member's whole Seat table in the bind plan.
@@ -422,7 +489,10 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.members[userID]; ok {
-		delete(r.members, userID)
+		// Same departure rules as Leave: a rolled-back Host passes to the
+		// next Member still in join order, and the last Member clears Host
+		// by destroying the Room.
+		r.removeMemberLocked(userID)
 		if len(r.members) == 0 {
 			delete(reg.rooms, roomID)
 			return nil

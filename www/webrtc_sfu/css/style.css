@@ -693,9 +693,18 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .people-row {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 9px;
   padding: 7px 8px;
   border-radius: 10px;
+}
+
+.people-ident {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .people-row:hover { background: var(--btn); }
@@ -714,12 +723,29 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 .people-name {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   font-size: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.host-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.people-status {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
 }
 
 .people-you {
@@ -1100,3 +1126,45 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   background: rgba(230, 178, 60, .2);
   color: #e6b23c;
 }
+
+/* Host 的转让在 Tile 悬停时出现。平时不挡点击，所以 opacity 0 时也不接指针。 */
+/* The Host's transfer control appears when the Tile is hovered. It does not take
+   clicks while hidden, so a zero opacity also drops pointer events. */
+.tile-rail {
+  position: absolute;
+  left: 50%;
+  bottom: 44px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(18, 23, 34, .92);
+  border: 1px solid var(--line);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 3;
+  transition: opacity 140ms ease;
+}
+
+.tile:hover .tile-rail,
+.tile:focus-within .tile-rail {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.tile-rail[hidden],
+.host-badge[hidden] {
+  display: none;
+}
+
+.tile-transfer {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: transparent;
+  color: #dfe6f2;
+  font-size: 12px;
+}
+
+.tile-transfer:hover { background: var(--btn-hover); }
