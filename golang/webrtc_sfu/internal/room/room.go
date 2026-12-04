@@ -248,7 +248,6 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 	ev := &LeaveEvent{
 		TransportID: me.TransportID,
 		Token:       me.Token,
-		MaxPeers:    r.maxPeers,
 	}
 	if r.removeMemberLocked(userID) {
 		// The departed Member was the recording target. The caller stops
@@ -257,16 +256,14 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 		// stream is already gone.
 		ev.StopRecordUserID = userID
 	}
-	ev.HostUserID = r.hostUserID
-	ev.RecordingUserID = r.recordingUserID
-	ev.Seats = r.seatStatesLocked()
-	ev.Members = r.memberStatesLocked()
+	snap := r.snapshotLocked()
 	if len(r.members) == 0 {
 		delete(reg.rooms, roomID)
 		ev.RoomGone = true
-		ev.HostUserID = ""
-		ev.RecordingUserID = ""
+		snap.HostUserID = ""
+		snap.RecordingUserID = ""
 	}
+	ev.Snapshot = *snap
 	return ev
 }
 
@@ -282,8 +279,8 @@ func (reg *Registry) TransferHost(roomID, callerID, targetID string) (*Snapshot,
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.members[callerID] == nil || r.hostUserID != callerID {
-		return nil, &JoinError{Code: protocol.ErrCodeNotHost, Reason: "only the Host can transfer Host"}
+	if err := r.requireHostLocked(callerID, "only the Host can transfer Host"); err != nil {
+		return nil, err
 	}
 	if targetID == "" || targetID == callerID || r.members[targetID] == nil {
 		return nil, &JoinError{
@@ -327,8 +324,8 @@ func (reg *Registry) BeginRecording(roomID, callerID, targetID string) (*Snapsho
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.members[callerID] == nil || r.hostUserID != callerID {
-		return nil, &JoinError{Code: protocol.ErrCodeNotHost, Reason: "only the Host can record"}
+	if err := r.requireHostLocked(callerID, "only the Host can record"); err != nil {
+		return nil, err
 	}
 	if r.recordingUserID != "" {
 		return nil, &JoinError{Code: protocol.ErrCodeRecordingBusy, Reason: "the Room already has a recording"}
@@ -358,8 +355,8 @@ func (reg *Registry) RecordingTarget(roomID, callerID string) (string, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.members[callerID] == nil || r.hostUserID != callerID {
-		return "", &JoinError{Code: protocol.ErrCodeNotHost, Reason: "only the Host can record"}
+	if err := r.requireHostLocked(callerID, "only the Host can record"); err != nil {
+		return "", err
 	}
 	if r.recordingUserID == "" {
 		return "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "the Room has no recording"}
@@ -386,7 +383,9 @@ func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
 
 // RecordingBlocksLeave reports whether an explicit leave from userID must be
 // refused. That is only the current Host, and only while a recording is active.
-// A dropped socket does not consult this: cleanup still runs leave.
+// A dropped socket does not consult this. The Member is already gone, so leave
+// still removes them and passes Host to the next Member. The recording of
+// someone else keeps running, and that next Host is the one who can stop it.
 func (reg *Registry) RecordingBlocksLeave(roomID, userID string) bool {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
@@ -401,6 +400,15 @@ func (reg *Registry) RecordingBlocksLeave(roomID, userID string) bool {
 
 // MaxPeers reports the Seat count every Room in the registry holds.
 func (reg *Registry) MaxPeers() int { return reg.maxPeers }
+
+// requireHostLocked rejects a caller who is not the current Host. The caller
+// holds r.mu.
+func (r *Room) requireHostLocked(callerID, reason string) error {
+	if r.members[callerID] == nil || r.hostUserID != callerID {
+		return &JoinError{Code: protocol.ErrCodeNotHost, Reason: reason}
+	}
+	return nil
+}
 
 func (r *Room) joinLocked(userID string) (int, error) {
 	// Duplicate before capacity: a Member reconnecting into a full Room is

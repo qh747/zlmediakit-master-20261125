@@ -23,5 +23,5 @@ func (s *session) handleTransferHost(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, code, reason)
 		return
 	}
-	s.srv.broadcastSeatUpdate(s.roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, protocol.MethodTransferHost)
+	s.srv.broadcastSeatUpdate(s.roomID, snap, protocol.MethodTransferHost)
 }

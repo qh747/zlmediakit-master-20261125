@@ -502,17 +502,36 @@ func (c *Client) getMP4(app, stream, period string) ([]string, string, error) {
 // ListMP4. The API secret is a query parameter on this hop and is redacted
 // from any error. The returned body is the file bytes.
 func (c *Client) DownloadFile(filePath string) (io.ReadCloser, error) {
+	resp, err := c.Download(filePath, "")
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// Download fetches one recording and forwards rangeHeader when the browser
+// asked for a byte range. The caller streams resp.Body and closes it. A 206
+// is success: the media plane already sliced the file, so this process does
+// not buffer it to do that itself.
+func (c *Client) Download(filePath, rangeHeader string) (*http.Response, error) {
 	if filePath == "" || strings.Contains(filePath, "..") {
 		return nil, &Error{Msg: "download: file path is not allowed"}
 	}
 	query := url.Values{}
 	query.Set("file_path", filePath)
 	query.Set("secret", c.secret)
-	resp, err := c.client.Get(c.endpoint("/index/api/downloadFile", query))
+	req, err := http.NewRequest(http.MethodGet, c.endpoint("/index/api/downloadFile", query), nil)
 	if err != nil {
 		return nil, c.transportErr("download", err)
 	}
-	if resp.StatusCode != http.StatusOK {
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, c.transportErr("download", err)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		msg := strings.TrimSpace(string(body))
@@ -521,7 +540,7 @@ func (c *Client) DownloadFile(filePath string) (io.ReadCloser, error) {
 		}
 		return nil, &Error{Msg: c.redact(msg)}
 	}
-	return resp.Body, nil
+	return resp, nil
 }
 
 // redact removes the API secret from a string that might be shown to a client.

@@ -162,7 +162,8 @@ func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout
 func (s *session) handleLeave() {
 	// An explicit leave from the Host is refused while a recording is active,
 	// so the client can show a tip and stay. A dropped socket does not come
-	// through here: cleanup calls leave directly and still departs.
+	// through here: cleanup calls leave, the Seat is freed, and Host passes
+	// to the next Member, who can still stop a recording of someone else.
 	if s.joined && s.srv.rooms.RecordingBlocksLeave(s.roomID, s.userID) {
 		s.sendError("", protocol.ErrCodeLeaveBlocked, "stop recording before leaving")
 		return

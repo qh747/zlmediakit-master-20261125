@@ -2654,12 +2654,7 @@
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
 
-    if (session.hostUserID && session.hostUserID === session.userID) {
-      var hostBadge = document.createElement('span');
-      hostBadge.className = 'host-badge';
-      hostBadge.textContent = '主持';
-      meta.appendChild(hostBadge);
-    }
+    if (isSessionHost()) meta.appendChild(makeHostBadge(false));
 
     var name = document.createElement('span');
     name.className = 'tile-name';
@@ -2710,6 +2705,38 @@
     syncRecordingChrome();
   }
 
+  /* 本地用户是不是当前 Host。徽标、悬停轨和离开按钮都读这一处。 */
+  /* Whether the local user is the current Host. The badge, the hover rail,
+     and the leave button all read this. */
+  function isSessionHost() {
+    return !!(session && session.hostUserID && session.hostUserID === session.userID);
+  }
+
+  function isUserHost(userID) {
+    return !!(session && userID && session.hostUserID === userID);
+  }
+
+  function makeHostBadge(hidden) {
+    var badge = document.createElement('span');
+    badge.className = 'host-badge';
+    badge.textContent = '主持';
+    if (hidden) badge.hidden = true;
+    return badge;
+  }
+
+  /* 开始或停止当前这一路。本地轨和远端轨共用，避免两套门闩。 */
+  /* Start or stop the one active recording. The local rail and the remote
+     rail share it, so the gates are not copied. */
+  function sendRecordToggle(target) {
+    if (!isSessionHost()) return;
+    if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+    if (session.recordingUserID && session.recordingUserID !== target) return;
+    sendFrame({
+      method: session.recordingUserID === target ? 'record_stop' : 'record_start',
+      user_id: target,
+    });
+  }
+
   /* 悬停轨上的录制按钮。点下去要么开始要么停止当前这一路，不切到别的人。 */
   /* Record button on the hover rail. A click starts, or stops the one active
      recording. It does not switch the target. */
@@ -2724,15 +2751,8 @@
     button.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
-      if (!session || session.hostUserID !== session.userID) return;
       if (button.disabled) return;
-      var target = button.dataset.userId;
-      if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
-      if (session.recordingUserID && session.recordingUserID !== target) return;
-      sendFrame({
-        method: session.recordingUserID === target ? 'record_stop' : 'record_start',
-        user_id: target,
-      });
+      sendRecordToggle(button.dataset.userId);
     });
     return button;
   }
@@ -2743,7 +2763,7 @@
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
-    var isHost = !!(session.hostUserID && session.hostUserID === session.userID);
+    var isHost = isSessionHost();
     if (recordingCapsule && recordingCapsuleText) {
       recordingCapsule.hidden = !target;
       recordingCapsuleText.textContent = target ? ('正在录制 ' + target) : '';
@@ -2774,7 +2794,7 @@
 
   function showRecordTray(file) {
     if (!recordTray || !session || !file) return;
-    if (session.hostUserID !== session.userID || session.recordingUserID) return;
+    if (!isSessionHost() || session.recordingUserID) return;
     var url = safeRecordURL(file.url);
     if (!url) return;
     var who = file.user_id || '该成员';
@@ -3209,11 +3229,9 @@
     var meta = document.querySelector('.tile[data-mid="local"] .tile-meta');
     if (!meta) return;
     var badge = meta.querySelector('.host-badge');
-    var host = session.hostUserID === session.userID && !!session.hostUserID;
+    var host = isSessionHost();
     if (host && !badge) {
-      badge = document.createElement('span');
-      badge.className = 'host-badge';
-      badge.textContent = '主持';
+      badge = makeHostBadge(false);
       meta.insertBefore(badge, meta.firstChild);
     } else if (!host && badge) {
       badge.remove();
@@ -3222,10 +3240,9 @@
 
   function syncTileHost(tile, userID) {
     if (!tile || !tile.hostBadge) return;
-    tile.hostBadge.hidden = !(session.hostUserID && userID && session.hostUserID === userID);
+    tile.hostBadge.hidden = !isUserHost(userID);
     if (!tile.rail) return;
-    var canAct = !!(session.hostUserID && session.hostUserID === session.userID &&
-      userID && userID !== session.userID);
+    var canAct = isSessionHost() && !!userID && userID !== session.userID;
     tile.rail.hidden = !canAct;
     var buttons = tile.rail.querySelectorAll('.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
     Array.prototype.forEach.call(buttons, function (button) {
@@ -3266,10 +3283,7 @@
 
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
-    var hostBadge = document.createElement('span');
-    hostBadge.className = 'host-badge';
-    hostBadge.textContent = '主持';
-    hostBadge.hidden = true;
+    var hostBadge = makeHostBadge(true);
     meta.appendChild(hostBadge);
 
     var name = document.createElement('span');
@@ -3322,14 +3336,8 @@
       sendFrame({ method: 'transfer_host', user_id: target });
     });
     railButton('tile-record', '录制', function (button) {
-      if (!session || session.hostUserID !== session.userID || button.disabled) return;
-      var target = button.dataset.userId;
-      if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
-      if (session.recordingUserID && session.recordingUserID !== target) return;
-      sendFrame({
-        method: session.recordingUserID === target ? 'record_stop' : 'record_start',
-        user_id: target,
-      });
+      if (button.disabled) return;
+      sendRecordToggle(button.dataset.userId);
     });
     element.appendChild(rail);
 
@@ -3670,7 +3678,7 @@
       id: 'local',
       name: session.userID,
       self: true,
-      host: session.hostUserID === session.userID && !!session.hostUserID,
+      host: isSessionHost(),
       muted: !session.micOn,
       cameraOff: !session.camOn,
       quality: 'unknown',
@@ -3684,7 +3692,7 @@
         id: seatID,
         name: userID,
         self: false,
-        host: session.hostUserID === userID && !!session.hostUserID,
+        host: isUserHost(userID),
         muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
         cameraOff: !!(session.videoMuted && session.videoMuted[userID] === true),
         quality: (tile && qualityLevelOf(tile)) || 'unknown',
@@ -3732,12 +3740,7 @@
     /* Left: Host badge, name, "you". Right: mic, camera, signal bars. One line. */
     var ident = document.createElement('span');
     ident.className = 'people-ident';
-    if (person.host) {
-      var badge = document.createElement('span');
-      badge.className = 'host-badge';
-      badge.textContent = '主持';
-      ident.appendChild(badge);
-    }
+    if (person.host) ident.appendChild(makeHostBadge(false));
     var name = document.createElement('span');
     name.className = 'people-name';
     name.textContent = person.name;
@@ -4280,8 +4283,7 @@
   });
 
   btnLeave.addEventListener('click', function () {
-    if (session && session.joined && session.recordingUserID &&
-        session.hostUserID && session.hostUserID === session.userID) {
+    if (session && session.joined && session.recordingUserID && isSessionHost()) {
       showToast('正在录制，请先停止再离开');
       return;
     }
@@ -4581,13 +4583,17 @@
     });
   });
 
-  /* 页面被关掉时主动 leave，让服务端立刻释放座位，而不是等读超时。 */
-  /* Leaving on unload releases the Seat immediately instead of waiting for the read
-     timeout to expire. */
+  /* 页面被关掉时主动 leave，让服务端立刻释放座位，而不是等读超时。
+     Host 正在录别人时不发这条：按钮路径会被拒绝，真正的离开是套接字断开，
+     Host 传给下一位，下一位还能停止这路录制。 */
+  /* Leaving on unload releases the Seat immediately instead of waiting for the
+     read timeout. A Host who is recording someone else does not send it: the
+     button path would be refused. The socket drop is the departure, Host
+     passes on, and the next Host can still stop that recording. */
   window.addEventListener('pagehide', function () {
-    if (session && session.ws && session.ws.readyState === WebSocket.OPEN && session.joined) {
-      try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }
-    }
+    if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN || !session.joined) return;
+    if (session.recordingUserID && isSessionHost()) return;
+    try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }
   });
 
   revalidate();

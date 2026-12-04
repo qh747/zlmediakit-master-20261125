@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -114,6 +115,7 @@ type Request struct {
 	Path   string
 	Query  url.Values
 	Body   string
+	Header http.Header
 }
 
 // New starts a fake media plane and shuts it down with the test.
@@ -170,7 +172,7 @@ func (f *Plane) BindHookState() BindHookCall {
 
 func (f *Plane) record(r *http.Request) Request {
 	body, _ := io.ReadAll(r.Body)
-	req := Request{Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Body: string(body)}
+	req := Request{Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Body: string(body), Header: r.Header.Clone()}
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	f.mu.Unlock()
@@ -255,11 +257,46 @@ func (f *Plane) handleListMP4(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleDownloadFile records downloadFile and returns bytes that are not the
-// secret and not a filesystem path.
+// secret and not a filesystem path. A single byte range is answered as 206
+// with a total larger than this payload, so a proxy that buffers the body
+// and recomputes Content-Range cannot accidentally match.
 func (f *Plane) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	const payload = "fake-mp4"
 	w.Header().Set("Content-Type", "video/mp4")
-	_, _ = w.Write([]byte("fake-mp4"))
+	w.Header().Set("Accept-Ranges", "bytes")
+	if start, end, ok := downloadRange(r.Header.Get("Range"), len(payload)); ok {
+		const total = 999
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(payload[start : end+1]))
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	_, _ = w.Write([]byte(payload))
+}
+
+// downloadRange accepts one bytes=start-end range inside payload.
+func downloadRange(header string, size int) (start, end int, ok bool) {
+	if size <= 0 || !strings.HasPrefix(header, "bytes=") || strings.Contains(header, ",") {
+		return 0, 0, false
+	}
+	spec := strings.TrimPrefix(header, "bytes=")
+	dash := strings.IndexByte(spec, '-')
+	if dash <= 0 || dash == len(spec)-1 {
+		return 0, 0, false
+	}
+	var err error
+	start, err = strconv.Atoi(spec[:dash])
+	if err != nil {
+		return 0, 0, false
+	}
+	end, err = strconv.Atoi(spec[dash+1:])
+	if err != nil || start < 0 || end < start || end >= size {
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 // firePublishHook consults the Signaling Service's on_publish gate the way the

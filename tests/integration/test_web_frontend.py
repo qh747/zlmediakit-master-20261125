@@ -310,6 +310,64 @@ async def test_wrong_password_stays_on_join_screen(page, stack, context, _browse
     print("ok wrong password stays on the join screen with %r" % status, flush=True)
 
 
+async def test_host_record_hooks(page, stack):
+    """The host-record hooks are part of the browser seam.
+
+    Password eye, one-click invite, and the Host-muted tip are observable
+    through __sfuTestJoinForm, __sfuTestInvite, and __sfuTestHostMute.
+    """
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+
+    form = await page.evaluate("() => window.__sfuTestJoinForm()")
+    assert form["tokenType"] == "password", form
+    assert form["tokenPlaceholder"] == "字母或数字", form
+    assert form["tokenShown"] is False, form
+    assert form["inviteOnJoin"] is False, form
+    assert form["submitText"] == "加入会议", form
+
+    await page.click("#join-token-eye")
+    shown = await page.evaluate("() => window.__sfuTestJoinForm()")
+    assert shown["tokenShown"] is True, shown
+    assert shown["tokenType"] == "text", shown
+
+    room = "e2e-hooks"
+    user = "e2e-hooks"
+    token = "hookpass1"
+    await fill_join_form(page, room, user, token)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_selector(".host-badge", timeout=30000)
+    badges = await page.eval_on_selector_all(
+        ".host-badge", "els => els.map(e => e.textContent)")
+    assert badges and all(text == "主持" for text in badges), badges
+
+    await page.click("#btn-invite")
+    await page.wait_for_function(
+        "() => { const h = window.__sfuTestInvite(); return !!(h && h.url && h.toast); }",
+        timeout=5000)
+    invite = await page.evaluate("() => window.__sfuTestInvite()")
+    assert invite["popover"] is False, invite
+    assert ("room=" + room) in invite["url"], invite
+    assert token in invite["url"], invite
+    assert "邀请链接已复制" in invite["toast"], invite
+
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+    probe = await page.evaluate(
+        "() => window.__sfuTestHostMute({action:'apply', audio:true, video:false})")
+    assert probe["tipVisible"] is True, probe
+    assert probe["tipText"].startswith("Host 已禁止你的麦克风"), probe
+    assert "主持人" not in probe["tipText"], probe
+    assert probe["hostMutedAudio"] is True, probe
+    assert probe["invitePopover"] is False, probe
+
+    dismissed = await page.evaluate("() => window.__sfuTestHostMute({action:'dismiss'})")
+    assert dismissed["tipVisible"] is False, dismissed
+    assert dismissed["tipText"] == "", dismissed
+    print("ok host-record hooks", flush=True)
+
+
 async def test_correct_password_enters_with_one_local_preview(page, stack):
     """Assertion 2: a correct password enters the meeting screen with exactly one
     local preview video element."""
@@ -2368,6 +2426,7 @@ async def run(media_binary, signaling_binary, headless):
                     # every single-page test to accept arguments it never uses.
                     for test in (
                         test_wrong_password_stays_on_join_screen,
+                        test_host_record_hooks,
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,
                         test_second_joiner_appears_on_first,

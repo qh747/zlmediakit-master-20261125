@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -107,14 +106,14 @@ func (s *session) publishStoppedRecording(target string) {
 	if snap == nil {
 		return
 	}
-	logSeatUpdate(s.roomID, protocol.MethodRecordStop, snap.HostUserID, snap.RecordingUserID, snap.MaxPeers, snap.Seats)
-	s.srv.broadcastSeatUpdateExcept(s.roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, s.userID)
+	logSeatUpdate(s.roomID, protocol.MethodRecordStop, snap)
+	s.srv.broadcastSeatUpdateExcept(s.roomID, snap, s.userID)
 	me := memberOf(snap.Members, s.userID)
 	if me == nil {
 		return
 	}
 	if sess := s.srv.sessionFor(s.roomID, s.userID); sess != nil {
-		sess.sendSeatUpdateNoted(snap.HostUserID, snap.RecordingUserID, buildSeatUpdate(snap.MaxPeers, me.Seat, snap.Seats), note)
+		sess.sendSeatUpdate(snap, me.Seat, note)
 	}
 }
 
@@ -178,76 +177,48 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := s.media.DownloadFile(path)
+	upstream, err := s.media.Download(path, r.Header.Get("Range"))
 	if err != nil {
 		logger.Errorf("record file %s: %v", token, err)
 		http.Error(w, "unavailable", http.StatusBadGateway)
 		return
 	}
-	defer body.Close()
-	data, err := io.ReadAll(body)
-	if err != nil {
-		logger.Errorf("record file %s: %v", token, err)
-		http.Error(w, "unavailable", http.StatusBadGateway)
-		return
+	defer upstream.Body.Close()
+	copyDownloadHeaders(w, upstream)
+	status := http.StatusOK
+	if upstream.StatusCode == http.StatusPartialContent {
+		status = http.StatusPartialContent
 	}
-	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Accept-Ranges", "bytes")
-	start, end, partial := byteRange(r.Header.Get("Range"), len(data))
-	if partial {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
-		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(data[start : end+1])
-		return
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
 		return
 	}
-	_, _ = w.Write(data)
+	w.WriteHeader(status)
+	if _, err := io.Copy(w, upstream.Body); err != nil {
+		logger.Errorf("record file %s: %v", token, err)
+	}
 }
 
-// byteRange parses a single bytes=start-end range. ok is false when the
-// header is absent or not a single satisfiable range.
-func byteRange(header string, size int) (start, end int, ok bool) {
-	if size <= 0 || !strings.HasPrefix(header, "bytes=") {
-		return 0, 0, false
+// copyDownloadHeaders copies the media-plane length and range onto the
+// browser response. Other headers stay behind: a disposition or a path must
+// not reach the client.
+func copyDownloadHeaders(w http.ResponseWriter, upstream *http.Response) {
+	if ct := upstream.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "video/mp4")
 	}
-	spec := strings.TrimPrefix(header, "bytes=")
-	if strings.Contains(spec, ",") {
-		return 0, 0, false
+	if upstream.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(upstream.ContentLength, 10))
 	}
-	dash := strings.IndexByte(spec, '-')
-	if dash < 0 {
-		return 0, 0, false
+	if cr := upstream.Header.Get("Content-Range"); cr != "" {
+		w.Header().Set("Content-Range", cr)
 	}
-	left, right := spec[:dash], spec[dash+1:]
-	if left == "" {
-		n, err := strconv.Atoi(right)
-		if err != nil || n <= 0 {
-			return 0, 0, false
-		}
-		if n > size {
-			n = size
-		}
-		return size - n, size - 1, true
+	if ar := upstream.Header.Get("Accept-Ranges"); ar != "" {
+		w.Header().Set("Accept-Ranges", ar)
+	} else {
+		w.Header().Set("Accept-Ranges", "bytes")
 	}
-	start, err := strconv.Atoi(left)
-	if err != nil || start < 0 || start >= size {
-		return 0, 0, false
-	}
-	end = size - 1
-	if right != "" {
-		end, err = strconv.Atoi(right)
-		if err != nil || end < start {
-			return 0, 0, false
-		}
-		if end >= size {
-			end = size - 1
-		}
-	}
-	return start, end, true
 }
 
 func (s *session) broadcastRecording(reason string) {
@@ -255,5 +226,5 @@ func (s *session) broadcastRecording(reason string) {
 	if snap == nil {
 		return
 	}
-	s.srv.broadcastSeatUpdate(s.roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, reason)
+	s.srv.broadcastSeatUpdate(s.roomID, snap, reason)
 }

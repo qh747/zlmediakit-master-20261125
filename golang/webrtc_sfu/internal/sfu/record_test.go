@@ -497,6 +497,9 @@ func TestStopPreviewURLHasNoSecret(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("preview status = %d, want 200", resp.StatusCode)
 	}
+	if resp.Header.Get("Content-Length") != "8" {
+		t.Fatalf("preview length = %q, want 8", resp.Header.Get("Content-Length"))
+	}
 	payload, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read preview: %v", err)
@@ -531,6 +534,78 @@ func TestStopPreviewURLHasNoSecret(t *testing.T) {
 	if strings.Contains(previewURL, "secret") || strings.Contains(previewURL, "file_path") || strings.Contains(previewURL, "downloadRoot") {
 		t.Fatalf("browser URL is not safe: %s", previewURL)
 	}
+
+	rangeReq, err := http.NewRequest(http.MethodGet, ts.URL+previewURL, nil)
+	if err != nil {
+		t.Fatalf("range request: %v", err)
+	}
+	rangeReq.Header.Set("Range", "bytes=0-1")
+	rangeResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatalf("range GET: %v", err)
+	}
+	defer rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("range status = %d, want 206", rangeResp.StatusCode)
+	}
+	if got := rangeResp.Header.Get("Content-Range"); got != "bytes 0-1/999" {
+		t.Fatalf("Content-Range = %q, want the media plane's range", got)
+	}
+	ranged, err := io.ReadAll(rangeResp.Body)
+	if err != nil {
+		t.Fatalf("read range: %v", err)
+	}
+	if string(ranged) != "fa" {
+		t.Fatalf("range body = %q, want fa", ranged)
+	}
+	downloads = fakeplane.Filter(fake.Requests(), "GET", "/index/api/downloadFile")
+	if len(downloads) != 2 {
+		t.Fatalf("downloadFile calls = %d, want 2: %+v", len(downloads), fake.Requests())
+	}
+	if downloads[1].Header.Get("Range") != "bytes=0-1" {
+		t.Fatalf("forwarded Range = %q, want bytes=0-1", downloads[1].Header.Get("Range"))
+	}
+}
+
+// Closing the Host's socket while they are recording someone else frees the
+// Seat and passes Host on. The recording keeps running, and the next Host can
+// stop it. An explicit leave is still refused; that path is
+// TestHostLeaveRefusedWhileRecording.
+func TestHostSocketDropWhileRecordingLeavesNextHostAStop(t *testing.T) {
+	fake, _, alice, bob := readyToRecord(t)
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	expectRecording(t, alice, "alice", "bob")
+	expectRecording(t, bob, "alice", "bob")
+
+	fake.ResetRequests()
+	alice.Close()
+
+	raw := nextFrame(t, bob)
+	requireHost(t, raw, "bob")
+	if got := recordingID(t, raw); got != "bob" {
+		t.Fatalf("recording_user_id = %q after the Host socket dropped, want bob", got)
+	}
+	if n := len(recordCalls(fake, recordPathStop)); n != 0 {
+		t.Fatalf("socket drop called stopRecord %d times", n)
+	}
+
+	fake.ResetRequests()
+	writeRecord(t, bob, methodRecordStop, "tx-stop", "bob")
+	stopped := nextFrame(t, bob)
+	requireHost(t, stopped, "bob")
+	if got := recordingID(t, stopped); got != "" {
+		t.Fatalf("recording_user_id = %q after the next Host stopped, want empty", got)
+	}
+	user, previewURL, _ := hostPreview(t, stopped)
+	if user != "bob" {
+		t.Fatalf("preview user = %q, want bob", user)
+	}
+	assertSafeBrowserURL(t, previewURL)
+	stops := recordCalls(fake, recordPathStop)
+	if len(stops) != 1 {
+		t.Fatalf("next Host stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
+	}
+	assertMediaTuple(t, stops[0], recordPathStop, "bob")
 }
 
 func hostPreview(t *testing.T, raw json.RawMessage) (user, previewURL, name string) {

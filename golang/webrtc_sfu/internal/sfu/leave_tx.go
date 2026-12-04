@@ -75,18 +75,19 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	}
 	// Only after the media plane has been updated: the remaining Members
 	// get the same updated table over WS, freed Seat vacant and unresolved.
+	snap := &ev.Snapshot
 	if note != nil && ev.HostUserID != "" {
-		logSeatUpdate(roomID, "leave", ev.HostUserID, ev.RecordingUserID, ev.MaxPeers, ev.Seats)
-		s.broadcastSeatUpdateExcept(roomID, ev.MaxPeers, ev.Seats, ev.Members, ev.HostUserID, ev.RecordingUserID, ev.HostUserID)
+		logSeatUpdate(roomID, "leave", snap)
+		s.broadcastSeatUpdateExcept(roomID, snap, ev.HostUserID)
 		for _, m := range ev.Members {
 			if m.UserID != ev.HostUserID {
 				continue
 			}
 			if sess := s.sessionFor(roomID, m.UserID); sess != nil {
-				sess.sendSeatUpdateNoted(ev.HostUserID, ev.RecordingUserID, buildSeatUpdate(ev.MaxPeers, m.Seat, ev.Seats), note)
+				sess.sendSeatUpdate(snap, m.Seat, note)
 			}
 		}
 		return
 	}
-	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members, ev.HostUserID, ev.RecordingUserID, "leave")
+	s.broadcastSeatUpdate(roomID, snap, "leave")
 }

@@ -169,7 +169,7 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 	// hears the restored table, including a Host that passed because this
 	// Member was removed.
 	if snap := s.srv.rooms.RoomState(s.roomID); snap != nil {
-		s.srv.broadcastSeatUpdate(s.roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, "rollback")
+		s.srv.broadcastSeatUpdate(s.roomID, snap, "rollback")
 	}
 	s.sendError(txn, protocol.ErrCodeZLMError, cause.Error())
 }
