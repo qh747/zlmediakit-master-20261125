@@ -32,7 +32,12 @@
   /* Mirrors internal/room's IDPattern. The client-side check only exists to show the
      error before submit; the server validates independently and is not bypassed. */
   var ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+  /* 口令不沿用 IDPattern：房间名可以有 - 和 _，口令只能是字母或数字，4–32 位。
+     The password does not reuse IDPattern. Room names may contain - and _;
+     the password is letters or digits only, 4–32 characters. */
+  var TOKEN_PATTERN = /^[A-Za-z0-9]+$/;
   var MIN_TOKEN_LEN = 4;
+  var MAX_TOKEN_LEN = 32;
 
   /* 保活：服务端的 ReadTimeout 是 75 秒，30 秒一次的 ping 让连接不会因空闲被断。 */
   /* Keepalive: the server's ReadTimeout is 75s, so a 30s ping keeps the socket alive. */
@@ -65,6 +70,11 @@
   var joinRoom = document.getElementById('join-room');
   var joinUser = document.getElementById('join-user');
   var joinToken = document.getElementById('join-token');
+  var joinTokenEye = document.getElementById('join-token-eye');
+  var btnInvite = document.getElementById('btn-invite');
+  var invitePop = document.getElementById('invite-pop');
+  var inviteURLField = document.getElementById('invite-url');
+  var btnInviteCopy = document.getElementById('btn-invite-copy');
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
@@ -147,14 +157,16 @@
 
   function tokenError(value) {
     if (value === '') return '';
-    return value.length >= MIN_TOKEN_LEN ? '' : '口令至少 ' + MIN_TOKEN_LEN + ' 位';
+    if (!TOKEN_PATTERN.test(value)) return '只允许字母或数字';
+    if (value.length < MIN_TOKEN_LEN || value.length > MAX_TOKEN_LEN) {
+      return '口令为 4–32 位字母或数字';
+    }
+    return '';
   }
 
-  /* 口令的字符集不限，只限长度：它是共享密钥，服务端做常数时间比较，前端不该对
-     它的形状提额外要求，那只会变成「口令必须是这几种字符」的误导。 */
-  /* The password has no character-set rule, only a length: it is a shared secret
-     compared in constant time server-side, and imposing a shape here would only
-     mislead about what the real check is. */
+  /* 口令字符集与长度和服务端建会校验一致：字母或数字，4–32。房间名和用户名仍允许 - 与 _。 */
+  /* The password charset and length match the server's create check: letters or
+     digits, 4–32. Room and user ids still allow - and _. */
   function renderField(input, message) {
     input.setAttribute('aria-invalid', message ? 'true' : 'false');
     var slot = document.querySelector('[data-err-for="' + input.name + '"]');
@@ -186,6 +198,29 @@
       revalidate();
     });
   });
+
+  /* 默认隐藏。眼睛只切换这一格的 type，不改提交按钮。 */
+  /* Hidden by default. The eye only toggles this field's type. */
+  joinTokenEye.addEventListener('click', function () {
+    var reveal = joinToken.type === 'password';
+    joinToken.type = reveal ? 'text' : 'password';
+    joinTokenEye.classList.toggle('is-shown', reveal);
+    joinTokenEye.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+    joinTokenEye.setAttribute('aria-label', reveal ? '隐藏口令' : '显示口令');
+  });
+
+  /* ?room=&token= 预填房间和口令，用户名留空。没有这两个参数时不动表单。 */
+  /* ?room=&token= prefills room and password and leaves the username empty.
+     Without those params the form is left alone. */
+  function prefillJoinFromQuery() {
+    var params = new URLSearchParams(window.location.search);
+    if (!params.has('room') && !params.has('token')) return;
+    if (params.has('room')) joinRoom.value = params.get('room') || '';
+    if (params.has('token')) joinToken.value = params.get('token') || '';
+    joinUser.value = '';
+    revalidate();
+  }
+  prefillJoinFromQuery();
 
   function setStatus(text, isInfo) {
     joinStatus.textContent = text;
@@ -1886,6 +1921,43 @@
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };
 
+  /* 入会表单上能看见的口令状态。眼睛、placeholder、提交按钮、以及入会屏有没有邀请链接。
+     Observable join-form state: the eye, the placeholder, the submit button, and
+     whether the join screen has an invite link. */
+  window.__sfuTestJoinForm = function () {
+    return {
+      tokenType: joinToken.type,
+      tokenPlaceholder: joinToken.placeholder,
+      tokenShown: joinToken.type === 'text',
+      room: joinRoom.value,
+      user: joinUser.value,
+      token: joinToken.value,
+      submitText: joinSubmit.textContent,
+      submitClass: joinSubmit.className,
+      inviteOnJoin: !!joinScreen.querySelector('#btn-invite, #invite-pop, [data-invite]')
+    };
+  };
+
+  /* 会中邀请弹出层与当前提示条文案。复制成功走的是 #meeting-toast。
+     The in-meeting invite popover and the current toast text. Copy success uses
+     #meeting-toast. */
+  window.__sfuTestInvite = function (preview) {
+    /* preview 只给测试填一次房间和口令并打开弹出层，不留下会话。 */
+    /* preview lets a test fill a room and token and open the popover without
+       leaving a session behind. */
+    if (preview && preview.room && preview.token) {
+      var saved = session;
+      session = { roomID: preview.room, userID: '', token: preview.token };
+      openInvite();
+      session = saved;
+    }
+    return {
+      open: invitePop ? !invitePop.hidden : false,
+      url: inviteURLField ? inviteURLField.value : '',
+      toast: meetingToast.hidden ? '' : meetingToast.textContent
+    };
+  };
+
   /* 测试钩子：媒体控制状态。断言「关摄像头必须释放设备」需要看到轨本身，而关掉之后
      video 元素的 srcObject 是空的，DOM 上读不到任何痕迹。
      Media control state. Asserting "camera off releases the device" needs the track
@@ -2017,6 +2089,7 @@
     applyChatAvailability();
     document.title = '会议';
     showToast('');
+    closeInvite();
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
     joinToken.value = '';
@@ -3104,7 +3177,7 @@
       return;
     }
 
-    session = { ws: ws, roomID: roomID, userID: userID, joined: false, pc: null, localStream: null,
+    session = { ws: ws, roomID: roomID, userID: userID, token: token, joined: false, pc: null, localStream: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -3277,7 +3350,7 @@
    * 确认不存在这个码：房间销毁的语义是连接被关闭，不是回一条错误。留在这里的分支没有人
    * 能触发，会让人以为漏了实现。
    *
-   * `DUPLICATE_USER` 同理不可达：服务端的 join 流程先判 `IsMember` 并走 takeover，所以
+   * `DUPLICATE_USER` 同理不可达：口令对上之后，已在房间里的 user_id 走 takeover，所以
    * "名字已占用"永远走不到拒绝分支。不列它，避免给用户一句永不出现的提示。
    *
    * Translate the server's error codes into something a person can read.
@@ -3287,8 +3360,8 @@
    * connection rather than answering with an error. A branch nobody can reach reads as a
    * missing implementation.
    *
-   * DUPLICATE_USER is unreachable for the same kind of reason: the server's join path checks
-   * IsMember first and takes over the Seat, so "name taken" never reaches a rejection.
+   * DUPLICATE_USER is unreachable for the same kind of reason: once the password matches,
+   * an existing user_id is takeover, so "name taken" never reaches a rejection.
    */
   function rejectText(code, reason) {
     switch (code) {
@@ -3308,6 +3381,61 @@
     }
   }
 
+  /* ---------------- 会中邀请链接 ---------------- */
+
+  function currentInviteURL() {
+    if (!session || !session.roomID || !session.token) return '';
+    var url = new URL(window.location.href);
+    url.hash = '';
+    url.search = '';
+    url.searchParams.set('room', session.roomID);
+    url.searchParams.set('token', session.token);
+    return url.toString();
+  }
+
+  function closeInvite() {
+    invitePop.hidden = true;
+    btnInvite.setAttribute('aria-expanded', 'false');
+  }
+
+  function openInvite() {
+    inviteURLField.value = currentInviteURL();
+    invitePop.hidden = false;
+    btnInvite.setAttribute('aria-expanded', 'true');
+    inviteURLField.focus();
+    inviteURLField.select();
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.left = '-9999px';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+    document.body.removeChild(area);
+    return ok;
+  }
+
+  function copyText(text) {
+    /* 备用复制必须在这次点击里同步做完。先等 clipboard 的 Promise，用户手势已经结束，
+       execCommand 会被浏览器拒绝。 */
+    /* The fallback has to run inside this click. Waiting on the clipboard Promise
+       ends the user gesture, and execCommand is then rejected. */
+    var copied = fallbackCopy(text);
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(function () {
+        return undefined;
+      }, function () {
+        return copied ? undefined : Promise.reject(new Error('copy failed'));
+      });
+    }
+    return copied ? Promise.resolve() : Promise.reject(new Error('copy failed'));
+  }
+
   /* ---------------- 事件接线 ---------------- */
 
   joinForm.addEventListener('submit', function (event) {
@@ -3319,6 +3447,34 @@
     joinSubmit.disabled = true;
     setStatus('正在连接…', true);
     connect(roomID, userID, token);
+  });
+
+  btnInvite.addEventListener('click', function (event) {
+    event.stopPropagation();
+    if (invitePop.hidden) openInvite();
+    else closeInvite();
+  });
+  btnInviteCopy.addEventListener('click', function (event) {
+    event.stopPropagation();
+    var text = inviteURLField.value || currentInviteURL();
+    if (!text) {
+      showToast('还没有可复制的邀请链接');
+      return;
+    }
+    copyText(text).then(function () {
+      closeInvite();
+      showToast('邀请链接已复制');
+    }, function () {
+      showToast('复制失败，请手动选择链接');
+    });
+  });
+  document.addEventListener('click', function (event) {
+    if (invitePop.hidden) return;
+    if (invitePop.contains(event.target)) return;
+    closeInvite();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && !invitePop.hidden) closeInvite();
   });
 
   var pipDrag = null;
