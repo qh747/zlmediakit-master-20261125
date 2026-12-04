@@ -1912,9 +1912,9 @@
       /* A whole snapshot. A missing recording_user_id means nothing is recording;
          stop omits the field. */
       session.recordingUserID = seatsOrMsg.recording_user_id || '';
-      showRecordTray(seatsOrMsg.record_file);
     }
     renderSeats(seats || []);
+    if (seatsOrMsg && !Array.isArray(seatsOrMsg)) showRecordTray(seatsOrMsg.record_file);
   };
 
   /* 测试钩子：某个座位对应哪条 video mid。断言要验证「resolved 翻转会重新尝试挂流」，
@@ -2462,6 +2462,7 @@
       recordingCapsule.hidden = true;
       if (recordingCapsuleText) recordingCapsuleText.textContent = '';
     }
+    closeRecordTray();
     lastInviteURL = '';
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
@@ -2760,20 +2761,55 @@
     });
   }
 
+  /* 只接受信令发来的同源 /record/ 路径。带 secret、file_path 或别的主机的地址不挂上播放器。 */
+  /* Only a same-origin /record/ path from Signaling is playable. A URL that
+     carries secret, file_path, or another host is not attached. */
+  function safeRecordURL(url) {
+    if (typeof url !== 'string' || url.indexOf('/record/') !== 0) return '';
+    if (url.indexOf('?') !== -1 || url.indexOf('#') !== -1 || url.indexOf('\\') !== -1) return '';
+    if (url.indexOf('..') !== -1 || url.indexOf('secret') !== -1) return '';
+    if (url.indexOf('file_path') !== -1 || url.indexOf('downloadRoot') !== -1) return '';
+    return url;
+  }
+
   function showRecordTray(file) {
-    if (!recordTray || !file || !file.url) return;
+    if (!recordTray || !session || !file) return;
+    if (session.hostUserID !== session.userID || session.recordingUserID) return;
+    var url = safeRecordURL(file.url);
+    if (!url) return;
     var who = file.user_id || '该成员';
-    if (recordTrayCopy) recordTrayCopy.textContent = '这是 ' + who + ' 的上行录像，不是整场混流。';
-    if (recordTrayVideo) recordTrayVideo.src = file.url;
-    if (recordTrayDownload) recordTrayDownload.href = file.url;
+    if (recordTrayCopy) {
+      recordTrayCopy.textContent = '这是 ' + who + ' 的一路上行录像，不是混好的会议室画面。';
+    }
+    if (recordTrayVideo) {
+      recordTrayVideo.hidden = false;
+      recordTrayVideo.src = url;
+    }
+    if (recordTrayDownload) {
+      recordTrayDownload.hidden = false;
+      recordTrayDownload.href = url;
+      var name = file.name;
+      if (typeof name === 'string' && name && name.indexOf('/') === -1 &&
+          name.indexOf('\\') === -1 && name.indexOf('secret') === -1) {
+        recordTrayDownload.setAttribute('download', name);
+      } else {
+        recordTrayDownload.setAttribute('download', 'uplink.mp4');
+      }
+    }
     recordTray.hidden = false;
   }
 
   function closeRecordTray() {
-    if (!recordTray || recordTray.hidden) return;
+    if (!recordTray) return;
     recordTray.hidden = true;
-    if (recordTrayVideo) recordTrayVideo.removeAttribute('src');
-    if (recordTrayDownload) recordTrayDownload.removeAttribute('href');
+    if (recordTrayVideo) {
+      recordTrayVideo.removeAttribute('src');
+      try { recordTrayVideo.load(); } catch (err) { /* 元素还没挂上 */ }
+    }
+    if (recordTrayDownload) {
+      recordTrayDownload.hidden = true;
+      recordTrayDownload.removeAttribute('href');
+    }
     if (recordTrayCopy) recordTrayCopy.textContent = '';
   }
 
@@ -3957,8 +3993,8 @@
         /* Whole-room snapshot. No recording_user_id means nothing is recording;
            the field is omitted after stop. */
         session.recordingUserID = msg.recording_user_id || '';
-        showRecordTray(msg.record_file);
         renderSeats(msg.seats || []);
+        showRecordTray(msg.record_file);
         break;
 
       case 'error':

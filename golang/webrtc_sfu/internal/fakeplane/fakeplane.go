@@ -232,15 +232,17 @@ func (f *Plane) handleRecord(w http.ResponseWriter, r *http.Request) {
 	f.writeJSON(w, map[string]any{"code": 0, "result": true, "msg": "success"})
 }
 
-// handleListMP4 records getMP4RecordFile and returns one bare file name.
-// The response body never echoes the API secret.
+// handleListMP4 records getMP4RecordFile. No period lists the day folder;
+// a 10-character period lists the mp4 names in that day. The secret is
+// recorded and is not written back into the JSON.
 func (f *Plane) handleListMP4(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
-	period := r.URL.Query().Get("period")
-	root := "/data/mp4/room-a/bob/"
+	q := r.URL.Query()
+	period := q.Get("period")
+	root := "/data/mp4/" + q.Get("app") + "/" + q.Get("stream") + "/"
 	paths := []string{"2020-02-01"}
 	if len(period) == 10 {
-		root = "/data/mp4/room-a/bob/" + period + "/"
+		root = root + period + "/"
 		paths = []string{"12-00-00-0.mp4"}
 	}
 	f.writeJSON(w, map[string]any{
