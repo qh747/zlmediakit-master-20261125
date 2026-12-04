@@ -340,5 +340,7 @@ Daily.co、Whereby、Around、Discord、Google Meet 的内部实现**没读**。
 - 录制中顶栏/胶囊「正在录制」与预览托盘互斥：停录后胶囊消失、托盘出现。
 - 房间链接只在会议屏提供；入会屏不出现链接 UI。
 
+本轮的 HTML 原型（`prototype-host-record.html`、`prototype-host-record-c-rows.html`、`prototype-host-record-preview.html`、`prototype-people-row-bars.html`、`prototype-join-password-link.html`、`prototype-join-link-in-meeting.html`、`prototype-host-muted.html`）在功能落地后已删除。上表仍是结构结论。会中「链接」落地时改成点击即复制，不再使用弹出层。
+
 
 
