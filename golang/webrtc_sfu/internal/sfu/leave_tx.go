@@ -65,5 +65,5 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	}
 	// Only after the media plane has been updated: the remaining Members
 	// get the same updated table over WS, freed Seat vacant and unresolved.
-	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members, "leave")
+	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members, ev.HostUserID, "leave")
 }

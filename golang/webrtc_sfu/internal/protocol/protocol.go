@@ -12,16 +12,17 @@ import "github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/l
 // WebSocket method names. Every inbound and outbound frame names itself in its
 // "method" field.
 const (
-	MethodJoin       = "join"
-	MethodOffer      = "offer"
-	MethodLeave      = "leave"
-	MethodPing       = "ping"
-	MethodJoinAccept = "join_accept"
-	MethodJoinReject = "join_reject"
-	MethodAnswer     = "answer"
-	MethodSeatUpdate = "seat_update"
-	MethodError      = "error"
-	MethodPong       = "pong"
+	MethodJoin         = "join"
+	MethodOffer        = "offer"
+	MethodLeave        = "leave"
+	MethodTransferHost = "transfer_host"
+	MethodPing         = "ping"
+	MethodJoinAccept   = "join_accept"
+	MethodJoinReject   = "join_reject"
+	MethodAnswer       = "answer"
+	MethodSeatUpdate   = "seat_update"
+	MethodError        = "error"
+	MethodPong         = "pong"
 )
 
 // Error codes carried in join_reject and error messages. The strings are wire
@@ -56,6 +57,8 @@ const (
 	// check failed. Creating a Room with an empty or illegal token is
 	// ErrCodeInvalidArgument instead: there is no password to mismatch yet.
 	ErrCodeAuthFailed = "AUTH_FAILED"
+	// ErrCodeNotHost rejects a transfer from a Member who is not the Host.
+	ErrCodeNotHost = "NOT_HOST"
 )
 
 // ClientMessage is the inbound envelope: method-specific fields are read from

@@ -33,7 +33,10 @@ type LeaveEvent struct {
 	Token       string
 
 	RoomGone bool // the departing Member was the Room's last
-	MaxPeers int
+	// HostUserID is the Host after this departure. Empty when the Room is
+	// gone: an empty Room has no Host, and the next creator becomes Host.
+	HostUserID string
+	MaxPeers   int
 	// Seats is the post-leave state of every occupied Seat, keyed by Seat
 	// number. A freed Seat is simply absent, so the rebuilt table carries
 	// its declaration cleared.

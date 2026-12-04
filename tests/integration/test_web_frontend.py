@@ -1192,8 +1192,8 @@ async def test_the_sidebar_lists_the_members(page, stack):
     """Assertion: the column on the right lists the Members, with their mute state.
 
     The list is read-only, so what it has to show is the name, the mute state and a marker
-    for the local one. It must not invent a "host" or a "sharing" marker: the model has
-    neither concept.
+    for the local one. A Host badge follows the snapshot and is not invented for a Seat
+    this page fabricated. There is still no screen-sharing marker.
     """
     await join_as(page, stack, USER_ID + "-sidebar")
     await seed_seats(page, ["801", "802"])
@@ -1212,12 +1212,17 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert "u801" in names and "u802" in names, \
         "both remote Members are listed: %r" % (state,)
 
-    # 列表里不出现「主持」与「共享屏幕」：模型里没有这两个概念，写上去是假信息。
-    # The list carries no "host" and no "sharing" marker: the model has neither concept,
-    # so showing them would be inventing information.
+    # 主持徽标只属于快照点名的 Host。这里的远端座位是页面自己塞进去的，没有 host_user_id，
+    # 不能带徽标。共享屏幕仍然没有。
+    # The Host badge belongs only to the Host named by the snapshot. The remote Seats
+    # here were fabricated by the page and carry no host_user_id, so they get no badge.
+    # There is still no screen-sharing marker.
     for row in state["rows"]:
-        assert "主持" not in row["text"], "no invented host badge: %r" % (state,)
         assert "共享" not in row["text"], "no invented sharing badge: %r" % (state,)
+        assert "cameraOff" in row, "each row reports the camera: %r" % (state,)
+        if row["id"] != "local":
+            assert not row.get("host"), "a fabricated Seat is not Host: %r" % (state,)
+            assert "主持" not in row["text"], "a fabricated Seat has no Host badge: %r" % (state,)
 
     # 网络质量也在列表里。流还没到时档位是「未知」，不是「差」——所以断言的是「有一档」，
     # 不是某一档。

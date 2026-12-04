@@ -454,6 +454,7 @@
        The local preview follows the mute: hearing yourself is pointless and howls. */
     if (session.localPreview) session.localPreview.muted = true;
     renderLocalTile();
+    renderSidebar();
     /* 顶栏必须跟着更新：aria-pressed 与按钮文字都从 session 推导，漏掉这一步会出现
        「轨道已静音但按钮仍显示麦克风」的分裂状态（实测踩到）。
        The top bar must follow: aria-pressed and the button text are both derived from
@@ -486,6 +487,7 @@
          track when the camera comes back. In between, the uplink sends nothing, which is
          exactly what "camera off" means. */
       renderLocalTile();
+      renderSidebar();
       sendSelfState();
       return;
     }
@@ -503,6 +505,7 @@
     await swapVideoTrack(acquired.track, acquired.stream);
     session.camOn = true;
     renderLocalTile();
+    renderSidebar();
     sendSelfState();
   }
 
@@ -1204,7 +1207,13 @@
     var state = SfuChat.parseState(raw);
     if (!state) return;
     if (!session.mutedUsers) session.mutedUsers = Object.create(null);
+    if (!session.videoMuted) session.videoMuted = Object.create(null);
     session.mutedUsers[state.from] = state.audioMuted;
+    /* 摄像头列读的是同一帧里的 video_muted。只记麦克风会让名单里的摄像头永远开着。 */
+    /* The camera column reads video_muted from the same frame. Keeping only the
+       microphone leaves every camera looking on. */
+    session.videoMuted[state.from] = state.videoMuted;
+    renderSidebar();
   }
 
   /*
@@ -1615,8 +1624,19 @@
    * manufactures a state it should never produce. What is replayed here is exactly the
    * frame shape the server really sends.
    */
-  window.__sfuTestSeatUpdate = function (seats) {
-    renderSeats(seats);
+  window.__sfuTestSeatUpdate = function (seatsOrMsg) {
+    if (!session) return;
+    var seats = seatsOrMsg;
+    /* 旧钩子只喂 seats 数组。带 host_user_id 的整帧走同一条渲染，这样徽标不用另开钩子。 */
+    /* The old hook feeds a seats array. A whole frame that also carries host_user_id
+       takes the same render path, so the badge does not need a hook of its own. */
+    if (seatsOrMsg && !Array.isArray(seatsOrMsg)) {
+      seats = seatsOrMsg.seats || [];
+      if (Object.prototype.hasOwnProperty.call(seatsOrMsg, 'host_user_id')) {
+        session.hostUserID = seatsOrMsg.host_user_id || '';
+      }
+    }
+    renderSeats(seats || []);
   };
 
   /* 测试钩子：某个座位对应哪条 video mid。断言要验证「resolved 翻转会重新尝试挂流」，
@@ -1658,6 +1678,13 @@
       gridIDs: Array.prototype.map.call(grid.children, tileIDOf),
       columns: grid.style.gridTemplateColumns,
       rows: grid.style.gridTemplateRows,
+      hostUserID: session.hostUserID || '',
+      /* 转让按钮只在本地 Host 的悬停轨上，且不在自己的 Tile 上。hidden 的轨不算。 */
+      /* Transfer buttons exist only on the local Host's hover rail, and not on
+         their own Tile. A hidden rail does not count. */
+      transferTargets: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
+        function (button) { return button.dataset.userId || ''; }),
     };
   };
 
@@ -1744,15 +1771,18 @@
         peopleList.querySelectorAll('.people-row'),
         function (row) {
           var name = row.querySelector('.people-name');
-          var mic = row.querySelector('.people-icon');
+          var mic = row.querySelector('.people-mic');
+          var cam = row.querySelector('.people-cam');
+          var quality = row.querySelector('.people-icon[data-quality]');
           return {
             id: row.dataset.id || '',
             name: name ? name.textContent : '',
             text: row.textContent || '',
             self: !!row.querySelector('.people-you'),
+            host: !!row.querySelector('.host-badge'),
             muted: !!(mic && mic.classList.contains('off')),
-            quality: (row.querySelector('.people-icon[data-quality]') || {}).dataset
-              ? row.querySelector('.people-icon[data-quality]').dataset.quality : null,
+            cameraOff: !!(cam && cam.classList.contains('off')),
+            quality: quality ? quality.dataset.quality : null,
           };
         }),
     };
@@ -2253,6 +2283,13 @@
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
 
+    if (session.hostUserID && session.hostUserID === session.userID) {
+      var hostBadge = document.createElement('span');
+      hostBadge.className = 'host-badge';
+      hostBadge.textContent = '主持';
+      meta.appendChild(hostBadge);
+    }
+
     var name = document.createElement('span');
     name.className = 'tile-name';
     name.textContent = session.userID + '（本地预览）';
@@ -2624,6 +2661,7 @@
           /* Drop the departed person's mute entry, not the newcomer's: they have not
              reported yet. */
           if (session.mutedUsers) delete session.mutedUsers[previousOccupant];
+          if (session.videoMuted) delete session.videoMuted[previousOccupant];
         }
       }
 
@@ -2666,9 +2704,43 @@
       }
 
       paintTile(tile, seat.resolved === true);
+      syncTileHost(tile, seat.user_id);
     });
 
     renderLayout();
+    syncLocalHostBadge();
+  }
+
+  /* 本地 Tile 每次静音都会重建，徽标写在 renderLocalTile 里。这里补的是「Host 变了
+     但本地 Tile 没重建」——转让和离会走的就是这条。 */
+  /* The local Tile is rebuilt on every mute, and that path paints the badge.
+     This covers "Host changed but the local Tile was not rebuilt", which is
+     what a transfer or a leave does. */
+  function syncLocalHostBadge() {
+    if (!session) return;
+    var meta = document.querySelector('.tile[data-mid="local"] .tile-meta');
+    if (!meta) return;
+    var badge = meta.querySelector('.host-badge');
+    var host = session.hostUserID === session.userID && !!session.hostUserID;
+    if (host && !badge) {
+      badge = document.createElement('span');
+      badge.className = 'host-badge';
+      badge.textContent = '主持';
+      meta.insertBefore(badge, meta.firstChild);
+    } else if (!host && badge) {
+      badge.remove();
+    }
+  }
+
+  function syncTileHost(tile, userID) {
+    if (!tile || !tile.hostBadge) return;
+    tile.hostBadge.hidden = !(session.hostUserID && userID && session.hostUserID === userID);
+    if (!tile.rail) return;
+    var canTransfer = !!(session.hostUserID && session.hostUserID === session.userID &&
+      userID && userID !== session.userID);
+    tile.rail.hidden = !canTransfer;
+    var button = tile.rail.querySelector('.tile-transfer');
+    if (button) button.dataset.userId = userID || '';
   }
 
   function createRemoteTile(seatID) {
@@ -2704,10 +2776,39 @@
 
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
+    var hostBadge = document.createElement('span');
+    hostBadge.className = 'host-badge';
+    hostBadge.textContent = '主持';
+    hostBadge.hidden = true;
+    meta.appendChild(hostBadge);
+
     var name = document.createElement('span');
     name.className = 'tile-name';
     meta.appendChild(name);
     element.appendChild(meta);
+
+    /* 转让只在这条悬停轨上，而且只有本地 Host 看得到别人的 Tile。名单里没有这个按钮。 */
+    /* Transfer lives only on this hover rail, and only the local Host sees it
+       on someone else's Tile. The participant list has no such button. */
+    var rail = document.createElement('div');
+    rail.className = 'tile-rail';
+    rail.hidden = true;
+    var transfer = document.createElement('button');
+    transfer.type = 'button';
+    transfer.className = 'tile-transfer';
+    transfer.textContent = '转让';
+    transfer.title = '转让主持';
+    transfer.setAttribute('aria-label', '转让主持');
+    transfer.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+      var target = transfer.dataset.userId;
+      if (!target || target === session.userID) return;
+      sendFrame({ method: 'transfer_host', user_id: target });
+    });
+    rail.appendChild(transfer);
+    element.appendChild(rail);
 
     var hint = document.createElement('span');
     hint.className = 'tile-hint';
@@ -2731,6 +2832,8 @@
       name: name,
       hint: hint,
       quality: qualityDot,
+      hostBadge: hostBadge,
+      rail: rail,
       /* video 元素专用的「只有视频轨」容器，见 attachStreamToSeat。
          The video element's video-only container; see attachStreamToSeat. */
       videoStream: null,
@@ -3018,28 +3121,23 @@
   }
 
   /*
-   * 参会者列表。只读。
+   * 参会者列表。只读。转让不在这里，在 Tile 的悬停轨上。
    *
-   * 每一行显示：名字、麦克风状态、网络质量；本地那个标「你」。
+   * 每一行同一行：Host 徽标、名字、麦克风、摄像头、信号格；本地那个标「你」。
+   * 徽标只跟着快照里的 host_user_id，不自己猜。没有屏幕共享，不画那个标记。
    *
-   * **不显示「主持」与「共享屏幕」**：模型里没有这两个概念。房间没有主持人身份，
-   * 也没有屏幕共享，写上去只能是编的。
+   * 麦克风来自 state 的 audio_muted，摄像头来自同一帧的 video_muted。表里没有这个人，
+   * 说明他还没自报过——那是「不知道」，不是「关掉」，所以图标画成灰的。
    *
-   * 麦克风状态来自别人自报的静音表（session.mutedUsers，由 datachannel 上的状态帧
-   * 维护）。表里没有这个人，说明他还没自报过——那是「不知道」，不是「开着」，
-   * 所以图标画成灰的。
+   * The participants list. Read-only. Transfer is not here; it is on the Tile hover rail.
    *
-   * The participants list. Read-only.
+   * Each row is one line: Host badge, name, microphone, camera, signal bars; the local
+   * one is marked "you". The badge follows host_user_id from the snapshot and is not
+   * guessed. There is no screen sharing, so that marker is not drawn.
    *
-   * Each row shows the name, the mute state and the connection quality; the local one is
-   * marked "you".
-   *
-   * **No "host" and no "sharing" markers**: the model has neither concept. The room has no
-   * host identity and no screen sharing, so showing them would be inventing information.
-   *
-   * The mute state comes from the table other people report (session.mutedUsers, kept from
-   * the state frames on the datachannel). Somebody missing from that table has not reported
-   * yet — that is "unknown", not "unmuted", so the icon is drawn grey.
+   * The microphone comes from audio_muted and the camera from video_muted on the same
+   * state frame. Somebody missing from that table has not reported yet — that is
+   * "unknown", not "off", so the icon is drawn grey.
    */
   function renderSidebar() {
     if (!session) return;
@@ -3049,8 +3147,10 @@
       id: 'local',
       name: session.userID,
       self: true,
+      host: session.hostUserID === session.userID && !!session.hostUserID,
       muted: !session.micOn,
-      quality: null,
+      cameraOff: !session.camOn,
+      quality: 'unknown',
     }));
 
     Object.keys(session.occupants).forEach(function (seatID) {
@@ -3061,8 +3161,10 @@
         id: seatID,
         name: userID,
         self: false,
+        host: session.hostUserID === userID && !!session.hostUserID,
         muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
-        quality: tile ? qualityLevelOf(tile) : null,
+        cameraOff: !!(session.videoMuted && session.videoMuted[userID] === true),
+        quality: (tile && qualityLevelOf(tile)) || 'unknown',
       }));
     });
 
@@ -3103,35 +3205,57 @@
       'hsl(' + avatarHue(person.name) + ' 45% 55%)');
     item.appendChild(avatar);
 
+    /* 左：主持徽标、名字、「你」。右：麦、摄、信号格。一行，不换行。 */
+    /* Left: Host badge, name, "you". Right: mic, camera, signal bars. One line. */
+    var ident = document.createElement('span');
+    ident.className = 'people-ident';
+    if (person.host) {
+      var badge = document.createElement('span');
+      badge.className = 'host-badge';
+      badge.textContent = '主持';
+      ident.appendChild(badge);
+    }
     var name = document.createElement('span');
     name.className = 'people-name';
     name.textContent = person.name;
-    item.appendChild(name);
-
+    ident.appendChild(name);
     if (person.self) {
       var you = document.createElement('span');
       you.className = 'people-you';
       you.textContent = '你';
-      item.appendChild(you);
+      ident.appendChild(you);
     }
+    item.appendChild(ident);
+
+    var status = document.createElement('span');
+    status.className = 'people-status';
 
     var mic = document.createElement('span');
-    mic.className = 'people-icon' + (person.muted ? ' off' : '');
+    mic.className = 'people-icon people-mic' + (person.muted ? ' off' : '');
     mic.setAttribute('aria-label', person.muted ? '已静音' : '麦克风开着');
     mic.innerHTML = person.muted
       ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>'
       : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>';
-    item.appendChild(mic);
+    status.appendChild(mic);
 
-    if (person.quality) {
-      var quality = document.createElement('span');
-      quality.className = 'people-icon';
-      quality.setAttribute('aria-label', SfuQuality.labelFor(person.quality));
-      quality.dataset.quality = person.quality;
-      quality.innerHTML = SfuQuality.iconFor(person.quality);
-      item.appendChild(quality);
-    }
+    var camOn = !person.cameraOff;
+    var cam = document.createElement('span');
+    cam.className = 'people-icon people-cam' + (camOn ? '' : ' off');
+    cam.setAttribute('aria-label', camOn ? '摄像头开着' : '摄像头已关');
+    cam.innerHTML = camOn
+      ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h10v10H3z"/><path d="M15 11l6-3v8l-6-3"/><path d="M2 2l20 20"/></svg>';
+    status.appendChild(cam);
 
+    var level = person.quality || 'unknown';
+    var quality = document.createElement('span');
+    quality.className = 'people-icon';
+    quality.setAttribute('aria-label', SfuQuality.labelFor(level));
+    quality.dataset.quality = level;
+    quality.innerHTML = SfuQuality.iconFor(level);
+    status.appendChild(quality);
+
+    item.appendChild(status);
     return item;
   }
 
@@ -3214,6 +3338,14 @@
                    Who is muted, from others' state reports, keyed by user_id. Used only to
                    exclude a muted participant from the speech highlight. */
                 mutedUsers: null,
+                /* 摄像头关没关，同一条 state 帧的 video_muted。键是 user_id。 */
+                /* Whether the camera is off, from video_muted on the same state frame.
+                   Keyed by user_id. */
+                videoMuted: null,
+                /* 当前 Host 的 user_id，来自 seat_update 的 host_user_id。空字符串表示还没有。 */
+                /* The current Host's user_id, from seat_update's host_user_id. Empty means
+                   none yet. */
+                hostUserID: '',
                 speechTimer: null,
                 qualityTimer: null };
 
@@ -3312,15 +3444,22 @@
 
       case 'seat_update':
         /* 整房快照，不是增量。渲染是幂等的，所以重复或乱序到达都不会让视图长期错位。
-           这也是 resolved 翻转的推送通道：不用轮询。
+           host_user_id 跟 seats 一起到，徽标不单独轮询。
            A whole-Room snapshot, never a delta. Rendering is idempotent, so a duplicate
-           or reordered delivery cannot leave the view permanently wrong. It is also how
-           a resolved flip is pushed: no polling. */
+           or reordered delivery cannot leave the view permanently wrong. host_user_id
+           arrives with the seats, so the badge is not polled. */
+        if (Object.prototype.hasOwnProperty.call(msg, 'host_user_id')) {
+          session.hostUserID = msg.host_user_id || '';
+        }
         renderSeats(msg.seats || []);
         break;
 
       case 'error':
-        setStatus(rejectText(msg.code, msg.reason), false);
+        /* 已经在会里的失败（转让被拒）不要写进入会屏。入会屏是藏着的。 */
+        /* A failure once the meeting has started (a rejected transfer) must not write
+           onto the join screen. That screen is hidden. */
+        if (session.joined) showToast(rejectText(msg.code, msg.reason));
+        else setStatus(rejectText(msg.code, msg.reason), false);
         break;
 
       case 'pong':
@@ -3358,6 +3497,8 @@
     switch (code) {
       case 'AUTH_FAILED':
         return '房间口令不正确';
+      case 'NOT_HOST':
+        return '只有 Host 可以转让';
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':
@@ -3449,7 +3590,7 @@
   var pipDrag = null;
   document.addEventListener('pointerdown', function (event) {
     var tile = event.target.closest('.pip-float');
-    if (!tile || !session || event.target.closest('.tile-pin')) return;
+    if (!tile || !session || event.target.closest('.tile-pin, .tile-rail')) return;
     var rect = tile.getBoundingClientRect();
     pipDrag = {
       pointer: event.pointerId,
@@ -3706,7 +3847,7 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop')) return;
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {
