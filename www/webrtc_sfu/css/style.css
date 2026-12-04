@@ -248,6 +248,40 @@ h1, p { margin: 0; }
   z-index: 1;
 }
 
+/* Host-muted 提示在标题下面，不占底部 toast 的位置。颜色跟 .meeting-toast 同一套，
+   可以关掉，几秒后也会消失；麦和摄像头不跟着消失。 */
+/* The Host-muted tip sits under the title, not in the bottom toast slot. The
+   colours match .meeting-toast. It closes or fades after a few seconds; the
+   mic and camera do not. */
+.host-mute-tip {
+  flex: none;
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 16px 0;
+  max-width: min(560px, calc(100% - 32px));
+  padding: 9px 10px 9px 16px;
+  border-radius: 10px;
+  background: rgba(20, 25, 35, .96);
+  border: 1px solid rgba(230, 178, 60, .38);
+  color: #f0d79a;
+  font-size: 12.5px;
+  box-shadow: var(--shadow);
+}
+
+.host-mute-tip-text { flex: 1; min-width: 0; }
+
+.host-mute-tip-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--muted);
+  flex: none;
+}
+
+.host-mute-tip-close:hover { background: var(--btn-hover); color: var(--text); }
+
 .meeting-brand { font-weight: 600; letter-spacing: .3px; }
 
 .meeting-room { display: flex; flex-direction: column; line-height: 1.25; }
@@ -1211,7 +1245,8 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 .tile-transfer,
-.tile-record {
+.tile-record,
+.tile-mute {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
@@ -1221,6 +1256,7 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 .tile-transfer:hover,
+.tile-mute:hover,
 .tile-record:hover:not(:disabled) { background: var(--btn-hover); }
 
 .tile-record:disabled {

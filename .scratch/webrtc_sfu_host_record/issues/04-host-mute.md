@@ -4,10 +4,16 @@
 
 **Blocked by:** 03
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] Host can mute audio-only, video-only, or both; Signaling rejects non-Host mute
-- [ ] Target publishes black and/or silence via replaceTrack and updates `state`
-- [ ] Ephemeral tip under title: theme-consistent, auto-hides, closable; mute itself persists until self-restore
-- [ ] Target can self-restore by enabling mic/camera again
-- [ ] Mute authorization and relay covered at the WebSocket seam; tip/restore observable on the front-end seam
+- [x] Host can mute audio-only, video-only, or both; Signaling rejects non-Host mute
+- [x] Target publishes black and/or silence via replaceTrack and updates `state`
+- [x] Ephemeral tip under title: theme-consistent, auto-hides, closable; mute itself persists until self-restore
+- [x] Target can self-restore by enabling mic/camera again
+- [x] Mute authorization and relay covered at the WebSocket seam; tip/restore observable on the front-end seam
+
+## Answer
+
+Host 从 Tile 悬停轨用 WebSocket `host_mute` 静音他人的麦、摄或两者。非 Host 被拒绝。目标端 `replaceTrack` 成静音轨和/或黑画布，并用已有 DataChannel `state` 广播 `audio_muted` / `video_muted`。标题下临时提示用会议主题色，可关，会自动消失；禁麦本身保持到对方从底栏自己打开。
+
+提交 `cb442e9b`。`go test ./internal/sfu/ ./internal/room/` 通过。`__sfuTestHostMute` 覆盖提示与自行恢复。没有邀请弹出层。已快进合入 `feature/webrtc-sfu-host-record`。

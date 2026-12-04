@@ -93,6 +93,8 @@ func (s *session) handle(payload []byte) {
 		s.handleRecordStart(msg)
 	case protocol.MethodRecordStop:
 		s.handleRecordStop(msg)
+	case protocol.MethodHostMute:
+		s.handleHostMute(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:
