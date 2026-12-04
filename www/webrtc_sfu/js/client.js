@@ -79,6 +79,8 @@
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
+  var recordingCapsule = document.getElementById('recording-capsule');
+  var recordingCapsuleText = document.getElementById('recording-capsule-text');
   var meetingJoining = document.getElementById('meeting-joining');
   var btnLeave = document.getElementById('btn-leave');
   var btnLabels = document.getElementById('btn-labels');
@@ -1227,11 +1229,25 @@
    * muting. A failed chat message is announced because that text is genuinely lost.
    */
   function sendSelfState() {
-    if (!session || !session.chatChannel) return;
-    if (session.chatChannel.readyState !== 'open') return;
+    if (!session) return;
+    var audioMuted = !session.micOn;
+    var videoMuted = !session.camOn;
+    /* 信令进程读不到 DataChannel 的 state。同一份麦/镜标志再走一条 WebSocket，
+       录制门闩才有「最近一次自报」可读。不新增 DataChannel kind。 */
+    /* The signaling process never sees the DataChannel state frame. The same
+       mic/camera flags go out on a WebSocket too, so the record gate has a
+       recent report. No new DataChannel kind. */
+    if (session.joined && session.ws && session.ws.readyState === WebSocket.OPEN) {
+      sendFrame({
+        method: 'publish_state',
+        audio_muted: audioMuted,
+        video_muted: videoMuted,
+      });
+    }
+    if (!session.chatChannel || session.chatChannel.readyState !== 'open') return;
     try {
       session.chatChannel.send(JSON.stringify(
-        SfuChat.outgoingState(!session.micOn, !session.camOn)));
+        SfuChat.outgoingState(audioMuted, videoMuted)));
     } catch (err) { /* 通道在发送瞬间关闭，无补救动作 */ }
   }
 
@@ -1635,6 +1651,10 @@
       if (Object.prototype.hasOwnProperty.call(seatsOrMsg, 'host_user_id')) {
         session.hostUserID = seatsOrMsg.host_user_id || '';
       }
+      /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉。 */
+      /* A whole snapshot. A missing recording_user_id means nothing is recording;
+         stop omits the field. */
+      session.recordingUserID = seatsOrMsg.recording_user_id || '';
     }
     renderSeats(seats || []);
   };
@@ -1679,12 +1699,29 @@
       columns: grid.style.gridTemplateColumns,
       rows: grid.style.gridTemplateRows,
       hostUserID: session.hostUserID || '',
+      recordingUserID: session.recordingUserID || '',
+      recordingCapsule: (function () {
+        if (!recordingCapsule || recordingCapsule.hidden || !recordingCapsuleText) return '';
+        return recordingCapsuleText.textContent || '';
+      })(),
       /* 转让按钮只在本地 Host 的悬停轨上，且不在自己的 Tile 上。hidden 的轨不算。 */
       /* Transfer buttons exist only on the local Host's hover rail, and not on
          their own Tile. A hidden rail does not count. */
       transferTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
         function (button) { return button.dataset.userId || ''; }),
+      /* 录制按钮同样只算看得见的轨。非 Host 的轨是 hidden，这里就是空的。 */
+      /* Record buttons count only on a visible rail. A non-Host's rail is
+         hidden, so this list is empty. */
+      recordControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-record'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            label: button.textContent || '',
+          };
+        }),
     };
   };
 
@@ -2110,6 +2147,10 @@
     applyChatAvailability();
     document.title = '会议';
     showToast('');
+    if (recordingCapsule) {
+      recordingCapsule.hidden = true;
+      if (recordingCapsuleText) recordingCapsuleText.textContent = '';
+    }
     lastInviteURL = '';
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
@@ -2143,6 +2184,7 @@
       if (kind === 'chat') receiveChat(event.data);
       else if (kind === 'state') receiveState(event.data);
     };
+    chatChannel.onopen = function () { sendSelfState(); };
     session.chatChannel = chatChannel;
 
     var media = await captureLocalMedia();
@@ -2214,6 +2256,10 @@
     /* Uplink local preview: muted (playing the microphone back howls) and mirrored
        (people expect to see themselves mirrored). */
     renderLocalTile();
+    /* 入会时的麦/镜状态也要报到信令，否则没人按过静音就永远没有「最近一次自报」。 */
+    /* The join-time mic/camera state is reported too. Otherwise a Member who
+       never toggles mute has no recent report, and the Host cannot record them. */
+    sendSelfState();
 
     /* 下行 track 按 mid 索引，不按到达顺序。座位换人时 mid 不变，所以这里挂好的
        绑定在整个会议期间只需要换 srcObject。 */
@@ -2312,6 +2358,15 @@
     if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
+    /* 自己也能被录。轨先藏着，等快照确认本地用户是 Host 再打开。非 Host 打不开。 */
+    /* The Host can record their own uplink. The rail stays hidden until a
+       snapshot says the local user is Host. A non-Host never sees it. */
+    var rail = document.createElement('div');
+    rail.className = 'tile-rail';
+    rail.hidden = true;
+    rail.appendChild(makeRecordButton(session.userID));
+    tile.appendChild(rail);
+
     /* 本地窗格在任意容器里都可能存在：未 pin 时在 grid，pin 时可能在主舞台或胶片条。
        所以按文档级查找，并且在**原父容器里**原位替换——把它搬回 grid 会让被 pin 的
        本地窗格跳一下。
@@ -2327,6 +2382,57 @@
 
     session.localPreview = video;
     renderLayout();
+    syncRecordingChrome();
+  }
+
+  /* 悬停轨上的录制按钮。点下去要么开始要么停止当前这一路，不切到别的人。 */
+  /* Record button on the hover rail. A click starts, or stops the one active
+     recording. It does not switch the target. */
+  function makeRecordButton(userID) {
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tile-record';
+    button.dataset.userId = userID || '';
+    button.textContent = '录制';
+    button.title = '录制上行';
+    button.setAttribute('aria-label', '录制上行');
+    button.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!session || session.hostUserID !== session.userID) return;
+      if (button.disabled) return;
+      var target = button.dataset.userId;
+      if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+      if (session.recordingUserID && session.recordingUserID !== target) return;
+      sendFrame({
+        method: session.recordingUserID === target ? 'record_stop' : 'record_start',
+        user_id: target,
+      });
+    });
+    return button;
+  }
+
+  /* 胶囊写谁正在被录。别的录制按钮在有一路进行时禁用。非 Host 的轨保持隐藏。 */
+  /* The capsule names who is being recorded. Other record buttons disable
+     while one is active. A non-Host's rail stays hidden. */
+  function syncRecordingChrome() {
+    if (!session) return;
+    var target = session.recordingUserID || '';
+    var isHost = !!(session.hostUserID && session.hostUserID === session.userID);
+    if (recordingCapsule && recordingCapsuleText) {
+      recordingCapsule.hidden = !target;
+      recordingCapsuleText.textContent = target ? ('正在录制 ' + target) : '';
+    }
+    var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
+    if (localRail) localRail.hidden = !isHost;
+    document.querySelectorAll('.tile-record').forEach(function (button) {
+      var id = button.dataset.userId || '';
+      var stopping = !!target && id === target;
+      button.disabled = !isHost || (!!target && !stopping);
+      button.textContent = stopping ? '停止' : '录制';
+      button.title = stopping ? '停止录制' : '录制上行';
+      button.setAttribute('aria-label', button.title);
+    });
   }
   /* 下行 track 按 mid 索引并留档。窗格本身由 seat_update 建（见 renderSeats），
      因为「这个座位有人」的唯一权威来源是 seat_update 的 user_id：空座位同样会触发
@@ -2709,6 +2815,7 @@
 
     renderLayout();
     syncLocalHostBadge();
+    syncRecordingChrome();
   }
 
   /* 本地 Tile 每次静音都会重建，徽标写在 renderLocalTile 里。这里补的是「Host 变了
@@ -2741,6 +2848,8 @@
     tile.rail.hidden = !canTransfer;
     var button = tile.rail.querySelector('.tile-transfer');
     if (button) button.dataset.userId = userID || '';
+    var record = tile.rail.querySelector('.tile-record');
+    if (record) record.dataset.userId = userID || '';
   }
 
   function createRemoteTile(seatID) {
@@ -2787,9 +2896,9 @@
     meta.appendChild(name);
     element.appendChild(meta);
 
-    /* 转让只在这条悬停轨上，而且只有本地 Host 看得到别人的 Tile。名单里没有这个按钮。 */
-    /* Transfer lives only on this hover rail, and only the local Host sees it
-       on someone else's Tile. The participant list has no such button. */
+    /* 转让和录制都在这条悬停轨上，而且只有本地 Host 看得到。名单里没有这些按钮。 */
+    /* Transfer and record live only on this hover rail, and only the local Host
+       sees it. The participant list has neither button. */
     var rail = document.createElement('div');
     rail.className = 'tile-rail';
     rail.hidden = true;
@@ -2808,6 +2917,7 @@
       sendFrame({ method: 'transfer_host', user_id: target });
     });
     rail.appendChild(transfer);
+    rail.appendChild(makeRecordButton(''));
     element.appendChild(rail);
 
     var hint = document.createElement('span');
@@ -3346,6 +3456,10 @@
                 /* The current Host's user_id, from seat_update's host_user_id. Empty means
                    none yet. */
                 hostUserID: '',
+                /* 正在录制的 user_id，来自 seat_update 的 recording_user_id。空表示没有。 */
+                /* The user_id being recorded, from seat_update's recording_user_id.
+                   Empty means none. */
+                recordingUserID: '',
                 speechTimer: null,
                 qualityTimer: null };
 
@@ -3451,6 +3565,10 @@
         if (Object.prototype.hasOwnProperty.call(msg, 'host_user_id')) {
           session.hostUserID = msg.host_user_id || '';
         }
+        /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉。 */
+        /* Whole-room snapshot. No recording_user_id means nothing is recording;
+           the field is omitted after stop. */
+        session.recordingUserID = msg.recording_user_id || '';
         renderSeats(msg.seats || []);
         break;
 
@@ -3498,7 +3616,15 @@
       case 'AUTH_FAILED':
         return '房间口令不正确';
       case 'NOT_HOST':
-        return '只有 Host 可以转让';
+        return '只有 Host 可以这样做';
+      case 'RECORDING_BUSY':
+        return '房间里已有一路录制';
+      case 'RECORDING_GATE':
+        return '对方座位未就绪，或麦克风和摄像头没有都打开';
+      case 'RECORDING_DISABLED':
+        return '媒体面未开启录制';
+      case 'LEAVE_BLOCKED':
+        return '正在录制，请先停止再离开';
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':
@@ -3707,6 +3833,11 @@
   });
 
   btnLeave.addEventListener('click', function () {
+    if (session && session.joined && session.recordingUserID &&
+        session.hostUserID && session.hostUserID === session.userID) {
+      showToast('正在录制，请先停止再离开');
+      return;
+    }
     leaveMeeting('');
   });
 

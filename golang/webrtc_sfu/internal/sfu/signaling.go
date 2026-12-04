@@ -87,6 +87,12 @@ func (s *session) handle(payload []byte) {
 		s.handleLeave()
 	case protocol.MethodTransferHost:
 		s.handleTransferHost(msg)
+	case protocol.MethodPublishState:
+		s.handlePublishState(msg)
+	case protocol.MethodRecordStart:
+		s.handleRecordStart(msg)
+	case protocol.MethodRecordStop:
+		s.handleRecordStop(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:
@@ -152,6 +158,13 @@ func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout
 }
 
 func (s *session) handleLeave() {
+	// An explicit leave from the Host is refused while a recording is active,
+	// so the client can show a tip and stay. A dropped socket does not come
+	// through here: cleanup calls leave directly and still departs.
+	if s.joined && s.srv.rooms.RecordingBlocksLeave(s.roomID, s.userID) {
+		s.sendError("", protocol.ErrCodeLeaveBlocked, "stop recording before leaving")
+		return
+	}
 	// Eager leave: the transport is deleted, the Seat is freed immediately,
 	// and the remaining Members are updated. Repeated leaves are ignored
 	// rather than freeing a Seat twice. There is no leave response.

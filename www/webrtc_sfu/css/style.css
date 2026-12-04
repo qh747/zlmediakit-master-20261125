@@ -406,6 +406,37 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   box-shadow: 0 12px 34px rgba(0, 0, 0, .5);
 }
 
+/* 录制进行中的胶囊，浮在画布上，不占窗格的格子。主题色，不另起一套。 */
+/* Recording-in-progress capsule. It floats on the canvas and does not take a
+   grid cell. Theme colours only. */
+.recording-capsule {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 6;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 12px 4px 8px;
+  border-radius: 999px;
+  background: var(--bar);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.recording-capsule[hidden] { display: none; }
+
+.recording-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--off);
+}
+
 /* 会议主体：左边窗格区，右边常驻栏。左右两块各自撑满剩余高度。
    The meeting body: the tile area on the left, the column on the right. Each side fills
    the remaining height. */
@@ -1148,9 +1179,9 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   color: #e6b23c;
 }
 
-/* Host 的转让在 Tile 悬停时出现。平时不挡点击，所以 opacity 0 时也不接指针。 */
-/* The Host's transfer control appears when the Tile is hovered. It does not take
-   clicks while hidden, so a zero opacity also drops pointer events. */
+/* Host 的转让和录制在 Tile 悬停时出现。平时不挡点击，所以 opacity 0 时也不接指针。 */
+/* The Host's transfer and record controls appear when the Tile is hovered.
+   They do not take clicks while hidden, so a zero opacity also drops pointer events. */
 .tile-rail {
   position: absolute;
   left: 50%;
@@ -1179,7 +1210,8 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   display: none;
 }
 
-.tile-transfer {
+.tile-transfer,
+.tile-record {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
@@ -1188,4 +1220,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   font-size: 12px;
 }
 
-.tile-transfer:hover { background: var(--btn-hover); }
+.tile-transfer:hover,
+.tile-record:hover:not(:disabled) { background: var(--btn-hover); }
+
+.tile-record:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}

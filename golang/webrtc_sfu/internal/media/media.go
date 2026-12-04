@@ -1,6 +1,6 @@
 // Package media is the Signaling Service's HTTP client for the media plane:
-// negotiation, whole-table Seat binding, transport deletion, and the config
-// read join_accept's ice_servers is assembled from.
+// negotiation, whole-table Seat binding, transport deletion, MP4 record
+// start/stop, and the config read join_accept's ice_servers is assembled from.
 package media
 
 import (
@@ -54,6 +54,10 @@ type Error struct {
 	// but the media plane still owns the source, so a negotiate is rejected as
 	// a duplicate publish until the destruction lands.
 	AlreadyPublishing bool
+	// RecordingDisabled marks a start/stop the media plane refused because
+	// MP4 recording is not available. Callers surface that to the Host; they
+	// do not treat it as success.
+	RecordingDisabled bool
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -320,4 +324,85 @@ func (c *Client) ICEServers() []protocol.ICEServer {
 	c.iceCache = []protocol.ICEServer{{URLs: []string{url}}}
 	c.iceAt = time.Now()
 	return c.iceCache
+}
+
+// defaultVhost is MediaSource's DEFAULT_VHOST (src/Common/macros.h).
+// startRecord requires vhost even when general.enableVhost is 0.
+const defaultVhost = "__defaultVhost__"
+
+// recordTypeMP4 is Recorder::type_mp4 (src/Record/Recorder.h). HLS is 0.
+const recordTypeMP4 = "1"
+
+// recordResponse is the startRecord/stopRecord envelope. Success is code 0
+// and result true. A disabled build puts the refusal in msg.
+type recordResponse struct {
+	Code   int    `json:"code"`
+	Msg    string `json:"msg"`
+	Result bool   `json:"result"`
+}
+
+// StartRecord starts an MP4 recording of one uplink. app is the room id and
+// stream is the user id. The API secret is attached here and is not returned
+// to the caller.
+func (c *Client) StartRecord(app, stream string) error {
+	return c.postRecord("startRecord", app, stream)
+}
+
+// StopRecord stops the MP4 recording of one uplink. The arguments match
+// StartRecord, including type=1.
+func (c *Client) StopRecord(app, stream string) error {
+	return c.postRecord("stopRecord", app, stream)
+}
+
+func (c *Client) postRecord(op, app, stream string) error {
+	query := url.Values{}
+	query.Set("type", recordTypeMP4)
+	query.Set("vhost", defaultVhost)
+	query.Set("app", app)
+	query.Set("stream", stream)
+	query.Set("secret", c.secret)
+
+	req, err := http.NewRequest(http.MethodPost, c.endpoint("/index/api/"+op, query), nil)
+	if err != nil {
+		return &Error{Msg: fmt.Sprintf("%s: %v", op, err)}
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return c.transportErr(op, err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(bodyBytes))
+		if recordingDisabled(msg) {
+			return &Error{Msg: msg, RecordingDisabled: true}
+		}
+		return &Error{Msg: fmt.Sprintf("%s: media plane answered HTTP %d", op, resp.StatusCode)}
+	}
+	var body recordResponse
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		return &Error{Msg: fmt.Sprintf("%s: response is not valid JSON: %v", op, err)}
+	}
+	if body.Code != 0 || !body.Result {
+		msg := body.Msg
+		if msg == "" {
+			msg = op + " failed"
+		}
+		return &Error{Msg: msg, RecordingDisabled: recordingDisabled(msg)}
+	}
+	return nil
+}
+
+// recordingDisabled reports whether the media plane's own message says MP4
+// recording is unavailable. "start record failed" alone is not that case.
+// The compile-time refusal contains 未打开 (ENABLE_MP4 is off).
+func recordingDisabled(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	if strings.Contains(msg, "未打开") || strings.Contains(msg, "未启用") {
+		return true
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "disabled") || strings.Contains(low, "enable_mp4")
 }

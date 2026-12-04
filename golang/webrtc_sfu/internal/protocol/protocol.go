@@ -16,6 +16,13 @@ const (
 	MethodOffer        = "offer"
 	MethodLeave        = "leave"
 	MethodTransferHost = "transfer_host"
+	// MethodPublishState is the Member's latest mic/camera self-report. The
+	// DataChannel state frame never reaches this process, and a new
+	// DataChannel kind is not added. The client sends this when it broadcasts
+	// that state.
+	MethodPublishState = "publish_state"
+	MethodRecordStart  = "record_start"
+	MethodRecordStop   = "record_stop"
 	MethodPing         = "ping"
 	MethodJoinAccept   = "join_accept"
 	MethodJoinReject   = "join_reject"
@@ -57,8 +64,21 @@ const (
 	// check failed. Creating a Room with an empty or illegal token is
 	// ErrCodeInvalidArgument instead: there is no password to mismatch yet.
 	ErrCodeAuthFailed = "AUTH_FAILED"
-	// ErrCodeNotHost rejects a transfer from a Member who is not the Host.
+	// ErrCodeNotHost rejects a Host-only action (transfer, record) from a
+	// Member who is not the Host.
 	ErrCodeNotHost = "NOT_HOST"
+	// ErrCodeRecordingBusy rejects a second start while the Room already has
+	// one recording.
+	ErrCodeRecordingBusy = "RECORDING_BUSY"
+	// ErrCodeRecordingGate rejects a start whose target Seat is unresolved or
+	// whose latest self-report does not have both mic and camera unmuted.
+	ErrCodeRecordingGate = "RECORDING_GATE"
+	// ErrCodeRecordingDisabled rejects a start the media plane refused because
+	// recording is disabled. It is not a silent success.
+	ErrCodeRecordingDisabled = "RECORDING_DISABLED"
+	// ErrCodeLeaveBlocked rejects an explicit leave from the Host while a
+	// recording is active. Disconnect still leaves.
+	ErrCodeLeaveBlocked = "LEAVE_BLOCKED"
 )
 
 // ClientMessage is the inbound envelope: method-specific fields are read from
@@ -74,6 +94,11 @@ type ClientMessage struct {
 	// enter an existing one.
 	Token string `json:"token,omitempty"`
 	SDP   string `json:"sdp,omitempty"`
+	// AudioMuted and VideoMuted are publish_state. Pointers so a missing
+	// field is not treated as unmuted. record_start does not send them.
+	// There is no secret field: the media-plane API secret stays on the server.
+	AudioMuted *bool `json:"audio_muted,omitempty"`
+	VideoMuted *bool `json:"video_muted,omitempty"`
 }
 
 // Header is shared by every outbound message and carries the transaction_id

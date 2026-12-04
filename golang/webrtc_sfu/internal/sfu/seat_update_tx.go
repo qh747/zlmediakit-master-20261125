@@ -34,13 +34,15 @@ type seatUpdateEntry struct {
 }
 
 // seatUpdateMessage is the seat_update frame: the whole Room except the
-// recipient's own Slot, plus the Room's Host. host_user_id sits beside seats
-// because the recipient's own Seat is omitted from their table, and their
-// own Host-ness would otherwise disappear from the only snapshot they get.
+// recipient's own Slot, plus the Room's Host and the recording slot.
+// host_user_id and recording_user_id sit beside seats because the recipient's
+// own Seat is omitted from their table, and a Host recording themselves would
+// otherwise disappear from the only snapshot they get.
 type seatUpdateMessage struct {
 	protocol.Header
-	HostUserID string            `json:"host_user_id"`
-	Seats      []seatUpdateEntry `json:"seats"`
+	HostUserID      string            `json:"host_user_id"`
+	RecordingUserID string            `json:"recording_user_id,omitempty"`
+	Seats           []seatUpdateEntry `json:"seats"`
 }
 
 // buildSeatUpdate builds one recipient's snapshot: every Seat of 1..maxPeers
@@ -68,11 +70,12 @@ func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]room.SeatState) []seat
 // The frame is written by the session's drain goroutine, never by the caller,
 // so fan-out cannot block on a slow peer. A full queue means the Member is not
 // keeping up: the session is disconnected, which runs the eager-leave path.
-func (s *session) sendSeatUpdate(hostUserID string, seats []seatUpdateEntry) {
+func (s *session) sendSeatUpdate(hostUserID, recordingUserID string, seats []seatUpdateEntry) {
 	msg := seatUpdateMessage{
-		Header:     protocol.Header{Method: protocol.MethodSeatUpdate},
-		HostUserID: hostUserID,
-		Seats:      seats,
+		Header:          protocol.Header{Method: protocol.MethodSeatUpdate},
+		HostUserID:      hostUserID,
+		RecordingUserID: recordingUserID,
+		Seats:           seats,
 	}
 	if s.outbox.push(msg) {
 		return
@@ -105,21 +108,21 @@ func (s *session) drainOutbox() {
 // broadcastSeatUpdate delivers each remaining Member their whole-Room
 // snapshot. Every remaining Member is updated, negotiated or not: the table
 // is what the client renders from.
-func (s *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState, hostUserID, reason string) {
-	logSeatUpdate(roomID, reason, hostUserID, maxPeers, seats)
-	s.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, hostUserID, "")
+func (s *server) broadcastSeatUpdate(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState, hostUserID, recordingUserID, reason string) {
+	logSeatUpdate(roomID, reason, hostUserID, recordingUserID, maxPeers, seats)
+	s.broadcastSeatUpdateExcept(roomID, maxPeers, seats, recipients, hostUserID, recordingUserID, "")
 }
 
 // broadcastSeatUpdateExcept pushes the table to every Member in recipients but
 // exclude, who already has it. The exclusion is what keeps a post-entry fan-out
 // from sending the entering Member the same table twice.
-func (s *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState, hostUserID, exclude string) {
+func (s *server) broadcastSeatUpdateExcept(roomID string, maxPeers int, seats map[int]room.SeatState, recipients []room.MemberState, hostUserID, recordingUserID, exclude string) {
 	for _, m := range recipients {
 		if m.UserID == exclude {
 			continue
 		}
 		if sess := s.sessionFor(roomID, m.UserID); sess != nil {
-			sess.sendSeatUpdate(hostUserID, buildSeatUpdate(maxPeers, m.Seat, seats))
+			sess.sendSeatUpdate(hostUserID, recordingUserID, buildSeatUpdate(maxPeers, m.Seat, seats))
 		}
 	}
 }
@@ -136,19 +139,19 @@ func (s *server) publishSeatTables(roomID, userID, reason string) {
 	if snap == nil {
 		return
 	}
-	logSeatUpdate(roomID, reason, snap.HostUserID, snap.MaxPeers, snap.Seats)
+	logSeatUpdate(roomID, reason, snap.HostUserID, snap.RecordingUserID, snap.MaxPeers, snap.Seats)
 	me := memberOf(snap.Members, userID)
 	if me == nil {
 		return
 	}
 	if sess := s.sessionFor(roomID, userID); sess != nil {
-		sess.sendSeatUpdate(snap.HostUserID, buildSeatUpdate(snap.MaxPeers, me.Seat, snap.Seats))
+		sess.sendSeatUpdate(snap.HostUserID, snap.RecordingUserID, buildSeatUpdate(snap.MaxPeers, me.Seat, snap.Seats))
 	}
-	s.broadcastSeatUpdateExcept(roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, userID)
+	s.broadcastSeatUpdateExcept(roomID, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, userID)
 }
 
 // sessionKey addresses one Member's registered session.
-func logSeatUpdate(roomID, reason, hostUserID string, maxPeers int, seats map[int]room.SeatState) {
+func logSeatUpdate(roomID, reason, hostUserID, recordingUserID string, maxPeers int, seats map[int]room.SeatState) {
 	var b strings.Builder
 	for k := 1; k <= maxPeers; k++ {
 		user := "-"
@@ -159,7 +162,11 @@ func logSeatUpdate(roomID, reason, hostUserID string, maxPeers int, seats map[in
 		}
 		fmt.Fprintf(&b, " %d:%s/%t", k, user, resolved)
 	}
-	logger.Infof("seat_update %s reason %s host %s%s", roomID, reason, hostUserID, b.String())
+	recording := recordingUserID
+	if recording == "" {
+		recording = "-"
+	}
+	logger.Infof("seat_update %s reason %s host %s recording %s%s", roomID, reason, hostUserID, recording, b.String())
 }
 
 func sessionKey(roomID, userID string) string { return roomID + "\x00" + userID }

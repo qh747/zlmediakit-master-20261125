@@ -36,7 +36,15 @@ type LeaveEvent struct {
 	// HostUserID is the Host after this departure. Empty when the Room is
 	// gone: an empty Room has no Host, and the next creator becomes Host.
 	HostUserID string
-	MaxPeers   int
+	// StopRecordUserID is the departed Member when they were the recording
+	// target. The caller issues stopRecord for that uplink. Empty means this
+	// departure does not stop a recording.
+	StopRecordUserID string
+	// RecordingUserID is the uplink still being recorded after the departure.
+	// Empty when the Room has no recording, including when this departure
+	// stopped it.
+	RecordingUserID string
+	MaxPeers        int
 	// Seats is the post-leave state of every occupied Seat, keyed by Seat
 	// number. A freed Seat is simply absent, so the rebuilt table carries
 	// its declaration cleared.

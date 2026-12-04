@@ -68,6 +68,13 @@ type Plane struct {
 	ExternIP   string
 	EnableTurn string // default "1"
 
+	// Record knobs for /index/api/startRecord and /index/api/stopRecord.
+	// RecordDisabled answers with a disabled failure. A non-zero RecordCode
+	// answers with that code and RecordMsg. Otherwise the call succeeds.
+	RecordDisabled bool
+	RecordCode     int
+	RecordMsg      string
+
 	// Hook-firing knobs. When HookBaseURL is set, negotiate consults the
 	// Signaling Service's on_publish gate mid-request the way the real media
 	// plane does inside push_plugin, before the transport exists, and refuses
@@ -194,7 +201,33 @@ func (f *Plane) handler() http.Handler {
 	mux.HandleFunc("/index/api/webrtc_sfu_bind", f.handleBind)
 	mux.HandleFunc("/index/api/delete_webrtc", f.handleDelete)
 	mux.HandleFunc("/index/api/getServerConfig", f.handleServerConfig)
+	mux.HandleFunc("/index/api/startRecord", f.handleRecord)
+	mux.HandleFunc("/index/api/stopRecord", f.handleRecord)
 	return mux
+}
+
+// handleRecord records the call and answers the startRecord/stopRecord
+// envelope. The request is logged before the refusal, so a disabled recording
+// is still visible to the test.
+func (f *Plane) handleRecord(w http.ResponseWriter, r *http.Request) {
+	f.record(r)
+	if f.RecordDisabled {
+		f.writeJSON(w, map[string]any{
+			"code":   -1,
+			"result": false,
+			"msg":    "mp4 record disabled",
+		})
+		return
+	}
+	if f.RecordCode != 0 {
+		msg := f.RecordMsg
+		if msg == "" {
+			msg = "start record failed"
+		}
+		f.writeJSON(w, map[string]any{"code": f.RecordCode, "result": false, "msg": msg})
+		return
+	}
+	f.writeJSON(w, map[string]any{"code": 0, "result": true, "msg": "success"})
 }
 
 // firePublishHook consults the Signaling Service's on_publish gate the way the

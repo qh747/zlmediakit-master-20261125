@@ -113,7 +113,7 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 	}
 	logger.Infof("hook on_stream_changed app %s stream %s regist %t", body.App, body.Stream, *body.Regist)
 	if snap := s.rooms.SetResolution(body.App, body.Stream, *body.Regist); snap != nil {
-		s.broadcastSeatUpdate(body.App, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, "resolution")
+		s.broadcastSeatUpdate(body.App, snap.MaxPeers, snap.Seats, snap.Members, snap.HostUserID, snap.RecordingUserID, "resolution")
 	}
 	hookOK(w)
 }

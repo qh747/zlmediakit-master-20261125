@@ -1,6 +1,7 @@
 package media_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -305,5 +306,106 @@ func TestIceServersEmptyWhenConfigUnreachable(t *testing.T) {
 	client := media.NewClient("http://127.0.0.1:1", "test-secret")
 	if got := client.ICEServers(); len(got) != 0 {
 		t.Fatalf("ice_servers = %+v, want empty", got)
+	}
+}
+
+// MP4 record calls the existing startRecord/stopRecord API. type=1 is
+// Recorder::type_mp4. vhost is DEFAULT_VHOST. The secret is a query parameter
+// on this hop and must not survive into an error string.
+
+func TestStartAndStopRecordSendMP4Tuple(t *testing.T) {
+	fake := fakeplane.New(t)
+	client := media.NewClient(fake.URL(), "test-secret")
+	if err := client.StartRecord("room-a", "bob"); err != nil {
+		t.Fatalf("StartRecord: %v", err)
+	}
+	if err := client.StopRecord("room-a", "bob"); err != nil {
+		t.Fatalf("StopRecord: %v", err)
+	}
+	reqs := fake.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("media plane got %d requests, want start then stop", len(reqs))
+	}
+	assertRecordTuple(t, reqs[0], "/index/api/startRecord", "room-a", "bob")
+	assertRecordTuple(t, reqs[1], "/index/api/stopRecord", "room-a", "bob")
+}
+
+func TestStartRecordDisabledAndNotFound(t *testing.T) {
+	t.Run("disabled", func(t *testing.T) {
+		fake := fakeplane.New(t)
+		fake.RecordDisabled = true
+		client := media.NewClient(fake.URL(), "test-secret")
+		err := client.StartRecord("room-a", "bob")
+		assertRecordingDisabled(t, err)
+	})
+	t.Run("compile-time mp4 message", func(t *testing.T) {
+		fake := fakeplane.New(t)
+		fake.RecordCode = -1
+		fake.RecordMsg = "mp4相关功能未打开，请开启ENABLE_MP4宏后编译再测试"
+		client := media.NewClient(fake.URL(), "test-secret")
+		err := client.StartRecord("room-a", "bob")
+		assertRecordingDisabled(t, err)
+	})
+	t.Run("missing stream is not disabled", func(t *testing.T) {
+		fake := fakeplane.New(t)
+		fake.RecordCode = -1
+		fake.RecordMsg = "can not find the stream"
+		client := media.NewClient(fake.URL(), "test-secret")
+		err := client.StartRecord("room-a", "bob")
+		if err == nil {
+			t.Fatal("StartRecord = nil, want an error")
+		}
+		var me *media.Error
+		if !errors.As(err, &me) {
+			t.Fatalf("err = %T %v, want *media.Error", err, err)
+		}
+		if me.RecordingDisabled {
+			t.Fatalf("not-found marked recording disabled: %v", err)
+		}
+		if !strings.Contains(err.Error(), "can not find the stream") {
+			t.Fatalf("error = %q, want the media plane's msg", err)
+		}
+	})
+}
+
+func TestRecordErrorOmitsSecret(t *testing.T) {
+	client := media.NewClient("http://127.0.0.1:1", "super-secret-value")
+	for _, call := range []func() error{
+		func() error { return client.StartRecord("room", "alice") },
+		func() error { return client.StopRecord("room", "alice") },
+	} {
+		err := call()
+		if err == nil {
+			t.Fatal("record succeeded against a closed port")
+		}
+		if strings.Contains(err.Error(), "super-secret-value") {
+			t.Fatalf("secret leaked in error: %v", err)
+		}
+	}
+}
+
+func assertRecordTuple(t *testing.T, req fakeplane.Request, path, app, stream string) {
+	t.Helper()
+	fakeplane.AssertRequest(t, req, "POST", path)
+	q := req.Query
+	if q.Get("type") != "1" || q.Get("vhost") != "__defaultVhost__" || q.Get("app") != app || q.Get("stream") != stream {
+		t.Fatalf("%s tuple = %v, want type=1 vhost=__defaultVhost__ app=%s stream=%s", path, q, app, stream)
+	}
+	if q.Get("secret") != "test-secret" {
+		t.Fatalf("secret = %q, want test-secret", q.Get("secret"))
+	}
+}
+
+func assertRecordingDisabled(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("StartRecord = nil, want recording disabled")
+	}
+	var me *media.Error
+	if !errors.As(err, &me) || !me.RecordingDisabled {
+		t.Fatalf("err = %v, want *media.Error with RecordingDisabled", err)
+	}
+	if strings.Contains(err.Error(), "test-secret") {
+		t.Fatalf("secret leaked in error: %v", err)
 	}
 }
