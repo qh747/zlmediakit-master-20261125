@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
@@ -100,20 +102,7 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 // Host where to preview the file. The preview path is an opaque /record token.
 // The media-plane path and secret stay on this process.
 func (s *session) publishStoppedRecording(target string) {
-	var note *recordFileNote
-	files, err := s.srv.media.ListMP4(s.roomID, target)
-	if err != nil {
-		logger.Errorf("record list %s/%s target %s: %v", s.roomID, s.userID, target, err)
-	} else if len(files) > 0 {
-		file := files[len(files)-1]
-		token, tokenErr := newRecordToken()
-		if tokenErr != nil {
-			logger.Errorf("record token %s/%s: %v", s.roomID, s.userID, tokenErr)
-		} else {
-			s.srv.keepRecord(token, file.Path)
-			note = &recordFileNote{UserID: target, URL: "/record/" + token, Name: file.Name}
-		}
-	}
+	note := s.srv.previewNote(s.roomID, target)
 	snap := s.srv.rooms.RoomState(s.roomID)
 	if snap == nil {
 		return
@@ -127,6 +116,27 @@ func (s *session) publishStoppedRecording(target string) {
 	if sess := s.srv.sessionFor(s.roomID, s.userID); sess != nil {
 		sess.sendSeatUpdateNoted(snap.HostUserID, snap.RecordingUserID, buildSeatUpdate(snap.MaxPeers, me.Seat, snap.Seats), note)
 	}
+}
+
+// previewNote lists the uplink that just stopped and keeps a same-origin
+// token for the Host. A list failure still leaves the recording stopped.
+func (s *server) previewNote(roomID, target string) *recordFileNote {
+	files, err := s.media.ListMP4(roomID, target)
+	if err != nil {
+		logger.Errorf("record list %s target %s: %v", roomID, target, err)
+		return nil
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	file := files[len(files)-1]
+	token, err := newRecordToken()
+	if err != nil {
+		logger.Errorf("record token %s target %s: %v", roomID, target, err)
+		return nil
+	}
+	s.keepRecord(token, file.Path)
+	return &recordFileNote{UserID: target, URL: "/record/" + token, Name: file.Name}
 }
 
 func (s *server) keepRecord(token, path string) {
@@ -175,13 +185,69 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		logger.Errorf("record file %s: %v", token, err)
+		http.Error(w, "unavailable", http.StatusBadGateway)
+		return
+	}
 	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Accept-Ranges", "bytes")
+	start, end, partial := byteRange(r.Header.Get("Range"), len(data))
+	if partial {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[start : end+1])
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.Copy(w, body); err != nil {
-		logger.Errorf("record file %s: %v", token, err)
+	_, _ = w.Write(data)
+}
+
+// byteRange parses a single bytes=start-end range. ok is false when the
+// header is absent or not a single satisfiable range.
+func byteRange(header string, size int) (start, end int, ok bool) {
+	if size <= 0 || !strings.HasPrefix(header, "bytes=") {
+		return 0, 0, false
 	}
+	spec := strings.TrimPrefix(header, "bytes=")
+	if strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, 0, false
+	}
+	left, right := spec[:dash], spec[dash+1:]
+	if left == "" {
+		n, err := strconv.Atoi(right)
+		if err != nil || n <= 0 {
+			return 0, 0, false
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, true
+	}
+	start, err := strconv.Atoi(left)
+	if err != nil || start < 0 || start >= size {
+		return 0, 0, false
+	}
+	end = size - 1
+	if right != "" {
+		end, err = strconv.Atoi(right)
+		if err != nil || end < start {
+			return 0, 0, false
+		}
+		if end >= size {
+			end = size - 1
+		}
+	}
+	return start, end, true
 }
 
 func (s *session) broadcastRecording(reason string) {

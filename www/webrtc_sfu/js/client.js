@@ -1655,7 +1655,7 @@
      mic or camera back on. */
   function hostMuteTipTextFor(audio, video) {
     var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
-    return '主持人已禁止你的' + what + '（可自行再打开）';
+    return 'Host 已禁止你的' + what + '（可自行再打开）';
   }
 
   function dismissHostMuteTip() {

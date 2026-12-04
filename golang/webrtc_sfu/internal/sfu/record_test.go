@@ -421,6 +421,12 @@ func TestTargetLeaveStopsRecording(t *testing.T) {
 	if got := recordingID(t, raw); got != "" {
 		t.Fatalf("recording_user_id = %q after the target left, want empty", got)
 	}
+	user, previewURL, _ := hostPreview(t, raw)
+	if user != "bob" {
+		t.Fatalf("preview user = %q, want bob", user)
+	}
+	assertSafeBrowserURL(t, previewURL)
+	assertFrameHidesMediaSecret(t, raw)
 	for _, entry := range seatTable(t, raw) {
 		if derefStr(entry.UserID) == "bob" {
 			t.Fatal("bob still seated after leave")

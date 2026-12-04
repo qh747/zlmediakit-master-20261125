@@ -49,10 +49,12 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	// Stop before delete. stopRecord looks the MediaSource up; deleting the
 	// transport first can make the media plane report the stream as gone
 	// and leave the file open.
+	var note *recordFileNote
 	if ev.StopRecordUserID != "" {
 		if err := s.media.StopRecord(roomID, ev.StopRecordUserID); err != nil {
 			logger.Errorf("leave %s/%s: stopRecord failed (continuing): %v", roomID, userID, err)
 		}
+		note = s.previewNote(roomID, ev.StopRecordUserID)
 	}
 	if ev.TransportID != "" {
 		if err := s.media.DeleteTransport(ev.TransportID, ev.Token); err != nil {
@@ -73,5 +75,18 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	}
 	// Only after the media plane has been updated: the remaining Members
 	// get the same updated table over WS, freed Seat vacant and unresolved.
+	if note != nil && ev.HostUserID != "" {
+		logSeatUpdate(roomID, "leave", ev.HostUserID, ev.RecordingUserID, ev.MaxPeers, ev.Seats)
+		s.broadcastSeatUpdateExcept(roomID, ev.MaxPeers, ev.Seats, ev.Members, ev.HostUserID, ev.RecordingUserID, ev.HostUserID)
+		for _, m := range ev.Members {
+			if m.UserID != ev.HostUserID {
+				continue
+			}
+			if sess := s.sessionFor(roomID, m.UserID); sess != nil {
+				sess.sendSeatUpdateNoted(ev.HostUserID, ev.RecordingUserID, buildSeatUpdate(ev.MaxPeers, m.Seat, ev.Seats), note)
+			}
+		}
+		return
+	}
 	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members, ev.HostUserID, ev.RecordingUserID, "leave")
 }
