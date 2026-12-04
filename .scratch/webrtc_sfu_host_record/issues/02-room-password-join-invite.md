@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] First successful join creates Room password from token; wrong/missing token on later join → `AUTH_FAILED`
 - [ ] Empty or invalid charset/length tokens rejected for Room create; concurrent create of same `room_id` serializes (second authenticates against winner)

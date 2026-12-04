@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] First joiner is Host; empty Room clears Host; leave succession follows join order
 - [ ] Takeover preserves Host for that `user_id`; transfer only Host → in-room Member; non-Host cannot transfer
