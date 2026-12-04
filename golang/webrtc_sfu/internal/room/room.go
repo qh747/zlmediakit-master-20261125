@@ -7,6 +7,7 @@ package room
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -47,8 +48,12 @@ type Member struct {
 type Room struct {
 	id       string
 	maxPeers int
+	// password is the Room password, written once from the creating Member's
+	// join token before the Room is published. It is not Member.Token: that
+	// field is the media-plane delete token.
+	password string
 
-	// mu guards members. Lock order is always registry mu, then room mu.
+	// mu guards members and password. Lock order is always registry mu, then room mu.
 	mu      sync.Mutex
 	members map[string]*Member // keyed by user_id
 }
@@ -68,11 +73,22 @@ func NewRegistry(maxPeers int) *Registry {
 	return &Registry{rooms: make(map[string]*Room), maxPeers: maxPeers}
 }
 
-// Join adds userID to the Room, creating the Room when it does not exist. An
-// empty roomID asks for a generated one, which is returned. The returned
-// Layout is the Member's Uplink plus every Seat but their own. A rejected join
-// leaves the Room untouched.
-func (reg *Registry) Join(roomID, userID string) (string, layout.Layout, error) {
+// Join adds userID to the Room, creating the Room when it does not exist.
+// The creating Member's token is stored as that Room's password. A later join
+// of the same room_id, including one whose userID is already a Member, is
+// compared against that password in constant time and rejected without
+// touching membership when it does not match. Two creates of one new room_id
+// share this lock, so the later one authenticates against the password the
+// earlier one wrote. An empty roomID asks for a generated one, which is
+// returned. The returned Layout is the Member's Uplink plus every Seat but
+// their own.
+//
+// When userID is already a Member and the token matches, Join returns
+// ErrCodeDuplicateUser and does not move the Seat. The signaling path turns
+// that into takeover. A mismatched token is ErrCodeAuthFailed even when the
+// user_id is already taken, so a wrong guess cannot tell "no such member"
+// from "wrong password".
+func (reg *Registry) Join(roomID, userID, token string) (string, layout.Layout, error) {
 	if roomID != "" {
 		if err := validateRoomID(roomID); err != nil {
 			return "", layout.Layout{}, err
@@ -86,19 +102,47 @@ func (reg *Registry) Join(roomID, userID string) (string, layout.Layout, error) 
 	defer reg.mu.Unlock()
 
 	id := roomID
+	var r *Room
+	if id != "" {
+		r = reg.rooms[id]
+	}
+	if r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if subtle.ConstantTimeCompare([]byte(r.password), []byte(token)) != 1 {
+			return "", layout.Layout{}, &JoinError{
+				Code:   protocol.ErrCodeAuthFailed,
+				Reason: passwordMismatchReason,
+			}
+		}
+		seat, err := r.joinLocked(userID)
+		if err != nil {
+			return "", layout.Layout{}, err
+		}
+		return id, layout.Build(r.maxPeers, seat), nil
+	}
+
+	if err := validateRoomPassword(token); err != nil {
+		return "", layout.Layout{}, err
+	}
 	if id == "" {
 		id = reg.generateRoomIDLocked()
 	}
-	r := reg.rooms[id]
-	if r == nil {
-		r = &Room{id: id, maxPeers: reg.maxPeers, members: make(map[string]*Member)}
-		reg.rooms[id] = r
+	r = &Room{
+		id:       id,
+		maxPeers: reg.maxPeers,
+		password: token,
+		members:  make(map[string]*Member),
 	}
+	reg.rooms[id] = r
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	seat, err := r.joinLocked(userID)
 	if err != nil {
+		// A brand-new Room has no Member yet, so this is a capacity refusal
+		// that must not leave an empty Room behind.
+		delete(reg.rooms, id)
 		return "", layout.Layout{}, err
 	}
 	return id, layout.Build(r.maxPeers, seat), nil
@@ -206,16 +250,18 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 func (reg *Registry) MaxPeers() int { return reg.maxPeers }
 
 func (r *Room) joinLocked(userID string) (int, error) {
-	if len(r.members) >= r.maxPeers {
-		return 0, &JoinError{
-			Code:   protocol.ErrCodeRoomFull,
-			Reason: fmt.Sprintf("room %q is full at %d members", r.id, r.maxPeers),
-		}
-	}
+	// Duplicate before capacity: a Member reconnecting into a full Room is
+	// takeover, not a refusal. The password was already checked by Join.
 	if _, ok := r.members[userID]; ok {
 		return 0, &JoinError{
 			Code:   protocol.ErrCodeDuplicateUser,
 			Reason: fmt.Sprintf("user %q is already in room %q", userID, r.id),
+		}
+	}
+	if len(r.members) >= r.maxPeers {
+		return 0, &JoinError{
+			Code:   protocol.ErrCodeRoomFull,
+			Reason: fmt.Sprintf("room %q is full at %d members", r.id, r.maxPeers),
 		}
 	}
 	seat := r.lowestFreeSeatLocked()
@@ -462,7 +508,49 @@ func (reg *Registry) generateRoomIDLocked() string {
 // IDPattern is the permitted character set for room_id and user_id: letters,
 // digits, '-' and '_' only, so they stay valid URL path segments (and valid
 // directory names if recording is ever enabled).
+//
+// The Room password does not use this pattern. '-' and '_' are legal in ids
+// and forbidden in passwords.
 var IDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+const (
+	minRoomPasswordLen = 4
+	maxRoomPasswordLen = 32
+	// passwordMismatchReason is the only reason a token that does not match an
+	// existing Room gets. Wrong, missing, and out-of-charset tokens share it.
+	passwordMismatchReason = "room password is missing or incorrect"
+	passwordFormatReason   = "room password must be 4-32 letters or digits"
+)
+
+// validateRoomPassword rejects a token that must not be stored as a new Room's
+// password. An existing Room does not use this: any non-match is
+// passwordMismatchReason, including tokens this function would reject.
+func validateRoomPassword(token string) error {
+	if validRoomPassword(token) {
+		return nil
+	}
+	return &JoinError{
+		Code:   protocol.ErrCodeInvalidArgument,
+		Reason: passwordFormatReason,
+	}
+}
+
+func validRoomPassword(token string) bool {
+	if len(token) < minRoomPasswordLen || len(token) > maxRoomPasswordLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 func validateRoomID(roomID string) error {
 	if strings.Contains(roomID, "/") {

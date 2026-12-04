@@ -36,8 +36,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Fixed credentials: the assertions name the exact strings the UI must show.
 ROOM_ID = "e2e-room"
 USER_ID = "e2e-user"
-ROOM_PASSWORD = "e2e-pass"
-WRONG_PASSWORD = "wrong-pass"
+ROOM_PASSWORD = "e2epass"
+WRONG_PASSWORD = "wrongpass"
 
 # Max peers 2 keeps the offer small: this test is about the browser seam, not
 # about occupancy, which the Go suite already covers.
@@ -223,7 +223,9 @@ class Stack:
             addr="127.0.0.1:%d" % self.signal_port,
             media_url="http://127.0.0.1:%d" % self.media_port,
             max_peers=str(self.max_peers),
-            room_password=ROOM_PASSWORD,
+            # Not the join token. The ini key must not gate; the Room password
+            # is the token the creating Member sends.
+            room_password="not-the-token",
             www=str(ROOT / "www" / "webrtc_sfu"),
             log_dir=str(self.work / "log" / "sfu"),
         ))
@@ -269,13 +271,23 @@ async def fill_join_form(page, room, user, token):
     await page.fill("#join-token", token)
 
 
-async def test_wrong_password_stays_on_join_screen(page, stack):
+async def test_wrong_password_stays_on_join_screen(page, stack, context, _browser):
     """Assertion 1: a wrong password stops on the join screen with the matching text.
 
     The point is that it does *not* enter the meeting screen. A rejection that
     swapped screens and then bounced back would still be a bug the user sees as a
     flicker, so the meeting screen is asserted hidden, not merely left.
+
+    A wrong token only exists once someone has created the Room. The holder stays
+    in the meeting so this attempt is a join, not a create with a different password.
     """
+    holder = await context.new_page()
+    await holder.goto(stack.page_url)
+    await holder.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(holder, ROOM_ID, USER_ID + "-hold", ROOM_PASSWORD)
+    await holder.click("#join-submit")
+    await holder.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
     await fill_join_form(page, ROOM_ID, USER_ID, WRONG_PASSWORD)

@@ -248,11 +248,6 @@ func TestParseConfigRejects(t *testing.T) {
 			want: []string{"secret", `""`},
 		},
 		{
-			name: "short room password",
-			body: strings.Replace(baseINI(www, "s"), "room_password=", "room_password=abc", 1),
-			want: []string{"room_password", "4", "3"},
-		},
-		{
 			name: "media host is a DNS name",
 			body: strings.Replace(baseINI(www, "s"), "http://127.0.0.1:80", "http://media.example.com:8080", 1),
 			want: []string{"media.example.com"},
@@ -298,19 +293,22 @@ func TestParseConfigRejects(t *testing.T) {
 	}
 }
 
-func TestParseConfigAcceptsFourCharacterPassword(t *testing.T) {
+// TestParseConfigIgnoresLegacyRoomPassword: room_password used to gate joins
+// and reject values shorter than 4. It is no longer read, so a short or
+// punctuated leftover must not fail startup.
+func TestParseConfigIgnoresLegacyRoomPassword(t *testing.T) {
 	exe := t.TempDir()
 	www := filepath.Join(exe, "www")
 	if err := os.Mkdir(www, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	body := strings.Replace(baseINI(www, "s"), "room_password=", "room_password=abcd", 1)
-	cfg, err := load(t, exe, body, nil)
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
-	}
-	if cfg.RoomPassword != "abcd" {
-		t.Errorf("RoomPassword = %q", cfg.RoomPassword)
+	for _, pw := range []string{"abc", "abcd", "not-the-room-token"} {
+		t.Run(pw, func(t *testing.T) {
+			body := strings.Replace(baseINI(www, "s"), "room_password=", "room_password="+pw, 1)
+			if _, err := load(t, exe, body, nil); err != nil {
+				t.Fatalf("parseConfig(room_password=%s): %v", pw, err)
+			}
+		})
 	}
 }
 

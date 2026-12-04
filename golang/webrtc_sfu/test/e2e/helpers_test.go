@@ -33,10 +33,18 @@ func readMsg(t *testing.T, conn *websocket.Conn, v any) {
 	}
 }
 
-// joinMsg builds a join envelope. Omitted fields are left off the wire, which
-// is what lets a test exercise the server's own defaults.
+// defaultTestToken is the Room password every e2e join carries. Empty no
+// longer means "no password".
+const defaultTestToken = "testpass1"
+
+// joinMsg builds a join envelope. Omitted room and transaction fields are
+// left off the wire. The token is always set: a Room is created from it.
 func joinMsg(txn, roomID, userID string) map[string]any {
-	m := map[string]any{"method": protocol.MethodJoin, "user_id": userID}
+	m := map[string]any{
+		"method":  protocol.MethodJoin,
+		"user_id": userID,
+		"token":   defaultTestToken,
+	}
 	if txn != "" {
 		m["transaction_id"] = txn
 	}

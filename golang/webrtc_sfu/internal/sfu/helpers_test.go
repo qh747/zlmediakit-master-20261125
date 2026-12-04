@@ -117,8 +117,17 @@ func collectUntilPong(t *testing.T, conn *websocket.Conn, txn string) []json.Raw
 	}
 }
 
+// defaultTestToken is the Room password every helper join carries. Empty no
+// longer means "no password": the first Member writes this token onto the
+// Room and later Members must match it.
+const defaultTestToken = "testpass1"
+
 func joinMsg(txn, roomID, userID string) map[string]any {
-	m := map[string]any{"method": protocol.MethodJoin, "user_id": userID}
+	m := map[string]any{
+		"method":  protocol.MethodJoin,
+		"user_id": userID,
+		"token":   defaultTestToken,
+	}
 	if txn != "" {
 		m["transaction_id"] = txn
 	}

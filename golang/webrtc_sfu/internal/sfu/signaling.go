@@ -93,11 +93,6 @@ func (s *session) handle(payload []byte) {
 	}
 }
 
-// authFailureReason is the single reason both a wrong and a missing token get.
-// Naming which one failed would let an unauthenticated client tell "this room
-// has a password" from "this room has a different password".
-const authFailureReason = "room password is missing or incorrect"
-
 func (s *session) handleJoin(msg protocol.ClientMessage) {
 	if s.joined {
 		logger.Infof("join rejected %s/%s: connection has already joined a room", s.roomID, s.userID)
@@ -107,28 +102,16 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 		})
 		return
 	}
-	// Authenticate before anything that touches Room state. Takeover included:
-	// it re-claims an existing Seat by user_id alone, so checking the password
-	// after it would let anyone holding a user_id (not a password) hijack a
-	// live Member's Seat.
-	if !s.srv.roomPasswordOK(msg.Token) {
-		logger.Infof("join rejected %s/%s: %s", msg.RoomID, msg.UserID, authFailureReason)
-		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
-			Code:   protocol.ErrCodeAuthFailed,
-			Reason: authFailureReason,
-		})
-		return
-	}
-	// Takeover first: a reconnecting member with a user_id the Room already
-	// declares keeps their Seat rather than being rejected or given a new
-	// one. The membership count does not change, so a Room at capacity still
-	// accepts them.
-	if s.srv.rooms.IsMember(msg.RoomID, msg.UserID) {
+	// Join authenticates under the registry lock, so a concurrent create of
+	// the same room_id cannot both write a password. A matching token for an
+	// existing user_id comes back as DUPLICATE_USER; that is takeover, and it
+	// is the only way a live Seat is reclaimed. A wrong token is AUTH_FAILED
+	// before that branch, including when the user_id is already taken.
+	roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID, msg.Token)
+	if je, ok := err.(*room.JoinError); ok && je.Code == protocol.ErrCodeDuplicateUser {
 		s.adoptTakeover(msg)
 		return
 	}
-
-	roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
 	if err != nil {
 		s.rejectJoin(msg, err)
 		return

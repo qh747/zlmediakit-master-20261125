@@ -50,10 +50,11 @@ const (
 	// (negotiation, binding, or a structurally wrong answer). The reason
 	// carries the media plane's message when there is one.
 	ErrCodeZLMError = "ZLM_ERROR"
-	// ErrCodeAuthFailed rejects a join whose token does not match the
-	// deployment's room password. A missing token and a wrong one share this
-	// code and one reason: distinguishing them would tell an unauthenticated
-	// client whether it guessed the shape of the check.
+	// ErrCodeAuthFailed rejects a join whose token does not match the Room's
+	// password. A missing token and a wrong one share this code and one
+	// reason: distinguishing them would tell an unauthenticated client which
+	// check failed. Creating a Room with an empty or illegal token is
+	// ErrCodeInvalidArgument instead: there is no password to mismatch yet.
 	ErrCodeAuthFailed = "AUTH_FAILED"
 )
 
@@ -65,8 +66,9 @@ type ClientMessage struct {
 	TransactionID string `json:"transaction_id,omitempty"`
 	RoomID        string `json:"room_id,omitempty"`
 	UserID        string `json:"user_id,omitempty"`
-	// Token is the room password on join. Absent means empty, which is what a
-	// client on an unprotected deployment sends.
+	// Token is the Room password on join. The first successful join writes it
+	// onto the Room. Absent means empty, which cannot create a Room and cannot
+	// enter an existing one.
 	Token string `json:"token,omitempty"`
 	SDP   string `json:"sdp,omitempty"`
 }
