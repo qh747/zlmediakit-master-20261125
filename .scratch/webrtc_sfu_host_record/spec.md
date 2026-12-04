@@ -87,7 +87,7 @@ Host-muted 提示（主题色、可关、自动消失）。录制走媒体面已
 
 ### 会中 UX（链接、列表、提示主题）
 
-40. As a Member in a meeting, I want a top-bar link icon that opens a popover with the invite URL and copy, so that I can share without leaving the call.
+40. As a Member in a meeting, I want the top-bar「链接」button to copy the invite URL to the clipboard on the first click, so that I can share without a second copy step. No popover or dialog.
 41. As a Member, I want copy success feedback in the same visual language as other meeting tips, so that the UI feels consistent.
 42. As a Member, I want each Sidebar participant on one row: host badge, name, mic icon, camera icon, and signal-bar quality (`SfuQuality.iconFor`), so that mute and link quality are scannable without wrapping.
 43. As a Member, I want camera on/off reflected from DataChannel `state.video_muted`, so that the list matches what others already broadcast.
@@ -113,7 +113,7 @@ Host-muted 提示（主题色、可关、自动消失）。录制走媒体面已
 
 **Protocol.** New WS methods (names may vary but semantics fixed): transfer host, host mute, record start/stop; room snapshot fields for host and recording mutex; errors for auth, gate failures, media record disabled.
 
-**Front-end structure (from prototypes).** Host actions on Tile hover rail + recording capsule; Sidebar bottom tray for preview; participant row A with mic, cam, signal bars; join eye + password placeholder「字母或数字」; invite link only in-meeting as top-bar icon + popover; Host-muted tip under title, ephemeral.
+**Front-end structure (from prototypes).** Host actions on Tile hover rail + recording capsule; Sidebar bottom tray for preview; participant row A with mic, cam, signal bars; join eye + password placeholder「字母或数字」; invite link only in-meeting as the top-bar「链接」button, which copies the URL on click (toast on success, no popover); Host-muted tip under title, ephemeral.
 
 **P2 debt (in scope if capacity allows, else follow-on).** Speech highlight → local Pinned; quality-degradation tip; media liveness gating join/offer.
 
@@ -127,7 +127,7 @@ Host-muted 提示（主题色、可关、自动消失）。录制走媒体面已
 
 1. **Primary — Signaling WebSocket + fake media plane.** Black-box client against the Signaling Service; `fakeplane` records HTTP. Covers Room password, Host lifecycle, `host_mute` authorization, record gates and lifecycle, leave-while-recording refusal, and proxied download/list shapes as far as the fake supports.
 2. **Secondary — media client unit tests.** Request encoding for record/stop/list/download/config probe against `fakeplane`, prior art: existing `media_test.go`.
-3. **Front-end observable behaviour.** Existing `__sfu*` hooks / browser suite style: password eye and validation, link popover, participant row fields, ephemeral tip show/dismiss, self-restore after Host-mute. Prior art: frontend issues under `.scratch/webrtc_sfu_frontend/`.
+3. **Front-end observable behaviour.** Existing `__sfu*` hooks / browser suite style: password eye and validation, one-click invite copy, participant row fields, ephemeral tip show/dismiss, self-restore after Host-mute. Prior art: frontend issues under `.scratch/webrtc_sfu_frontend/`.
 
 **Not a seam.** Media-plane C++, real camera capture, mixed-room composition.
 
