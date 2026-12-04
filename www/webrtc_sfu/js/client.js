@@ -32,7 +32,12 @@
   /* Mirrors internal/room's IDPattern. The client-side check only exists to show the
      error before submit; the server validates independently and is not bypassed. */
   var ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+  /* 口令不沿用 IDPattern：房间名可以有 - 和 _，口令只能是字母或数字，4–32 位。
+     The password does not reuse IDPattern. Room names may contain - and _;
+     the password is letters or digits only, 4–32 characters. */
+  var TOKEN_PATTERN = /^[A-Za-z0-9]+$/;
   var MIN_TOKEN_LEN = 4;
+  var MAX_TOKEN_LEN = 32;
 
   /* 保活：服务端的 ReadTimeout 是 75 秒，30 秒一次的 ping 让连接不会因空闲被断。 */
   /* Keepalive: the server's ReadTimeout is 75s, so a 30s ping keeps the socket alive. */
@@ -46,6 +51,10 @@
   /* How long an in-meeting notice stays. Long enough to read a failed-tier message,
      short enough not to cover the picture permanently. */
   var TOAST_TIMEOUT_MS = 6000;
+  /* Host-muted 的提示只占标题下一小会儿。禁麦本身不跟着消失，要等自己在底栏再打开。 */
+  /* The Host-muted tip only sits under the title for a moment. The mute itself
+     stays until the Member turns the mic or camera back on from the dock. */
+  var HOST_MUTE_TIP_MS = 5000;
 
   /* 浏览器控制台日志。不写文件；F12 里用 [sfu] 过滤即可。
      Browser console logging. No files; filter F12 on [sfu]. */
@@ -65,9 +74,26 @@
   var joinRoom = document.getElementById('join-room');
   var joinUser = document.getElementById('join-user');
   var joinToken = document.getElementById('join-token');
+  var joinTokenEye = document.getElementById('join-token-eye');
+  var btnInvite = document.getElementById('btn-invite');
+  /* 最近一次点「链接」准备写入剪贴板的 URL。弹出层已经去掉，钩子只读这个和提示条。 */
+  /* The URL the last「链接」click tried to copy. There is no popover; the hook
+     reads this and the toast. */
+  var lastInviteURL = '';
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
+  var recordingCapsule = document.getElementById('recording-capsule');
+  var recordingCapsuleText = document.getElementById('recording-capsule-text');
+  var recordTray = document.getElementById('record-tray');
+  var recordTrayCopy = document.getElementById('record-tray-copy');
+  var recordTrayVideo = document.getElementById('record-tray-video');
+  var recordTrayDownload = document.getElementById('record-tray-download');
+  var recordTrayClose = document.getElementById('record-tray-close');
+  var hostMuteTip = document.getElementById('host-mute-tip');
+  var hostMuteTipText = document.getElementById('host-mute-tip-text');
+  var hostMuteTipClose = document.getElementById('host-mute-tip-close');
+  var hostMuteTipTimer = null;
   var meetingJoining = document.getElementById('meeting-joining');
   var btnLeave = document.getElementById('btn-leave');
   var btnLabels = document.getElementById('btn-labels');
@@ -147,14 +173,16 @@
 
   function tokenError(value) {
     if (value === '') return '';
-    return value.length >= MIN_TOKEN_LEN ? '' : '口令至少 ' + MIN_TOKEN_LEN + ' 位';
+    if (!TOKEN_PATTERN.test(value)) return '只允许字母或数字';
+    if (value.length < MIN_TOKEN_LEN || value.length > MAX_TOKEN_LEN) {
+      return '口令为 4–32 位字母或数字';
+    }
+    return '';
   }
 
-  /* 口令的字符集不限，只限长度：它是共享密钥，服务端做常数时间比较，前端不该对
-     它的形状提额外要求，那只会变成「口令必须是这几种字符」的误导。 */
-  /* The password has no character-set rule, only a length: it is a shared secret
-     compared in constant time server-side, and imposing a shape here would only
-     mislead about what the real check is. */
+  /* 口令字符集与长度和服务端建会校验一致：字母或数字，4–32。房间名和用户名仍允许 - 与 _。 */
+  /* The password charset and length match the server's create check: letters or
+     digits, 4–32. Room and user ids still allow - and _. */
   function renderField(input, message) {
     input.setAttribute('aria-invalid', message ? 'true' : 'false');
     var slot = document.querySelector('[data-err-for="' + input.name + '"]');
@@ -186,6 +214,29 @@
       revalidate();
     });
   });
+
+  /* 默认隐藏。眼睛只切换这一格的 type，不改提交按钮。 */
+  /* Hidden by default. The eye only toggles this field's type. */
+  joinTokenEye.addEventListener('click', function () {
+    var reveal = joinToken.type === 'password';
+    joinToken.type = reveal ? 'text' : 'password';
+    joinTokenEye.classList.toggle('is-shown', reveal);
+    joinTokenEye.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+    joinTokenEye.setAttribute('aria-label', reveal ? '隐藏口令' : '显示口令');
+  });
+
+  /* ?room=&token= 预填房间和口令，用户名留空。没有这两个参数时不动表单。 */
+  /* ?room=&token= prefills room and password and leaves the username empty.
+     Without those params the form is left alone. */
+  function prefillJoinFromQuery() {
+    var params = new URLSearchParams(window.location.search);
+    if (!params.has('room') && !params.has('token')) return;
+    if (params.has('room')) joinRoom.value = params.get('room') || '';
+    if (params.has('token')) joinToken.value = params.get('token') || '';
+    joinUser.value = '';
+    revalidate();
+  }
+  prefillJoinFromQuery();
 
   function setStatus(text, isInfo) {
     joinStatus.textContent = text;
@@ -412,12 +463,22 @@
    */
   function setMicEnabled(enabled) {
     if (!session) return;
+    /* Host-muted 的麦克风不在这条「只改 enabled」的路上：上行当时换成了静音轨，
+       再打开要先把原来的轨换回去。底栏保持可点，所以这不是禁用。 */
+    /* A Host-muted mic is not this enabled-only path: the uplink was replaced
+       with a silent track, and turning it on puts the real track back. The dock
+       stays clickable, so this is not a disabled control. */
+    if (enabled && session.hostMutedAudio) {
+      restoreHostMutedMic();
+      return;
+    }
     session.micOn = enabled;
     if (session.audioTrack) session.audioTrack.enabled = enabled;
     /* 本地预览跟着静音：听自己说话没有意义，而且会回授。
        The local preview follows the mute: hearing yourself is pointless and howls. */
     if (session.localPreview) session.localPreview.muted = true;
     renderLocalTile();
+    renderSidebar();
     /* 顶栏必须跟着更新：aria-pressed 与按钮文字都从 session 推导，漏掉这一步会出现
        「轨道已静音但按钮仍显示麦克风」的分裂状态（实测踩到）。
        The top bar must follow: aria-pressed and the button text are both derived from
@@ -450,6 +511,7 @@
          track when the camera comes back. In between, the uplink sends nothing, which is
          exactly what "camera off" means. */
       renderLocalTile();
+      renderSidebar();
       sendSelfState();
       return;
     }
@@ -465,8 +527,14 @@
       return;
     }
     await swapVideoTrack(acquired.track, acquired.stream);
+    /* 新摄像头已经在 sender 里，黑画布可以停。Host-muted 到这里就算自己解开了。 */
+    /* The new camera is in the sender, so the black canvas can stop. Host-muted
+       is lifted here by the Member themselves. */
+    session.hostMutedVideo = false;
+    stopBlackVideoTrack();
     session.camOn = true;
     renderLocalTile();
+    renderSidebar();
     sendSelfState();
   }
 
@@ -1168,7 +1236,13 @@
     var state = SfuChat.parseState(raw);
     if (!state) return;
     if (!session.mutedUsers) session.mutedUsers = Object.create(null);
+    if (!session.videoMuted) session.videoMuted = Object.create(null);
     session.mutedUsers[state.from] = state.audioMuted;
+    /* 摄像头列读的是同一帧里的 video_muted。只记麦克风会让名单里的摄像头永远开着。 */
+    /* The camera column reads video_muted from the same frame. Keeping only the
+       microphone leaves every camera looking on. */
+    session.videoMuted[state.from] = state.videoMuted;
+    renderSidebar();
   }
 
   /*
@@ -1182,11 +1256,25 @@
    * muting. A failed chat message is announced because that text is genuinely lost.
    */
   function sendSelfState() {
-    if (!session || !session.chatChannel) return;
-    if (session.chatChannel.readyState !== 'open') return;
+    if (!session) return;
+    var audioMuted = !session.micOn;
+    var videoMuted = !session.camOn;
+    session.lastSelfState = SfuChat.outgoingState(audioMuted, videoMuted);
+    /* 信令进程读不到 DataChannel 的 state。同一份麦/镜标志再走一条 WebSocket，
+       录制门闩才有「最近一次自报」可读。不新增 DataChannel kind。 */
+    /* The signaling process never sees the DataChannel state frame. The same
+       mic/camera flags go out on a WebSocket too, so the record gate has a
+       recent report. No new DataChannel kind. */
+    if (session.joined && session.ws && session.ws.readyState === WebSocket.OPEN) {
+      sendFrame({
+        method: 'publish_state',
+        audio_muted: audioMuted,
+        video_muted: videoMuted,
+      });
+    }
+    if (!session.chatChannel || session.chatChannel.readyState !== 'open') return;
     try {
-      session.chatChannel.send(JSON.stringify(
-        SfuChat.outgoingState(!session.micOn, !session.camOn)));
+      session.chatChannel.send(JSON.stringify(session.lastSelfState));
     } catch (err) { /* 通道在发送瞬间关闭，无补救动作 */ }
   }
 
@@ -1447,6 +1535,13 @@
     /* 静音状态跟着新设备走：切设备不该顺手把用户静音。
        The mute state follows the new device: switching must not silently unmute. */
     track.enabled = session.micOn;
+    /* 切设备不能把 Host-muted 的静音轨换成真麦克风。真轨留着，等底栏再打开时换回。 */
+    /* Switching devices must not replace the Host-muted silent track with the
+       real microphone. The real track stays, and the dock puts it back. */
+    if (session.hostMutedAudio) {
+      track.enabled = false;
+      await replaceUplinkWithSilence();
+    }
     session.localStream = rebuildLocalStream();
     rememberDevice('audio', track.getSettings ? track.getSettings().deviceId : deviceId);
     refreshDeviceList();
@@ -1503,6 +1598,10 @@
     if (!wasOn) {
       track.stop();
       session.camOn = false;
+      /* 摄像头本来就关着时换设备会把 sender 里的黑画布换掉。Host-muted 还在的话补回去。 */
+      /* Switching devices while the camera is off replaces whatever the sender
+         held. If Host-muted is still in effect, put the black canvas back. */
+      if (session.hostMutedVideo) await replaceUplinkWithBlack();
     }
     session.localStream = rebuildLocalStream();
     rememberDevice('video', track.getSettings ? track.getSettings().deviceId : deviceId);
@@ -1549,6 +1648,225 @@
     }, TOAST_TIMEOUT_MS);
   }
 
+  /* Host-muted 的提示用会议提示的颜色，但放在标题下面，不占用底部那条 toast。
+     关闭这条提示不会把麦或摄像头打开。 */
+  /* The Host-muted tip uses the meeting notice colours, and sits under the
+     title rather than in the bottom toast. Dismissing it does not turn the
+     mic or camera back on. */
+  function hostMuteTipTextFor(audio, video) {
+    var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
+    return 'Host 已禁止你的' + what + '（可自行再打开）';
+  }
+
+  function dismissHostMuteTip() {
+    if (hostMuteTipTimer) {
+      clearTimeout(hostMuteTipTimer);
+      hostMuteTipTimer = null;
+    }
+    if (hostMuteTipText) hostMuteTipText.textContent = '';
+    if (hostMuteTip) hostMuteTip.hidden = true;
+  }
+
+  function showHostMuteTip(audio, video) {
+    if (!hostMuteTip || !hostMuteTipText) return;
+    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
+    hostMuteTipText.textContent = hostMuteTipTextFor(audio, video);
+    hostMuteTip.hidden = false;
+    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+  }
+
+  function ensureSilentAudioTrack() {
+    if (!session) return null;
+    if (session.silentAudioTrack && session.silentAudioTrack.readyState === 'live') {
+      return session.silentAudioTrack;
+    }
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      var ctx = new AudioCtx();
+      var dest = ctx.createMediaStreamDestination();
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      gain.gain.value = 0;
+      osc.connect(gain);
+      gain.connect(dest);
+      osc.start();
+      if (ctx.resume) ctx.resume();
+      var track = dest.stream.getAudioTracks()[0] || null;
+      session.silentAudioContext = ctx;
+      session.silentOscillator = osc;
+      session.silentAudioTrack = track;
+      return track;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function ensureBlackVideoTrack() {
+    if (!session) return null;
+    if (session.blackVideoTrack && session.blackVideoTrack.readyState === 'live') {
+      return session.blackVideoTrack;
+    }
+    try {
+      var canvas = document.createElement('canvas');
+      canvas.width = 160;
+      canvas.height = 90;
+      var g = canvas.getContext('2d');
+      if (g) {
+        g.fillStyle = '#000';
+        g.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      if (!canvas.captureStream) return null;
+      var stream = canvas.captureStream(5);
+      var track = stream.getVideoTracks()[0] || null;
+      session.blackCanvas = canvas;
+      session.blackVideoTrack = track;
+      return track;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function stopBlackVideoTrack() {
+    if (!session || !session.blackVideoTrack) return;
+    var track = session.blackVideoTrack;
+    session.blackVideoTrack = null;
+    session.blackCanvas = null;
+    try { track.stop(); } catch (err) { /* 已经停了 */ }
+  }
+
+  function releaseHostMuteMedia() {
+    if (!session) return;
+    stopBlackVideoTrack();
+    if (session.silentOscillator) {
+      try { session.silentOscillator.stop(); } catch (err) { /* 已经停了 */ }
+      session.silentOscillator = null;
+    }
+    if (session.silentAudioTrack) {
+      try { session.silentAudioTrack.stop(); } catch (err) { /* 已经停了 */ }
+      session.silentAudioTrack = null;
+    }
+    if (session.silentAudioContext) {
+      try { session.silentAudioContext.close(); } catch (err) { /* 已经关了 */ }
+      session.silentAudioContext = null;
+    }
+  }
+
+  function replaceUplinkWithSilence() {
+    if (!session || !session.audioSender || !session.audioSender.replaceTrack) {
+      return Promise.resolve();
+    }
+    var silent = ensureSilentAudioTrack();
+    if (!silent) return Promise.resolve();
+    return Promise.resolve(session.audioSender.replaceTrack(silent));
+  }
+
+  function replaceUplinkWithBlack() {
+    if (!session || !session.videoSender || !session.videoSender.replaceTrack) {
+      return Promise.resolve();
+    }
+    var black = ensureBlackVideoTrack();
+    if (!black) return Promise.resolve();
+    return Promise.resolve(session.videoSender.replaceTrack(black)).then(function () {
+      releaseRealVideoTrack();
+      if (!session) return;
+      session.localStream = rebuildLocalStream();
+    }, function () {
+      /* 换黑画布失败时也停掉真实摄像头，避免界面已经显示关闭、上行却还在出画面。 */
+      /* If the black canvas cannot be installed, still stop the real camera so
+         the uplink does not keep publishing after the dock shows it off. */
+      releaseRealVideoTrack();
+    });
+  }
+
+  function releaseRealVideoTrack() {
+    if (!session || !session.videoTrack || session.videoTrack === session.blackVideoTrack) return;
+    try { session.videoTrack.stop(); } catch (err) { /* 已经停了 */ }
+    session.videoTrack = null;
+  }
+
+  function publishHostMuteTracks(audio, video) {
+    var jobs = [];
+    if (audio) jobs.push(replaceUplinkWithSilence());
+    if (video) jobs.push(replaceUplinkWithBlack());
+    return Promise.all(jobs).then(function () {
+      if (!session) return;
+      renderLocalTile();
+      renderSidebar();
+      renderMediaControls();
+      sendSelfState();
+    }, function () {
+      if (!session) return;
+      renderLocalTile();
+      renderSidebar();
+      renderMediaControls();
+      sendSelfState();
+    });
+  }
+
+  /* 收到 host_mute 之后：被点名的轨换成静音或黑画布，底栏仍可点，并广播现有的
+     state。提示自己会消失；麦和摄像头要等这个人再打开。 */
+  /* After host_mute: the named uplink becomes silence or a black canvas, the
+     dock shows off, and the existing state report goes out. The tip goes away
+     on its own; the mic and camera wait for this person to turn them on. */
+  function applyHostMute(audio, video) {
+    if (!session || (!audio && !video)) return;
+    if (audio) {
+      session.hostMutedAudio = true;
+      session.micOn = false;
+      if (session.audioTrack) session.audioTrack.enabled = false;
+    }
+    if (video) {
+      session.hostMutedVideo = true;
+      session.camOn = false;
+    }
+    showHostMuteTip(audio, video);
+    renderLocalTile();
+    renderSidebar();
+    renderMediaControls();
+    sendSelfState();
+    return publishHostMuteTracks(audio, video);
+  }
+
+  function restoreHostMutedMic() {
+    if (!session) return Promise.resolve();
+    var track = session.audioTrack;
+    if (!track || track.readyState !== 'live' || !session.audioSender || !session.audioSender.replaceTrack) {
+      showToast('打开麦克风失败');
+      return Promise.resolve();
+    }
+    track.enabled = true;
+    return Promise.resolve(session.audioSender.replaceTrack(track)).then(function () {
+      if (!session) return;
+      session.hostMutedAudio = false;
+      session.micOn = true;
+      renderLocalTile();
+      renderSidebar();
+      renderMediaControls();
+      sendSelfState();
+    }, function () {
+      track.enabled = false;
+      showToast('打开麦克风失败');
+    });
+  }
+
+  function readHostMuteProbe() {
+    if (!session) return null;
+    return {
+      tipVisible: !!(hostMuteTip && !hostMuteTip.hidden),
+      tipText: hostMuteTipText ? hostMuteTipText.textContent : '',
+      autoDismissArmed: !!hostMuteTipTimer,
+      micOn: session.micOn,
+      camOn: session.camOn,
+      hostMutedAudio: !!session.hostMutedAudio,
+      hostMutedVideo: !!session.hostMutedVideo,
+      state: session.lastSelfState || null,
+      dockMicDisabled: btnMic.disabled,
+      dockCamDisabled: btnCam.disabled,
+      invitePopover: !!document.getElementById('invite-pop'),
+    };
+  }
+
   /* ---------------- 会话 ---------------- */
 
   var session = null;
@@ -1579,8 +1897,24 @@
    * manufactures a state it should never produce. What is replayed here is exactly the
    * frame shape the server really sends.
    */
-  window.__sfuTestSeatUpdate = function (seats) {
-    renderSeats(seats);
+  window.__sfuTestSeatUpdate = function (seatsOrMsg) {
+    if (!session) return;
+    var seats = seatsOrMsg;
+    /* 旧钩子只喂 seats 数组。带 host_user_id 的整帧走同一条渲染，这样徽标不用另开钩子。 */
+    /* The old hook feeds a seats array. A whole frame that also carries host_user_id
+       takes the same render path, so the badge does not need a hook of its own. */
+    if (seatsOrMsg && !Array.isArray(seatsOrMsg)) {
+      seats = seatsOrMsg.seats || [];
+      if (Object.prototype.hasOwnProperty.call(seatsOrMsg, 'host_user_id')) {
+        session.hostUserID = seatsOrMsg.host_user_id || '';
+      }
+      /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉。 */
+      /* A whole snapshot. A missing recording_user_id means nothing is recording;
+         stop omits the field. */
+      session.recordingUserID = seatsOrMsg.recording_user_id || '';
+    }
+    renderSeats(seats || []);
+    if (seatsOrMsg && !Array.isArray(seatsOrMsg)) showRecordTray(seatsOrMsg.record_file);
   };
 
   /* 测试钩子：某个座位对应哪条 video mid。断言要验证「resolved 翻转会重新尝试挂流」，
@@ -1622,6 +1956,39 @@
       gridIDs: Array.prototype.map.call(grid.children, tileIDOf),
       columns: grid.style.gridTemplateColumns,
       rows: grid.style.gridTemplateRows,
+      hostUserID: session.hostUserID || '',
+      recordingUserID: session.recordingUserID || '',
+      recordingCapsule: (function () {
+        if (!recordingCapsule || recordingCapsule.hidden || !recordingCapsuleText) return '';
+        return recordingCapsuleText.textContent || '';
+      })(),
+      /* 转让按钮只在本地 Host 的悬停轨上，且不在自己的 Tile 上。hidden 的轨不算。 */
+      /* Transfer buttons exist only on the local Host's hover rail, and not on
+         their own Tile. A hidden rail does not count. */
+      transferTargets: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
+        function (button) { return button.dataset.userId || ''; }),
+      /* 录制按钮同样只算看得见的轨。非 Host 的轨是 hidden，这里就是空的。 */
+      /* Record buttons count only on a visible rail. A non-Host's rail is
+         hidden, so this list is empty. */
+      recordControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-record'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            label: button.textContent || '',
+          };
+        }),
+      /* 禁麦和禁摄跟转让同一条轨，而且只在别人的 Tile 上。 */
+      /* Mute audio and mute video share the transfer rail, and only on
+         someone else's Tile. */
+      muteAudioTargets: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-audio'),
+        function (button) { return button.dataset.userId || ''; }),
+      muteVideoTargets: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-video'),
+        function (button) { return button.dataset.userId || ''; }),
     };
   };
 
@@ -1708,15 +2075,18 @@
         peopleList.querySelectorAll('.people-row'),
         function (row) {
           var name = row.querySelector('.people-name');
-          var mic = row.querySelector('.people-icon');
+          var mic = row.querySelector('.people-mic');
+          var cam = row.querySelector('.people-cam');
+          var quality = row.querySelector('.people-icon[data-quality]');
           return {
             id: row.dataset.id || '',
             name: name ? name.textContent : '',
             text: row.textContent || '',
             self: !!row.querySelector('.people-you'),
+            host: !!row.querySelector('.host-badge'),
             muted: !!(mic && mic.classList.contains('off')),
-            quality: (row.querySelector('.people-icon[data-quality]') || {}).dataset
-              ? row.querySelector('.people-icon[data-quality]').dataset.quality : null,
+            cameraOff: !!(cam && cam.classList.contains('off')),
+            quality: quality ? quality.dataset.quality : null,
           };
         }),
     };
@@ -1886,6 +2256,75 @@
     return session ? { layout: session.layout, seatMids: session.seatMids } : null;
   };
 
+  /* 入会表单上能看见的口令状态。眼睛、placeholder、提交按钮、以及入会屏有没有邀请链接。
+     Observable join-form state: the eye, the placeholder, the submit button, and
+     whether the join screen has an invite link. */
+  window.__sfuTestJoinForm = function () {
+    return {
+      tokenType: joinToken.type,
+      tokenPlaceholder: joinToken.placeholder,
+      tokenShown: joinToken.type === 'text',
+      room: joinRoom.value,
+      user: joinUser.value,
+      token: joinToken.value,
+      submitText: joinSubmit.textContent,
+      submitClass: joinSubmit.className,
+      inviteOnJoin: !!joinScreen.querySelector('#btn-invite, #invite-pop, #btn-invite-copy, [data-invite]')
+    };
+  };
+
+  /* 最近一次复制的邀请链接和当前提示条。没有弹出层。
+     The last invite URL copied, and the current toast. There is no popover. */
+  window.__sfuTestInvite = function () {
+    return {
+      url: lastInviteURL,
+      toast: meetingToast.hidden ? '' : meetingToast.textContent,
+      popover: !!document.getElementById('invite-pop')
+    };
+  };
+
+  /* Host-muted 的接缝：标题下提示的出现和关掉、以及底栏自己再打开。
+     apply 立刻能读到提示和麦镜状态；restore 要等 replaceTrack，所以返回 Promise。
+     expire 走和自动消失同一个函数。 */
+  /* Host-muted seam: the tip under the title, dismissing it, and turning the
+     mic or camera back on from the dock. apply can be read at once; restore
+     waits for replaceTrack, so it returns a Promise. expire uses the same
+     function as the auto-dismiss timer. */
+  window.__sfuTestHostMute = function (cmd) {
+    if (!session) return null;
+    cmd = cmd || {};
+    /* install 只给没有摄像头的接缝塞一条假轨，好观察 replaceTrack 和自己再打开。 */
+    /* install only feeds a fake track to a seam that has no camera, so
+       replaceTrack and self-restore can be observed. */
+    if (cmd.action === 'install') {
+      if (cmd.audioTrack) session.audioTrack = cmd.audioTrack;
+      if (cmd.audioSender) session.audioSender = cmd.audioSender;
+      if (cmd.videoTrack) session.videoTrack = cmd.videoTrack;
+      if (cmd.videoSender) session.videoSender = cmd.videoSender;
+      if (cmd.tiers) session.tiers = cmd.tiers;
+      if (cmd.micOn != null) session.micOn = !!cmd.micOn;
+      if (cmd.camOn != null) session.camOn = !!cmd.camOn;
+      return readHostMuteProbe();
+    }
+    if (cmd.action === 'apply') {
+      applyHostMute(!!cmd.audio, !!cmd.video);
+      return readHostMuteProbe();
+    }
+    if (cmd.action === 'dismiss' || cmd.action === 'expire') {
+      dismissHostMuteTip();
+      return readHostMuteProbe();
+    }
+    if (cmd.action === 'restore') {
+      var jobs = [];
+      if (cmd.audio) {
+        jobs.push(session.hostMutedAudio ? restoreHostMutedMic() : Promise.resolve(setMicEnabled(true)));
+      }
+      if (cmd.video) jobs.push(setCamEnabled(true));
+      return Promise.all(jobs).then(function () { return readHostMuteProbe(); });
+    }
+    return readHostMuteProbe();
+  };
+
   /* 测试钩子：媒体控制状态。断言「关摄像头必须释放设备」需要看到轨本身，而关掉之后
      video 元素的 srcObject 是空的，DOM 上读不到任何痕迹。
      Media control state. Asserting "camera off releases the device" needs the track
@@ -1972,6 +2411,8 @@
       session.ws.onclose = null;
       session.ws.close();
     }
+    releaseHostMuteMedia();
+    dismissHostMuteTip();
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
@@ -2017,6 +2458,12 @@
     applyChatAvailability();
     document.title = '会议';
     showToast('');
+    if (recordingCapsule) {
+      recordingCapsule.hidden = true;
+      if (recordingCapsuleText) recordingCapsuleText.textContent = '';
+    }
+    closeRecordTray();
+    lastInviteURL = '';
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
     joinToken.value = '';
@@ -2049,6 +2496,7 @@
       if (kind === 'chat') receiveChat(event.data);
       else if (kind === 'state') receiveState(event.data);
     };
+    chatChannel.onopen = function () { sendSelfState(); };
     session.chatChannel = chatChannel;
 
     var media = await captureLocalMedia();
@@ -2120,6 +2568,10 @@
     /* Uplink local preview: muted (playing the microphone back howls) and mirrored
        (people expect to see themselves mirrored). */
     renderLocalTile();
+    /* 入会时的麦/镜状态也要报到信令，否则没人按过静音就永远没有「最近一次自报」。 */
+    /* The join-time mic/camera state is reported too. Otherwise a Member who
+       never toggles mute has no recent report, and the Host cannot record them. */
+    sendSelfState();
 
     /* 下行 track 按 mid 索引，不按到达顺序。座位换人时 mid 不变，所以这里挂好的
        绑定在整个会议期间只需要换 srcObject。 */
@@ -2138,6 +2590,19 @@
       method: 'offer',
       sdp: pc.localDescription.sdp,
     });
+    /* 取流期间如果已经收到 host_mute，上面会把 micOn 写成「有轨」。这里按记下的
+       标记重新换轨，避免入会把 Host-muted 冲掉。 */
+    /* A host_mute that arrived while media was being captured is overwritten
+       when micOn is set from the new tracks. Re-apply it here so joining does
+       not clear Host-muted. */
+    if (session && (session.hostMutedAudio || session.hostMutedVideo)) {
+      if (session.hostMutedAudio) {
+        session.micOn = false;
+        if (session.audioTrack) session.audioTrack.enabled = false;
+      }
+      if (session.hostMutedVideo) session.camOn = false;
+      publishHostMuteTracks(!!session.hostMutedAudio, !!session.hostMutedVideo);
+    }
   }
 
   /*
@@ -2189,6 +2654,8 @@
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
 
+    if (isSessionHost()) meta.appendChild(makeHostBadge(false));
+
     var name = document.createElement('span');
     name.className = 'tile-name';
     name.textContent = session.userID + '（本地预览）';
@@ -2211,6 +2678,15 @@
     if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
+    /* 自己也能被录。轨先藏着，等快照确认本地用户是 Host 再打开。非 Host 打不开。 */
+    /* The Host can record their own uplink. The rail stays hidden until a
+       snapshot says the local user is Host. A non-Host never sees it. */
+    var rail = document.createElement('div');
+    rail.className = 'tile-rail';
+    rail.hidden = true;
+    rail.appendChild(makeRecordButton(session.userID));
+    tile.appendChild(rail);
+
     /* 本地窗格在任意容器里都可能存在：未 pin 时在 grid，pin 时可能在主舞台或胶片条。
        所以按文档级查找，并且在**原父容器里**原位替换——把它搬回 grid 会让被 pin 的
        本地窗格跳一下。
@@ -2226,7 +2702,139 @@
 
     session.localPreview = video;
     renderLayout();
+    syncRecordingChrome();
   }
+
+  /* 本地用户是不是当前 Host。徽标、悬停轨和离开按钮都读这一处。 */
+  /* Whether the local user is the current Host. The badge, the hover rail,
+     and the leave button all read this. */
+  function isSessionHost() {
+    return !!(session && session.hostUserID && session.hostUserID === session.userID);
+  }
+
+  function isUserHost(userID) {
+    return !!(session && userID && session.hostUserID === userID);
+  }
+
+  function makeHostBadge(hidden) {
+    var badge = document.createElement('span');
+    badge.className = 'host-badge';
+    badge.textContent = '主持';
+    if (hidden) badge.hidden = true;
+    return badge;
+  }
+
+  /* 开始或停止当前这一路。本地轨和远端轨共用，避免两套门闩。 */
+  /* Start or stop the one active recording. The local rail and the remote
+     rail share it, so the gates are not copied. */
+  function sendRecordToggle(target) {
+    if (!isSessionHost()) return;
+    if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+    if (session.recordingUserID && session.recordingUserID !== target) return;
+    sendFrame({
+      method: session.recordingUserID === target ? 'record_stop' : 'record_start',
+      user_id: target,
+    });
+  }
+
+  /* 悬停轨上的录制按钮。点下去要么开始要么停止当前这一路，不切到别的人。 */
+  /* Record button on the hover rail. A click starts, or stops the one active
+     recording. It does not switch the target. */
+  function makeRecordButton(userID) {
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tile-record';
+    button.dataset.userId = userID || '';
+    button.textContent = '录制';
+    button.title = '录制上行';
+    button.setAttribute('aria-label', '录制上行');
+    button.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (button.disabled) return;
+      sendRecordToggle(button.dataset.userId);
+    });
+    return button;
+  }
+
+  /* 胶囊写谁正在被录。别的录制按钮在有一路进行时禁用。非 Host 的轨保持隐藏。 */
+  /* The capsule names who is being recorded. Other record buttons disable
+     while one is active. A non-Host's rail stays hidden. */
+  function syncRecordingChrome() {
+    if (!session) return;
+    var target = session.recordingUserID || '';
+    var isHost = isSessionHost();
+    if (recordingCapsule && recordingCapsuleText) {
+      recordingCapsule.hidden = !target;
+      recordingCapsuleText.textContent = target ? ('正在录制 ' + target) : '';
+    }
+    if (target) closeRecordTray();
+    var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
+    if (localRail) localRail.hidden = !isHost;
+    document.querySelectorAll('.tile-record').forEach(function (button) {
+      var id = button.dataset.userId || '';
+      var stopping = !!target && id === target;
+      button.disabled = !isHost || (!!target && !stopping);
+      button.textContent = stopping ? '停止' : '录制';
+      button.title = stopping ? '停止录制' : '录制上行';
+      button.setAttribute('aria-label', button.title);
+    });
+  }
+
+  /* 只接受信令发来的同源 /record/ 路径。带 secret、file_path 或别的主机的地址不挂上播放器。 */
+  /* Only a same-origin /record/ path from Signaling is playable. A URL that
+     carries secret, file_path, or another host is not attached. */
+  function safeRecordURL(url) {
+    if (typeof url !== 'string' || url.indexOf('/record/') !== 0) return '';
+    if (url.indexOf('?') !== -1 || url.indexOf('#') !== -1 || url.indexOf('\\') !== -1) return '';
+    if (url.indexOf('..') !== -1 || url.indexOf('secret') !== -1) return '';
+    if (url.indexOf('file_path') !== -1 || url.indexOf('downloadRoot') !== -1) return '';
+    return url;
+  }
+
+  function showRecordTray(file) {
+    if (!recordTray || !session || !file) return;
+    if (!isSessionHost() || session.recordingUserID) return;
+    var url = safeRecordURL(file.url);
+    if (!url) return;
+    var who = file.user_id || '该成员';
+    if (recordTrayCopy) {
+      recordTrayCopy.textContent = '这是 ' + who + ' 的一路上行录像，不是混好的会议室画面。';
+    }
+    if (recordTrayVideo) {
+      recordTrayVideo.hidden = false;
+      recordTrayVideo.src = url;
+    }
+    if (recordTrayDownload) {
+      recordTrayDownload.hidden = false;
+      recordTrayDownload.href = url;
+      var name = file.name;
+      if (typeof name === 'string' && name && name.indexOf('/') === -1 &&
+          name.indexOf('\\') === -1 && name.indexOf('secret') === -1) {
+        recordTrayDownload.setAttribute('download', name);
+      } else {
+        recordTrayDownload.setAttribute('download', 'uplink.mp4');
+      }
+    }
+    recordTray.hidden = false;
+  }
+
+  function closeRecordTray() {
+    if (!recordTray) return;
+    recordTray.hidden = true;
+    if (recordTrayVideo) {
+      recordTrayVideo.removeAttribute('src');
+      try { recordTrayVideo.load(); } catch (err) { /* 元素还没挂上 */ }
+    }
+    if (recordTrayDownload) {
+      recordTrayDownload.hidden = true;
+      recordTrayDownload.removeAttribute('href');
+    }
+    if (recordTrayCopy) recordTrayCopy.textContent = '';
+  }
+
+  if (recordTrayClose) recordTrayClose.addEventListener('click', closeRecordTray);
+
   /* 下行 track 按 mid 索引并留档。窗格本身由 seat_update 建（见 renderSeats），
      因为「这个座位有人」的唯一权威来源是 seat_update 的 user_id：空座位同样会触发
      ontrack，且 track.muted 初值就是 false（实测），用它推断会让单人房间出现黑块。
@@ -2560,6 +3168,7 @@
           /* Drop the departed person's mute entry, not the newcomer's: they have not
              reported yet. */
           if (session.mutedUsers) delete session.mutedUsers[previousOccupant];
+          if (session.videoMuted) delete session.videoMuted[previousOccupant];
         }
       }
 
@@ -2602,9 +3211,43 @@
       }
 
       paintTile(tile, seat.resolved === true);
+      syncTileHost(tile, seat.user_id);
     });
 
     renderLayout();
+    syncLocalHostBadge();
+    syncRecordingChrome();
+  }
+
+  /* 本地 Tile 每次静音都会重建，徽标写在 renderLocalTile 里。这里补的是「Host 变了
+     但本地 Tile 没重建」——转让和离会走的就是这条。 */
+  /* The local Tile is rebuilt on every mute, and that path paints the badge.
+     This covers "Host changed but the local Tile was not rebuilt", which is
+     what a transfer or a leave does. */
+  function syncLocalHostBadge() {
+    if (!session) return;
+    var meta = document.querySelector('.tile[data-mid="local"] .tile-meta');
+    if (!meta) return;
+    var badge = meta.querySelector('.host-badge');
+    var host = isSessionHost();
+    if (host && !badge) {
+      badge = makeHostBadge(false);
+      meta.insertBefore(badge, meta.firstChild);
+    } else if (!host && badge) {
+      badge.remove();
+    }
+  }
+
+  function syncTileHost(tile, userID) {
+    if (!tile || !tile.hostBadge) return;
+    tile.hostBadge.hidden = !isUserHost(userID);
+    if (!tile.rail) return;
+    var canAct = isSessionHost() && !!userID && userID !== session.userID;
+    tile.rail.hidden = !canAct;
+    var buttons = tile.rail.querySelectorAll('.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
+    Array.prototype.forEach.call(buttons, function (button) {
+      button.dataset.userId = userID || '';
+    });
   }
 
   function createRemoteTile(seatID) {
@@ -2640,10 +3283,63 @@
 
     var meta = document.createElement('div');
     meta.className = 'tile-meta';
+    var hostBadge = makeHostBadge(true);
+    meta.appendChild(hostBadge);
+
     var name = document.createElement('span');
     name.className = 'tile-name';
     meta.appendChild(name);
     element.appendChild(meta);
+
+    /* 主持动作只在这条悬停轨上：禁麦、禁摄、录制、转让。名单里没有这些按钮。
+       非 Host 整条轨隐藏。自己的录制在本地 Tile 上。 */
+    /* Host actions live only on this hover rail: mute audio, mute video,
+       record, transfer. The participant list has none of them. A non-Host
+       never sees the rail. Recording yourself is on the local Tile. */
+    var rail = document.createElement('div');
+    rail.className = 'tile-rail';
+    rail.hidden = true;
+    function railButton(className, label, onClick) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.textContent = label;
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClick(button);
+      });
+      rail.appendChild(button);
+      return button;
+    }
+    function railTarget(button) {
+      if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) return '';
+      var target = button.dataset.userId;
+      if (!target || target === session.userID) return '';
+      return target;
+    }
+    railButton('tile-mute tile-mute-audio', '禁麦', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      sendFrame({ method: 'host_mute', user_id: target, audio: true, video: false });
+    });
+    railButton('tile-mute tile-mute-video', '禁摄', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      sendFrame({ method: 'host_mute', user_id: target, audio: false, video: true });
+    });
+    railButton('tile-transfer', '转让', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      sendFrame({ method: 'transfer_host', user_id: target });
+    });
+    railButton('tile-record', '录制', function (button) {
+      if (button.disabled) return;
+      sendRecordToggle(button.dataset.userId);
+    });
+    element.appendChild(rail);
 
     var hint = document.createElement('span');
     hint.className = 'tile-hint';
@@ -2667,6 +3363,8 @@
       name: name,
       hint: hint,
       quality: qualityDot,
+      hostBadge: hostBadge,
+      rail: rail,
       /* video 元素专用的「只有视频轨」容器，见 attachStreamToSeat。
          The video element's video-only container; see attachStreamToSeat. */
       videoStream: null,
@@ -2954,28 +3652,23 @@
   }
 
   /*
-   * 参会者列表。只读。
+   * 参会者列表。只读。转让不在这里，在 Tile 的悬停轨上。
    *
-   * 每一行显示：名字、麦克风状态、网络质量；本地那个标「你」。
+   * 每一行同一行：Host 徽标、名字、麦克风、摄像头、信号格；本地那个标「你」。
+   * 徽标只跟着快照里的 host_user_id，不自己猜。没有屏幕共享，不画那个标记。
    *
-   * **不显示「主持」与「共享屏幕」**：模型里没有这两个概念。房间没有主持人身份，
-   * 也没有屏幕共享，写上去只能是编的。
+   * 麦克风来自 state 的 audio_muted，摄像头来自同一帧的 video_muted。表里没有这个人，
+   * 说明他还没自报过——那是「不知道」，不是「关掉」，所以图标画成灰的。
    *
-   * 麦克风状态来自别人自报的静音表（session.mutedUsers，由 datachannel 上的状态帧
-   * 维护）。表里没有这个人，说明他还没自报过——那是「不知道」，不是「开着」，
-   * 所以图标画成灰的。
+   * The participants list. Read-only. Transfer is not here; it is on the Tile hover rail.
    *
-   * The participants list. Read-only.
+   * Each row is one line: Host badge, name, microphone, camera, signal bars; the local
+   * one is marked "you". The badge follows host_user_id from the snapshot and is not
+   * guessed. There is no screen sharing, so that marker is not drawn.
    *
-   * Each row shows the name, the mute state and the connection quality; the local one is
-   * marked "you".
-   *
-   * **No "host" and no "sharing" markers**: the model has neither concept. The room has no
-   * host identity and no screen sharing, so showing them would be inventing information.
-   *
-   * The mute state comes from the table other people report (session.mutedUsers, kept from
-   * the state frames on the datachannel). Somebody missing from that table has not reported
-   * yet — that is "unknown", not "unmuted", so the icon is drawn grey.
+   * The microphone comes from audio_muted and the camera from video_muted on the same
+   * state frame. Somebody missing from that table has not reported yet — that is
+   * "unknown", not "off", so the icon is drawn grey.
    */
   function renderSidebar() {
     if (!session) return;
@@ -2985,8 +3678,10 @@
       id: 'local',
       name: session.userID,
       self: true,
+      host: isSessionHost(),
       muted: !session.micOn,
-      quality: null,
+      cameraOff: !session.camOn,
+      quality: 'unknown',
     }));
 
     Object.keys(session.occupants).forEach(function (seatID) {
@@ -2997,8 +3692,10 @@
         id: seatID,
         name: userID,
         self: false,
+        host: isUserHost(userID),
         muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
-        quality: tile ? qualityLevelOf(tile) : null,
+        cameraOff: !!(session.videoMuted && session.videoMuted[userID] === true),
+        quality: (tile && qualityLevelOf(tile)) || 'unknown',
       }));
     });
 
@@ -3039,35 +3736,52 @@
       'hsl(' + avatarHue(person.name) + ' 45% 55%)');
     item.appendChild(avatar);
 
+    /* 左：主持徽标、名字、「你」。右：麦、摄、信号格。一行，不换行。 */
+    /* Left: Host badge, name, "you". Right: mic, camera, signal bars. One line. */
+    var ident = document.createElement('span');
+    ident.className = 'people-ident';
+    if (person.host) ident.appendChild(makeHostBadge(false));
     var name = document.createElement('span');
     name.className = 'people-name';
     name.textContent = person.name;
-    item.appendChild(name);
-
+    ident.appendChild(name);
     if (person.self) {
       var you = document.createElement('span');
       you.className = 'people-you';
       you.textContent = '你';
-      item.appendChild(you);
+      ident.appendChild(you);
     }
+    item.appendChild(ident);
+
+    var status = document.createElement('span');
+    status.className = 'people-status';
 
     var mic = document.createElement('span');
-    mic.className = 'people-icon' + (person.muted ? ' off' : '');
+    mic.className = 'people-icon people-mic' + (person.muted ? ' off' : '');
     mic.setAttribute('aria-label', person.muted ? '已静音' : '麦克风开着');
     mic.innerHTML = person.muted
       ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>'
       : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>';
-    item.appendChild(mic);
+    status.appendChild(mic);
 
-    if (person.quality) {
-      var quality = document.createElement('span');
-      quality.className = 'people-icon';
-      quality.setAttribute('aria-label', SfuQuality.labelFor(person.quality));
-      quality.dataset.quality = person.quality;
-      quality.innerHTML = SfuQuality.iconFor(person.quality);
-      item.appendChild(quality);
-    }
+    var camOn = !person.cameraOff;
+    var cam = document.createElement('span');
+    cam.className = 'people-icon people-cam' + (camOn ? '' : ' off');
+    cam.setAttribute('aria-label', camOn ? '摄像头开着' : '摄像头已关');
+    cam.innerHTML = camOn
+      ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h10v10H3z"/><path d="M15 11l6-3v8l-6-3"/><path d="M2 2l20 20"/></svg>';
+    status.appendChild(cam);
 
+    var level = person.quality || 'unknown';
+    var quality = document.createElement('span');
+    quality.className = 'people-icon';
+    quality.setAttribute('aria-label', SfuQuality.labelFor(level));
+    quality.dataset.quality = level;
+    quality.innerHTML = SfuQuality.iconFor(level);
+    status.appendChild(quality);
+
+    item.appendChild(status);
     return item;
   }
 
@@ -3104,7 +3818,7 @@
       return;
     }
 
-    session = { ws: ws, roomID: roomID, userID: userID, joined: false, pc: null, localStream: null,
+    session = { ws: ws, roomID: roomID, userID: userID, token: token, joined: false, pc: null, localStream: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -3150,6 +3864,29 @@
                    Who is muted, from others' state reports, keyed by user_id. Used only to
                    exclude a muted participant from the speech highlight. */
                 mutedUsers: null,
+                /* 摄像头关没关，同一条 state 帧的 video_muted。键是 user_id。 */
+                /* Whether the camera is off, from video_muted on the same state frame.
+                   Keyed by user_id. */
+                videoMuted: null,
+                /* 当前 Host 的 user_id，来自 seat_update 的 host_user_id。空字符串表示还没有。 */
+                /* The current Host's user_id, from seat_update's host_user_id. Empty means
+                   none yet. */
+                hostUserID: '',
+                /* 正在录制的 user_id，来自 seat_update 的 recording_user_id。空表示没有。 */
+                /* The user_id being recorded, from seat_update's recording_user_id.
+                   Empty means none. */
+                recordingUserID: '',
+                /* Host-muted 只记在这个客户端上。信令不保存它，自己打开麦或摄像头就清掉。 */
+                /* Host-muted lives only on this client. Signaling does not store it,
+                   and turning the mic or camera back on clears it. */
+                hostMutedAudio: false,
+                hostMutedVideo: false,
+                silentAudioTrack: null,
+                silentAudioContext: null,
+                silentOscillator: null,
+                blackVideoTrack: null,
+                blackCanvas: null,
+                lastSelfState: null,
                 speechTimer: null,
                 qualityTimer: null };
 
@@ -3248,18 +3985,38 @@
 
       case 'seat_update':
         /* 整房快照，不是增量。渲染是幂等的，所以重复或乱序到达都不会让视图长期错位。
-           这也是 resolved 翻转的推送通道：不用轮询。
+           host_user_id 跟 seats 一起到，徽标不单独轮询。
            A whole-Room snapshot, never a delta. Rendering is idempotent, so a duplicate
-           or reordered delivery cannot leave the view permanently wrong. It is also how
-           a resolved flip is pushed: no polling. */
+           or reordered delivery cannot leave the view permanently wrong. host_user_id
+           arrives with the seats, so the badge is not polled. */
+        if (Object.prototype.hasOwnProperty.call(msg, 'host_user_id')) {
+          session.hostUserID = msg.host_user_id || '';
+        }
+        /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉。 */
+        /* Whole-room snapshot. No recording_user_id means nothing is recording;
+           the field is omitted after stop. */
+        session.recordingUserID = msg.recording_user_id || '';
         renderSeats(msg.seats || []);
+        showRecordTray(msg.record_file);
         break;
 
       case 'error':
-        setStatus(rejectText(msg.code, msg.reason), false);
+        /* 已经在会里的失败（转让被拒）不要写进入会屏。入会屏是藏着的。 */
+        /* A failure once the meeting has started (a rejected transfer) must not write
+           onto the join screen. That screen is hidden. */
+        if (session.joined) showToast(rejectText(msg.code, msg.reason));
+        else setStatus(rejectText(msg.code, msg.reason), false);
         break;
 
       case 'pong':
+        break;
+
+      case 'host_mute':
+        /* 只作用于自己。帧如果指着别人，是信令投错了，不能把自己的麦换掉。 */
+        /* Applies only to this client. A frame aimed at someone else was
+           misdelivered and must not replace this uplink. */
+        if (msg.user_id && session.userID && msg.user_id !== session.userID) break;
+        applyHostMute(!!msg.audio, !!msg.video);
         break;
 
       default:
@@ -3277,7 +4034,7 @@
    * 确认不存在这个码：房间销毁的语义是连接被关闭，不是回一条错误。留在这里的分支没有人
    * 能触发，会让人以为漏了实现。
    *
-   * `DUPLICATE_USER` 同理不可达：服务端的 join 流程先判 `IsMember` 并走 takeover，所以
+   * `DUPLICATE_USER` 同理不可达：口令对上之后，已在房间里的 user_id 走 takeover，所以
    * "名字已占用"永远走不到拒绝分支。不列它，避免给用户一句永不出现的提示。
    *
    * Translate the server's error codes into something a person can read.
@@ -3287,13 +4044,29 @@
    * connection rather than answering with an error. A branch nobody can reach reads as a
    * missing implementation.
    *
-   * DUPLICATE_USER is unreachable for the same kind of reason: the server's join path checks
-   * IsMember first and takes over the Seat, so "name taken" never reaches a rejection.
+   * DUPLICATE_USER is unreachable for the same kind of reason: once the password matches,
+   * an existing user_id is takeover, so "name taken" never reaches a rejection.
    */
   function rejectText(code, reason) {
     switch (code) {
       case 'AUTH_FAILED':
         return '房间口令不正确';
+      case 'NOT_HOST':
+        if (reason && reason.indexOf('mute') !== -1) {
+          return '只有 Host 可以把别人的麦或摄像头静音';
+        }
+        if (reason && reason.indexOf('record') !== -1) {
+          return '只有 Host 可以录制';
+        }
+        return '只有 Host 可以转让';
+      case 'RECORDING_BUSY':
+        return '房间里已有一路录制';
+      case 'RECORDING_GATE':
+        return '对方座位未就绪，或麦克风和摄像头没有都打开';
+      case 'RECORDING_DISABLED':
+        return '媒体面未开启录制';
+      case 'LEAVE_BLOCKED':
+        return '正在录制，请先停止再离开';
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':
@@ -3306,6 +4079,62 @@
       default:
         return reason || ('入会失败：' + code);
     }
+  }
+
+  /* ---------------- 会中邀请链接 ---------------- */
+
+  function currentInviteURL() {
+    if (!session || !session.roomID || !session.token) return '';
+    var url = new URL(window.location.href);
+    url.hash = '';
+    url.search = '';
+    url.searchParams.set('room', session.roomID);
+    url.searchParams.set('token', session.token);
+    return url.toString();
+  }
+
+  function copyInvite() {
+    var text = currentInviteURL();
+    if (!text) {
+      showToast('还没有可复制的邀请链接');
+      return;
+    }
+    lastInviteURL = text;
+    copyText(text).then(function () {
+      showToast('邀请链接已复制');
+    }, function () {
+      showToast('复制失败');
+    });
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.left = '-9999px';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+    document.body.removeChild(area);
+    return ok;
+  }
+
+  function copyText(text) {
+    /* 备用复制必须在这次点击里同步做完。先等 clipboard 的 Promise，用户手势已经结束，
+       execCommand 会被浏览器拒绝。 */
+    /* The fallback has to run inside this click. Waiting on the clipboard Promise
+       ends the user gesture, and execCommand is then rejected. */
+    var copied = fallbackCopy(text);
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(function () {
+        return undefined;
+      }, function () {
+        return copied ? undefined : Promise.reject(new Error('copy failed'));
+      });
+    }
+    return copied ? Promise.resolve() : Promise.reject(new Error('copy failed'));
   }
 
   /* ---------------- 事件接线 ---------------- */
@@ -3321,10 +4150,23 @@
     connect(roomID, userID, token);
   });
 
+  btnInvite.addEventListener('click', function (event) {
+    event.stopPropagation();
+    copyInvite();
+  });
+
+  if (hostMuteTipClose) {
+    hostMuteTipClose.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissHostMuteTip();
+    });
+  }
+
   var pipDrag = null;
   document.addEventListener('pointerdown', function (event) {
     var tile = event.target.closest('.pip-float');
-    if (!tile || !session || event.target.closest('.tile-pin')) return;
+    if (!tile || !session || event.target.closest('.tile-pin, .tile-rail')) return;
     var rect = tile.getBoundingClientRect();
     pipDrag = {
       pointer: event.pointerId,
@@ -3441,6 +4283,10 @@
   });
 
   btnLeave.addEventListener('click', function () {
+    if (session && session.joined && session.recordingUserID && isSessionHost()) {
+      showToast('正在录制，请先停止再离开');
+      return;
+    }
     leaveMeeting('');
   });
 
@@ -3581,7 +4427,7 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop')) return;
+    if (event.target.closest('.meeting-top, .host-mute-tip, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {
@@ -3737,13 +4583,17 @@
     });
   });
 
-  /* 页面被关掉时主动 leave，让服务端立刻释放座位，而不是等读超时。 */
-  /* Leaving on unload releases the Seat immediately instead of waiting for the read
-     timeout to expire. */
+  /* 页面被关掉时主动 leave，让服务端立刻释放座位，而不是等读超时。
+     Host 正在录别人时不发这条：按钮路径会被拒绝，真正的离开是套接字断开，
+     Host 传给下一位，下一位还能停止这路录制。 */
+  /* Leaving on unload releases the Seat immediately instead of waiting for the
+     read timeout. A Host who is recording someone else does not send it: the
+     button path would be refused. The socket drop is the departure, Host
+     passes on, and the next Host can still stop that recording. */
   window.addEventListener('pagehide', function () {
-    if (session && session.ws && session.ws.readyState === WebSocket.OPEN && session.joined) {
-      try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }
-    }
+    if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN || !session.joined) return;
+    if (session.recordingUserID && isSessionHost()) return;
+    try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }
   });
 
   revalidate();

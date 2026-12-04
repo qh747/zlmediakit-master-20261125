@@ -12,16 +12,25 @@ import "github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/l
 // WebSocket method names. Every inbound and outbound frame names itself in its
 // "method" field.
 const (
-	MethodJoin       = "join"
-	MethodOffer      = "offer"
-	MethodLeave      = "leave"
-	MethodPing       = "ping"
-	MethodJoinAccept = "join_accept"
-	MethodJoinReject = "join_reject"
-	MethodAnswer     = "answer"
-	MethodSeatUpdate = "seat_update"
-	MethodError      = "error"
-	MethodPong       = "pong"
+	MethodJoin         = "join"
+	MethodOffer        = "offer"
+	MethodLeave        = "leave"
+	MethodTransferHost = "transfer_host"
+	// MethodPublishState is the Member's latest mic/camera self-report. The
+	// DataChannel state frame never reaches this process, and a new
+	// DataChannel kind is not added. The client sends this when it broadcasts
+	// that state.
+	MethodPublishState = "publish_state"
+	MethodRecordStart  = "record_start"
+	MethodRecordStop   = "record_stop"
+	MethodHostMute     = "host_mute"
+	MethodPing         = "ping"
+	MethodJoinAccept   = "join_accept"
+	MethodJoinReject   = "join_reject"
+	MethodAnswer       = "answer"
+	MethodSeatUpdate   = "seat_update"
+	MethodError        = "error"
+	MethodPong         = "pong"
 )
 
 // Error codes carried in join_reject and error messages. The strings are wire
@@ -50,11 +59,27 @@ const (
 	// (negotiation, binding, or a structurally wrong answer). The reason
 	// carries the media plane's message when there is one.
 	ErrCodeZLMError = "ZLM_ERROR"
-	// ErrCodeAuthFailed rejects a join whose token does not match the
-	// deployment's room password. A missing token and a wrong one share this
-	// code and one reason: distinguishing them would tell an unauthenticated
-	// client whether it guessed the shape of the check.
+	// ErrCodeAuthFailed rejects a join whose token does not match the Room's
+	// password. A missing token and a wrong one share this code and one
+	// reason: distinguishing them would tell an unauthenticated client which
+	// check failed. Creating a Room with an empty or illegal token is
+	// ErrCodeInvalidArgument instead: there is no password to mismatch yet.
 	ErrCodeAuthFailed = "AUTH_FAILED"
+	// ErrCodeNotHost rejects a Host-only action (transfer, host_mute, or
+	// record) from a Member who is not the Host.
+	ErrCodeNotHost = "NOT_HOST"
+	// ErrCodeRecordingBusy rejects a second start while the Room already has
+	// one recording.
+	ErrCodeRecordingBusy = "RECORDING_BUSY"
+	// ErrCodeRecordingGate rejects a start whose target Seat is unresolved or
+	// whose latest self-report does not have both mic and camera unmuted.
+	ErrCodeRecordingGate = "RECORDING_GATE"
+	// ErrCodeRecordingDisabled rejects a start the media plane refused because
+	// recording is disabled. It is not a silent success.
+	ErrCodeRecordingDisabled = "RECORDING_DISABLED"
+	// ErrCodeLeaveBlocked rejects an explicit leave from the Host while a
+	// recording is active. Disconnect still leaves.
+	ErrCodeLeaveBlocked = "LEAVE_BLOCKED"
 )
 
 // ClientMessage is the inbound envelope: method-specific fields are read from
@@ -65,10 +90,21 @@ type ClientMessage struct {
 	TransactionID string `json:"transaction_id,omitempty"`
 	RoomID        string `json:"room_id,omitempty"`
 	UserID        string `json:"user_id,omitempty"`
-	// Token is the room password on join. Absent means empty, which is what a
-	// client on an unprotected deployment sends.
+	// Token is the Room password on join. The first successful join writes it
+	// onto the Room. Absent means empty, which cannot create a Room and cannot
+	// enter an existing one.
 	Token string `json:"token,omitempty"`
 	SDP   string `json:"sdp,omitempty"`
+	// AudioMuted and VideoMuted are publish_state. Pointers so a missing
+	// field is not treated as unmuted. record_start does not send them.
+	// There is no secret field: the media-plane API secret stays on the server.
+	AudioMuted *bool `json:"audio_muted,omitempty"`
+	VideoMuted *bool `json:"video_muted,omitempty"`
+	// MuteAudio and MuteVideo select tracks on host_mute. Other methods ignore
+	// them. A host_mute that names neither is rejected rather than treated as
+	// a clear: the target lifts Host-muted from their own dock.
+	MuteAudio bool `json:"audio,omitempty"`
+	MuteVideo bool `json:"video,omitempty"`
 }
 
 // Header is shared by every outbound message and carries the transaction_id
@@ -122,4 +158,15 @@ type Answer struct {
 // Pong answers a ping.
 type Pong struct {
 	Header
+}
+
+// HostMute is the relay a target Member receives. Audio and Video are explicit
+// even when false, so a video-only mute is not mistaken for both. Signaling
+// does not store the mute and does not fan it out: the target's own state
+// report is what the rest of the Room sees.
+type HostMute struct {
+	Header
+	UserID string `json:"user_id"`
+	Audio  bool   `json:"audio"`
+	Video  bool   `json:"video"`
 }

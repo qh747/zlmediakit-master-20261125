@@ -7,6 +7,7 @@ package room
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -40,6 +41,11 @@ type Member struct {
 	TransportID string
 	Token       string
 	Resolved    bool // Seat Resolution: true once the Occupant's MediaSource has registered (hook-written; default false)
+	// audioMuted and videoMuted are the latest publish_state self-report.
+	// nil means this Member has not reported yet. A missing report is not
+	// "unmuted": recording refuses the target until both are present and false.
+	audioMuted *bool
+	videoMuted *bool
 }
 
 // Room is one conference: a pool of MaxPeers Seats numbered from 1. The last
@@ -47,10 +53,26 @@ type Member struct {
 type Room struct {
 	id       string
 	maxPeers int
+	// password is the Room password, written once from the creating Member's
+	// join token before the Room is published. It is not Member.Token: that
+	// field is the media-plane delete token.
+	password string
 
-	// mu guards members. Lock order is always registry mu, then room mu.
+	// mu guards members, password, joinOrder, hostUserID, recordingUserID, and
+	// each Member's publish_state flags. Lock order is always registry mu,
+	// then room mu.
 	mu      sync.Mutex
 	members map[string]*Member // keyed by user_id
+	// joinOrder is user_ids in the order they joined. Seat numbers are the
+	// lowest free integer and are reused, so they are not this order.
+	// Takeover does not append: the Member is already in the list.
+	joinOrder []string
+	// hostUserID is the Room's one Host. Empty when the Room has no Member.
+	// Takeover keeps it, because Takeover does not remove the Member.
+	hostUserID string
+	// recordingUserID is the one uplink being recorded, or empty. Takeover
+	// does not clear it: the Member stays in the Room.
+	recordingUserID string
 }
 
 // Registry maps room_id to Room. The registry lock guards the map; each Room
@@ -68,11 +90,22 @@ func NewRegistry(maxPeers int) *Registry {
 	return &Registry{rooms: make(map[string]*Room), maxPeers: maxPeers}
 }
 
-// Join adds userID to the Room, creating the Room when it does not exist. An
-// empty roomID asks for a generated one, which is returned. The returned
-// Layout is the Member's Uplink plus every Seat but their own. A rejected join
-// leaves the Room untouched.
-func (reg *Registry) Join(roomID, userID string) (string, layout.Layout, error) {
+// Join adds userID to the Room, creating the Room when it does not exist.
+// The creating Member's token is stored as that Room's password. A later join
+// of the same room_id, including one whose userID is already a Member, is
+// compared against that password in constant time and rejected without
+// touching membership when it does not match. Two creates of one new room_id
+// share this lock, so the later one authenticates against the password the
+// earlier one wrote. An empty roomID asks for a generated one, which is
+// returned. The returned Layout is the Member's Uplink plus every Seat but
+// their own.
+//
+// When userID is already a Member and the token matches, Join returns
+// ErrCodeDuplicateUser and does not move the Seat. The signaling path turns
+// that into takeover. A mismatched token is ErrCodeAuthFailed even when the
+// user_id is already taken, so a wrong guess cannot tell "no such member"
+// from "wrong password".
+func (reg *Registry) Join(roomID, userID, token string) (string, layout.Layout, error) {
 	if roomID != "" {
 		if err := validateRoomID(roomID); err != nil {
 			return "", layout.Layout{}, err
@@ -86,19 +119,47 @@ func (reg *Registry) Join(roomID, userID string) (string, layout.Layout, error) 
 	defer reg.mu.Unlock()
 
 	id := roomID
+	var r *Room
+	if id != "" {
+		r = reg.rooms[id]
+	}
+	if r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if subtle.ConstantTimeCompare([]byte(r.password), []byte(token)) != 1 {
+			return "", layout.Layout{}, &JoinError{
+				Code:   protocol.ErrCodeAuthFailed,
+				Reason: passwordMismatchReason,
+			}
+		}
+		seat, err := r.joinLocked(userID)
+		if err != nil {
+			return "", layout.Layout{}, err
+		}
+		return id, layout.Build(r.maxPeers, seat), nil
+	}
+
+	if err := validateRoomPassword(token); err != nil {
+		return "", layout.Layout{}, err
+	}
 	if id == "" {
 		id = reg.generateRoomIDLocked()
 	}
-	r := reg.rooms[id]
-	if r == nil {
-		r = &Room{id: id, maxPeers: reg.maxPeers, members: make(map[string]*Member)}
-		reg.rooms[id] = r
+	r = &Room{
+		id:       id,
+		maxPeers: reg.maxPeers,
+		password: token,
+		members:  make(map[string]*Member),
 	}
+	reg.rooms[id] = r
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	seat, err := r.joinLocked(userID)
 	if err != nil {
+		// A brand-new Room has no Member yet, so this is a capacity refusal
+		// that must not leave an empty Room behind.
+		delete(reg.rooms, id)
 		return "", layout.Layout{}, err
 	}
 	return id, layout.Build(r.maxPeers, seat), nil
@@ -187,40 +248,226 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 	ev := &LeaveEvent{
 		TransportID: me.TransportID,
 		Token:       me.Token,
-		MaxPeers:    r.maxPeers,
-		Seats:       make(map[int]SeatState, len(r.members)),
 	}
-	delete(r.members, userID)
-	for _, m := range r.membersBySeatLocked() {
-		ev.Seats[m.Seat] = SeatState{UserID: m.UserID, Resolved: m.Resolved}
-		ev.Members = append(ev.Members, MemberState{UserID: m.UserID, Seat: m.Seat, TransportID: m.TransportID})
+	if r.removeMemberLocked(userID) {
+		// The departed Member was the recording target. The caller stops
+		// that uplink before deleting the transport: stopRecord looks the
+		// source up, and deleting first can make the media plane say the
+		// stream is already gone.
+		ev.StopRecordUserID = userID
 	}
+	snap := r.snapshotLocked()
 	if len(r.members) == 0 {
 		delete(reg.rooms, roomID)
 		ev.RoomGone = true
+		snap.HostUserID = ""
+		snap.RecordingUserID = ""
 	}
+	ev.Snapshot = *snap
 	return ev
+}
+
+// TransferHost moves Host from callerID to targetID. The caller must be the
+// current Host and the target must be a different Member still in the Room.
+// The returned snapshot is what every client is then sent.
+func (reg *Registry) TransferHost(roomID, callerID, targetID string) (*Snapshot, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireHostLocked(callerID, "only the Host can transfer Host"); err != nil {
+		return nil, err
+	}
+	if targetID == "" || targetID == callerID || r.members[targetID] == nil {
+		return nil, &JoinError{
+			Code:   protocol.ErrCodeInvalidArgument,
+			Reason: "transfer target must be another Member in the Room",
+		}
+	}
+	r.hostUserID = targetID
+	return r.snapshotLocked(), nil
+}
+
+// ReportPublishState stores the Member's latest mic/camera self-report. The
+// caller is the session's own user id; a frame cannot report someone else.
+func (reg *Registry) ReportPublishState(roomID, userID string, audioMuted, videoMuted bool) error {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[userID]
+	if m == nil {
+		return &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("user %q is not in room %q", userID, roomID)}
+	}
+	m.audioMuted = &audioMuted
+	m.videoMuted = &videoMuted
+	return nil
+}
+
+// BeginRecording reserves the Room's one recording slot for targetID when the
+// caller is Host and the target can actually be recorded. The media call
+// happens after this returns; Abort it with EndRecording if that call fails.
+func (reg *Registry) BeginRecording(roomID, callerID, targetID string) (*Snapshot, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireHostLocked(callerID, "only the Host can record"); err != nil {
+		return nil, err
+	}
+	if r.recordingUserID != "" {
+		return nil, &JoinError{Code: protocol.ErrCodeRecordingBusy, Reason: "the Room already has a recording"}
+	}
+	target := r.members[targetID]
+	if targetID == "" || target == nil {
+		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "record target must be a Member in the Room"}
+	}
+	if !target.Resolved {
+		return nil, &JoinError{Code: protocol.ErrCodeRecordingGate, Reason: "the target Seat is not resolved"}
+	}
+	if target.audioMuted == nil || target.videoMuted == nil || *target.audioMuted || *target.videoMuted {
+		return nil, &JoinError{Code: protocol.ErrCodeRecordingGate, Reason: "the target mic and camera must both be unmuted"}
+	}
+	r.recordingUserID = targetID
+	return r.snapshotLocked(), nil
+}
+
+// RecordingTarget reports the active recording's user id. The caller must be
+// Host. An idle Room is an invalid argument, not a silent success.
+func (reg *Registry) RecordingTarget(roomID, callerID string) (string, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.requireHostLocked(callerID, "only the Host can record"); err != nil {
+		return "", err
+	}
+	if r.recordingUserID == "" {
+		return "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "the Room has no recording"}
+	}
+	return r.recordingUserID, nil
+}
+
+// EndRecording clears the slot when it still names targetID and returns the
+// snapshot to broadcast. A nil snapshot means the Room is already gone.
+func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if targetID != "" && r.recordingUserID == targetID {
+		r.recordingUserID = ""
+	}
+	return r.snapshotLocked()
+}
+
+// RecordingBlocksLeave reports whether an explicit leave from userID must be
+// refused. That is only the current Host, and only while a recording is active.
+// A dropped socket does not consult this. The Member is already gone, so leave
+// still removes them and passes Host to the next Member. The recording of
+// someone else keeps running, and that next Host is the one who can stop it.
+func (reg *Registry) RecordingBlocksLeave(roomID, userID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hostUserID == userID && r.members[userID] != nil && r.recordingUserID != ""
 }
 
 // MaxPeers reports the Seat count every Room in the registry holds.
 func (reg *Registry) MaxPeers() int { return reg.maxPeers }
 
-func (r *Room) joinLocked(userID string) (int, error) {
-	if len(r.members) >= r.maxPeers {
-		return 0, &JoinError{
-			Code:   protocol.ErrCodeRoomFull,
-			Reason: fmt.Sprintf("room %q is full at %d members", r.id, r.maxPeers),
-		}
+// requireHostLocked rejects a caller who is not the current Host. The caller
+// holds r.mu.
+func (r *Room) requireHostLocked(callerID, reason string) error {
+	if r.members[callerID] == nil || r.hostUserID != callerID {
+		return &JoinError{Code: protocol.ErrCodeNotHost, Reason: reason}
 	}
+	return nil
+}
+
+func (r *Room) joinLocked(userID string) (int, error) {
+	// Duplicate before capacity: a Member reconnecting into a full Room is
+	// takeover, not a refusal. The password was already checked by Join.
 	if _, ok := r.members[userID]; ok {
 		return 0, &JoinError{
 			Code:   protocol.ErrCodeDuplicateUser,
 			Reason: fmt.Sprintf("user %q is already in room %q", userID, r.id),
 		}
 	}
+	if len(r.members) >= r.maxPeers {
+		return 0, &JoinError{
+			Code:   protocol.ErrCodeRoomFull,
+			Reason: fmt.Sprintf("room %q is full at %d members", r.id, r.maxPeers),
+		}
+	}
 	seat := r.lowestFreeSeatLocked()
+	// The first Member of an empty Room is its Host. A later Member does not
+	// move it; leave and transfer do.
+	if len(r.members) == 0 {
+		r.hostUserID = userID
+	}
 	r.members[userID] = &Member{UserID: userID, Seat: seat}
+	r.joinOrder = append(r.joinOrder, userID)
 	return seat, nil
+}
+
+// removeMemberLocked drops userID from membership and from the join order.
+// If they were Host, Host passes to the next user_id still in joinOrder.
+// An empty Room has no Host. Seat numbers are not consulted: a reused lower
+// Seat belongs to whoever joined later, and that person does not jump the queue.
+// It also reports whether that Member was the recording target. The slot is
+// cleared when they were, so the caller can stopRecord that uplink.
+func (r *Room) removeMemberLocked(userID string) (wasRecordingTarget bool) {
+	if r.recordingUserID != "" && r.recordingUserID == userID {
+		r.recordingUserID = ""
+		wasRecordingTarget = true
+	}
+	delete(r.members, userID)
+	kept := make([]string, 0, len(r.joinOrder))
+	for _, id := range r.joinOrder {
+		if id != userID {
+			kept = append(kept, id)
+		}
+	}
+	r.joinOrder = kept
+	if len(r.members) == 0 {
+		r.hostUserID = ""
+		r.recordingUserID = ""
+		return wasRecordingTarget
+	}
+	if _, still := r.members[r.hostUserID]; !still {
+		if len(r.joinOrder) == 0 {
+			r.hostUserID = ""
+			return wasRecordingTarget
+		}
+		r.hostUserID = r.joinOrder[0]
+	}
+	return wasRecordingTarget
 }
 
 // lowestFreeSeatLocked picks the lowest free Seat, so that a Seat released by
@@ -284,9 +531,22 @@ func (r *Room) memberStatesLocked() []MemberState {
 // Snapshot is one Room's post-transition state, the input every seat_update
 // fan-out is computed from.
 type Snapshot struct {
-	MaxPeers int
-	Seats    map[int]SeatState
-	Members  []MemberState
+	MaxPeers        int
+	Seats           map[int]SeatState
+	Members         []MemberState
+	HostUserID      string
+	RecordingUserID string
+}
+
+// snapshotLocked copies the Room's fan-out state. The caller holds r.mu.
+func (r *Room) snapshotLocked() *Snapshot {
+	return &Snapshot{
+		MaxPeers:        r.maxPeers,
+		Seats:           r.seatStatesLocked(),
+		Members:         r.memberStatesLocked(),
+		HostUserID:      r.hostUserID,
+		RecordingUserID: r.recordingUserID,
+	}
 }
 
 // RoomState returns the Room's current table state for a fan-out, or nil when
@@ -301,11 +561,7 @@ func (reg *Registry) RoomState(roomID string) *Snapshot {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return &Snapshot{
-		MaxPeers: r.maxPeers,
-		Seats:    r.seatStatesLocked(),
-		Members:  r.memberStatesLocked(),
-	}
+	return r.snapshotLocked()
 }
 
 // SetResolution flips one Member's Seat Resolution state and returns the Room's
@@ -327,11 +583,7 @@ func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapsh
 		return nil
 	}
 	m.Resolved = resolved
-	return &Snapshot{
-		MaxPeers: r.maxPeers,
-		Seats:    r.seatStatesLocked(),
-		Members:  r.memberStatesLocked(),
-	}
+	return r.snapshotLocked()
 }
 
 // PlannedBind is one Member's whole Seat table in the bind plan.
@@ -422,7 +674,10 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.members[userID]; ok {
-		delete(r.members, userID)
+		// Same departure rules as Leave: a rolled-back Host passes to the
+		// next Member still in join order, and the last Member clears Host
+		// by destroying the Room.
+		r.removeMemberLocked(userID)
 		if len(r.members) == 0 {
 			delete(reg.rooms, roomID)
 			return nil
@@ -462,7 +717,49 @@ func (reg *Registry) generateRoomIDLocked() string {
 // IDPattern is the permitted character set for room_id and user_id: letters,
 // digits, '-' and '_' only, so they stay valid URL path segments (and valid
 // directory names if recording is ever enabled).
+//
+// The Room password does not use this pattern. '-' and '_' are legal in ids
+// and forbidden in passwords.
 var IDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+const (
+	minRoomPasswordLen = 4
+	maxRoomPasswordLen = 32
+	// passwordMismatchReason is the only reason a token that does not match an
+	// existing Room gets. Wrong, missing, and out-of-charset tokens share it.
+	passwordMismatchReason = "room password is missing or incorrect"
+	passwordFormatReason   = "room password must be 4-32 letters or digits"
+)
+
+// validateRoomPassword rejects a token that must not be stored as a new Room's
+// password. An existing Room does not use this: any non-match is
+// passwordMismatchReason, including tokens this function would reject.
+func validateRoomPassword(token string) error {
+	if validRoomPassword(token) {
+		return nil
+	}
+	return &JoinError{
+		Code:   protocol.ErrCodeInvalidArgument,
+		Reason: passwordFormatReason,
+	}
+}
+
+func validRoomPassword(token string) bool {
+	if len(token) < minRoomPasswordLen || len(token) > maxRoomPasswordLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 func validateRoomID(roomID string) error {
 	if strings.Contains(roomID, "/") {

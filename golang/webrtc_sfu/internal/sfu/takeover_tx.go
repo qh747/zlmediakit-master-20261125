@@ -55,7 +55,7 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 		// The Room forgot the Member (a restart hook, or the last other
 		// Member leaving): fall back to a fresh join rather than answering
 		// with a Layout that is not there.
-		roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
+		roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID, msg.Token)
 		if err != nil {
 			s.rejectJoin(msg, err)
 			return

@@ -11,6 +11,10 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
 )
 
+// roomTestToken is the Room password every direct Join in this file carries.
+// Empty no longer creates an open Room.
+const roomTestToken = "testpass1"
+
 // roomStep is one registry operation and the Member's Seat as revealed by the
 // hole in their Layout, plus the error code when rejected.
 type roomStep struct {
@@ -27,7 +31,7 @@ func runRoomSteps(t *testing.T, maxPeers int, steps []roomStep) {
 	for i, s := range steps {
 		switch s.kind {
 		case "join":
-			_, l, err := reg.Join(roomID, s.user)
+			_, l, err := reg.Join(roomID, s.user, roomTestToken)
 			if s.wantErr != "" {
 				je, ok := err.(*JoinError)
 				if !ok {
@@ -147,7 +151,7 @@ func TestRoomSeatAllocation(t *testing.T) {
 
 func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
 	reg := NewRegistry(3)
-	_, alice, err := reg.Join("room-a", "alice")
+	_, alice, err := reg.Join("room-a", "alice", roomTestToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +184,7 @@ func TestJoinGeneratesRoomID(t *testing.T) {
 	reg := NewRegistry(3)
 	generated := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-	id1, layout1, err := reg.Join("", "alice")
+	id1, layout1, err := reg.Join("", "alice", roomTestToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +196,7 @@ func TestJoinGeneratesRoomID(t *testing.T) {
 	}
 
 	// A second room-less join gets its own generated room, not alice's.
-	id2, _, err := reg.Join("", "bob")
+	id2, _, err := reg.Join("", "bob", roomTestToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +205,7 @@ func TestJoinGeneratesRoomID(t *testing.T) {
 	}
 
 	// The returned id addresses the generated room.
-	_, layout3, err := reg.Join(id1, "carol")
+	_, layout3, err := reg.Join(id1, "carol", roomTestToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +232,7 @@ func TestJoinRejectsBadIDs(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			reg := NewRegistry(3)
-			_, _, err := reg.Join(c.roomID, c.userID)
+			_, _, err := reg.Join(c.roomID, c.userID, roomTestToken)
 			je, ok := err.(*JoinError)
 			if !ok {
 				t.Fatalf("err = %v (%T), want JoinError", err, err)
@@ -250,7 +254,7 @@ func TestConcurrentJoinsGetDistinctSeats(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, layouts[i], errs[i] = reg.Join("room-a", "user-"+strconv.Itoa(i))
+			_, layouts[i], errs[i] = reg.Join("room-a", "user-"+strconv.Itoa(i), roomTestToken)
 		}(i)
 	}
 	wg.Wait()
@@ -275,12 +279,12 @@ func TestPublishGateVerdicts(t *testing.T) {
 	reg := NewRegistry(2)
 	// room-a keeps a spare Seat, so an undeclared user is rejected for being
 	// undeclared rather than for capacity.
-	if _, _, err := reg.Join("room-a", "alice"); err != nil {
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
 		t.Fatal(err)
 	}
 	// room-b is full, so any further publisher could never fit.
 	for _, user := range []string{"bob", "carol"} {
-		if _, _, err := reg.Join("room-b", user); err != nil {
+		if _, _, err := reg.Join("room-b", user, roomTestToken); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -312,10 +316,10 @@ func TestPublishGateVerdicts(t *testing.T) {
 
 func TestClearDropsEveryRoom(t *testing.T) {
 	reg := NewRegistry(3)
-	if _, _, err := reg.Join("room-a", "alice"); err != nil {
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := reg.Join("room-b", "bob"); err != nil {
+	if _, _, err := reg.Join("room-b", "bob", roomTestToken); err != nil {
 		t.Fatal(err)
 	}
 	if got := reg.Len(); got != 2 {

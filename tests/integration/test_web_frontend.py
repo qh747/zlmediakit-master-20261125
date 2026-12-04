@@ -36,8 +36,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Fixed credentials: the assertions name the exact strings the UI must show.
 ROOM_ID = "e2e-room"
 USER_ID = "e2e-user"
-ROOM_PASSWORD = "e2e-pass"
-WRONG_PASSWORD = "wrong-pass"
+ROOM_PASSWORD = "e2epass"
+WRONG_PASSWORD = "wrongpass"
 
 # Max peers 2 keeps the offer small: this test is about the browser seam, not
 # about occupancy, which the Go suite already covers.
@@ -223,7 +223,9 @@ class Stack:
             addr="127.0.0.1:%d" % self.signal_port,
             media_url="http://127.0.0.1:%d" % self.media_port,
             max_peers=str(self.max_peers),
-            room_password=ROOM_PASSWORD,
+            # Not the join token. The ini key must not gate; the Room password
+            # is the token the creating Member sends.
+            room_password="not-the-token",
             www=str(ROOT / "www" / "webrtc_sfu"),
             log_dir=str(self.work / "log" / "sfu"),
         ))
@@ -269,13 +271,23 @@ async def fill_join_form(page, room, user, token):
     await page.fill("#join-token", token)
 
 
-async def test_wrong_password_stays_on_join_screen(page, stack):
+async def test_wrong_password_stays_on_join_screen(page, stack, context, _browser):
     """Assertion 1: a wrong password stops on the join screen with the matching text.
 
     The point is that it does *not* enter the meeting screen. A rejection that
     swapped screens and then bounced back would still be a bug the user sees as a
     flicker, so the meeting screen is asserted hidden, not merely left.
+
+    A wrong token only exists once someone has created the Room. The holder stays
+    in the meeting so this attempt is a join, not a create with a different password.
     """
+    holder = await context.new_page()
+    await holder.goto(stack.page_url)
+    await holder.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(holder, ROOM_ID, USER_ID + "-hold", ROOM_PASSWORD)
+    await holder.click("#join-submit")
+    await holder.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
     await fill_join_form(page, ROOM_ID, USER_ID, WRONG_PASSWORD)
@@ -296,6 +308,64 @@ async def test_wrong_password_stays_on_join_screen(page, stack):
     # say so, and a test that pins unspecified behaviour makes the next change
     # harder for no gain.
     print("ok wrong password stays on the join screen with %r" % status, flush=True)
+
+
+async def test_host_record_hooks(page, stack):
+    """The host-record hooks are part of the browser seam.
+
+    Password eye, one-click invite, and the Host-muted tip are observable
+    through __sfuTestJoinForm, __sfuTestInvite, and __sfuTestHostMute.
+    """
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+
+    form = await page.evaluate("() => window.__sfuTestJoinForm()")
+    assert form["tokenType"] == "password", form
+    assert form["tokenPlaceholder"] == "字母或数字", form
+    assert form["tokenShown"] is False, form
+    assert form["inviteOnJoin"] is False, form
+    assert form["submitText"] == "加入会议", form
+
+    await page.click("#join-token-eye")
+    shown = await page.evaluate("() => window.__sfuTestJoinForm()")
+    assert shown["tokenShown"] is True, shown
+    assert shown["tokenType"] == "text", shown
+
+    room = "e2e-hooks"
+    user = "e2e-hooks"
+    token = "hookpass1"
+    await fill_join_form(page, room, user, token)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_selector(".host-badge", timeout=30000)
+    badges = await page.eval_on_selector_all(
+        ".host-badge", "els => els.map(e => e.textContent)")
+    assert badges and all(text == "主持" for text in badges), badges
+
+    await page.click("#btn-invite")
+    await page.wait_for_function(
+        "() => { const h = window.__sfuTestInvite(); return !!(h && h.url && h.toast); }",
+        timeout=5000)
+    invite = await page.evaluate("() => window.__sfuTestInvite()")
+    assert invite["popover"] is False, invite
+    assert ("room=" + room) in invite["url"], invite
+    assert token in invite["url"], invite
+    assert "邀请链接已复制" in invite["toast"], invite
+
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+    probe = await page.evaluate(
+        "() => window.__sfuTestHostMute({action:'apply', audio:true, video:false})")
+    assert probe["tipVisible"] is True, probe
+    assert probe["tipText"].startswith("Host 已禁止你的麦克风"), probe
+    assert "主持人" not in probe["tipText"], probe
+    assert probe["hostMutedAudio"] is True, probe
+    assert probe["invitePopover"] is False, probe
+
+    dismissed = await page.evaluate("() => window.__sfuTestHostMute({action:'dismiss'})")
+    assert dismissed["tipVisible"] is False, dismissed
+    assert dismissed["tipText"] == "", dismissed
+    print("ok host-record hooks", flush=True)
 
 
 async def test_correct_password_enters_with_one_local_preview(page, stack):
@@ -1180,8 +1250,8 @@ async def test_the_sidebar_lists_the_members(page, stack):
     """Assertion: the column on the right lists the Members, with their mute state.
 
     The list is read-only, so what it has to show is the name, the mute state and a marker
-    for the local one. It must not invent a "host" or a "sharing" marker: the model has
-    neither concept.
+    for the local one. A Host badge follows the snapshot and is not invented for a Seat
+    this page fabricated. There is still no screen-sharing marker.
     """
     await join_as(page, stack, USER_ID + "-sidebar")
     await seed_seats(page, ["801", "802"])
@@ -1200,12 +1270,17 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert "u801" in names and "u802" in names, \
         "both remote Members are listed: %r" % (state,)
 
-    # 列表里不出现「主持」与「共享屏幕」：模型里没有这两个概念，写上去是假信息。
-    # The list carries no "host" and no "sharing" marker: the model has neither concept,
-    # so showing them would be inventing information.
+    # 主持徽标只属于快照点名的 Host。这里的远端座位是页面自己塞进去的，没有 host_user_id，
+    # 不能带徽标。共享屏幕仍然没有。
+    # The Host badge belongs only to the Host named by the snapshot. The remote Seats
+    # here were fabricated by the page and carry no host_user_id, so they get no badge.
+    # There is still no screen-sharing marker.
     for row in state["rows"]:
-        assert "主持" not in row["text"], "no invented host badge: %r" % (state,)
         assert "共享" not in row["text"], "no invented sharing badge: %r" % (state,)
+        assert "cameraOff" in row, "each row reports the camera: %r" % (state,)
+        if row["id"] != "local":
+            assert not row.get("host"), "a fabricated Seat is not Host: %r" % (state,)
+            assert "主持" not in row["text"], "a fabricated Seat has no Host badge: %r" % (state,)
 
     # 网络质量也在列表里。流还没到时档位是「未知」，不是「差」——所以断言的是「有一档」，
     # 不是某一档。
@@ -2351,6 +2426,7 @@ async def run(media_binary, signaling_binary, headless):
                     # every single-page test to accept arguments it never uses.
                     for test in (
                         test_wrong_password_stays_on_join_screen,
+                        test_host_record_hooks,
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,
                         test_second_joiner_appears_on_first,

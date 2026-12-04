@@ -23,8 +23,8 @@ type MemberState struct {
 }
 
 // LeaveEvent is one departure's fan-out plan, produced by the registry under
-// its locks: the deleted transport's credentials plus the post-leave Room
-// state the fan-out is computed from.
+// its locks: the deleted transport's credentials plus the post-leave Snapshot
+// every seat_update is built from.
 type LeaveEvent struct {
 	// TransportID and Token are the credentials retained at join for
 	// DELETE /index/api/delete_webrtc. Both are empty when the Member never
@@ -33,14 +33,14 @@ type LeaveEvent struct {
 	Token       string
 
 	RoomGone bool // the departing Member was the Room's last
-	MaxPeers int
-	// Seats is the post-leave state of every occupied Seat, keyed by Seat
-	// number. A freed Seat is simply absent, so the rebuilt table carries
-	// its declaration cleared.
-	Seats map[int]SeatState
-	// Members are the remaining Members in Seat order, the fan-out's
-	// recipients.
-	Members []MemberState
+	// StopRecordUserID is the departed Member when they were the recording
+	// target. The caller issues stopRecord for that uplink. Empty means this
+	// departure does not stop a recording.
+	StopRecordUserID string
+	// Snapshot is the Room after this departure. HostUserID is empty when
+	// the Room is gone: an empty Room has no Host. RecordingUserID is the
+	// uplink still being recorded, empty when this departure stopped it.
+	Snapshot
 }
 
 // BuildSeatTable turns a Member's Layout plus the Room's occupancy into the

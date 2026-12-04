@@ -311,4 +311,36 @@ Daily.co、Whereby、Around、Discord、Google Meet 的内部实现**没读**。
 可用的搜索引擎（cn.bing.com）对 UI/CSS 类查询返回的结果很弱。
 这些产品的情况属于一般性了解，**没有在本次调研中核实，不要当结论用**。
 
+## 第四轮：Host / 口令 / 录制 UI
+
+原型：
+
+- [`prototype-host-record.html`](prototype-host-record.html) — 主机交互与入会（三套结构）
+- [`prototype-host-record-c-rows.html`](prototype-host-record-c-rows.html) — C 底下的参会者单行
+- [`prototype-host-record-preview.html`](prototype-host-record-preview.html) — 录制完成预览落点
+
+### 在试的问题
+
+规划落地后前端新增：Room 口令眼睛与复制链接、Host 禁麦镜/转让/录制、参会者单行状态、录制完成预览。要定的是**结构**，不是配色。
+
+### 选择
+
+| 面 | 选定 | 含义 |
+| --- | --- | --- |
+| 主机交互 | **C**（`prototype-host-record`） | 悬停 Tile 出操作轨；录制中顶部胶囊 |
+| 录制预览 | **B**（`prototype-host-record-preview`） | 预览嵌在 **Sidebar 底部托盘**，窗格区零遮挡；禁止全屏遮罩 |
+| 参会者行 | **A 尾簇紧挨**（`prototype-people-row-bars`） | 单行：左主持徽标+名+「你」；右 〔麦〕〔摄〕〔信号格〕；质量用现网 `SfuQuality.iconFor`，不用圆点 |
+| 入会 / 链接 | **会中链接 B**（`prototype-join-link-in-meeting`） | 入会：口令眼睛；口令 placeholder **「字母或数字」**（无 `-`/`_`，与规划 charset 一致）；**无**链接；加入按钮不变。会中：顶栏链接图标 + 弹出复制 |
+| Host-muted | **B 改：标题下临时条**（`prototype-host-muted`） | 风格近 toast/B：在会议标题下方出临时提示，数秒后消失；带关闭；**不**常驻。恢复仍靠自己开麦/开摄 |
+
+### 对实现的连带结论
+
+- Host 的录制 / 禁麦 / 禁摄 / 转让 **不进** Sidebar 行内按钮；列表只读状态，动作在 Tile rail。
+- 预览关闭后托盘消失，Sidebar 参会者列表收回高度；下载与关闭都在托盘内。
+- 录制中顶栏/胶囊「正在录制」与预览托盘互斥：停录后胶囊消失、托盘出现。
+- 房间链接只在会议屏提供；入会屏不出现链接 UI。
+
+本轮的 HTML 原型（`prototype-host-record.html`、`prototype-host-record-c-rows.html`、`prototype-host-record-preview.html`、`prototype-people-row-bars.html`、`prototype-join-password-link.html`、`prototype-join-link-in-meeting.html`、`prototype-host-muted.html`）在功能落地后已删除。上表仍是结构结论。会中「链接」落地时改成点击即复制，不再使用弹出层。
+
+
 

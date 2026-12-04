@@ -73,7 +73,14 @@ func writeMsg(t *testing.T, conn *websocket.Conn, v any) {
 // readMsg reads one JSON text frame into v, failing the test after 2s.
 func readMsg(t *testing.T, conn *websocket.Conn, v any) {
 	t.Helper()
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	readMsgWithin(t, conn, v, 2*time.Second)
+}
+
+// readMsgWithin is readMsg with an explicit deadline. A frame that is only
+// sent once a multi-second budget ends needs a deadline longer than that budget.
+func readMsgWithin(t *testing.T, conn *websocket.Conn, v any, d time.Duration) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(d))
 	if err := conn.ReadJSON(v); err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -117,8 +124,17 @@ func collectUntilPong(t *testing.T, conn *websocket.Conn, txn string) []json.Raw
 	}
 }
 
+// defaultTestToken is the Room password every helper join carries. Empty no
+// longer means "no password": the first Member writes this token onto the
+// Room and later Members must match it.
+const defaultTestToken = "testpass1"
+
 func joinMsg(txn, roomID, userID string) map[string]any {
-	m := map[string]any{"method": protocol.MethodJoin, "user_id": userID}
+	m := map[string]any{
+		"method":  protocol.MethodJoin,
+		"user_id": userID,
+		"token":   defaultTestToken,
+	}
 	if txn != "" {
 		m["transaction_id"] = txn
 	}

@@ -134,7 +134,7 @@ func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
 	if len(bobMsgs) != 1 {
 		t.Fatalf("bob got %d messages before the pong, want exactly 1 seat_update: %s", len(bobMsgs), bobMsgs)
 	}
-	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","seats":[
+	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
 		{"seat_id":"3","user_id":"carol","stream":"carol","resolved":false}
 	]}`)
@@ -144,7 +144,7 @@ func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
 	if len(carolMsgs) != 1 {
 		t.Fatalf("carol got %d messages before the pong, want exactly 1 seat_update: %s", len(carolMsgs), carolMsgs)
 	}
-	fakeplane.JSONEqual(t, carolMsgs[0], `{"method":"seat_update","seats":[
+	fakeplane.JSONEqual(t, carolMsgs[0], `{"method":"seat_update","host_user_id":"bob","seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
 		{"seat_id":"2","user_id":"bob","stream":"bob","resolved":false}
 	]}`)
@@ -195,7 +195,7 @@ func TestLeaveDeleteFailureStillFreesSeatAndUpdatesMembers(t *testing.T) {
 	if len(bobMsgs) != 1 {
 		t.Fatalf("bob got %d messages, want exactly 1 seat_update: %s", len(bobMsgs), bobMsgs)
 	}
-	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","seats":[
+	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
 	]}`)
 
@@ -280,7 +280,7 @@ func TestWebSocketDeathGoesThroughTheSameLeavePath(t *testing.T) {
 	// the read blocks until the update arrives).
 	var raw json.RawMessage
 	readMsg(t, bob, &raw)
-	fakeplane.JSONEqual(t, raw, `{"method":"seat_update","seats":[
+	fakeplane.JSONEqual(t, raw, `{"method":"seat_update","host_user_id":"bob","seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
 	]}`)
 	if msgs := collectUntilPong(t, bob, "sync-bob"); len(msgs) != 0 {

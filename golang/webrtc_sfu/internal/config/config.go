@@ -36,8 +36,6 @@ type Config struct {
 	Secret string
 	// MaxPeers is the Seat count of every Room, in [2, 9].
 	MaxPeers int
-	// RoomPassword gates joining. Empty means the deployment does not check.
-	RoomPassword string
 	// WWW is the front-end directory served on the same origin as /ws.
 	WWW string
 	// ReadTimeout is the WebSocket read deadline. The server never originates
@@ -76,8 +74,6 @@ const (
 	defaultLogMaxDay   = 7
 	defaultLogCount    = 100
 	defaultLogSize     = 256
-
-	minRoomPasswordLen = 4
 )
 
 // ParseConfig loads the Signaling Service configuration from -c. With no -c,
@@ -176,9 +172,9 @@ func applyINI(cfg *Config, ini map[string]map[string]string) error {
 	if v, ok := sig["www"]; ok {
 		cfg.WWW = v
 	}
-	if v, ok := sig["room_password"]; ok {
-		cfg.RoomPassword = v
-	}
+	// room_password is ignored. Join passwords belong to each Room and are
+	// taken from the creating Member's token. Leftover keys in old files must
+	// not fail startup and must not gate joins.
 	if v, ok := sig["max_peers"]; ok {
 		n, err := strconv.Atoi(v)
 		if err != nil {
@@ -284,10 +280,6 @@ func (c Config) Validate() error {
 	}
 	if c.Secret == "" {
 		return fmt.Errorf(`api secret must not be empty, got ""`)
-	}
-	if c.RoomPassword != "" && len(c.RoomPassword) < minRoomPasswordLen {
-		return fmt.Errorf("room_password must be at least %d characters when set, got %d",
-			minRoomPasswordLen, len(c.RoomPassword))
 	}
 	if c.WWW == "" {
 		return fmt.Errorf(`www "" is not a directory`)

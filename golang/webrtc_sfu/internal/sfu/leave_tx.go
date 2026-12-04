@@ -46,6 +46,16 @@ func (s *session) leave() {
 // and the remaining Members are still updated. The binds are whole-table and
 // idempotent, so a later fan-out heals anything this one failed to push.
 func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
+	// Stop before delete. stopRecord looks the MediaSource up; deleting the
+	// transport first can make the media plane report the stream as gone
+	// and leave the file open.
+	var note *recordFileNote
+	if ev.StopRecordUserID != "" {
+		if err := s.media.StopRecord(roomID, ev.StopRecordUserID); err != nil {
+			logger.Errorf("leave %s/%s: stopRecord failed (continuing): %v", roomID, userID, err)
+		}
+		note = s.previewNote(roomID, ev.StopRecordUserID)
+	}
 	if ev.TransportID != "" {
 		if err := s.media.DeleteTransport(ev.TransportID, ev.Token); err != nil {
 			logger.Errorf("leave %s/%s: delete_webrtc failed (continuing): %v", roomID, userID, err)
@@ -65,5 +75,19 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	}
 	// Only after the media plane has been updated: the remaining Members
 	// get the same updated table over WS, freed Seat vacant and unresolved.
-	s.broadcastSeatUpdate(roomID, ev.MaxPeers, ev.Seats, ev.Members, "leave")
+	snap := &ev.Snapshot
+	if note != nil && ev.HostUserID != "" {
+		logSeatUpdate(roomID, "leave", snap)
+		s.broadcastSeatUpdateExcept(roomID, snap, ev.HostUserID)
+		for _, m := range ev.Members {
+			if m.UserID != ev.HostUserID {
+				continue
+			}
+			if sess := s.sessionFor(roomID, m.UserID); sess != nil {
+				sess.sendSeatUpdate(snap, m.Seat, note)
+			}
+		}
+		return
+	}
+	s.broadcastSeatUpdate(roomID, snap, "leave")
 }

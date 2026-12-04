@@ -47,6 +47,10 @@ The registry mapping a `type` query parameter (e.g. `play`, `push`) to a transpo
 One conference, addressed by `roomId` (which doubles as the `MediaTuple.app` of every member's `MediaSource`). A Room is destroyed when its last Member leaves.
 _Avoid_: channel, session
 
+**Room password**
+The join secret owned by one **Room** and set by the **Member** who creates that Room. It admits later joins to that Room alone.
+_Avoid_: room_password, deployment password, ini 口令
+
 **Seat**
 The downlink slot for one remote participant in a Room: a pair of `m=` sections (one video, one audio) sharing one `seat_id`. A Seat is not owned by anyone; it is rebound from one participant to the next without renegotiation. Which `mid`s carry a Seat varies per Member (they are contiguous in transceiver creation order), so a Seat is identified by `seat_id`, never by a `mid` value.
 _Avoid_: 单条 m-line 当座位, track slot, 固定 mid 对
@@ -74,6 +78,14 @@ A Seat Declaration and its Resolution are orthogonal: `bound` reports the former
 **Member**
 A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
 _Avoid_: 参会者对象, peer
+
+**Host**
+The single **Member** an occupied **Room** holds responsible for recording and for **Host-muted**. The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
+_Avoid_: 主持人, moderator, owner
+
+**Host-muted**
+A collaborative silence of a **Member**'s microphone, camera, or both, asked for by the **Host**, which that Member may lift.
+_Avoid_: 关掉, 禁用, force-mute, 强制禁麦
 
 **Chat message**
 A line of text one **Member** addresses to the other **Members** of the same **Room**.

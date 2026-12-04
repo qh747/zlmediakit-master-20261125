@@ -85,6 +85,16 @@ func (s *session) handle(payload []byte) {
 		s.handleOffer(msg)
 	case protocol.MethodLeave:
 		s.handleLeave()
+	case protocol.MethodTransferHost:
+		s.handleTransferHost(msg)
+	case protocol.MethodPublishState:
+		s.handlePublishState(msg)
+	case protocol.MethodRecordStart:
+		s.handleRecordStart(msg)
+	case protocol.MethodRecordStop:
+		s.handleRecordStop(msg)
+	case protocol.MethodHostMute:
+		s.handleHostMute(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:
@@ -92,11 +102,6 @@ func (s *session) handle(payload []byte) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, fmt.Sprintf("unknown method %q", msg.Method))
 	}
 }
-
-// authFailureReason is the single reason both a wrong and a missing token get.
-// Naming which one failed would let an unauthenticated client tell "this room
-// has a password" from "this room has a different password".
-const authFailureReason = "room password is missing or incorrect"
 
 func (s *session) handleJoin(msg protocol.ClientMessage) {
 	if s.joined {
@@ -107,28 +112,16 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 		})
 		return
 	}
-	// Authenticate before anything that touches Room state. Takeover included:
-	// it re-claims an existing Seat by user_id alone, so checking the password
-	// after it would let anyone holding a user_id (not a password) hijack a
-	// live Member's Seat.
-	if !s.srv.roomPasswordOK(msg.Token) {
-		logger.Infof("join rejected %s/%s: %s", msg.RoomID, msg.UserID, authFailureReason)
-		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
-			Code:   protocol.ErrCodeAuthFailed,
-			Reason: authFailureReason,
-		})
-		return
-	}
-	// Takeover first: a reconnecting member with a user_id the Room already
-	// declares keeps their Seat rather than being rejected or given a new
-	// one. The membership count does not change, so a Room at capacity still
-	// accepts them.
-	if s.srv.rooms.IsMember(msg.RoomID, msg.UserID) {
+	// Join authenticates under the registry lock, so a concurrent create of
+	// the same room_id cannot both write a password. A matching token for an
+	// existing user_id comes back as DUPLICATE_USER; that is takeover, and it
+	// is the only way a live Seat is reclaimed. A wrong token is AUTH_FAILED
+	// before that branch, including when the user_id is already taken.
+	roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID, msg.Token)
+	if je, ok := err.(*room.JoinError); ok && je.Code == protocol.ErrCodeDuplicateUser {
 		s.adoptTakeover(msg)
 		return
 	}
-
-	roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID)
 	if err != nil {
 		s.rejectJoin(msg, err)
 		return
@@ -167,6 +160,14 @@ func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout
 }
 
 func (s *session) handleLeave() {
+	// An explicit leave from the Host is refused while a recording is active,
+	// so the client can show a tip and stay. A dropped socket does not come
+	// through here: cleanup calls leave, the Seat is freed, and Host passes
+	// to the next Member, who can still stop a recording of someone else.
+	if s.joined && s.srv.rooms.RecordingBlocksLeave(s.roomID, s.userID) {
+		s.sendError("", protocol.ErrCodeLeaveBlocked, "stop recording before leaving")
+		return
+	}
 	// Eager leave: the transport is deleted, the Seat is freed immediately,
 	// and the remaining Members are updated. Repeated leaves are ignored
 	// rather than freeing a Seat twice. There is no leave response.
