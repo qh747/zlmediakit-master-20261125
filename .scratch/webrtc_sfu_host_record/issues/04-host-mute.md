@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Host can mute audio-only, video-only, or both; Signaling rejects non-Host mute
 - [ ] Target publishes black and/or silence via replaceTrack and updates `state`

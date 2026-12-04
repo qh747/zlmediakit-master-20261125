@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Only Host can start/stop; at most one recording per Room; self may be the target
 - [ ] Start refused when target unresolved or mic/camera not both enabled; refused when media recording disabled (visible tip)
