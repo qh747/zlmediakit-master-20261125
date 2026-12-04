@@ -92,17 +92,10 @@
         <strong id="meeting-room-name"></strong>
       </div>
       <div class="meeting-top-actions">
-        <div class="invite-anchor">
-          <button id="btn-invite" type="button" class="meeting-btn icon-btn" aria-expanded="false" aria-controls="invite-pop" aria-label="邀请链接">
-            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
-            <span class="meeting-btn-text">链接</span>
-          </button>
-          <div id="invite-pop" class="invite-pop" hidden>
-            <p class="invite-pop-hint">粘贴后只需填写用户名</p>
-            <input id="invite-url" type="text" readonly aria-label="邀请链接">
-            <button id="btn-invite-copy" type="button">复制</button>
-          </div>
-        </div>
+        <button id="btn-invite" type="button" class="meeting-btn icon-btn" aria-label="复制邀请链接">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
+          <span class="meeting-btn-text">链接</span>
+        </button>
         <span id="meeting-fallback" class="meeting-fallback" hidden>只听模式</span>
 
         <!-- 布局切换。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，

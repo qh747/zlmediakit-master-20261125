@@ -72,9 +72,10 @@
   var joinToken = document.getElementById('join-token');
   var joinTokenEye = document.getElementById('join-token-eye');
   var btnInvite = document.getElementById('btn-invite');
-  var invitePop = document.getElementById('invite-pop');
-  var inviteURLField = document.getElementById('invite-url');
-  var btnInviteCopy = document.getElementById('btn-invite-copy');
+  /* 最近一次点「链接」准备写入剪贴板的 URL。弹出层已经去掉，钩子只读这个和提示条。 */
+  /* The URL the last「链接」click tried to copy. There is no popover; the hook
+     reads this and the toast. */
+  var lastInviteURL = '';
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
@@ -1934,27 +1935,17 @@
       token: joinToken.value,
       submitText: joinSubmit.textContent,
       submitClass: joinSubmit.className,
-      inviteOnJoin: !!joinScreen.querySelector('#btn-invite, #invite-pop, [data-invite]')
+      inviteOnJoin: !!joinScreen.querySelector('#btn-invite, #invite-pop, #btn-invite-copy, [data-invite]')
     };
   };
 
-  /* 会中邀请弹出层与当前提示条文案。复制成功走的是 #meeting-toast。
-     The in-meeting invite popover and the current toast text. Copy success uses
-     #meeting-toast. */
-  window.__sfuTestInvite = function (preview) {
-    /* preview 只给测试填一次房间和口令并打开弹出层，不留下会话。 */
-    /* preview lets a test fill a room and token and open the popover without
-       leaving a session behind. */
-    if (preview && preview.room && preview.token) {
-      var saved = session;
-      session = { roomID: preview.room, userID: '', token: preview.token };
-      openInvite();
-      session = saved;
-    }
+  /* 最近一次复制的邀请链接和当前提示条。没有弹出层。
+     The last invite URL copied, and the current toast. There is no popover. */
+  window.__sfuTestInvite = function () {
     return {
-      open: invitePop ? !invitePop.hidden : false,
-      url: inviteURLField ? inviteURLField.value : '',
-      toast: meetingToast.hidden ? '' : meetingToast.textContent
+      url: lastInviteURL,
+      toast: meetingToast.hidden ? '' : meetingToast.textContent,
+      popover: !!document.getElementById('invite-pop')
     };
   };
 
@@ -2089,7 +2080,7 @@
     applyChatAvailability();
     document.title = '会议';
     showToast('');
-    closeInvite();
+    lastInviteURL = '';
     meetingScreen.hidden = true;
     joinScreen.hidden = false;
     joinToken.value = '';
@@ -3393,17 +3384,18 @@
     return url.toString();
   }
 
-  function closeInvite() {
-    invitePop.hidden = true;
-    btnInvite.setAttribute('aria-expanded', 'false');
-  }
-
-  function openInvite() {
-    inviteURLField.value = currentInviteURL();
-    invitePop.hidden = false;
-    btnInvite.setAttribute('aria-expanded', 'true');
-    inviteURLField.focus();
-    inviteURLField.select();
+  function copyInvite() {
+    var text = currentInviteURL();
+    if (!text) {
+      showToast('还没有可复制的邀请链接');
+      return;
+    }
+    lastInviteURL = text;
+    copyText(text).then(function () {
+      showToast('邀请链接已复制');
+    }, function () {
+      showToast('复制失败');
+    });
   }
 
   function fallbackCopy(text) {
@@ -3451,30 +3443,7 @@
 
   btnInvite.addEventListener('click', function (event) {
     event.stopPropagation();
-    if (invitePop.hidden) openInvite();
-    else closeInvite();
-  });
-  btnInviteCopy.addEventListener('click', function (event) {
-    event.stopPropagation();
-    var text = inviteURLField.value || currentInviteURL();
-    if (!text) {
-      showToast('还没有可复制的邀请链接');
-      return;
-    }
-    copyText(text).then(function () {
-      closeInvite();
-      showToast('邀请链接已复制');
-    }, function () {
-      showToast('复制失败，请手动选择链接');
-    });
-  });
-  document.addEventListener('click', function (event) {
-    if (invitePop.hidden) return;
-    if (invitePop.contains(event.target)) return;
-    closeInvite();
-  });
-  document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape' && !invitePop.hidden) closeInvite();
+    copyInvite();
   });
 
   var pipDrag = null;
