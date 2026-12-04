@@ -114,6 +114,14 @@
   var btnPeople = document.getElementById('btn-people');
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
 
+  /* 第一次 seat_update 前：藏网格/主舞台，显示「正在进入会议…」。
+     Before the first seat_update: hide grid/stage and show "entering…". */
+  function showEnteringOverlay() {
+    grid.hidden = true;
+    stageView.hidden = true;
+    if (meetingJoining) meetingJoining.hidden = false;
+  }
+
   /*
    * 窄窗口下侧栏收成抽屉。阈值 900px：不超过它时，常驻的 320px 会把窗格区压到 580px，
    * 两列 16:9 每格只剩 285px，画面就挤了。
@@ -2252,17 +2260,17 @@
        analyser. It is not mixed into the video element's stream, because that stream carries
        the picture only and mixing would distort the "is there a picture" check (paintTile
        counts videoTracks). */
+    sfuLog('info', 'ontrack', {
+      mid: mid,
+      seat: seatID,
+      kind: event.track && event.track.kind,
+    });
     if (event.track && event.track.kind === 'audio') {
       attachRemoteAudio(seatID, session.remoteStreams[mid]);
       return;
     }
 
     attachStreamToSeat(mid);
-    sfuLog('info', 'ontrack', {
-      mid: mid,
-      seat: seatID,
-      kind: event.track && event.track.kind,
-    });
     /* 流到了就重画该窗格：此时才可能有画面，而 resolved 可能早已为真（那一路不会被
        再次推送）。不重画的话窗格会停在「等待画面」上。
        Redraw the tile once the stream is here: that is the first moment a picture is
@@ -2469,9 +2477,9 @@
        Formal layout is allowed only after the first seat snapshot: if renderLocalTile
        laid out a one-person grid earlier, a late joiner would briefly see themselves
        fullscreen before the remote took the stage. */
-    var firstSeats = !session.seatsReady;
+    var isFirstSeatSnapshot = !session.seatsReady;
     session.seatsReady = true;
-    if (firstSeats) {
+    if (isFirstSeatSnapshot) {
       sfuLog('info', 'seat_update first', {
         seats: (seats || []).filter(function (s) { return !!s.user_id; }).map(function (s) {
           return { seat: s.seat_id, user: s.user_id, resolved: !!s.resolved };
@@ -2791,9 +2799,7 @@
        Seats not ready yet: hide grid and stage, show "entering…", so a late joiner does
        not flash local-fullscreen. */
     if (!session.seatsReady) {
-      grid.hidden = true;
-      stageView.hidden = true;
-      if (meetingJoining) meetingJoining.hidden = false;
+      showEnteringOverlay();
       sfuLog('info', 'layout deferred', { seatsReady: false });
       return;
     }
@@ -3203,9 +3209,7 @@
         meetingRoomName.textContent = msg.room_id;
         joinScreen.hidden = true;
         meetingScreen.hidden = false;
-        if (meetingJoining) meetingJoining.hidden = false;
-        grid.hidden = true;
-        stageView.hidden = true;
+        showEnteringOverlay();
         sfuLog('info', 'join_accept', { room: msg.room_id, user: msg.user_id });
         /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀。
            Reset chat on admission and sync the title once: the previous room may have left an
