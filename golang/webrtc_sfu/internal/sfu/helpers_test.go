@@ -73,7 +73,14 @@ func writeMsg(t *testing.T, conn *websocket.Conn, v any) {
 // readMsg reads one JSON text frame into v, failing the test after 2s.
 func readMsg(t *testing.T, conn *websocket.Conn, v any) {
 	t.Helper()
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	readMsgWithin(t, conn, v, 2*time.Second)
+}
+
+// readMsgWithin is readMsg with an explicit deadline. A frame that is only
+// sent once a multi-second budget ends needs a deadline longer than that budget.
+func readMsgWithin(t *testing.T, conn *websocket.Conn, v any, d time.Duration) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(d))
 	if err := conn.ReadJSON(v); err != nil {
 		t.Fatalf("read: %v", err)
 	}

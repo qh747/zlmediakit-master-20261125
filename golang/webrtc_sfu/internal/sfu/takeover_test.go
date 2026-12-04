@@ -137,7 +137,9 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 	readMsg(t, again, &acc)
 	writeMsg(t, again, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
 	var em protocol.ErrorMessage
-	readMsg(t, again, &em)
+	// The rejection is written when the 2s retry budget ends. readMsg's own
+	// 2s deadline starts before that budget, so it drops the frame.
+	readMsgWithin(t, again, &em, takeoverRetryBudget+time.Second)
 	if em.Method != protocol.MethodError || em.Code != protocol.ErrCodeZLMError {
 		t.Fatalf("got %+v, want error %s once the retry budget is spent", em, protocol.ErrCodeZLMError)
 	}
@@ -181,7 +183,8 @@ func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
 	readMsg(t, failed, &firstAcc)
 	writeMsg(t, failed, offerMsg("tx-offer-1", testkit.OfferFor(firstAcc.Layout)))
 	var em protocol.ErrorMessage
-	readMsg(t, failed, &em)
+	// Same as the exhausting-budget case: the error arrives as the 2s budget ends.
+	readMsgWithin(t, failed, &em, takeoverRetryBudget+time.Second)
 	if em.Code != protocol.ErrCodeZLMError {
 		t.Fatalf("first takeover got %+v, want %s", em, protocol.ErrCodeZLMError)
 	}
