@@ -218,10 +218,29 @@ h1, p { margin: 0; }
   display: flex;
   flex-direction: column;
   align-items: center;
-  line-height: 1.2;
+  gap: 2px;
+  line-height: 1.15;
+  max-width: min(40vw, 360px);
   pointer-events: none;
+  text-align: center;
 }
-.meeting-title small { color: var(--muted); font-size: 12px; }
+.meeting-title strong {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: .2px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meeting-title small {
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .meeting-top-actions {
   margin-left: auto;
@@ -277,11 +296,11 @@ h1, p { margin: 0; }
   color: #fff;
 }
 
-/* 两个人时视图固定成「一个大窗 + 一个角落小窗」，没有第二种排法，于是整个切换
-   禁用——留一个按了没反应的按钮比没有更糟。
-   With two people the arrangement is fixed (one big window plus one corner window) and
-   there is nothing to switch between, so the whole switch is hidden: a button that does
-   nothing is worse than no button. */
+/* 不超过两人时视图固定（一人一窗；两人一大窗 + 角落小窗），没有第二种排法，
+   于是整个切换隐藏——留一个按了没反应的按钮比没有更糟。
+   With at most two people the arrangement is fixed (one tile alone; or one big window
+   plus one corner window) and there is nothing to switch between, so the whole switch
+   is hidden: a button that does nothing is worse than no button. */
 
 
 .meeting-btn {

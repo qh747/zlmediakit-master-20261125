@@ -11,10 +11,11 @@
    flash dark and then light. */
 (function () {
   var theme = 'dark';
-  var labels = 'off';
+  var labels = 'on';
   try {
     if (localStorage.getItem('sfu-theme') === 'light') theme = 'light';
-    if (localStorage.getItem('sfu-labels') === 'on') labels = 'on';
+    var storedLabels = localStorage.getItem('sfu-labels');
+    if (storedLabels === 'on' || storedLabels === 'off') labels = storedLabels;
   } catch (err) {}
   document.documentElement.setAttribute('data-theme', theme);
   document.documentElement.setAttribute('data-labels', labels);
@@ -100,8 +101,9 @@
           <button id="btn-view-focus" type="button" class="view-seg-btn" data-view="focus" aria-pressed="false">演讲</button>
         </div>
 
-        <!-- 显示文字。默认划掉的眼睛；点开后睁开，按钮才带文字。 -->
-        <!-- Label visibility. A crossed eye by default; an open eye once labels show. -->
+        <!-- 显示文字。默认睁开（按钮带文字）；点一下划掉眼睛则只留图标。 -->
+        <!-- Label visibility. Open eye by default (buttons show text); a click crosses it
+             and leaves icons only. -->
         <button id="btn-labels" type="button" class="meeting-btn icon-btn" aria-pressed="false" aria-label="显示按钮文字">
           <svg class="icon icon-eye-off" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 10.6A2 2 0 0 0 12 14a2 2 0 0 0 1.4-.6"/><path d="M9.9 5.1A10.8 10.8 0 0 1 12 5c5 0 9.3 3.1 11 7-1 2.2-2.6 4.1-4.6 5.4"/><path d="M6.1 6.1C4.3 7.4 2.8 9.2 2 12c.8 1.8 2.1 3.4 3.7 4.6"/><path d="M14 14.5A4.2 4.2 0 0 1 9.5 10"/></svg>
           <svg class="icon icon-eye" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>

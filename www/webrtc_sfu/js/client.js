@@ -2412,7 +2412,12 @@
       }
     }
 
-    tile.video.srcObject = videoOnly;
+    /* 同一条容器已经挂着就不要再写 srcObject：重复赋值也会让部分浏览器重开解码，闪一下。
+       Skip rewriting srcObject when the same container is already attached: a repeated
+       assignment still makes some browsers restart decode and flash. */
+    if (tile.video.srcObject !== videoOnly) {
+      tile.video.srcObject = videoOnly;
+    }
     renderLayout();
   }
 
@@ -2472,32 +2477,43 @@
         grid.appendChild(tile.element);
       }
 
-      /* 换人时名字要跟着换。用 seat_update 的 user_id，不用窗格里残留的状态。 */
-      /* The name follows a Seat swap, taken from seat_update rather than left over in
-         the tile. */
+      /* 名字跟着占用者走。用 seat_update 的 user_id，不用窗格里残留的状态。
+         只有**已有占用者换成另一个人**才清流：首次入座（undefined → user_id）若也清，
+         会把 ontrack 刚挂上的画面抹掉，表现为闪一下 → 黑屏 → 再出画。
+         The name follows the occupant, taken from seat_update rather than left over in the
+         tile. Clear the stream only on a real Seat swap (an existing occupant replaced by
+         another): clearing on first occupancy (undefined → user_id) wipes a picture that
+         ontrack just attached, which shows as a flash, then black, then the picture again. */
       if (session.occupants[seatID] !== seat.user_id) {
+        var previousOccupant = session.occupants[seatID];
         session.occupants[seatID] = seat.user_id;
         tile.name.textContent = seat.user_id;
         tile.placeholder.textContent = initialsOf(seat.user_id);
-        /* 座位换人后 mid 不变但 srcObject 要换；ontrack 会再次触发并重新挂，
-           这里先清空避免短暂显示上一个占用者的一帧。 */
-        /* A Seat swap keeps the mid but must change srcObject. ontrack fires again and
-           reattaches; clearing here avoids briefly showing the previous occupant's
-           frame. */
-        tile.video.srcObject = null;
-        tile.video.hidden = true;
-        /* 只含视频轨的容器也要清：新占用者是另一颗视频轨，沿用旧容器会把上一个
-           人的画面留在里面。
-           The video-only container is cleared too: the new occupant is another video track, and
-           reusing the container would keep the previous person's picture in it. */
-        tile.videoStream = null;
-        /* 音频与它的分析器同样要断开：新占用者是另一条流，继续分析旧流会把上一个
-           人的声音算成新人的说话高亮。 */
-        /* Audio and its analyser must go too: the new occupant is another stream, and
-           analysing the old one would attribute the previous person's voice to the newcomer. */
-        tile.audio.srcObject = null;
-        detachSpeechAnalyser(seatID);
-        if (session.mutedUsers) delete session.mutedUsers[seat.user_id];
+        if (previousOccupant) {
+          /* 座位换人后 mid 不变但 srcObject 要换；ontrack 会再次触发并重新挂，
+             这里先清空避免短暂显示上一个占用者的一帧。 */
+          /* A Seat swap keeps the mid but must change srcObject. ontrack fires again and
+             reattaches; clearing here avoids briefly showing the previous occupant's
+             frame. */
+          tile.video.srcObject = null;
+          tile.video.hidden = true;
+          /* 只含视频轨的容器也要清：新占用者是另一颗视频轨，沿用旧容器会把上一个
+             人的画面留在里面。
+             The video-only container is cleared too: the new occupant is another video track,
+             and reusing the container would keep the previous person's picture in it. */
+          tile.videoStream = null;
+          /* 音频与它的分析器同样要断开：新占用者是另一条流，继续分析旧流会把上一个
+             人的声音算成新人的说话高亮。 */
+          /* Audio and its analyser must go too: the new occupant is another stream, and
+             analysing the old one would attribute the previous person's voice to the
+             newcomer. */
+          tile.audio.srcObject = null;
+          detachSpeechAnalyser(seatID);
+          /* 清的是离开的人的静音表项，不是新人的：新人还没自报过。 */
+          /* Drop the departed person's mute entry, not the newcomer's: they have not
+             reported yet. */
+          if (session.mutedUsers) delete session.mutedUsers[previousOccupant];
+        }
       }
 
       /* resolved 决定占位还是画面。resolved 为假表示该占用者的源还没在媒体面注册，
@@ -2851,19 +2867,19 @@
    * 布局切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
    * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
    *
-   * 两个人时整个控件藏起来：那时候布局固定成「一个大窗 + 一个角落小窗」，没有第二种
-   * 排法可切，留一个按了没反应的按钮比没有更糟。
+   * 不超过两人时整个控件藏起来：一人只有一窗；两人固定成「一个大窗 + 一个角落小窗」，
+   * 都没有第二种排法可切，留一个按了没反应的按钮比没有更糟。
    *
    * The view switch. It shows the one state that is "who is pinned" rather than a second
    * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
    * pin, so the pressed state always agrees with what is on screen.
    *
-   * With two people the whole control is hidden: the arrangement is then fixed (one big
-   * window plus one corner window) and there is nothing to switch between. A button that
-   * does nothing is worse than no button.
+   * With at most two people the whole control is hidden: one person has a single tile; two
+   * people are fixed as one big window plus one corner window. There is nothing to switch
+   * between. A button that does nothing is worse than no button.
    */
   function renderViewSwitch(order, view) {
-    if (order.length === 2) {
+    if (order.length <= 2) {
       viewSeg.hidden = true;
       return;
     }
