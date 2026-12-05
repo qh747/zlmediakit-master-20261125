@@ -212,6 +212,12 @@
       <!-- The persistent right column. At 900px and below it collapses into a drawer that slides in
            from the right and the tile area takes the full width back. -->
       <aside id="sidebar" class="sidebar" aria-label="侧栏">
+        <!-- 侧栏的拖宽手柄。只有常驻态（900px 以上）可拖；抽屉态由断点媒体查询整块隐藏。
+             只响应指针拖动，没有点击语义，所以 aria-hidden。 -->
+        <!-- The column's resize handle. Draggable only while docked (above 900px); the
+             drawer state hides it wholesale via the breakpoint media query. It answers to
+             pointer drags only and has no click semantics, hence aria-hidden. -->
+        <div id="sidebar-resizer" class="sidebar-resizer" aria-hidden="true"></div>
         <div class="sidebar-tabs" role="tablist">
           <button id="tab-people" type="button" class="sidebar-tab" role="tab"
                   aria-selected="true" aria-controls="pane-people">

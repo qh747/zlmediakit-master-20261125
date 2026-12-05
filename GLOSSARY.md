@@ -120,7 +120,7 @@ The on-screen cell that stands for one **Seat** (or for the local preview). It i
 _Avoid_: 磁贴
 
 **Sidebar**:
-The column on the right of the meeting screen, holding the participants list and the chat. It is always there; below 900px it collapses into a drawer over the tile area.
+The column on the right of the meeting screen, holding the participants list and the chat. It is always there; its width can be dragged wider and the dragged width is remembered; below 900px it collapses into a drawer over the tile area whose width belongs to the breakpoint.
 _Avoid_: 右栏
 
 **Pinned**:

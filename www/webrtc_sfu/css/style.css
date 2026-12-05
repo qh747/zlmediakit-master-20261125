@@ -692,11 +692,13 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 
 /* ---------------- 右侧常驻栏 ---------------- */
 
-/* 侧栏。宽 320px，常驻在窗格区右边。它**永远占那 320px**：这是票 11 明确选的取舍
-   （原型里的 A 变体把聊天做成覆盖式浮层，靠的就是「关着不占宽度」这条理由）。
-   The column. 320px wide, docked to the right of the tile area. It **always takes that
-   320px**: the trade-off ticket 11 chose deliberately (the A variant of the prototype made
-   the chat an overlay, and its whole argument was "closed, it costs no width"). */
+/* 侧栏。默认 320px，常驻在窗格区右边；左缘有拖条可加宽（>900px 时），拖后的宽度记在
+   localStorage，320px 退化为「没有存储值时的默认」。这是对票 11 / ADR 0007「永远占
+   320px」取舍的修订，理由与边界记在 ADR 0009。
+   The column. 320px by default, docked to the right of the tile area; its left edge has a
+   resize handle (above 900px) and a dragged width is remembered in localStorage, so 320px is
+   demoted to "the default when nothing is stored". This revises the "always 320px" trade-off
+   of ticket 11 / ADR 0007; the reasoning and bounds live in ADR 0009. */
 .sidebar {
   flex: 0 0 320px;
   width: 320px;
@@ -708,6 +710,35 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   border-left: 1px solid var(--line);
   border-radius: 14px;
   overflow: hidden;
+  /* 拖条以它为定位参照系。 */
+  /* The positioning context for the resize handle. */
+  position: relative;
+}
+
+/* 拖宽手柄。贴在侧栏左缘的一条 6px 竖带，不占 flex 流（绝对定位）；平时透明，悬停/拖动
+   时亮一条线提示可拖。宽度只由 JS 写侧栏的 flex-basis，这里只管样子。
+   The resize handle. A 6px vertical strip pinned to the column's left edge, out of the flex
+   flow (absolutely positioned); invisible at rest, a lit line on hover/drag as the
+   affordance. The width itself is written by JS as the column's flex-basis; this only
+   styles the strip. */
+.sidebar-resizer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  /* 拖动是连续手势，touch-action 必须关掉，否则触屏上一抬手浏览器就抢去滚动了。 */
+  /* A drag is a continuous gesture; touch-action has to be off or a touch screen hands
+     the gesture to the browser's panning instead. */
+  touch-action: none;
+  z-index: 5;
+  background: transparent;
+}
+
+.sidebar-resizer:hover,
+.sidebar-resizer.dragging {
+  background: var(--line);
 }
 
 .sidebar-tabs {
@@ -869,7 +900,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .people-status {
   display: flex;
   align-items: center;
-  gap: 2px;
+  /* 麦克风、摄像头、信号格三图标的间距。2px 会挤成一团，8px 才有「一行三个状态」的呼吸感。 */
+  /* The gap between the mic, camera and signal icons. 2px crowded them into one blob;
+     8px gives the three statuses room to read as three. */
+  gap: 8px;
   flex: none;
 }
 
@@ -959,6 +993,11 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   }
 
   .sidebar-close { display: grid; place-items: center; }
+
+  /* 抽屉态不拖宽：抽屉盖在窗格区上，宽度属于断点，不该被手柄改写。 */
+  /* No resizing in the drawer state: the drawer overlays the tile area and its width
+     belongs to the breakpoint, not to the handle. */
+  .sidebar-resizer { display: none; }
 }
 
 /* 聊天面板的小标题行。它只放一个「×」，标题已经在上头的 tab 里写着「聊天」，

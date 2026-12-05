@@ -127,6 +127,7 @@
      that column, so "the chat is showing" lives in chatState.tab and the column itself
      only decides which pane to display. */
   var sidebar = document.getElementById('sidebar');
+  var sidebarResizer = document.getElementById('sidebar-resizer');
   var tabPeople = document.getElementById('tab-people');
   var tabChat = document.getElementById('tab-chat');
   var panePeople = document.getElementById('pane-people');
@@ -4199,6 +4200,104 @@
     if (pipDrag.moved) pipDrag.tile.dataset.dragged = '1';
     pipDrag = null;
   });
+
+  /* ---------------- 侧栏拖宽 ---------------- */
+
+  /*
+   * 侧栏宽度。CSS 里的 320px 只是「没有存储值时的默认」：用户拖过一次之后，宽度以
+   * localStorage 里存的为准（与 sfu-labels 同一模式）。夹取边界 280px ~ min(600px,
+   * 45vw)：太窄名单折行，太宽把窗格区挤没，两边都要拦。
+   *
+   * 只写 flex-basis，不写 width——抽屉态（≤900px）侧栏是绝对定位，宽度属于断点媒体
+   * 查询，写 width 会把那条顶掉；flex-basis 在脱离 flex 流后不参与排布，正好无害。
+   *
+   * The column width. The 320px in the CSS is only "the default when nothing is stored":
+   * once the user has dragged, the value in localStorage wins (same pattern as
+   * sfu-labels). Bounds are 280px ~ min(600px, 45vw): any narrower the list wraps, any
+   * wider the tile area vanishes, so both ends are clamped.
+   *
+   * Only flex-basis is written, never width — in the drawer state (≤900px) the column is
+   * absolutely positioned and its width belongs to the breakpoint media query, which an
+   * inline width would override; flex-basis takes no part in layout once out of the flex
+   * flow, which is exactly the harmlessness wanted.
+   */
+  var SIDEBAR_MIN_PX = 280;
+  var SIDEBAR_MAX_PX = 600;
+
+  function clampSidebarWidth(px) {
+    var cap = Math.min(SIDEBAR_MAX_PX, Math.floor(window.innerWidth * 0.45));
+    var value = Math.round(px);
+    if (!(value >= SIDEBAR_MIN_PX)) return SIDEBAR_MIN_PX;
+    if (value > cap) return Math.max(SIDEBAR_MIN_PX, cap);
+    return value;
+  }
+
+  function applySidebarWidth(px) {
+    var value = clampSidebarWidth(px);
+    sidebar.style.flexBasis = value + 'px';
+    return value;
+  }
+
+  try {
+    var storedSidebarWidth = parseInt(localStorage.getItem('sfu-sidebar-width'), 10);
+    if (storedSidebarWidth >= SIDEBAR_MIN_PX) applySidebarWidth(storedSidebarWidth);
+  } catch (err) { /* 读不到就用 CSS 默认 320px */ }
+  /* catch: no stored value means the CSS default 320px stands. */
+
+  /*
+   * 拖宽手势。骨架与 PiP 拖动同一套：pointerdown 记起点并 setPointerCapture，5px 移动
+   * 阈值把「点到」与「拖动」分开，拖动中以 rAF 节流重排网格（列数随容器宽变），松手才
+   * 持久化——半途打断（pointercancel）不留半截宽度。
+   *
+   * The resize gesture. Same skeleton as the PiP drag: pointerdown records the start and
+   * captures the pointer, a 5px threshold separates a tap from a drag, moves re-layout the
+   * grid via rAF (column count follows the container width), and only the pointerup
+   * persists — an aborted drag (pointercancel) leaves no half width behind.
+   */
+  var sidebarDrag = null;
+  var sidebarDragFrame = 0;
+
+  sidebarResizer.addEventListener('pointerdown', function (event) {
+    /* 抽屉态不拖：宽度属于断点，手柄也被断点藏了，这里再拦一道防未來断点改动。 */
+    /* No dragging in the drawer state: the width belongs to the breakpoint and the handle
+       is hidden there anyway; this is one more guard in case the breakpoint changes. */
+    if (isNarrow()) return;
+    var rect = sidebar.getBoundingClientRect();
+    sidebarDrag = {
+      pointer: event.pointerId,
+      startX: event.clientX,
+      startWidth: rect.width,
+      moved: false
+    };
+    sidebarResizer.classList.add('dragging');
+    try { sidebarResizer.setPointerCapture(event.pointerId); } catch (err) {}
+  });
+
+  sidebarResizer.addEventListener('pointermove', function (event) {
+    if (!sidebarDrag || event.pointerId !== sidebarDrag.pointer) return;
+    if (Math.abs(event.clientX - sidebarDrag.startX) > 5) sidebarDrag.moved = true;
+    if (!sidebarDrag.moved) return;
+    /* 手柄在左缘：往左拖变宽。 */
+    /* The handle is on the left edge: dragging left widens. */
+    sidebarDrag.width = applySidebarWidth(sidebarDrag.startWidth + sidebarDrag.startX - event.clientX);
+    if (sidebarDragFrame) return;
+    sidebarDragFrame = requestAnimationFrame(function () {
+      sidebarDragFrame = 0;
+      if (session) renderLayout();
+    });
+  });
+
+  function endSidebarDrag(event) {
+    if (!sidebarDrag || (event && event.pointerId !== sidebarDrag.pointer)) return;
+    var moved = sidebarDrag.moved;
+    var width = sidebarDrag.width;
+    sidebarDrag = null;
+    sidebarResizer.classList.remove('dragging');
+    if (moved && width) remember('sfu-sidebar-width', String(width));
+  }
+
+  sidebarResizer.addEventListener('pointerup', endSidebarDrag);
+  sidebarResizer.addEventListener('pointercancel', endSidebarDrag);
 
   function closeMenu() {
     menuPop.hidden = true;
