@@ -1294,15 +1294,23 @@
   /*
    * 取一次全部统计并为每个窗格更新质量点。
    *
-   * 判据只看**入站**报告，按 mid 精确匹配（见 SfuQuality.inboundFor）：顺序随 Layout 变，
-   * mid 稳定。流还没到时该 mid 没有报告，质量保持 unknown —— 这正是票面要求的「未知而不是
-   * 差」。
+   * 远端窗格只看**入站**报告，按 mid 精确匹配（见 SfuQuality.inboundFor）：顺序随
+   * Layout 变，mid 稳定。流还没到时该 mid 没有报告，质量保持 unknown —— 这正是票面
+   * 要求的「未知而不是差」。
+   *
+   * 自己这一路（票 04）例外：自己没有自己的入站（自己的流是上行），改用 SFU 经 RTCP
+   * RR 报回来的 remote-inbound 判，方向相反、含义同向，判据在 quality.js 头注释。
    *
    * Takes one stats snapshot and updates every tile's dot.
    *
-   * Only inbound reports count, matched by mid (see SfuQuality.inboundFor): order follows the
-   * Layout while mid is stable. Before a stream arrives its mid has no report and the quality
-   * stays unknown — exactly the "unknown rather than poor" the ticket requires.
+   * Remote tiles read **inbound** reports only, matched by mid (see SfuQuality.inboundFor):
+   * order follows the Layout while mid is stable. Before a stream arrives its mid has no
+   * report and the quality stays unknown — exactly the "unknown rather than poor" the
+   * ticket requires.
+   *
+   * The local stream (ticket 04) is the exception: you have no inbound of your own (your
+   * stream is the uplink), so it is graded from the remote-inbound the SFU reports back via
+   * RTCP RR — reversed direction, same meaning; the criteria live in the quality.js header.
    */
   async function tickQuality() {
     if (!session || !session.pc) return;
@@ -1335,6 +1343,26 @@
       var level = SfuQuality.fromInbound(report);
       paintQuality(tile, level);
     });
+
+    /* 自己这一路：视频优先、音频兜底，与远端窗格同一取舍（画面流畅度看视频报告，
+       只推音频的设备也要有档位）。 */
+    /* The local stream: video first, audio as the fallback — the same trade-off as the
+       remote tiles (smoothness reads off the video report, and an audio-only device still
+       deserves a level). */
+    var selfLevel = 'unknown';
+    if (session.layout && session.layout.mids) {
+      var selfVideoMid = '';
+      var selfAudioMid = '';
+      session.layout.mids.forEach(function (m) {
+        if (!m || m.kind !== KIND_UPLINK) return;
+        if (m.type === 'video') selfVideoMid = m.mid;
+        else if (m.type === 'audio') selfAudioMid = m.mid;
+      });
+      var selfReport = selfVideoMid ? SfuQuality.remoteInboundFor(reports, selfVideoMid) : null;
+      if (!selfReport) selfReport = selfAudioMid ? SfuQuality.remoteInboundFor(reports, selfAudioMid) : null;
+      selfLevel = SfuQuality.fromRemoteInbound(selfReport);
+    }
+    session.selfQualityLevel = selfLevel;
 
     /* 侧栏里的质量列跟着一起更新。侧栏只在布局重排时重画，而质量每 5 秒变一次，
        所以这里必须自己叫一次——否则名单里的档位会一直停在布局重排那一刻的值。
@@ -3699,7 +3727,11 @@
       host: isSessionHost(),
       muted: !session.micOn,
       cameraOff: !session.camOn,
-      quality: 'unknown',
+      /* 自己的档位来自上行统计（tickQuality 每 5 秒写 selfQualityLevel），不再写死
+         unknown 灰柱（票 04）。 */
+      /* The local level comes from the uplink stats (tickQuality writes selfQualityLevel
+         every 5 seconds) instead of a hardcoded unknown grey (ticket 04). */
+      quality: session.selfQualityLevel || 'unknown',
     }));
 
     Object.keys(session.occupants).forEach(function (seatID) {

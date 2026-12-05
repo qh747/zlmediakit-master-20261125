@@ -3,12 +3,17 @@
  *
  * 三档而不是连续数值：用户看不懂丢包率的小数，但它能分辨「能看」和「卡住了」。判据
  * 必须是**入站**统计——出站反映的是我们发给别人好不好，与这个窗格画面是否流畅无关。
+ * 这条论证只覆盖**远端窗格**；「自己」那一路没有自己的入站（见 fromRemoteInbound），
+ * 用 SFU 经 RTCP RR 报回来的收包计数判，方向相反但含义同向。
  *
  * Connection quality: from getStats() inbound counters to "good/fair/poor/unknown". Pure.
  *
  * Three levels rather than a continuous number: a packet-loss fraction means nothing to a user,
  * but they can tell "watchable" from "stuck". The input must be inbound stats — outbound
  * describes what we send others, which says nothing about whether this tile's picture is smooth.
+ * That argument covers **remote tiles** only; the local row has no inbound of its own (see
+ * fromRemoteInbound) and is graded from the counters the SFU reports back via RTCP RR — the
+ * direction is reversed, the meaning is the same.
  */
 (function (root, factory) {
   'use strict';
@@ -70,6 +75,15 @@
        letting the ratio go negative. */
     if (lost === null || lost < 0) lost = 0;
 
+    return levelFromLoss(received, lost);
+  }
+
+  /* 丢包率 → 档位。入站与 remote-inbound 共用一份判据：两处各写一份迟早漂移，
+     而名单里「自己」与「别人」用不同标准会让用户拿自己的绿格质疑别人的红格。
+     Loss ratio to a level. Shared by the inbound and the remote-inbound graders: two copies
+     drift apart eventually, and one list graded by two standards invites users to doubt
+     someone else's red bars against their own green one. */
+  function levelFromLoss(received, lost) {
     var total = received + lost;
     if (total < MIN_PACKETS) return 'unknown';
 
@@ -77,6 +91,33 @@
     if (loss < GOOD_MAX_LOSS) return 'good';
     if (loss < FAIR_MAX_LOSS) return 'fair';
     return 'poor';
+  }
+
+  /*
+   * 从一条 remote-inbound-rtp 报告算「自己这一路」的质量。
+   *
+   * remote-inbound-rtp 是 SFU 经 RTCP RR 报回来的**它收我们**的计数：字段与入站同名
+   * （packetsReceived / packetsLost），含义同向——都是「这一路被收成什么样」，只是站在
+   * 收端。阈值与入站共用（levelFromLoss）。'unknown' 的三种情形（流没到、没报告、包太
+   * 少）同样必须与 'poor' 分开。
+   *
+   * Grades the local stream from one remote-inbound-rtp report.
+   *
+   * A remote-inbound-rtp carries the counters the SFU reported back via RTCP RR for **what it
+   * received from us**: same field names as inbound (packetsReceived / packetsLost), same
+   * meaning — "how this stream arrived" — just told from the receiving end. Thresholds are
+   * shared with the inbound grader (levelFromLoss). The three 'unknown' situations (stream
+   * not arrived, no report, too few packets) likewise stay apart from 'poor'.
+   */
+  function fromRemoteInbound(report) {
+    if (!report) return 'unknown';
+
+    var received = num(report.packetsReceived);
+    var lost = num(report.packetsLost);
+    if (received === null) return 'unknown';
+    if (lost === null || lost < 0) lost = 0;
+
+    return levelFromLoss(received, lost);
   }
 
   /* 统计值必须是有限数字。getStats() 的字段在部分实现里是字符串，而字符串参与算术会
@@ -107,6 +148,39 @@
       found = report;
     });
     return found;
+  }
+
+  /*
+   * 从一次 getStats() 的全部报告里挑出**自己上行**对应的 remote-inbound 报告。
+   *
+   * 主路径经两跳：上行 mid → outbound-rtp.id → remote-inbound.localId。兜底直接按
+   * remote-inbound 自带的 mid 匹配——个别实现不填 localId 但标了 mid。两条都只认音频与
+   * 视频。找不到回 null，调用方判成 unknown。
+   *
+   * Picks the remote-inbound report for **the local uplink** out of a whole getStats() result.
+   *
+   * The main path takes two hops: uplink mid -> outbound-rtp.id -> remote-inbound.localId. The
+   * fallback matches the mid the remote-inbound carries itself — some implementations leave
+   * localId empty but stamp the mid. Both hops accept audio and video only. Nothing found
+   * returns null, which the caller grades as unknown.
+   */
+  function remoteInboundFor(reports, mid) {
+    if (!reports || !mid) return null;
+    var outboundID = null;
+    reports.forEach(function (report) {
+      if (!report || report.type !== 'outbound-rtp') return;
+      if (report.kind !== 'audio' && report.kind !== 'video') return;
+      if (report.mid === mid) outboundID = report.id;
+    });
+    var byLocalId = null;
+    var byMid = null;
+    reports.forEach(function (report) {
+      if (!report || report.type !== 'remote-inbound-rtp') return;
+      if (report.kind !== 'audio' && report.kind !== 'video') return;
+      if (outboundID && report.localId === outboundID) byLocalId = report;
+      if (report.mid === mid) byMid = report;
+    });
+    return byLocalId || byMid;
   }
 
   /* 三档对应的可读标签与颜色类名。 'unknown' 有自己的标签，不能借用「差」。
@@ -148,7 +222,9 @@
     FAIR_MAX_LOSS: FAIR_MAX_LOSS,
     MIN_PACKETS: MIN_PACKETS,
     fromInbound: fromInbound,
+    fromRemoteInbound: fromRemoteInbound,
     inboundFor: inboundFor,
+    remoteInboundFor: remoteInboundFor,
     labelFor: labelFor,
     iconFor: iconFor,
   };
