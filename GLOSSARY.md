@@ -115,6 +115,10 @@ _Avoid_: 禁用, muted-as-error
 A meeting control that has no device behind it, so it cannot be used.
 _Avoid_: 关掉
 
+**禁止**:
+The Host turns another Member's microphone or camera off remotely (`host_mute`). Either side can lift it: the target re-opens from their own dock, or the Host cancels with a restore (`host_unmute`) which re-opens the tracks for them.
+_Avoid_: 禁用, 关掉
+
 **Tile**:
 The on-screen cell that stands for one **Seat** (or for the local preview). It is a view, not a stream: the same Seat can be moved between the grid, the big window and the row of small ones without anything being rebuilt.
 _Avoid_: 磁贴

@@ -1241,9 +1241,13 @@
     session.mutedUsers[state.from] = state.audioMuted;
     /* 摄像头列读的是同一帧里的 video_muted。只记麦克风会让名单里的摄像头永远开着。 */
     /* The camera column reads video_muted from the same frame. Keeping only the
-       microphone leaves every camera looking on. */
+       microphone leaves the camera looking on. */
     session.videoMuted[state.from] = state.videoMuted;
     renderSidebar();
+    /* 远端轨的「禁/恢复」档位读同一帧：晚于名单刷新就没道理。 */
+    /* The remote rails' "mute/restore" labels read the same frame: lagging the
+       list would be incoherent. */
+    syncRailLabels();
   }
 
   /*
@@ -1687,6 +1691,15 @@
     return 'Host 已禁止你的' + what + '（可自行再打开）';
   }
 
+  /* 恢复提示与禁止提示共用同一条横幅与同一个计时器：一件事占用一个位置，两条横幅
+     交替出现比复用一条更吵。
+     The restore tip shares the banner and the timer with the mute tip: one slot
+     for one matter — two banners alternating would be noisier than reuse. */
+  function hostRestoreTipTextFor(audio, video) {
+    var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
+    return 'Host 已恢复你的' + what;
+  }
+
   function dismissHostMuteTip() {
     if (hostMuteTipTimer) {
       clearTimeout(hostMuteTipTimer);
@@ -1700,6 +1713,14 @@
     if (!hostMuteTip || !hostMuteTipText) return;
     if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
     hostMuteTipText.textContent = hostMuteTipTextFor(audio, video);
+    hostMuteTip.hidden = false;
+    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+  }
+
+  function showHostRestoreTip(audio, video) {
+    if (!hostMuteTip || !hostMuteTipText) return;
+    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
+    hostMuteTipText.textContent = hostRestoreTipTextFor(audio, video);
     hostMuteTip.hidden = false;
     hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
   }
@@ -1855,6 +1876,29 @@
     renderMediaControls();
     sendSelfState();
     return publishHostMuteTracks(audio, video);
+  }
+
+  /*
+   * 收到 host_unmute 之后：Host 把点名的轨收回（票 05）。判据是「当前关着」——不管这
+   * 关是 Host 造成的还是成员自己关的，恢复语义是对座位媒体的对称控制；开着时是无操作，
+   * 重复恢复不能把状态改乱。开关本身走既有路径：setMicEnabled(true) 在 Host-muted 时
+   * 自动路由 restoreHostMutedMic，setCamEnabled(true) 重取流并清 hostMutedVideo，两
+   * 条路都自己广播 publish_state。
+   *
+   * After host_unmute: the Host takes the named tracks back (ticket 05). The test is
+   * "currently off" — whoever turned it off, the restore is symmetric control over a
+   * seat's media; already on is a no-op, so a repeated restore cannot scramble state. The
+   * toggles reuse the existing paths: setMicEnabled(true) routes to restoreHostMutedMic
+   * when Host-muted, setCamEnabled(true) re-acquires and clears hostMutedVideo, and both
+   * broadcast publish_state on their own.
+   */
+  function applyHostUnmute(audio, video) {
+    if (!session || (!audio && !video)) return;
+    var restoreAudio = audio && !session.micOn;
+    var restoreVideo = video && !session.camOn;
+    if (restoreAudio) setMicEnabled(true);
+    if (restoreVideo) setCamEnabled(true);
+    if (restoreAudio || restoreVideo) showHostRestoreTip(restoreAudio, restoreVideo);
   }
 
   function restoreHostMutedMic() {
@@ -2707,12 +2751,38 @@
     if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
-    /* 自己也能被录。轨先藏着，等快照确认本地用户是 Host 再打开。非 Host 打不开。 */
-    /* The Host can record their own uplink. The rail stays hidden until a
-       snapshot says the local user is Host. A non-Host never sees it. */
+    /* 自己的窗格轨（票 05）：录制之外还有禁麦/禁摄。它们是**本端开关**——与底栏静音/
+       关摄同一状态、同一路径，不新增「对自己 host_mute」：Host 对自己操作没有「远程」
+       可言，语义就是关掉。轨先藏着，等快照确认本地用户是 Host 再打开（与录制同一道
+       门，见 syncRecordingChrome）。非 Host 打不开，非 Host 有底栏。 */
+    /* Your own tile's rail (ticket 05): record, plus mute-audio and mute-video. Those two
+       are **local toggles** — the same state and the same paths as the dock's mute and
+       camera-off, with no "host_mute aimed at yourself": the Host acting on the Host has
+       nothing "remote" about it, so the semantics are simply "off". The rail stays hidden
+       until a snapshot says the local user is Host (the same gate as record, see
+       syncRecordingChrome). A non-Host never sees it; a non-Host has the dock. */
     var rail = document.createElement('div');
     rail.className = 'tile-rail';
     rail.hidden = true;
+    function selfMediaButton(kind) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'tile-mute ' + (kind === 'audio' ? 'tile-mute-audio' : 'tile-mute-video');
+      /* 档位按当前状态起笔；此后每次状态变化 renderLocalTile 整体重建，文案不会陈旧。 */
+      /* The label starts from the current state; renderLocalTile rebuilds wholesale on
+         every later change, so it never goes stale. */
+      setMediaRailLabel(button, kind, kind === 'audio' ? !session.micOn : !session.camOn);
+      button.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session) return;
+        if (kind === 'audio') setMicEnabled(!session.micOn);
+        else setCamEnabled(!session.camOn);
+      });
+      return button;
+    }
+    rail.appendChild(selfMediaButton('audio'));
+    rail.appendChild(selfMediaButton('video'));
     rail.appendChild(makeRecordButton(session.userID));
     tile.appendChild(rail);
 
@@ -3284,6 +3354,39 @@
     });
   }
 
+  /* 档位文案一份来源：远端轨与本地轨都从这里取「关着→恢复 / 开着→禁」。
+     One source for the action label: both the remote rails and the local rail take
+     "off -> restore / on -> mute" from here. */
+  function setMediaRailLabel(button, kind, off) {
+    var label = kind === 'audio' ? (off ? '恢复麦' : '禁麦') : (off ? '恢复摄' : '禁摄');
+    button.textContent = label;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  }
+
+  /*
+   * 远端轨按钮的档位随 state 帧翻（票 05）。远端窗格建一次不重建，文案只能就地改；
+   * 本地窗格每次状态变化都整体重建（renderLocalTile），不需要这里管。
+   *
+   * The remote rails' labels follow the state frames (ticket 05). A remote tile is built
+   * once and never rebuilt, so its labels are updated in place; the local tile is rebuilt
+   * wholesale on every state change (renderLocalTile) and needs no part here.
+   */
+  function syncRailLabels() {
+    if (!session) return;
+    Object.keys(session.tiles).forEach(function (seatID) {
+      var userID = session.occupants[seatID];
+      if (!userID) return;
+      var tile = session.tiles[seatID].element;
+      var audioOff = !!(session.mutedUsers && session.mutedUsers[userID] === true);
+      var videoOff = !!(session.videoMuted && session.videoMuted[userID] === true);
+      var audioButton = tile.querySelector('.tile-mute-audio');
+      if (audioButton) setMediaRailLabel(audioButton, 'audio', audioOff);
+      var videoButton = tile.querySelector('.tile-mute-video');
+      if (videoButton) setMediaRailLabel(videoButton, 'video', videoOff);
+    });
+  }
+
   function createRemoteTile(seatID) {
     var element = document.createElement('div');
     element.className = 'tile';
@@ -3325,11 +3428,12 @@
     meta.appendChild(name);
     element.appendChild(meta);
 
-    /* 主持动作只在这条悬停轨上：禁麦、禁摄、录制、转让。名单里没有这些按钮。
-       非 Host 整条轨隐藏。自己的录制在本地 Tile 上。 */
-    /* Host actions live only on this hover rail: mute audio, mute video,
+    /* 主持动作只在这条悬停轨上：禁麦/恢复麦、禁摄/恢复摄、录制、转让。名单里没有这些
+       按钮。非 Host 整条轨隐藏。自己的录制与媒体开关在本地 Tile 上。 */
+    /* Host actions live only on this hover rail: mute/restore audio, mute/restore video,
        record, transfer. The participant list has none of them. A non-Host
-       never sees the rail. Recording yourself is on the local Tile. */
+       never sees the rail. Recording yourself — and your own media toggles — are on the
+       local Tile. */
     var rail = document.createElement('div');
     rail.className = 'tile-rail';
     rail.hidden = true;
@@ -3354,15 +3458,22 @@
       if (!target || target === session.userID) return '';
       return target;
     }
+    /* 档位随目标现态翻（票 05）：关着→「恢复」，开着→「禁」。点击时再读一次现态，
+       保证按钮永远对着真实状态行动，而不是构造那一刻的快照。 */
+    /* The action follows the target's live state (ticket 05): off -> "restore",
+       on -> "mute". The click re-reads the state, so the button always acts on
+       reality rather than on the snapshot from construction time. */
     railButton('tile-mute tile-mute-audio', '禁麦', function (button) {
       var target = railTarget(button);
       if (!target) return;
-      sendFrame({ method: 'host_mute', user_id: target, audio: true, video: false });
+      var off = !!(session.mutedUsers && session.mutedUsers[target] === true);
+      sendFrame({ method: off ? 'host_unmute' : 'host_mute', user_id: target, audio: true, video: false });
     });
     railButton('tile-mute tile-mute-video', '禁摄', function (button) {
       var target = railTarget(button);
       if (!target) return;
-      sendFrame({ method: 'host_mute', user_id: target, audio: false, video: true });
+      var off = !!(session.videoMuted && session.videoMuted[target] === true);
+      sendFrame({ method: off ? 'host_unmute' : 'host_mute', user_id: target, audio: false, video: true });
     });
     railButton('tile-transfer', '转让', function (button) {
       var target = railTarget(button);
@@ -4067,6 +4178,14 @@
            misdelivered and must not replace this uplink. */
         if (msg.user_id && session.userID && msg.user_id !== session.userID) break;
         applyHostMute(!!msg.audio, !!msg.video);
+        break;
+
+      case 'host_unmute':
+        /* 同上只作用于自己：恢复别人的一帧与自己无关，不能把自己的麦打开。 */
+        /* Same as above, this client only: a frame restoring someone else is
+           none of this client's business and must not open this uplink. */
+        if (msg.user_id && session.userID && msg.user_id !== session.userID) break;
+        applyHostUnmute(!!msg.audio, !!msg.video);
         break;
 
       default:
