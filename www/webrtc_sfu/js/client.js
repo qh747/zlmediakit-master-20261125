@@ -2800,7 +2800,12 @@
     if (!url) return;
     var who = file.user_id || '该成员';
     if (recordTrayCopy) {
-      recordTrayCopy.textContent = '这是 ' + who + ' 的一路上行录像，不是混好的会议室画面。';
+      /* 只标归属者（票 03）：「不是混好的会议室画面」这类解释长句是给早期评审看的，
+         日常使用里它在托盘里喊个不停。归属+时长之外的信息属于文档，不属于界面。 */
+      /* Name the owner only (ticket 03): the explanatory "not the mixed room view" sentence
+         was for early review, and in daily use it keeps shouting from the tray. Information
+         beyond the owner belongs in the docs, not in the UI. */
+      recordTrayCopy.textContent = who + ' 的录像';
     }
     if (recordTrayVideo) {
       recordTrayVideo.hidden = false;
