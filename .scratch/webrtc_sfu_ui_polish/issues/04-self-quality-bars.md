@@ -18,3 +18,5 @@
 **验收：** 单人入会 5 秒后自己那格有档位（正常网络为绿四格）；弱网下变黄/红；无报告时保持灰（unknown 而不是差）。
 
 ## Comments
+
+- code-review（标准轴）：fromInbound 与 fromRemoteInbound 的判档守卫各写一份（仅注释异）。已收敛为单一 fromLossReport 实现、双名导出——「两个名字、一把尺子」，阈值永不随方向分叉。测试不变全过。

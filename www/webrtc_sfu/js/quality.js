@@ -3,7 +3,7 @@
  *
  * 三档而不是连续数值：用户看不懂丢包率的小数，但它能分辨「能看」和「卡住了」。判据
  * 必须是**入站**统计——出站反映的是我们发给别人好不好，与这个窗格画面是否流畅无关。
- * 这条论证只覆盖**远端窗格**；「自己」那一路没有自己的入站（见 fromRemoteInbound），
+ * 这条论证只覆盖**远端窗格**；「自己」那一路没有自己的入站（见 fromLossReport），
  * 用 SFU 经 RTCP RR 报回来的收包计数判，方向相反但含义同向。
  *
  * Connection quality: from getStats() inbound counters to "good/fair/poor/unknown". Pure.
@@ -12,7 +12,7 @@
  * but they can tell "watchable" from "stuck". The input must be inbound stats — outbound
  * describes what we send others, which says nothing about whether this tile's picture is smooth.
  * That argument covers **remote tiles** only; the local row has no inbound of its own (see
- * fromRemoteInbound) and is graded from the counters the SFU reports back via RTCP RR — the
+ * fromLossReport) and is graded from the counters the SFU reports back via RTCP RR — the
  * direction is reversed, the meaning is the same.
  */
 (function (root, factory) {
@@ -63,7 +63,26 @@
    * arrived, no report yet, too few packets. "Unknown" is the honest answer; showing it as
    * "poor" would make the user believe the other side is broken.
    */
-  function fromInbound(report) {
+  /*
+   * 从一条报告算档位：入站与 remote-inbound 共用这**一个**实现，两个导出名只是同一把
+   * 尺子的两个读法——远端窗格喂入站报告，自己喂 remote-inbound。方向由「喂哪份报告」
+   * 决定，阈值永远不随方向分叉：同一张名单里两套标准会让用户拿自己的绿格质疑别人的
+   * 红格。
+   *
+   * 'unknown' 的三种情形（流没到、没报告、包太少）都必须与 'poor' 区分开：「未知」是
+   * 诚实的答案，把它显示成「差」会让用户以为对端有问题。
+   *
+   * Grades one report. Inbound and remote-inbound share this **one** implementation; the
+   * two exported names are two readings of the same ruler — remote tiles feed an inbound
+   * report, the local row feeds a remote-inbound one. The direction is decided by which
+   * report is fed and never by divergent thresholds: two standards in one list would have
+   * users doubting someone else's red bars against their own green one.
+   *
+   * The three 'unknown' situations (stream not arrived, no report, too few packets) all
+   * stay apart from 'poor': "unknown" is the honest answer, and showing it as "poor" would
+   * make the user believe the other side is broken.
+   */
+  function fromLossReport(report) {
     if (!report) return 'unknown';
 
     var received = num(report.packetsReceived);
@@ -91,33 +110,6 @@
     if (loss < GOOD_MAX_LOSS) return 'good';
     if (loss < FAIR_MAX_LOSS) return 'fair';
     return 'poor';
-  }
-
-  /*
-   * 从一条 remote-inbound-rtp 报告算「自己这一路」的质量。
-   *
-   * remote-inbound-rtp 是 SFU 经 RTCP RR 报回来的**它收我们**的计数：字段与入站同名
-   * （packetsReceived / packetsLost），含义同向——都是「这一路被收成什么样」，只是站在
-   * 收端。阈值与入站共用（levelFromLoss）。'unknown' 的三种情形（流没到、没报告、包太
-   * 少）同样必须与 'poor' 分开。
-   *
-   * Grades the local stream from one remote-inbound-rtp report.
-   *
-   * A remote-inbound-rtp carries the counters the SFU reported back via RTCP RR for **what it
-   * received from us**: same field names as inbound (packetsReceived / packetsLost), same
-   * meaning — "how this stream arrived" — just told from the receiving end. Thresholds are
-   * shared with the inbound grader (levelFromLoss). The three 'unknown' situations (stream
-   * not arrived, no report, too few packets) likewise stay apart from 'poor'.
-   */
-  function fromRemoteInbound(report) {
-    if (!report) return 'unknown';
-
-    var received = num(report.packetsReceived);
-    var lost = num(report.packetsLost);
-    if (received === null) return 'unknown';
-    if (lost === null || lost < 0) lost = 0;
-
-    return levelFromLoss(received, lost);
   }
 
   /* 统计值必须是有限数字。getStats() 的字段在部分实现里是字符串，而字符串参与算术会
@@ -221,8 +213,10 @@
     GOOD_MAX_LOSS: GOOD_MAX_LOSS,
     FAIR_MAX_LOSS: FAIR_MAX_LOSS,
     MIN_PACKETS: MIN_PACKETS,
-    fromInbound: fromInbound,
-    fromRemoteInbound: fromRemoteInbound,
+    /* 两个名字、一把尺子：见 fromLossReport。 */
+    /* Two names, one ruler: see fromLossReport. */
+    fromInbound: fromLossReport,
+    fromRemoteInbound: fromLossReport,
     inboundFor: inboundFor,
     remoteInboundFor: remoteInboundFor,
     labelFor: labelFor,

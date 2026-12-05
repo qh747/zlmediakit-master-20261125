@@ -202,7 +202,7 @@ cd release/linux/Debug && ./MediaServer -c config.ini
 
 **期望：**
 
-- 胶囊消失。侧栏底部出现托盘，不盖住窗格。文案是「bob 的录像。」能播放，能下载 mp4。
+- 胶囊消失。侧栏底部出现托盘，不盖住窗格。文案是「bob 的录像」。能播放，能下载 mp4。
 - 地址是本站路径 `/record/…`，没有查询串，没有 `secret`、`file_path`、`downloadRoot`。
 - B 没有这个托盘，也没有带 secret 的地址。
 

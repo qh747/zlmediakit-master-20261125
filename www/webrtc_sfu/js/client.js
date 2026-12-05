@@ -3321,6 +3321,12 @@
     renderLayout();
     syncLocalHostBadge();
     syncRecordingChrome();
+    /* 状态帧可能先于座位快照到达：窗格是这里建的，档位文案要跟建格同步一次，否则
+       带着关着的麦入会的人会被显示成「禁麦」而不是「恢复麦」。 */
+    /* A state frame may land before the seat snapshot: the tiles are created here, so the
+       labels sync once along with them — otherwise someone who joined muted would read
+       "mute audio" instead of "restore audio". */
+    syncRailLabels();
   }
 
   /* 本地 Tile 每次静音都会重建，徽标写在 renderLocalTile 里。这里补的是「Host 变了
@@ -3458,23 +3464,28 @@
       if (!target || target === session.userID) return '';
       return target;
     }
-    /* 档位随目标现态翻（票 05）：关着→「恢复」，开着→「禁」。点击时再读一次现态，
-       保证按钮永远对着真实状态行动，而不是构造那一刻的快照。 */
-    /* The action follows the target's live state (ticket 05): off -> "restore",
-       on -> "mute". The click re-reads the state, so the button always acts on
-       reality rather than on the snapshot from construction time. */
-    railButton('tile-mute tile-mute-audio', '禁麦', function (button) {
-      var target = railTarget(button);
-      if (!target) return;
-      var off = !!(session.mutedUsers && session.mutedUsers[target] === true);
-      sendFrame({ method: off ? 'host_unmute' : 'host_mute', user_id: target, audio: true, video: false });
-    });
-    railButton('tile-mute tile-mute-video', '禁摄', function (button) {
-      var target = railTarget(button);
-      if (!target) return;
-      var off = !!(session.videoMuted && session.videoMuted[target] === true);
-      sendFrame({ method: off ? 'host_unmute' : 'host_mute', user_id: target, audio: false, video: true });
-    });
+    /* 两个媒体按钮一个形状（票 05）：kind 决定读哪张状态表、动哪个标志。点击时现读
+       状态——关着发 host_unmute，开着发 host_mute，按钮永远对着真实状态行动，而不是
+       构造那一刻的快照。 */
+    /* The two media buttons are one shape (ticket 05): the kind decides which state table
+       to read and which flag to move. The click re-reads the state — off sends
+       host_unmute, on sends host_mute — so the button always acts on reality rather than
+       on the snapshot from construction time. */
+    function railMuteButton(kind) {
+      var audio = kind === 'audio';
+      return railButton(
+        'tile-mute ' + (audio ? 'tile-mute-audio' : 'tile-mute-video'),
+        audio ? '禁麦' : '禁摄',
+        function (button) {
+          var target = railTarget(button);
+          if (!target) return;
+          var table = audio ? session.mutedUsers : session.videoMuted;
+          var off = !!(table && table[target] === true);
+          sendFrame({ method: off ? 'host_unmute' : 'host_mute', user_id: target, audio: audio, video: !audio });
+        });
+    }
+    railMuteButton('audio');
+    railMuteButton('video');
     railButton('tile-transfer', '转让', function (button) {
       var target = railTarget(button);
       if (!target) return;
@@ -4455,17 +4466,31 @@
     });
   });
 
-  function endSidebarDrag(event) {
+  /* 松手与中断分手（票 01 / ADR 0009 的拍板）：松手持久化拖到的宽度；中断既不持久化，
+     也把界面退回拖前那格——半途打断不留半截宽度，注释、票面与行为三者一致。 */
+  /* The pointerup and the cancel part ways (the ticket 01 / ADR 0009 call): pointerup
+     persists the dragged width; a cancel neither persists nor leaves the screen on the
+     half-dragged width — it restores what the drag started from. No half width survives an
+     aborted gesture; the comment, the ticket and the behaviour agree. */
+  function endSidebarDrag(event, canceled) {
     if (!sidebarDrag || (event && event.pointerId !== sidebarDrag.pointer)) return;
     var moved = sidebarDrag.moved;
     var width = sidebarDrag.width;
+    var startWidth = sidebarDrag.startWidth;
     sidebarDrag = null;
     sidebarResizer.classList.remove('dragging');
-    if (moved && width) remember('sfu-sidebar-width', String(width));
+    if (!canceled) {
+      if (moved && width) remember('sfu-sidebar-width', String(width));
+      return;
+    }
+    if (moved) {
+      applySidebarWidth(startWidth);
+      if (session) renderLayout();
+    }
   }
 
-  sidebarResizer.addEventListener('pointerup', endSidebarDrag);
-  sidebarResizer.addEventListener('pointercancel', endSidebarDrag);
+  sidebarResizer.addEventListener('pointerup', function (event) { endSidebarDrag(event, false); });
+  sidebarResizer.addEventListener('pointercancel', function (event) { endSidebarDrag(event, true); });
 
   function closeMenu() {
     menuPop.hidden = true;
