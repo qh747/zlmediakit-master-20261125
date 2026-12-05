@@ -3512,6 +3512,13 @@
       order.push(t.id);
     });
     syncSoloNameVisibility(order.length);
+    /* 单人网格与单人主舞台要有肉眼差距（票 02）：data-solo 让 CSS 把单人网格窗格收窄
+       居中成「窗口化」，与全铺的主舞台一望即知是两种排法，点击切换才可感知。
+       The solo grid and the solo stage must be visibly different (ticket 02): data-solo
+       lets the CSS narrow and centre the single grid tile into a "windowed" look, plainly
+       distinct from the full-bleed stage, so clicking to switch is perceivable. */
+    if (order.length === 1) grid.setAttribute('data-solo', '1');
+    else grid.removeAttribute('data-solo');
 
     var view = SfuLayout.viewFor(order, session.pinned);
     /* 被 pin 的人走了：pin 状态必须一起清掉。viewFor 已经把「不在可见集合里」当成没有
@@ -3630,19 +3637,24 @@
    * 布局切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
    * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
    *
-   * 不超过两人时整个控件藏起来：一人只有一窗；两人固定成「一个大窗 + 一个角落小窗」，
-   * 都没有第二种排法可切，留一个按了没反应的按钮比没有更糟。
+   * 恰好两人时整个控件藏起来：两人固定成「一个大窗 + 一个角落小窗」，没有第二种排法
+   * 可切，留一个按了没反应的按钮比没有更糟。单人时**显示**：单人也有两种可辨的排法
+   * （窗口化 16:9 网格 vs 全铺主舞台），而且此时预选的 pin 决定第二人加入后谁上大窗，
+   * 提前选好是正经需求。
    *
    * The view switch. It shows the one state that is "who is pinned" rather than a second
    * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
    * pin, so the pressed state always agrees with what is on screen.
    *
-   * With at most two people the whole control is hidden: one person has a single tile; two
-   * people are fixed as one big window plus one corner window. There is nothing to switch
-   * between. A button that does nothing is worse than no button.
+   * With exactly two people the whole control is hidden: they are fixed as one big window
+   * plus one corner window, and there is nothing to switch between — a button that does
+   * nothing is worse than no button. With one person it **shows**: even solo there are two
+   * distinguishable arrangements (the windowed 16:9 grid vs the full-bleed stage), and the
+   * pin preselected now decides who takes the big window when a second person joins, so
+   * picking it ahead of time is a real need.
    */
   function renderViewSwitch(order, view) {
-    if (order.length <= 2) {
+    if (order.length === 2) {
       viewSeg.hidden = true;
       return;
     }
