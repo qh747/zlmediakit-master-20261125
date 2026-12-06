@@ -262,7 +262,18 @@ Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ss
     uint8_t fraction = 0;
     auto expected_interval = getExpectedPacketsInterval();
     if (expected_interval) {
-        fraction = uint8_t(getLostInterval() << 8 / expected_interval);
+        // RFC 3550 6.4.1：fraction lost = 256 * lost_interval / expected_interval，饱和到 255。
+        // 原写法 `lost << 8 / expected` 按优先级解析成 `lost << (8 / expected)`——除法比移位
+        // 结合得更紧，expected > 8 时整除为 0，fraction 填进的是原始丢包数而非比例；且
+        // 直接截断到 uint8_t 时 100% 丢包（256）会回绕成 0，所以这里显式饱和。
+        // RFC 3550 6.4.1: fraction lost = 256 * lost_interval / expected_interval, saturating at
+        // 255. The old `lost << 8 / expected` parsed as `lost << (8 / expected)` — division
+        // binds tighter than the shift, so with expected > 8 the division rounded to zero and
+        // the fraction carried the raw lost count instead of the ratio; and a plain truncation
+        // to uint8_t would wrap total loss (256) back to 0, hence the explicit saturation.
+        auto lost_interval = getLostInterval();
+        auto scaled = (lost_interval * 256) / expected_interval;
+        fraction = uint8_t(scaled > 255 ? 255 : scaled);
     }
 
     item->fraction = fraction;
