@@ -24,4 +24,4 @@ External review reports (OCR output, human reviews, conclusions from another age
 
 ## 与 issue tracker 的衔接
 
-核销票也是票：编号、文件格式与修复票一致，只是 `Status: wontfix` 且验收项是"论据留档、零代码改动"。实例见 `.scratch/webrtc_sfu/issues/08-refuted-reader-detach-window.md`。
+核销票也是票：编号、文件格式与修复票一致，只是 `Status: wontfix` 且验收项是"论据留档、零代码改动"。写法见 `issue-tracker.md`。核销论据写在票内并引用源码（本仓例：`webrtc/WebRtcTransport.cpp` 的 `onRtp` 就地剥离 mid，见上文「逐条核实」）。

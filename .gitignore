@@ -53,5 +53,6 @@
 /3rdpart/ZLToolKit/cmake-build-mq/
 
 __pycache__/
-docs/tests/
 .scratch/
+docs/tests/
+docs/plan/
