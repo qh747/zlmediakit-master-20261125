@@ -29,8 +29,6 @@ type server struct {
 	cfg   config.Config
 	rooms *room.Registry
 	media *media.Client
-	binds *bindGate
-	live  *liveness
 
 	// sessionsMu guards sessions, conns, and draining.
 	// sessions: the registered WS delivery targets for seat_update fan-out,
@@ -54,8 +52,6 @@ func newServer(cfg config.Config) *server {
 		cfg:      cfg,
 		rooms:    room.NewRegistry(cfg.MaxPeers),
 		media:    media.NewClient(cfg.ZLMURL, cfg.Secret),
-		binds:    newBindGate(),
-		live:     newLiveness(),
 		sessions: make(map[string]*session),
 		conns:    make(map[*session]struct{}),
 		records:  make(map[string]string),
@@ -65,7 +61,7 @@ func newServer(cfg config.Config) *server {
 // handler assembles the routes:
 //
 //   - /ws:          the WebSocket endpoint
-//   - /hook/on_*:   the five media-plane hook endpoints
+//   - /hook/on_*:   the three media-plane hook endpoints
 //   - /hook/:       reserved subtree, refuses anything else
 //   - /:            the front-end directory
 //
@@ -74,11 +70,9 @@ func newServer(cfg config.Config) *server {
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.handleWS)
-	mux.HandleFunc("/hook/on_publish", s.handleHookPublish)
+	mux.HandleFunc("/hook/on_sfu_join", s.handleHookSfuJoin)
 	mux.HandleFunc("/hook/on_stream_changed", s.handleHookStreamChanged)
-	mux.HandleFunc("/hook/on_sfu_bind", s.handleHookSfuBind)
 	mux.HandleFunc("/hook/on_server_started", s.handleHookServerStarted)
-	mux.HandleFunc("/hook/on_server_keepalive", s.handleHookServerKeepalive)
 	mux.HandleFunc("/hook/", handleHookPlaceholder)
 	mux.HandleFunc("/record/", s.handleRecordFile)
 	mux.Handle("/", noCacheFileServer(http.Dir(s.cfg.WWW)))
@@ -120,7 +114,7 @@ func isFrontendAsset(path string) bool {
 }
 
 // handleHookPlaceholder keeps the rest of the /hook/ subtree reserved: only
-// the five real hook endpoints answer there.
+// the three real hook endpoints answer there.
 func handleHookPlaceholder(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
@@ -161,9 +155,6 @@ func Serve(cfg config.Config) error {
 // SIGINT and SIGTERM. Tests pass a channel so they never signal the process.
 func serve(cfg config.Config, sigs <-chan os.Signal) error {
 	s := newServer(cfg)
-	stopLive := make(chan struct{})
-	defer close(stopLive)
-	go s.live.run(stopLive)
 
 	h := s.handler()
 	httpSrv := &http.Server{Addr: cfg.Addr, Handler: h}

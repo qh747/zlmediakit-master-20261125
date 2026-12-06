@@ -77,37 +77,27 @@ type Plane struct {
 	RecordMsg      string
 
 	// Hook-firing knobs. When HookBaseURL is set, negotiate consults the
-	// Signaling Service's on_publish gate mid-request the way the real media
-	// plane does inside push_plugin, before the transport exists, and refuses
+	// Signaling Service's on_sfu_join gate mid-request the way the real media
+	// plane does inside sfu_plugin, before the transport exists, and refuses
 	// to create the transport when the gate denies. HookStreamOverride asks
-	// about a different stream than the negotiated one, modelling a publish
+	// about a different stream than the negotiated one, modelling a join
 	// no Room declares.
 	HookBaseURL        string
 	HookStreamOverride string
-	hookCall           PublishHookCall
+	hookCall           JoinHookCall
 
-	// When BindHookBaseURL is set, bind consults the Signaling Service's
-	// on_sfu_bind gate mid-request the way the real media plane does and
-	// refuses the bind when the gate denies.
-	BindHookBaseURL string
-	bindHookCall    BindHookCall
+	// RequireBindSecret, when non-empty, requires the bind query to carry
+	// that secret (CHECK_SECRET on the real media plane).
+	RequireBindSecret string
 }
 
-// PublishHookCall records the last on_publish consultation.
-type PublishHookCall struct {
+// JoinHookCall records the last on_sfu_join consultation.
+type JoinHookCall struct {
 	App       string
 	Stream    string
 	Consulted bool
 	Allowed   bool
 }
-
-// BindHookCall records the last on_sfu_bind consultation.
-type BindHookCall struct {
-	ID        string
-	Consulted bool
-	Allowed   bool
-}
-
 // Request is one recorded media-plane call. Query is the parsed query string,
 // which is what proves URL-escaped ids and tokens round-trip.
 type Request struct {
@@ -156,18 +146,11 @@ func (f *Plane) SetAlreadyPublishing(n int) {
 	f.AlreadyPublishingTimes = n
 }
 
-// HookState returns a copy of the recorded publish-hook consultation.
-func (f *Plane) HookState() PublishHookCall {
+// HookState returns a copy of the recorded join-hook consultation.
+func (f *Plane) HookState() JoinHookCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.hookCall
-}
-
-// BindHookState returns a copy of the recorded bind-hook consultation.
-func (f *Plane) BindHookState() BindHookCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.bindHookCall
 }
 
 func (f *Plane) record(r *http.Request) Request {
@@ -299,16 +282,16 @@ func downloadRange(header string, size int) (start, end int, ok bool) {
 	return start, end, true
 }
 
-// firePublishHook consults the Signaling Service's on_publish gate the way the
+// fireJoinHook consults the Signaling Service's on_sfu_join gate the way the
 // real media plane does during negotiation (WebHook.cpp fires the hook inside
-// push_plugin before the transport is created). The response is parsed per
+// sfu_plugin before the transport is created). The response is parsed per
 // parse_http_response: only HTTP 200 with a JSON body whose code is the
 // integer 0 allows the transport; anything else is a rejection.
-func (f *Plane) firePublishHook(app, stream string) (allow bool, reason string) {
-	body := fmt.Sprintf(`{"app":%q,"stream":%q,"id":"transport-pending","ip":"192.0.2.1","port":40000}`, app, stream)
-	resp, err := http.Post(f.HookBaseURL+"/hook/on_publish", "application/json", strings.NewReader(body))
+func (f *Plane) fireJoinHook(app, stream string) (allow bool, reason string) {
+	body := fmt.Sprintf(`{"app":%q,"stream":%q,"ip":"192.0.2.1","port":40000}`, app, stream)
+	resp, err := http.Post(f.HookBaseURL+"/hook/on_sfu_join", "application/json", strings.NewReader(body))
 	if err != nil {
-		f.T.Errorf("publish hook POST: %v", err)
+		f.T.Errorf("join hook POST: %v", err)
 		return false, "hook unreachable"
 	}
 	defer resp.Body.Close()
@@ -316,17 +299,13 @@ func (f *Plane) firePublishHook(app, stream string) (allow bool, reason string) 
 	var env struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
-		Err  string `json:"err"`
 	}
 	allow = resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &env) == nil && env.Code == 0
 	if !allow {
-		reason = env.Err
-		if reason == "" {
-			reason = env.Msg
-		}
+		reason = env.Msg
 	}
 	f.mu.Lock()
-	f.hookCall = PublishHookCall{App: app, Stream: stream, Consulted: true, Allowed: allow}
+	f.hookCall = JoinHookCall{App: app, Stream: stream, Consulted: true, Allowed: allow}
 	f.mu.Unlock()
 	return allow, reason
 }
@@ -338,7 +317,7 @@ func (f *Plane) handleNegotiate(w http.ResponseWriter, r *http.Request) {
 		if f.HookStreamOverride != "" {
 			stream = f.HookStreamOverride
 		}
-		if allow, reason := f.firePublishHook(app, stream); !allow {
+		if allow, reason := f.fireJoinHook(app, stream); !allow {
 			// The real media plane turns a hook rejection into the invoker's
 			// err and answers the API with {"code":-400,"msg":<err>} — no
 			// transport was created.
@@ -405,32 +384,6 @@ func (f *Plane) handleNegotiate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// fireBindHook consults the Signaling Service's on_sfu_bind gate the way the
-// real media plane does while applying a bind (WebHook.cpp:858-885). The gate
-// answers code zero with the verdict in the err field: a non-empty err denies.
-func (f *Plane) fireBindHook(id string) (allow bool, reason string) {
-	body := fmt.Sprintf(`{"id":%q,"ip":"192.0.2.1","port":40000}`, id)
-	resp, err := http.Post(f.BindHookBaseURL+"/hook/on_sfu_bind", "application/json", strings.NewReader(body))
-	if err != nil {
-		f.T.Errorf("bind hook POST: %v", err)
-		return false, "hook unreachable"
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	var env struct {
-		Code int    `json:"code"`
-		Err  string `json:"err"`
-	}
-	allow = resp.StatusCode == http.StatusOK && json.Unmarshal(raw, &env) == nil && env.Code == 0 && env.Err == ""
-	if !allow {
-		reason = env.Err
-	}
-	f.mu.Lock()
-	f.bindHookCall = BindHookCall{ID: id, Consulted: true, Allowed: allow}
-	f.mu.Unlock()
-	return allow, reason
-}
-
 // bindEcho is one echoed Seat of a successful bind. Declared locally, not
 // imported, so the fake does not depend on the client's types.
 type bindEcho struct {
@@ -443,17 +396,9 @@ type bindEcho struct {
 
 func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
-	if f.BindHookBaseURL != "" {
-		var head struct {
-			ID string `json:"id"`
-		}
-		json.Unmarshal([]byte(req.Body), &head)
-		if allow, reason := f.fireBindHook(head.ID); !allow {
-			// The real media plane answers a hook denial as
-			// {"code":-400,"msg":<err>} (WebApi.cpp:2314-2319).
-			f.writeJSON(w, map[string]any{"code": -400, "msg": reason})
-			return
-		}
+	if f.RequireBindSecret != "" && req.Query.Get("secret") != f.RequireBindSecret {
+		f.writeJSON(w, map[string]any{"code": -300, "msg": "unauthorized"})
+		return
 	}
 	f.mu.Lock()
 	mode := ""
@@ -477,8 +422,8 @@ func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 	case "duplicate_mid":
 		f.writeJSON(w, map[string]any{"code": -400, "msg": "video_mid used by more than one seat: 2"})
 		return
-	case "hook_denied":
-		f.writeJSON(w, map[string]any{"code": -400, "msg": "denied by on_sfu_bind hook"})
+	case "unauthorized":
+		f.writeJSON(w, map[string]any{"code": -300, "msg": "unauthorized"})
 		return
 	}
 

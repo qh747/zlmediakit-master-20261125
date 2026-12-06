@@ -1,5 +1,9 @@
 # SFU 座位绑定走 hook 鉴权，人数上限留在信令服务
 
+> **部分取代（2026-12-07）**：入会与 bind 的鉴权方式已被
+> [ADR-0010](0010-sfu-join-auth-and-bind-secret.md) 取代（入会 `on_sfu_join`、bind
+> `CHECK_SECRET()`）。**人数上限仍归信令服务**这一条仍然有效。下文保留为历史依据。
+
 `POST /index/api/webrtc_sfu_bind` 触发 `kBroadcastSfuBindAuth`，由 `hook.on_sfu_bind`
 判定是否放行。返回体 `err` 非空即拒绝；未配置 hook 地址或无人监听时默认放行，与
 `kBroadcastMediaPublish` / `kBroadcastMediaPlayed` 的语义一致。

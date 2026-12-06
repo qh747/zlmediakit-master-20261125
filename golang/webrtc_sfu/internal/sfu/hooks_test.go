@@ -14,21 +14,18 @@ import (
 	"net/http/httptest"
 )
 
-// The five media-plane hook endpoints (ticket 05). Every one of them answers
-// in the shape the media plane's response parser demands: HTTP 200 with a JSON
-// body carrying an integer code, and code zero whenever nothing is being
-// rejected. A business rejection travels in the err field (on_sfu_bind) or a
-// non-zero integer code plus err (on_publish, whose hook handler only honours
-// the outer code); neither shape is ever a retry-triggering envelope.
+// The three media-plane hook endpoints. Every one of them answers in the shape
+// the media plane's response parser demands: HTTP 200 with a JSON body carrying
+// an integer code, and code zero whenever nothing is being rejected. A business
+// rejection uses a non-zero integer code (code != 0); that shape is never a
+// retry-triggering envelope.
 
-// hookPaths lists the five endpoints on the path the media plane is
+// hookPaths lists the three endpoints on the path the media plane is
 // configured with.
 var hookPaths = []string{
-	"/hook/on_publish",
+	"/hook/on_sfu_join",
 	"/hook/on_stream_changed",
-	"/hook/on_sfu_bind",
 	"/hook/on_server_started",
-	"/hook/on_server_keepalive",
 }
 
 // postHook posts one body to a hook endpoint and returns the parsed JSON
@@ -67,17 +64,6 @@ func hookCode(t *testing.T, fields map[string]json.RawMessage) int64 {
 	return code
 }
 
-// hookErr extracts the business-rejection field, empty when absent.
-func hookErr(fields map[string]json.RawMessage) string {
-	raw, ok := fields["err"]
-	if !ok {
-		return ""
-	}
-	var s string
-	json.Unmarshal(raw, &s)
-	return s
-}
-
 // newTestServerWith is newTestServer plus the server handle, for hook tests
 // that assert Room state transitions.
 
@@ -96,7 +82,7 @@ func hookMsg(fields map[string]json.RawMessage) string {
 }
 
 // mediaPlaneWouldCreateTransport is the media plane's own verdict for an
-// on_publish hook response, transcribed from the C++: parse_http_response
+// on_sfu_join hook response, transcribed from the C++: parse_http_response
 // (server/WebHook.cpp) builds the invoker's err from the envelope, and the
 // invoker in push_plugin (webrtc/WebRtcTransport.cpp) creates the transport
 // only when that err is empty. The err is empty only for HTTP 200 with a JSON
@@ -109,20 +95,17 @@ func mediaPlaneWouldCreateTransport(t *testing.T, fields map[string]json.RawMess
 	return hookCode(t, fields) == 0
 }
 
-// assertGateRejection checks the shape every publish-gate denial shares: the
+// assertGateRejection checks the shape every join-gate denial shares: the
 // media plane is answered HTTP 200 with a JSON integer code (never a
-// retry-triggering envelope), a non-empty err in the body, and — decisively —
-// a verdict its parser turns into "do not create the transport".
+// retry-triggering envelope), a non-empty msg, and — decisively — a verdict
+// its parser turns into "do not create the transport".
 func assertGateRejection(t *testing.T, fields map[string]json.RawMessage) {
 	t.Helper()
 	if mediaPlaneWouldCreateTransport(t, fields) {
-		t.Fatalf("publish gate answered code %d, want a non-zero code that blocks transport creation", hookCode(t, fields))
-	}
-	if reason := hookErr(fields); reason == "" {
-		t.Fatalf("publish gate denial %v has an empty err field", fields)
+		t.Fatalf("join gate answered code %d, want a non-zero code that blocks transport creation", hookCode(t, fields))
 	}
 	if msg := hookMsg(fields); msg == "" {
-		t.Fatalf("publish gate denial %v has an empty msg field", fields)
+		t.Fatalf("join gate denial %v has an empty msg field", fields)
 	}
 }
 
@@ -134,7 +117,7 @@ func TestPublishGateRejectsUnknownRoomAndBlocksTransportCreation(t *testing.T) {
 	fake := fakeplane.New(t)
 	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
 
-	fields := postHook(t, ts, "/hook/on_publish", `{"app":"ghost","stream":"alice","id":"transport-9","ip":"192.0.2.1","port":40000}`)
+	fields := postHook(t, ts, "/hook/on_sfu_join", `{"app":"ghost","stream":"alice","id":"transport-9","ip":"192.0.2.1","port":40000}`)
 	assertGateRejection(t, fields)
 	if n := len(fake.Requests()); n != 0 {
 		t.Fatalf("the gate made %d media-plane requests, want 0", n)
@@ -151,7 +134,7 @@ func TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation(t *tes
 	joinOne(t, ts, "room-a", "alice")
 	fake.ResetRequests() // the join's getServerConfig is not the gate's doing
 
-	fields := postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"mallory","id":"transport-9","ip":"192.0.2.1","port":40000}`)
+	fields := postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"mallory","id":"transport-9","ip":"192.0.2.1","port":40000}`)
 	assertGateRejection(t, fields)
 	if n := len(fake.Requests()); n != 0 {
 		t.Fatalf("the gate made %d media-plane requests, want 0", n)
@@ -171,7 +154,7 @@ func TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation(t *testing.T
 	joinOne(t, ts, "room-a", "bob")
 	fake.ResetRequests() // the joins' getServerConfig is not the gate's doing
 
-	fields := postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"carol","id":"transport-9","ip":"192.0.2.1","port":40000}`)
+	fields := postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"carol","id":"transport-9","ip":"192.0.2.1","port":40000}`)
 	assertGateRejection(t, fields)
 	if n := len(fake.Requests()); n != 0 {
 		t.Fatalf("the gate made %d media-plane requests, want 0", n)
@@ -190,12 +173,12 @@ func TestPublishGateAllowsDeclaredMemberEvenWhenRoomFull(t *testing.T) {
 	joinOne(t, ts, "room-a", "alice")
 	joinOne(t, ts, "room-a", "bob")
 
-	fields := postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"alice","id":"transport-1","ip":"192.0.2.1","port":40000}`)
+	fields := postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"alice","id":"transport-1","ip":"192.0.2.1","port":40000}`)
 	if !mediaPlaneWouldCreateTransport(t, fields) {
 		t.Fatalf("publish gate answered code %d for a declared Member, want 0", hookCode(t, fields))
 	}
-	if reason := hookErr(fields); reason != "" {
-		t.Fatalf("publish gate err = %q for a declared Member, want empty", reason)
+	if msg := hookMsg(fields); msg != "" {
+		t.Fatalf("join gate msg = %q for a declared Member, want empty", msg)
 	}
 }
 
@@ -211,9 +194,9 @@ func TestPublishGateRejectionReasonsAreDistinct(t *testing.T) {
 	joinOne(t, ts, "room-a", "bob")
 
 	reasons := map[string]string{
-		"unknown room":    hookErr(postHook(t, ts, "/hook/on_publish", `{"app":"ghost","stream":"alice"}`)),
-		"undeclared user": hookErr(postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"mallory"}`)),
-		"at capacity":     hookErr(postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"carol"}`)),
+		"unknown room":    hookMsg(postHook(t, ts, "/hook/on_sfu_join", `{"app":"ghost","stream":"alice"}`)),
+		"undeclared user": hookMsg(postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"mallory"}`)),
+		"at capacity":     hookMsg(postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"carol"}`)),
 	}
 	if len(reasons) != 3 {
 		t.Fatalf("got %d gate reasons, want 3 distinct ones: %v", len(reasons), reasons)
@@ -282,45 +265,6 @@ func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
 	}
 }
 
-// TestKeepaliveThreeMissesMarkMediaPlaneUnavailableThenRestore: three
-// consecutive missed keepalives — three checker intervals pass with no report
-// — mark the media plane unavailable, at the third and not before. A
-// subsequent keepalive restores it and resets the miss count.
-func TestKeepaliveThreeMissesMarkMediaPlaneUnavailableThenRestore(t *testing.T) {
-	s, ts := newTestServerWith(t, nil)
-	if !s.live.Available() {
-		t.Fatal("media plane starts unavailable, want available until misses are observed")
-	}
-
-	// The media plane stops reporting: each checker interval without a
-	// keepalive is one missed keepalive.
-	s.live.check() // miss 1
-	s.live.check() // miss 2
-	if !s.live.Available() {
-		t.Fatal("media plane unavailable after two misses, want available")
-	}
-	s.live.check() // miss 3
-	if s.live.Available() {
-		t.Fatal("media plane available after three misses, want unavailable")
-	}
-
-	// A subsequent keepalive restores it.
-	fields := postHook(t, ts, "/hook/on_server_keepalive", `{"data":{"bufReaderCount":0},"mediaServerId":"id-1","hook_index":7}`)
-	if code := hookCode(t, fields); code != 0 {
-		t.Fatalf("on_server_keepalive code = %d, want 0", code)
-	}
-	if !s.live.Available() {
-		t.Fatal("a keepalive did not restore the media plane")
-	}
-
-	// The restore resets the miss count: two further misses are not enough.
-	s.live.check()
-	s.live.check()
-	if !s.live.Available() {
-		t.Fatal("media plane unavailable two intervals after a keepalive, want the miss count reset")
-	}
-}
-
 // TestServerStartedClearsEveryRoom: a media-plane restart event clears every
 // Room, so no Room survives claiming transports that no longer exist. A
 // malformed body is answered code zero and touches nothing.
@@ -348,7 +292,7 @@ func TestServerStartedClearsEveryRoom(t *testing.T) {
 	}
 	// No Room survives claiming a transport: the old Member's publish is an
 	// unknown-room rejection again.
-	assertGateRejection(t, postHook(t, ts, "/hook/on_publish", `{"app":"room-a","stream":"alice"}`))
+	assertGateRejection(t, postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"alice"}`))
 }
 
 // roomCount reports how many Rooms the registry holds.
@@ -419,62 +363,10 @@ func assertResolved(t *testing.T, s *server, roomID, userID string, want bool) {
 	}
 }
 
-// TestBindGateDeniesEnumeratedTransportIdWithErrInCodeZeroEnvelope: a bind
-// request for a transport not in the in-flight set is denied — an enumerated
-// transport id cannot rewrite someone else's Seat. The denial is the
-// on_sfu_bind convention: the outer envelope stays code zero and the business
-// rejection travels in the err field, which is what the media plane's hook
-// handler reads (WebHook.cpp:876-884).
-func TestBindGateDeniesEnumeratedTransportIdWithErrInCodeZeroEnvelope(t *testing.T) {
-	ts := newTestServer(t, nil)
-
-	fields := postHook(t, ts, "/hook/on_sfu_bind", `{"id":"transport-1","ip":"192.0.2.1","port":40000}`)
-	if code := hookCode(t, fields); code != 0 {
-		t.Fatalf("bind gate code = %d, want 0 (the rejection rides in err)", code)
-	}
-	if reason := hookErr(fields); reason == "" {
-		t.Fatalf("bind gate denial %v has an empty err field", fields)
-	}
-}
-
-// TestBindGateAllowsExactlyTheJoinsInFlightBindings: the media plane asks the
-// bind gate while applying a bind, and exactly the ids of an in-flight join
-// transaction are allowed. Once the transaction has settled, the same
-// transport id is denied like any other.
-func TestBindGateAllowsExactlyTheJoinsInFlightBindings(t *testing.T) {
-	fake := fakeplane.New(t)
-	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
-	fake.BindHookBaseURL = ts.URL
-
-	alice := dialWS(t, ts)
-	writeMsg(t, alice, joinMsg("tx-join", "room-a", "alice"))
-	var acc protocol.JoinAccept
-	readMsg(t, alice, &acc)
-	writeMsg(t, alice, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
-	var ans protocol.Answer
-	readMsg(t, alice, &ans)
-	if ans.Method != protocol.MethodAnswer {
-		t.Fatalf("alice got %+v, want answer — the in-flight bind must be authorized", ans)
-	}
-	state := fake.BindHookState()
-	if !state.Consulted || !state.Allowed || state.ID != ans.TransportID {
-		t.Fatalf("bind hook was asked %+v, want %s allowed mid-transaction", state, ans.TransportID)
-	}
-
-	// Settled: the same transport id is no longer authorized.
-	fields := postHook(t, ts, "/hook/on_sfu_bind", `{"id":"`+ans.TransportID+`","ip":"192.0.2.1","port":40000}`)
-	if code := hookCode(t, fields); code != 0 {
-		t.Fatalf("bind gate code = %d after settle, want 0 with err", code)
-	}
-	if reason := hookErr(fields); reason == "" {
-		t.Fatalf("bind gate denial %v after settle has an empty err field", fields)
-	}
-}
-
 // TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies: an unexpected body shape
 // is answered with code zero rather than an error, so the media plane does not
 // retry. The code must be a JSON integer on every endpoint, whatever the body.
-// A body with both app and stream is a publish query for on_publish — extra
+// A body with both app and stream is a join query for on_sfu_join — extra
 // fields are always present in the media plane's real bodies — so the
 // regist-must-be-a-bool shape belongs to on_stream_changed only.
 func TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies(t *testing.T) {
@@ -487,11 +379,10 @@ func TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies(t *testing.T) {
 		`123`,
 		`"str"`,
 		`{}`,
-		`{"app":"room-a"}`, // no stream: unexpected shape on on_publish
+		`{"app":"room-a"}`, // no stream: unexpected shape on on_sfu_join
 	}
 	extras := map[string][]string{
 		"/hook/on_stream_changed": {`{"regist":"yes","app":"a","stream":"b"}`}, // regist must be a bool
-		"/hook/on_sfu_bind":       {`{"id":""}`},
 	}
 	for _, path := range hookPaths {
 		for _, body := range append(append([]string{}, bodies...), extras[path]...) {

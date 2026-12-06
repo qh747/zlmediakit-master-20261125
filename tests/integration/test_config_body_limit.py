@@ -127,38 +127,19 @@ def check_the_offer_actually_needs_a_raised_limit():
 
 
 def check_the_hook_wiring_a_conference_needs_is_present():
-    """The four hook URLs the conference cannot work without must be set.
+    """The three hook URLs the conference cannot work without must be set.
 
-    Measured: with all four empty, two browsers join a room and the second one's screen stays
-    empty — the first member sees zero remote tiles while the join reports success. The cause is
-    that a Seat's resolved flag only flips on `on_stream_changed`; with no hook the flag stays
-    false and no tile is ever created. Nothing in the logs points at the hook.
-
-    `on_publish` and `on_sfu_bind` are the two authorization gates (join, then seat-table
-    changes). `on_server_started` and `on_server_keepalive` are liveness: without them a
-    restarted media plane keeps a stale Room, and joins are admitted against a dead one. Those
-    two degrade rather than break, so they are checked separately below.
+    Measured: with hooks empty, two browsers join a room and remote tiles stay empty —
+    a Seat's resolved flag only flips on `on_stream_changed`. `on_sfu_join` is the only
+    join gate (the webrtc?type=sfu API has no secret). `on_server_started` clears Rooms
+    after a media-plane restart. Bind uses CHECK_SECRET, not a hook.
     """
     values = hook_section(CONFIG.read_text(encoding="utf-8"))
-    for key in ("on_publish", "on_stream_changed", "on_sfu_bind"):
+    for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
         assert values.get(key), (
             "[hook] %s is empty. A conference deployed this way joins successfully and shows no "
             "remote tiles at all, with no error anywhere: resolved never flips without "
-            "on_stream_changed, and the join/seat gates are off without the other two. "
-            "Values: %r" % (key, values))
-
-
-def check_the_liveness_hooks_are_present():
-    """on_server_started and on_server_keepalive guard degradation, not correctness.
-
-    Empty here does not stop a meeting from working; it makes a media-plane restart leave a
-    stale Room and lets joins be admitted while the media plane is dead. Worth a check, kept
-    separate from the three above so the reason for each is legible.
-    """
-    values = hook_section(CONFIG.read_text(encoding="utf-8"))
-    for key in ("on_server_started", "on_server_keepalive"):
-        assert values.get(key), (
-            "[hook] %s is empty; the signaling service loses its restart and liveness signals. "
+            "on_stream_changed, and the join gate is off without on_sfu_join. "
             "Values: %r" % (key, values))
 
 
@@ -170,8 +151,7 @@ def check_the_hook_urls_point_at_the_signaling_default():
     nobody is listening on — which looks exactly like an empty hook.
     """
     values = hook_section(CONFIG.read_text(encoding="utf-8"))
-    for key in ("on_publish", "on_stream_changed", "on_sfu_bind",
-                "on_server_started", "on_server_keepalive"):
+    for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
         url = values.get(key) or ""
         assert ":8080/" in url, (
             "[hook] %s must point at the signaling service's default port 8080, got %r"
@@ -191,7 +171,6 @@ if __name__ == "__main__":
          check_the_offer_actually_needs_a_raised_limit),
         ("the conference's hook wiring is present",
          check_the_hook_wiring_a_conference_needs_is_present),
-        ("the liveness hooks are present", check_the_liveness_hooks_are_present),
         ("the hook URLs point at the signaling default",
          check_the_hook_urls_point_at_the_signaling_default),
     ]

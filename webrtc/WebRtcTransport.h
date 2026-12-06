@@ -457,14 +457,6 @@ public:
      */
     Json::Value getSendTrackInfoList() const;
 
-    /**
-     * 按 mid 查找发送方向的 MediaTrack。
-     * 供子类按座位(mid)精确换源：clearSendRtpMap 对全表生效，粒度不足以只动一个座位。
-     * Look up the send-side MediaTrack by mid, so a subclass can rebind one seat precisely
-     * instead of disturbing the whole table the way clearSendRtpMap does.
-     */
-    MediaTrack *getSendTrackByMid(const std::string &mid);
-
 protected:
 
     // // ice相关的回调 ///  [AUTO-TRANSLATED:30abf693]
@@ -488,6 +480,10 @@ protected:
     void updateTicker();
     float getLossRate(TrackType type);
     void onRtcpBye() override;
+
+    // 子类只读遍历发送映射；仅限本 transport 的 poller 线程访问。
+    // Subclasses may read-only walk the send map; transport poller thread only.
+    std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_send;
 
 private:
     void onSortedRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp);
@@ -519,7 +515,6 @@ private:
     // 根据rtcp的ssrc获取相关信息，收发rtp和rtx的ssrc都会记录  [AUTO-TRANSLATED:6c57cd48]
     // Get relevant information based on the ssrc of the rtcp, the ssrc of sending and receiving rtp and rtx will be recorded
     std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_recv;
-    std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_send;
     // 根据接收rtp的rid和pt获取相关信息
     std::unordered_map<std::string/*mid*/, std::unordered_map<uint8_t/*pt*/, std::unique_ptr<WrappedMediaTrack>>> _mid_to_track_recv;
     // 发送rtp时，如果未指定Track信息，那么随机分配一个未使用的track

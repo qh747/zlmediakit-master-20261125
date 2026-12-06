@@ -35,7 +35,7 @@ func newTestServer(t *testing.T, mutate func(*config.Config)) *httptest.Server {
 }
 
 // newTestServerWith is newTestServer plus the server handle, for tests that
-// assert internal state transitions (liveness, the session registry).
+// assert internal state transitions (the session registry).
 func newTestServerWith(t *testing.T, mutate func(*config.Config)) (*server, *httptest.Server) {
 	t.Helper()
 	cfg := newTestConfig()

@@ -46,7 +46,35 @@ type lineWriter interface {
 type stderrWriter struct{}
 
 func (stderrWriter) write(line string) {
-	os.Stderr.WriteString(line)
+	os.Stderr.WriteString(colorizeLevel(line))
+}
+
+// colorizeLevel wraps the single-letter level in the line with ANSI colors
+// matching ZLToolKit ConsoleChannel (T blue, D green, I cyan, W yellow, E red).
+// The rest of the line stays plain. File slices must keep the uncolored form.
+func colorizeLevel(line string) string {
+	// "2006-01-02 15:04:05.000 L file:line msg\n" — letter is after the timestamp.
+	const tsLen = len("2006-01-02 15:04:05.000")
+	if len(line) < tsLen+2 || line[tsLen] != ' ' {
+		return line
+	}
+	letter := line[tsLen+1]
+	var open string
+	switch letter {
+	case 'T':
+		open = "\033[34m"
+	case 'D':
+		open = "\033[32m"
+	case 'I':
+		open = "\033[36m"
+	case 'W':
+		open = "\033[33m"
+	case 'E':
+		open = "\033[31m"
+	default:
+		return line
+	}
+	return line[:tsLen+1] + open + string(letter) + "\033[0m" + line[tsLen+2:]
 }
 
 var (
@@ -112,6 +140,7 @@ func logf(level Level, format string, args ...any) {
 
 func formatLine(now time.Time, level Level, file string, line int, msg string) string {
 	letter := [...]string{"T", "D", "I", "W", "E"}[level]
+	// Always plain text: color is applied only when writing to stderr.
 	return fmt.Sprintf("%s %s %s:%d %s\n", now.Format("2006-01-02 15:04:05.000"), letter, file, line, msg)
 }
 
@@ -191,7 +220,7 @@ func (c *channel) write(line string) {
 	// The timestamp in the line is the caller's. Rotation uses the same clock
 	// the tests inject, which is read here rather than from the formatted line.
 	now := c.now()
-	os.Stderr.WriteString(line)
+	os.Stderr.WriteString(colorizeLevel(line))
 	day := localDay(now)
 	if day != c.lastDay {
 		if c.lastDay != -1 {

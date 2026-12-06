@@ -152,7 +152,7 @@ func startMediaPlane(t *testing.T, binary, hookBase string, directProxy bool) *m
 }
 
 // mediaPlaneConfig renders the media-plane configuration the suite needs: the
-// HTTP API and hooks on, RTSP on, ICE on loopback, and five hooks pointing at
+// HTTP API and hooks on, RTSP on, ICE on loopback, and three hooks pointing at
 // the Signaling Service. Every listening port is explicit and unprivileged:
 // the shipped defaults (80, 554, 1935) need root and would make the suite fail
 // on any unprivileged runner.
@@ -175,10 +175,8 @@ sslport=%d
 enable=1
 timeoutSec=10
 on_server_started=%s/hook/on_server_started
-on_server_keepalive=%s/hook/on_server_keepalive
-on_publish=%s/hook/on_publish
+on_sfu_join=%s/hook/on_sfu_join
 on_stream_changed=%s/hook/on_stream_changed
-on_sfu_bind=%s/hook/on_sfu_bind
 [general]
 enableVhost=0
 flowThreshold=1024
@@ -211,7 +209,7 @@ timeoutSec=15
 port=0
 `,
 		httpPort, httpPort+1,
-		hookBase, hookBase, hookBase, hookBase, hookBase,
+		hookBase, hookBase, hookBase,
 		rtspPort, on, rtmpPort, on, rtcPort)
 }
 
@@ -772,7 +770,7 @@ func waitSeatResolved(t *testing.T, mp *mediaPlane, transportID, seatID string) 
 }
 
 // TestE2EPublishGateRejectsUndeclaredStream: the media plane consults
-// on_publish before creating a transport, so a stream the Room never declared
+// on_sfu_join before creating a transport, so a stream the Room never declared
 // is refused and no transport exists afterwards. The rejection is asserted at
 // the media plane, not at this service: a client can bypass this service, and
 // the gate is what makes that harmless.
@@ -815,7 +813,7 @@ func TestE2EPublishGateRejectsUndeclaredStream(t *testing.T) {
 }
 
 // publishRTSPStatus pushes an RTSP stream and reports the media plane's
-// on_publish verdict: nil when the push was accepted and stayed up, or the
+// on_sfu_join verdict: nil when the push was accepted and stayed up, or the
 // rejection when the media plane turned it away.
 func publishRTSPStatus(t *testing.T, mp *mediaPlane, app, stream string) *hookRefusal {
 	t.Helper()
@@ -850,11 +848,11 @@ func publishRTSPStatus(t *testing.T, mp *mediaPlane, app, stream string) *hookRe
 	}
 }
 
-// hookRefusal is the media plane's on_publish rejection as ffmpeg reports it.
+// hookRefusal is the media plane's on_sfu_join rejection as ffmpeg reports it.
 type hookRefusal struct{ msg string }
 
 // parsePublishRefusal pulls the rejection reason out of ffmpeg's stderr. The
-// media plane answers 401/403 with the reason from on_publish, which ffmpeg
+// media plane answers 401/403 with the reason from on_sfu_join, which ffmpeg
 // surfaces in its "method DESCRIBE failed" / "Server returned" lines.
 func parsePublishRefusal(stderr string) *hookRefusal {
 	for _, line := range strings.Split(stderr, "\n") {

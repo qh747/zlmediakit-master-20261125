@@ -378,12 +378,22 @@ void WebRtcSfuTransport::onShutdown(const SockException &ex) {
     WebRtcTransportImp::onShutdown(ex);
 }
 
+MediaTrack *WebRtcSfuTransport::findSendTrackByMid(const std::string &mid) {
+    for (auto &pr : _ssrc_to_track_send) {
+        auto &track = pr.second;
+        if (track->media && track->media->mid == mid) {
+            return track.get();
+        }
+    }
+    return nullptr;
+}
+
 void WebRtcSfuTransport::switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id) {
     // 一个座位的 video/audio 是一条原子通路：换源须同时重置两条 track 的归属与校正基准
     // A seat's video/audio m-lines form one atomic path: switching the source must reset
     // both tracks' ownership and correction baseline together
     for (auto &mid : {binding.video_mid, binding.audio_mid}) {
-        if (auto track = getSendTrackByMid(mid)) {
+        if (auto track = findSendTrackByMid(mid)) {
             track->rtp_id = rtp_id;
             track->switch_corrector.onSourceSwitch();
         }
@@ -433,7 +443,7 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
 
     auto attach_track = [&](TrackType type, const std::string &mid,
                             RtspMediaSource::RingType::RingReader::Ptr &reader, const std::string &rtp_id) {
-        if (reader || !getSendTrackByMid(mid)) {
+        if (reader || !findSendTrackByMid(mid)) {
             return;
         }
         reader = ring->attach(getPoller(), true);
@@ -453,7 +463,7 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
             if (!strong_self) {
                 return;
             }
-            auto track = strong_self->getSendTrackByMid(mid);
+            auto track = strong_self->findSendTrackByMid(mid);
             if (!track) {
                 // 座位对应的 track 已不存在（解绑或 m-line 变更）
                 // The seat's track no longer exists (unbound or its m-line changed)
@@ -734,10 +744,10 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         CHECK(video->type == TrackVideo, "video_mid is not a video m-line: " + d.video_mid);
         CHECK(audio->type == TrackAudio, "audio_mid is not an audio m-line: " + d.audio_mid);
         // 座位只能占用可发送（answer 里为 sendonly）的 m-line。上行 m-line 是 recvonly，
-        // 传进来时 getSendTrackByMid 找不到 track、reader 也挂不上，若放过会在
+        // 传进来时 findSendTrackByMid 找不到 track、reader 也挂不上，若放过会在
         // 回显里谎报 bound=true，让调用方把失败当成功。
         // A seat may only occupy a sendable m-line (sendonly in the answer). An uplink
-        // m-line is recvonly: getSendTrackByMid finds no track and no reader can attach,
+        // m-line is recvonly: findSendTrackByMid finds no track and no reader can attach,
         // yet accepting it would echo bound=true and let the caller mistake failure for success.
         CHECK(canSendRtp(*video), "video_mid is not a sendable m-line: " + d.video_mid);
         CHECK(canSendRtp(*audio), "audio_mid is not a sendable m-line: " + d.audio_mid);
@@ -874,7 +884,7 @@ Json::Value WebRtcSfuTransport::getSeatInfoListOnTransportThread() {
                  {"video", binding.video_mid}, {"audio", binding.audio_mid}}) {
             Json::Value mid_item;
             mid_item["mid"] = kv.second;
-            auto track = getSendTrackByMid(kv.second);
+            auto track = findSendTrackByMid(kv.second);
             if (track) {
                 mid_item["ssrc"] = track->answer_ssrc_rtp;
                 mid_item["rtp_id"] = track->rtp_id;

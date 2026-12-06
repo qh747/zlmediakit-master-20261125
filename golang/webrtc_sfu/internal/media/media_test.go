@@ -107,6 +107,9 @@ func TestBindSendsWholeTableDeclaration(t *testing.T) {
 		t.Fatalf("media plane got %d requests, want 1", len(reqs))
 	}
 	fakeplane.AssertRequest(t, reqs[0], "POST", "/index/api/webrtc_sfu_bind")
+	if reqs[0].Query.Get("secret") != "test-secret" {
+		t.Errorf("bind secret = %q, want test-secret", reqs[0].Query.Get("secret"))
+	}
 	fakeplane.BodyIsJSON(t, reqs[0], `{"id":"transport-1","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
 		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
@@ -121,7 +124,7 @@ func TestBindAPIErrorsCarryMsg(t *testing.T) {
 	}{
 		{name: "unknown mid", mode: "unknown_mid", want: "unknown video_mid"},
 		{name: "duplicated mid", mode: "duplicate_mid", want: "video_mid used by more than one seat"},
-		{name: "hook denial", mode: "hook_denied", want: "denied by on_sfu_bind hook"},
+		{name: "unauthorized", mode: "unauthorized", want: "unauthorized"},
 		{name: "echo names an unknown seat", mode: "echo_unknown_seat", want: ""},
 		{name: "echo names a duplicated seat", mode: "echo_duplicate_seat", want: ""},
 	}

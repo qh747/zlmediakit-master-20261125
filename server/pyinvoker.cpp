@@ -647,7 +647,7 @@ PythonInvoker::~PythonInvoker() {
         _on_send_rtp_stopped = py::function();
         _on_http_access = py::function();
         _on_rtp_server_timeout = py::function();
-        _on_sfu_bind = py::function();
+        _on_sfu_join = py::function();
         _on_create_muxer = py::function();
         _module = py::module();
     }
@@ -680,7 +680,7 @@ void PythonInvoker::load(const std::string &module_name) {
         GET_FUNC(_module, on_send_rtp_stopped);
         GET_FUNC(_module, on_http_access);
         GET_FUNC(_module, on_rtp_server_timeout);
-        GET_FUNC(_module, on_sfu_bind);
+        GET_FUNC(_module, on_sfu_join);
         GET_FUNC(_module, on_create_muxer);
 
         if (hasattr(_module, "on_start")) {
@@ -806,12 +806,12 @@ bool PythonInvoker::on_rtp_server_timeout(BroadcastRtpServerTimeoutArgs) const {
     return _on_rtp_server_timeout(local_port, to_python_ref(tuple), tcp_mode, re_use_port, ssrc).cast<bool>();
 }
 
-bool PythonInvoker::on_sfu_bind(BroadcastSfuBindAuthArgs) const {
+bool PythonInvoker::on_sfu_join(BroadcastSfuJoinAuthArgs) const {
     py::gil_scoped_acquire gil; // 确保在 Python 调用期间持有 GIL
-    if (!_on_sfu_bind) {
+    if (!_on_sfu_join) {
         return false;
     }
-    return _on_sfu_bind(transport_id, to_python(sender), to_python(invoker)).cast<bool>();
+    return _on_sfu_join(room_id, user_id, to_python(sender), to_python(invoker)).cast<bool>();
 }
 
 } // namespace mediakit

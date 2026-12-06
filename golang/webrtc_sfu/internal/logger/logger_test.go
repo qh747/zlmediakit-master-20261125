@@ -59,6 +59,36 @@ func TestFileSliceRetention(t *testing.T) {
 	if strings.Contains(text, "hidden-marker") {
 		t.Errorf("debug line written at info level: %q", text)
 	}
+	if strings.Contains(text, "\033[") {
+		t.Errorf("file slice must stay plain text, got ANSI in %q", text)
+	}
+}
+
+func TestColorizeLevelWrapsLetterOnly(t *testing.T) {
+	plain := "2026-12-03 15:04:05.123 I logger.go:1 hello\n"
+	got := colorizeLevel(plain)
+	want := "2026-12-03 15:04:05.123 \033[36mI\033[0m logger.go:1 hello\n"
+	if got != want {
+		t.Fatalf("colorizeLevel = %q, want %q", got, want)
+	}
+	if colorizeLevel("short") != "short" {
+		t.Fatal("short line should pass through")
+	}
+	for _, c := range []struct {
+		letter byte
+		code   string
+	}{
+		{'T', "\033[34m"},
+		{'D', "\033[32m"},
+		{'W', "\033[33m"},
+		{'E', "\033[31m"},
+	} {
+		line := "2026-12-03 15:04:05.123 " + string(c.letter) + " x\n"
+		out := colorizeLevel(line)
+		if !strings.Contains(out, c.code+string(c.letter)+"\033[0m") {
+			t.Errorf("letter %c: got %q", c.letter, out)
+		}
+	}
 }
 
 func TestOversizedSliceRotatesBeforeAppend(t *testing.T) {

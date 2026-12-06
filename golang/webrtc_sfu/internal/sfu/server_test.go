@@ -56,7 +56,7 @@ func TestRoutesDoNotShadowEachOther(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(www, "hook"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(www, "hook", "on_publish"), []byte("static-hook"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(www, "hook", "on_sfu_join"), []byte("static-hook"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ts := newTestServer(t, func(c *config.Config) { c.WWW = www })
@@ -72,19 +72,19 @@ func TestRoutesDoNotShadowEachOther(t *testing.T) {
 		t.Errorf("GET /ws served the static file: %q", body)
 	}
 
-	// /hook/on_publish is the hook endpoint, not the static file of the same
+	// /hook/on_sfu_join is the hook endpoint, not the static file of the same
 	// name: it answers the media plane's envelope.
-	resp, err = http.Get(ts.URL + "/hook/on_publish")
+	resp, err = http.Get(ts.URL + "/hook/on_sfu_join")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if strings.Contains(string(body), "static-hook") {
-		t.Errorf("GET /hook/on_publish served the static file: %q", body)
+		t.Errorf("GET /hook/on_sfu_join served the static file: %q", body)
 	}
 	if resp.StatusCode != http.StatusOK {
-		t.Errorf("GET /hook/on_publish = %d, want 200 (the hook endpoint)", resp.StatusCode)
+		t.Errorf("GET /hook/on_sfu_join = %d, want 200 (the hook endpoint)", resp.StatusCode)
 	}
 
 	// The rest of the /hook/ subtree stays reserved, not served from the

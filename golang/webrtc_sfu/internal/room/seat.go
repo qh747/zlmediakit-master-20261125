@@ -94,7 +94,7 @@ func OccupantsOf(seats map[int]SeatState) map[int]string {
 	return out
 }
 
-// PublishGate is the on_publish verdict for one (app, stream) pair: an empty
+// PublishGate is the on_sfu_join verdict for one (app, stream) pair: an empty
 // verdict allows the publish, a non-empty one is the rejection reason. The
 // stream name is the user id — the service never produces another. A publish
 // is allowed exactly when its stream is the user id of a declared Member of

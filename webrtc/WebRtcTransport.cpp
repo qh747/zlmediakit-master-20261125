@@ -1351,21 +1351,16 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
                         _ssrc_to_track_recv.erase(it);
                     }
                 }
+                {
+                    auto it = _ssrc_to_track_send.find(*ssrc);
+                    if (it != _ssrc_to_track_send.end()) {
+                        _ssrc_to_track_send.erase(it);
+                    }
+                }
             }
             onRtcpBye();
-            // bye 会在 sender audio track mute 时出现, 因此不能作为 shutdown 的依据;
-            // 同时, 远端 bye 只能终结对端自己发送的流(uplink/recv方向), 无权拆除服务端发送方向的 track 映射
-            // Bye will appear when the sender audio track is muted, so it cannot be used as the basis for shutdown.
-            // Besides, a remote bye is only entitled to terminate the stream sent by the remote itself (the uplink/recv
-            // direction) and has no right to remove the send-direction track mapping managed by the server.
-            // send 侧映射的 ssrc 全部是服务端在 answer sdp 中分配的 answer ssrc, 只在 answer sdp 解析时建立,
-            // 无收包重建路径, 一旦被远端 bye 删除即永久失联(Seat 查不到 MediaTrack, 转发冻结, 重绑也无法恢复);
-            // recv 侧映射被清后会在 onRtp 收包时自动重建, 不受影响, 故此处只清 recv 侧
-            // The ssrcs in the send mapping are all answer ssrcs allocated by the server in its answer sdp; the mapping
-            // is only established while parsing the answer sdp and has no rebuild-on-rtp path. Once removed by a remote
-            // bye, it is lost forever (the Seat can no longer find the MediaTrack, forwarding freezes, and rebinding
-            // cannot recover). The recv mapping, once cleared, is rebuilt automatically on incoming rtp in onRtp, so
-            // only the recv side is erased here.
+            // bye 会在 sender audio track mute 时出现, 因此不能作为 shutdown 的依据  [AUTO-TRANSLATED:d9fdfaac]
+            // Bye will appear when the sender audio track is muted, so it cannot be used as the basis for shutdown
             break;
         }
         case RtcpType::RTCP_PSFB:
@@ -1792,16 +1787,6 @@ Json::Value WebRtcTransportImp::getSendTrackInfoList() const {
     return result;
 }
 
-MediaTrack *WebRtcTransportImp::getSendTrackByMid(const std::string &mid) {
-    for (auto &pr : _ssrc_to_track_send) {
-        auto &track = pr.second;
-        if (track->media && track->media->mid == mid) {
-            return track.get();
-        }
-    }
-    return nullptr;
-}
-
 void WebRtcTransportImp::onSendRtp(const RtpPacket::Ptr &rtp_in, bool flush, bool rtx, MediaTrack *track, const RtpExtContext *ext_ctx, const std::string *rtp_id, const std::string *bind_mid) {
     auto rtp = rtp_in;
     if (!track) {
@@ -2144,6 +2129,59 @@ void push_plugin(SocketHelper& sender, const std::string &type, const WebRtcArgs
     }
 }
 
+void sfu_plugin(SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const onCreateWebRtc &cb) {
+    MediaInfo info(args["url"]);
+    // room = app, user = stream（会议 MediaTuple 约定）
+    Broadcast::AuthInvoker auth_invoker = [cb, info](const string &err) mutable {
+        if (!err.empty()) {
+            cb(WebRtcException(SockException(Err_other, err)));
+            return;
+        }
+
+        RtspMediaSourceImp::Ptr push_src;
+        std::shared_ptr<void> push_src_ownership;
+        auto src = MediaSource::find(RTSP_SCHEMA, info.vhost, info.app, info.stream);
+        auto push_failed = (bool)src;
+
+        while (src) {
+            auto rtsp_src = dynamic_pointer_cast<RtspMediaSourceImp>(src);
+            if (!rtsp_src) {
+                break;
+            }
+            auto ownership = rtsp_src->getOwnership();
+            if (!ownership) {
+                break;
+            }
+            push_src = std::move(rtsp_src);
+            push_src_ownership = std::move(ownership);
+            push_failed = false;
+            break;
+        }
+
+        if (push_failed) {
+            cb(WebRtcException(SockException(Err_other, "already publishing")));
+            return;
+        }
+
+        if (!push_src) {
+            push_src = std::make_shared<RtspMediaSourceImp>(info);
+            push_src_ownership = push_src->getOwnership();
+            push_src->setProtocolOption(ProtocolOption());
+        }
+        auto rtc = WebRtcSfuTransport::create(EventPollerPool::Instance().getPoller(), push_src, push_src_ownership,
+                                             info, ProtocolOption(), WebRtcTransport::Role::PEER,
+                                             WebRtcTransport::SignalingProtocols::WHEP_WHIP);
+        push_src->setListener(rtc);
+        cb(*rtc);
+    };
+
+    auto flag = NOTICE_EMIT(BroadcastSfuJoinAuthArgs, Broadcast::kBroadcastSfuJoinAuth, info.app, info.stream,
+                            sender, auth_invoker);
+    if (!flag) {
+        auth_invoker("");
+    }
+}
+
 template<typename Type>
 void play_plugin(SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const onCreateWebRtc &cb) {
 
@@ -2261,8 +2299,8 @@ static void registerWebrtcPluginOnce() {
         WebRtcPluginManager::Instance().registerPlugin("push", push_plugin<WebRtcPusher>);
         WebRtcPluginManager::Instance().registerPlugin("play", play_plugin<WebRtcPlayer>);
         WebRtcPluginManager::Instance().registerPlugin("talk", play_plugin<WebRtcTalk>);
-        // SFU 会议：与 push 同工厂（含 kBroadcastMediaPublish 鉴权与断连续推认领）
-        WebRtcPluginManager::Instance().registerPlugin("sfu", push_plugin<WebRtcSfuTransport>);
+        // 专用工厂：入会鉴权走 kBroadcastSfuJoinAuth，建源/认领逻辑与 push 同形
+        WebRtcPluginManager::Instance().registerPlugin("sfu", sfu_plugin);
 
         WebRtcPluginManager::Instance().setListener([](SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const WebRtcInterface &rtc) {
             setWebRtcArgs(args, const_cast<WebRtcInterface &>(rtc));

@@ -2,26 +2,16 @@ package sfu
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"sync"
-	"time"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 )
 
-// The five media-plane hook endpoints. The media plane's response parser
+// The three media-plane hook endpoints. The media plane's response parser
 // (WebHook.cpp parse_http_response) demands HTTP 200 with a JSON body whose
 // code is an integer; anything else is logged as a hook failure and retried.
-// Code zero with a well-formed body is a success. A business rejection never
-// becomes a retry-triggering envelope:
-//
-//   - on_sfu_bind denies with code zero and a non-empty err field — that is
-//     the field its hook handler reads.
-//   - on_publish denies with a non-zero integer code plus err and msg — its
-//     hook handler only honours the outer code. A non-zero integer code is
-//     NOT retried: the retry flag is cleared the moment the code parses as an
-//     integer.
+// Code zero with a well-formed body is a success. A business rejection uses
+// a non-zero integer code (code != 0) on every endpoint — one convention.
 //
 // An unexpected body shape is answered with code zero rather than an error on
 // every endpoint, so the media plane does not retry. Hook handlers answer
@@ -31,7 +21,6 @@ import (
 type hookEnvelope struct {
 	Code int    `json:"code"`
 	Msg  string `json:"msg,omitempty"`
-	Err  string `json:"err,omitempty"`
 }
 
 // writeHookJSON answers with the envelope as the media plane expects it.
@@ -45,22 +34,9 @@ func hookOK(w http.ResponseWriter) {
 	writeHookJSON(w, hookEnvelope{Code: 0})
 }
 
-// hookDenyPublish answers an on_publish rejection. The reason rides in both
-// err and msg: msg is what the media plane's "[auth failed]" log line shows,
-// err is the business-rejection field shared with on_sfu_bind. The code is a
-// non-zero integer on purpose: the media plane's on_publish handler (unlike
-// on_sfu_bind) only honours the outer code, so code zero would ALLOW the
-// publish whatever err says. A non-zero integer code is not a
-// retry-triggering envelope: the retry flag is cleared the moment the code
-// parses as an integer (WebHook.cpp parse_http_response).
-func hookDenyPublish(w http.ResponseWriter, reason string) {
-	writeHookJSON(w, hookEnvelope{Code: -400, Msg: reason, Err: reason})
-}
-
-// hookDenyBind answers an on_sfu_bind rejection: the outer envelope stays
-// code zero and the business rejection travels in err.
-func hookDenyBind(w http.ResponseWriter, reason string) {
-	writeHookJSON(w, hookEnvelope{Code: 0, Err: reason})
+// hookDeny answers a business rejection with code != 0.
+func hookDeny(w http.ResponseWriter, reason string) {
+	writeHookJSON(w, hookEnvelope{Code: -400, Msg: reason})
 }
 
 // decodeHookBody parses a hook request body into dst. The media plane always
@@ -71,24 +47,24 @@ func decodeHookBody(r *http.Request, dst any) bool {
 	return json.NewDecoder(r.Body).Decode(dst) == nil
 }
 
-// handleHookPublish is the publish gate: the media plane consults it before
+// handleHookSfuJoin is the join gate: the media plane consults it before
 // creating a transport, so a rejection costs nothing to undo.
-func (s *server) handleHookPublish(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleHookSfuJoin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		App    string `json:"app"`
 		Stream string `json:"stream"`
 	}
 	if !decodeHookBody(r, &body) || body.App == "" || body.Stream == "" {
-		logger.Infof("hook on_publish ignored: malformed body")
+		logger.Infof("hook on_sfu_join ignored: malformed body")
 		hookOK(w) // unexpected body shape: code zero, no retry
 		return
 	}
 	if reason := s.rooms.PublishGate(body.App, body.Stream); reason != "" {
-		logger.Infof("hook on_publish app %s stream %s: deny %s", body.App, body.Stream, reason)
-		hookDenyPublish(w, reason)
+		logger.Infof("hook on_sfu_join app %s stream %s: deny %s", body.App, body.Stream, reason)
+		hookDeny(w, reason)
 		return
 	}
-	logger.Infof("hook on_publish app %s stream %s: allow", body.App, body.Stream)
+	logger.Infof("hook on_sfu_join app %s stream %s: allow", body.App, body.Stream)
 	hookOK(w)
 }
 
@@ -118,29 +94,6 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 	hookOK(w)
 }
 
-// handleHookSfuBind authorizes a whole-table bind against the set of binds
-// this process currently has in flight. The verdict rides in the err field
-// with the outer envelope at code zero: that is the field the media plane's
-// hook handler reads (WebHook.cpp:876-884).
-func (s *server) handleHookSfuBind(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ID string `json:"id"`
-	}
-	if !decodeHookBody(r, &body) || body.ID == "" {
-		logger.Infof("hook on_sfu_bind ignored: malformed body")
-		hookOK(w)
-		return
-	}
-	if !s.binds.InFlight(body.ID) {
-		reason := fmt.Sprintf("bind for transport %q is not in flight", body.ID)
-		logger.Infof("hook on_sfu_bind id %s: deny %s", body.ID, reason)
-		hookDenyBind(w, reason)
-		return
-	}
-	logger.Infof("hook on_sfu_bind id %s: allow", body.ID)
-	hookOK(w)
-}
-
 // handleHookServerStarted learns that the media plane restarted: every Room
 // it knew about is gone with its transports. The body is the media plane's
 // whole config table — any JSON object is the expected shape; a malformed
@@ -152,84 +105,6 @@ func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request)
 		logger.Infof("hook on_server_started: rooms cleared")
 	} else {
 		logger.Infof("hook on_server_started: ignored")
-	}
-	hookOK(w)
-}
-
-// keepaliveMissLimit is the number of consecutive missed keepalives after
-// which the media plane is marked unavailable (spec story 30).
-const keepaliveMissLimit = 3
-
-// keepaliveInterval is how often the checker expects an on_server_keepalive:
-// the shipped media-plane config reports every alive_interval (10.0 seconds).
-const keepaliveInterval = 10 * time.Second
-
-// liveness is the media-plane availability state driven by
-// on_server_keepalive. Every checker interval without a report is one missed
-// keepalive; three consecutive misses mark the media plane unavailable. A
-// subsequent keepalive restores availability and resets the miss count. The
-// checker runs once per interval in production (run); tests drive check
-// directly, one call per interval.
-type liveness struct {
-	mu        sync.Mutex
-	misses    int
-	available bool
-}
-
-func newLiveness() *liveness { return &liveness{available: true} }
-
-// note records an on_server_keepalive: the media plane is alive again.
-func (l *liveness) note() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.misses = 0
-	l.available = true
-}
-
-// check advances one checker interval. An interval with no keepalive is a
-// missed keepalive; three consecutive misses mark the media plane
-// unavailable.
-func (l *liveness) check() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.misses++
-	if l.misses >= keepaliveMissLimit {
-		l.available = false
-	}
-}
-
-// Available reports whether the media plane is currently considered alive.
-func (l *liveness) Available() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.available
-}
-
-// run is the production checker loop: one check per keepaliveInterval until
-// stop is closed. Tests never start it; they drive check directly.
-func (l *liveness) run(stop <-chan struct{}) {
-	ticker := time.NewTicker(keepaliveInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			l.check()
-		}
-	}
-}
-
-// handleHookServerKeepalive reports media-plane liveness. The body is the
-// media plane's statistics object; any JSON object is the expected shape. A
-// malformed body is answered code zero without counting as a report.
-func (s *server) handleHookServerKeepalive(w http.ResponseWriter, r *http.Request) {
-	var body map[string]json.RawMessage
-	if decodeHookBody(r, &body) {
-		s.live.note()
-		logger.Debugf("hook on_server_keepalive")
-	} else {
-		logger.Debugf("hook on_server_keepalive ignored")
 	}
 	hookOK(w)
 }

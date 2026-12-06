@@ -108,17 +108,13 @@ using AuthInvoker = std::function<void(const std::string &err)>;
 extern const std::string kBroadcastMediaPlayed;
 #define BroadcastMediaPlayedArgs const MediaInfo &args, const Broadcast::AuthInvoker &invoker, toolkit::SockInfo &sender
 
-// SFU 座位表变更鉴权。绑定会改写某个 transport 的下行源，属敏感操作，故独立于播放鉴权。
-// 与推流/拉流一致走 hook，而不是 CHECK_SECRET：入会（type=sfu）已由 kBroadcastMediaPublish
-// 把关，座位绑定属于同一业务链路的后续动作，应由同一外部服务判定。
-// err 为空代表放行；无人监听时调用方默认放行（与 kBroadcastMediaPublish 一致的语义）。
-// Broadcast for SFU seat binding authorization. Binding rewrites a transport's downlink
-// sources, so it gets its own event instead of reusing playback auth. It goes through
-// hooks like publish/play: joining already went through kBroadcastMediaPublish, and seat
-// binding is the next step in the same business chain, so the same external service
-// decides. An empty err means allowed; with no listener the caller defaults to allowing.
-extern const std::string kBroadcastSfuBindAuth;
-#define BroadcastSfuBindAuthArgs const std::string &transport_id, toolkit::SockInfo &sender, const Broadcast::AuthInvoker &invoker
+// SFU 入会鉴权。入会接口 /index/api/webrtc?type=sfu 不校验 secret，本事件是唯一闸门。
+// room_id / user_id 对应 MediaTuple 的 app / stream。err 为空放行；无人监听时调用方默认放行。
+// Broadcast for SFU join authorization. The join API /index/api/webrtc?type=sfu does not
+// check secret, so this event is the only gate. room_id / user_id map to MediaTuple app /
+// stream. Empty err means allow; with no listener the caller defaults to allowing.
+extern const std::string kBroadcastSfuJoinAuth;
+#define BroadcastSfuJoinAuthArgs const std::string &room_id, const std::string &user_id, toolkit::SockInfo &sender, const Broadcast::AuthInvoker &invoker
 
 // shell登录鉴权  [AUTO-TRANSLATED:26b135d4]
 // Shell login authentication

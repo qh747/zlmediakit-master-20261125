@@ -54,7 +54,7 @@ const string kOnServerExited = HOOK_FIELD "on_server_exited";
 const string kOnServerKeepalive = HOOK_FIELD "on_server_keepalive";
 const string kOnSendRtpStopped = HOOK_FIELD "on_send_rtp_stopped";
 const string kOnRtpServerTimeout = HOOK_FIELD "on_rtp_server_timeout";
-const string kOnSfuBind = HOOK_FIELD "on_sfu_bind";
+const string kOnSfuJoin = HOOK_FIELD "on_sfu_join";
 const string kAliveInterval = HOOK_FIELD "alive_interval";
 const string kRetry = HOOK_FIELD "retry";
 const string kRetryDelay = HOOK_FIELD "retry_delay";
@@ -81,7 +81,7 @@ static onceToken token([]() {
     mINI::Instance()[kOnServerKeepalive] = "";
     mINI::Instance()[kOnSendRtpStopped] = "";
     mINI::Instance()[kOnRtpServerTimeout] = "";
-    mINI::Instance()[kOnSfuBind] = "";
+    mINI::Instance()[kOnSfuJoin] = "";
     mINI::Instance()[kAliveInterval] = 30.0;
     mINI::Instance()[kRetry] = 1;
     mINI::Instance()[kRetryDelay] = 3.0;
@@ -855,39 +855,29 @@ void installWebHook() {
         do_http_hook(rtp_server_timeout, body);
     });
 
-    NoticeCenter::Instance().addListener(&web_hook_tag, Broadcast::kBroadcastSfuBindAuth, [](BroadcastSfuBindAuthArgs) {
+    NoticeCenter::Instance().addListener(&web_hook_tag, Broadcast::kBroadcastSfuJoinAuth, [](BroadcastSfuJoinAuthArgs) {
 #if defined(ENABLE_PYTHON)
-        if (PythonInvoker::Instance().on_sfu_bind(transport_id, sender, invoker)) {
+        if (PythonInvoker::Instance().on_sfu_join(room_id, user_id, sender, invoker)) {
             return;
         }
 #endif
-        GET_CONFIG(string, hook_sfu_bind, Hook::kOnSfuBind);
-        if (!hook_enable || hook_sfu_bind.empty()) {
-            // 未开启 hook 或未配置地址：默认放行，与 kBroadcastMediaPublish 语义一致
-            // Hook disabled or URL empty: allow by default, same as kBroadcastMediaPublish
+        GET_CONFIG(string, hook_sfu_join, Hook::kOnSfuJoin);
+        if (!hook_enable || hook_sfu_join.empty()) {
+            // 未开启 hook 或未配置地址：默认放行
+            // Hook disabled or URL empty: allow by default
             invoker("");
             return;
         }
         ArgsType body;
-        body["id"] = transport_id;
+        body["app"] = room_id;
+        body["stream"] = user_id;
         body["ip"] = sender.get_peer_ip();
         body["port"] = sender.get_peer_port();
-        do_http_hook(hook_sfu_bind, body, [invoker](const Value &obj, const string &err) mutable {
-            if (!err.empty()) {
-                invoker(err);
-                return;
-            }
-            // hook 返回值：code != 0 拒绝（HTTP 交互层判定），且 code == 0 时 err 非空亦拒绝。
-            // err 约定是 on_sfu_bind 自己的（见 docs/adr/0002-sfu-auth-boundary.md），
-            // 与 on_publish 不同：on_publish 只认 code != 0、从不读 err，两套约定并存。
-            // 按 on_publish 约定实现的 hook 服务若在 code:0 响应里附带 err 信息，会被误判为拒绝。
-            // Hook reply: code != 0 denies (judged by the HTTP interaction layer),
-            // and when code == 0, a non-empty err also denies.
-            // The err convention is on_sfu_bind's own (see docs/adr/0002-sfu-auth-boundary.md).
-            // It differs from on_publish, which only checks code != 0 and never reads err;
-            // both conventions coexist. A hook service implemented per the on_publish
-            // convention will be wrongly denied if it attaches err info in a code:0 reply.
-            invoker(obj["err"].asString());
+        // 回包约定与全仓其它 hook 一致：err 非空（网络/状态码/JSON/code!=0）→ 拒绝；否则放行。
+        // Reply convention matches every other hook: non-empty err (network/status/JSON/code!=0)
+        // denies; otherwise allow. Do not read an err field from the JSON body.
+        do_http_hook(hook_sfu_join, body, [invoker](const Value &obj, const string &err) mutable {
+            invoker(err);
         });
     });
 

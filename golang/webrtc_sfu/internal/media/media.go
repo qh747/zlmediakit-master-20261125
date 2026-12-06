@@ -91,8 +91,9 @@ type NegotiateResult struct {
 }
 
 // Negotiate posts the raw offer SDP to /index/api/webrtc?type=sfu and returns
-// the answer. The app is the Room id and the stream is the user id: the
-// service never produces any other stream name.
+// the answer. type=sfu is handled by sfu_plugin; join auth is on_sfu_join.
+// The app is the Room id and the stream is the user id: the service never
+// produces any other stream name.
 func (c *Client) Negotiate(app, stream, offerSDP string) (*NegotiateResult, error) {
 	query := url.Values{}
 	query.Set("type", "sfu")
@@ -179,17 +180,20 @@ type bindEcho struct {
 	Stream   *string `json:"stream"`
 }
 
-// Bind pushes one Member's whole Seat table to their transport. Failure
-// shapes: the call itself failing, a non-200 status, an API rejection (a body
-// naming an unknown or duplicated mid, or a hook denial surfaced as msg), or
-// a success body naming an unknown or duplicated Seat. resolved=false is the
-// documented late-publisher state and is not a failure.
+// Bind pushes one Member's whole Seat table to their transport. The query
+// carries api secret (CHECK_SECRET on the media plane); there is no bind hook.
+// Failure shapes: the call itself failing, a non-200 status, an API rejection
+// (unknown/duplicated mid, bad secret), or a success body naming an unknown or
+// duplicated Seat. resolved=false is the documented late-publisher state and
+// is not a failure.
 func (c *Client) Bind(transportID string, seats []BindSeat) error {
 	payload, err := json.Marshal(bindRequest{ID: transportID, Seats: seats})
 	if err != nil {
 		return &Error{Msg: fmt.Sprintf("bind: %v", err)}
 	}
-	resp, err := c.client.Post(c.endpoint("/index/api/webrtc_sfu_bind", nil), "application/json", strings.NewReader(string(payload)))
+	query := url.Values{}
+	query.Set("secret", c.secret)
+	resp, err := c.client.Post(c.endpoint("/index/api/webrtc_sfu_bind", query), "application/json", strings.NewReader(string(payload)))
 	if err != nil {
 		return c.transportErr("bind", err)
 	}

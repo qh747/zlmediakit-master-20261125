@@ -69,9 +69,7 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 			transportID = b.TransportID
 			touched = append(touched, b.UserID)
 		}
-		s.srv.binds.begin(transportID)
 		err := s.srv.media.Bind(transportID, b.Seats)
-		s.srv.binds.end(transportID)
 		if err != nil {
 			s.failJoin(neg, touched, msg.TransactionID, err)
 			return
@@ -154,11 +152,9 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 		return
 	}
 	for _, restore := range s.srv.rooms.RollbackJoin(s.roomID, s.userID, touched) {
-		s.srv.binds.begin(restore.TransportID)
 		if err := s.srv.media.Bind(restore.TransportID, restore.Seats); err != nil {
 			logger.Errorf("%s rollback %s/%s: rebind for %s failed: %v", kind, s.roomID, s.userID, restore.UserID, err)
 		}
-		s.srv.binds.end(restore.TransportID)
 	}
 	// Back to the pre-join state: the join is rejected and the client may
 	// join again on this connection.

@@ -2294,24 +2294,18 @@ void installWebApi() {
 
     // 整表声明座位绑定（design.md §6.4）。未出现在 seats 里的已绑定座位视为空置。
     // 绑定必须在 transport 线程执行（ring->attach 有线程亲和要求），故用异步接口回调。
-    // 鉴权先于绑定：触发 kBroadcastSfuBindAuth，由 hook（on_sfu_bind）判定是否放行。
-    // 绑定的效果是把某个 transport 的下行源改写成任意流，不鉴权即等于允许任意人劫持
-    // 他人画面。入会（type=sfu）已由 kBroadcastMediaPublish 把关，这里补上同一链路的
-    // 后续动作，语义与推流/拉流一致：无人监听该事件时默认放行。
+    // 入会已由 on_sfu_join 把关，这里换成 secret（CHECK_SECRET）。
     // 回显里 bound 表示声明生效、resolved 表示声明已解析到实际存在的源，二者正交，
     // 取源失败不会让整次调用报错（ADR 0003）。
     // Bind the seat table declared wholesale (design.md §6.4); bound seats absent from
     // seats become vacant. Binding must run on the transport thread (ring->attach requires
-    // thread affinity), hence the async callback. Authorization precedes binding:
-    // kBroadcastSfuBindAuth lets the on_sfu_bind hook decide. Binding rewrites a
-    // transport's downlink sources to arbitrary streams, so without auth anyone could
-    // hijack another participant's view. Joining (type=sfu) is already gated by
-    // kBroadcastMediaPublish; this covers the next step in the same chain, matching the
-    // publish/play semantics: no listener means allow.
+    // thread affinity), hence the async callback. Joining is already gated by on_sfu_join;
+    // this endpoint uses CHECK_SECRET instead of a hook.
     // In the echo, bound reports the declaration being in effect and resolved reports it
     // having been resolved to a source that exists; they are orthogonal, and failing to
     // resolve a source never fails the call (ADR 0003).
     api_regist("/index/api/webrtc_sfu_bind", [](API_ARGS_JSON_ASYNC) {
+        CHECK_SECRET();
         CHECK_ARGS("id");
         // 整表声明语义下，漏传或拼错 seats 会把座位表当空表静默清空后返回成功；
         // 因此 seats 必须显式为数组才放行，显式传 [] 仍是合法的清场操作，不能用
@@ -2331,30 +2325,15 @@ void installWebApi() {
         }
         auto val_ptr = std::make_shared<Json::Value>(val);
         auto seats = std::make_shared<Json::Value>(allArgs.args["seats"]);
-        Broadcast::AuthInvoker auth_invoker = [sfu, invoker, headerOut, val_ptr, seats](const std::string &err) mutable {
-            if (!err.empty()) {
-                (*val_ptr)["code"] = API::Exception;
-                (*val_ptr)["msg"] = err;
-                invoker(200, headerOut, val_ptr->toStyledString());
+        sfu->bindSeatsAsync(*seats, [invoker, headerOut, val_ptr](Json::Value result) mutable {
+            if (isSfuAsyncError(result)) {
+                // 绑定过程抛出的参数错误，保留其 code/msg
+                invoker(200, headerOut, result.toStyledString());
                 return;
             }
-            sfu->bindSeatsAsync(*seats, [invoker, headerOut, val_ptr](Json::Value result) mutable {
-                if (isSfuAsyncError(result)) {
-                    // 绑定过程抛出的参数错误，保留其 code/msg
-                    invoker(200, headerOut, result.toStyledString());
-                    return;
-                }
-                (*val_ptr)["seats"] = std::move(result);
-                invoker(200, headerOut, val_ptr->toStyledString());
-            });
-        };
-        auto flag = NOTICE_EMIT(BroadcastSfuBindAuthArgs, Broadcast::kBroadcastSfuBindAuth,
-                                std::string(allArgs["id"]), sender, auth_invoker);
-        if (!flag) {
-            // 该事件无人监听，默认不鉴权
-            // No listener: authentication is disabled by default
-            auth_invoker("");
-        }
+            (*val_ptr)["seats"] = std::move(result);
+            invoker(200, headerOut, val_ptr->toStyledString());
+        });
     });
 
     // 回显当前座位绑定与发送统计（design.md §6.4），供排障与幂等判断

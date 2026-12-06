@@ -36,8 +36,8 @@ namespace mediakit {
 class WebRtcSfuTransport : public WebRtcTransportImp, public MediaSourceEvent {
 public:
     using Ptr = std::shared_ptr<WebRtcSfuTransport>;
-    // 与 WebRtcPusher::create 同签名，以便复用 push_plugin 工厂
-    // Same signature as WebRtcPusher::create, so the push_plugin factory can be reused
+    // 与 WebRtcPusher::create 同签名，便于 sfu_plugin 沿用 push 的建 transport 写法
+    // Same signature as WebRtcPusher::create, so sfu_plugin can follow the push create style
     static Ptr create(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
                       WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
@@ -163,6 +163,9 @@ protected:
     std::map<std::string /*seat_id*/, SeatBinding> _seats;
 
 private:
+    // 按 mid 在发送映射里找 MediaTrack；仅 transport poller 线程
+    // Look up send-side MediaTrack by mid; transport poller thread only
+    MediaTrack *findSendTrackByMid(const std::string &mid);
     // 置一个座位两条 track 的 rtp_id 并通知校正器建立新基准；调用方须在 transport poller 线程调用
     // Set both tracks' rtp_id for a seat and signal the corrector for a new baseline;
     // the caller must invoke this on the transport poller thread

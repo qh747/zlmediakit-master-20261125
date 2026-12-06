@@ -89,9 +89,9 @@ maxReqSize=131072
 [hook]
 enable=1
 timeoutSec=10
-on_publish={hook}/hook/on_publish
+on_sfu_join={hook}/hook/on_sfu_join
 on_stream_changed={hook}/hook/on_stream_changed
-on_sfu_bind={hook}/hook/on_sfu_bind
+on_server_started={hook}/hook/on_server_started
 [general]
 enableVhost=0
 maxStreamWaitMS=15000
