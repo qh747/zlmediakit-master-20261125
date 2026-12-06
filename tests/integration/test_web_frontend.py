@@ -1246,6 +1246,39 @@ async def test_solo_hides_name_and_letterboxes(page, stack):
     print("ok solo hides name, keeps mute badge, and letterboxes", flush=True)
 
 
+async def test_solo_click_never_switches(page, stack):
+    """Alone: the switch is hidden and clicking the tile changes nothing (ticket 06)."""
+    await join_as(page, stack, USER_ID + "-solo-noswitch")
+
+    before = await layout_view(page)
+    assert before["pinned"] is None, "precondition: solo starts unpinned: %r" % (before,)
+    assert before["gridHidden"] is False, "precondition: solo starts on the grid: %r" % (before,)
+
+    seg = await page.evaluate(
+        "() => document.querySelector('.view-seg') ? document.querySelector('.view-seg').hidden : null")
+    assert seg is True, "the grid/speaker switch is hidden while alone: %r" % (seg,)
+
+    # 单人点自己的窗格：布局必须纹丝不动，连 pin 的内部状态都不该写。
+    # Clicking your own tile while alone: nothing may move, not even the hidden pin.
+    clicked = await page.evaluate("() => window.__sfuTestClickTile('local')")
+    assert clicked is True, "the local tile must exist to be clicked"
+    after = await layout_view(page)
+
+    assert after["pinned"] is None, "a solo click must not pin: %r" % (after,)
+    assert after["gridHidden"] is False, "a solo click must not leave the grid: %r" % (after,)
+    assert after["stageViewHidden"] is True, "a solo click must not raise the stage: %r" % (after,)
+    assert after["stripIDs"] == [], "a solo click must not create a strip: %r" % (after,)
+
+    # 第三人进网格后按钮组回来：单人禁的是「没有第二种排法」这个状态，不是控件本身。
+    # The third visible tile brings the switch back: what solo blocks is "nothing to
+    # switch", not the control itself.
+    await seed_seats(page, ["501", "502"])
+    seg_after = await page.evaluate(
+        "() => document.querySelector('.view-seg') ? document.querySelector('.view-seg').hidden : null")
+    assert seg_after is False, "the switch returns once three tiles are visible: %r" % (seg_after,)
+    print("ok a solo click never switches the view", flush=True)
+
+
 async def test_the_sidebar_lists_the_members(page, stack):
     """Assertion: the column on the right lists the Members, with their mute state.
 
@@ -2442,6 +2475,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_listen_only_hides_media_controls,
                         test_grid_columns_follow_the_container,
                         test_solo_hides_name_and_letterboxes,
+                        test_solo_click_never_switches,
                         test_the_sidebar_lists_the_members,
                         test_the_layout_switch_follows_the_pin,
                         test_a_narrow_window_turns_the_column_into_a_drawer,

@@ -521,18 +521,6 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   aspect-ratio: var(--sfu-tile-aspect, 16 / 9);
 }
 
-/* 单人网格：窗格收窄居中，读作「窗口化」。这是单人「网格/演讲」可切换的可见性基础——
-   全宽 16:9 与全铺 cover 在普通屏幕上几乎认不出来，收窄后一望即知是两种排法。渲染层在
-   可见窗格数为 1 时给 #grid 标 data-solo（见 renderLayout）。
-   The single-person grid: the tile shrinks and centres, reading as "windowed". This is what
-   makes the solo grid/stage switch visible at all — a full-width 16:9 tile and a full-bleed
-   cover look near-identical on an ordinary screen. The renderer marks #grid with data-solo
-   when exactly one tile is visible (see renderLayout). */
-.grid[data-solo] > .tile {
-  max-width: 72%;
-  justify-self: center;
-}
-
 /* ---------------- pin 视图 ---------------- */
 
 /* 大窗 + 底部那一行小窗。作为 flex 子项撑满窗格区，内部再竖分：大窗吃掉剩余高度，

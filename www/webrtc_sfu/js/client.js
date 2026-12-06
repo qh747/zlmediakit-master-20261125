@@ -3667,13 +3667,13 @@
       order.push(t.id);
     });
     syncSoloNameVisibility(order.length);
-    /* 单人网格与单人主舞台要有肉眼差距（票 02）：data-solo 让 CSS 把单人网格窗格收窄
-       居中成「窗口化」，与全铺的主舞台一望即知是两种排法，点击切换才可感知。
-       The solo grid and the solo stage must be visibly different (ticket 02): data-solo
-       lets the CSS narrow and centre the single grid tile into a "windowed" look, plainly
-       distinct from the full-bleed stage, so clicking to switch is perceivable. */
-    if (order.length === 1) grid.setAttribute('data-solo', '1');
-    else grid.removeAttribute('data-solo');
+    /* 单人归一成网格（票 06）：两人时钉了自己、对方离开，画面会停在主舞台——而按钮组
+       已藏、点击已拦，再没有回网格的路。回到单人即清 pin，不变式「单人 ⇒ 网格」。
+       Normalize to the grid whenever one person is left (ticket 06): pinned while the other
+       left, the stage would stay up with the switch hidden and the click blocked — no way
+       back to the grid. Clearing the pin on the way back to solo keeps the invariant "solo
+       means grid". */
+    if (order.length === 1) session.pinned = null;
 
     var view = SfuLayout.viewFor(order, session.pinned);
     /* 被 pin 的人走了：pin 状态必须一起清掉。viewFor 已经把「不在可见集合里」当成没有
@@ -3792,24 +3792,24 @@
    * 布局切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
    * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
    *
-   * 恰好两人时整个控件藏起来：两人固定成「一个大窗 + 一个角落小窗」，没有第二种排法
-   * 可切，留一个按了没反应的按钮比没有更糟。单人时**显示**：单人也有两种可辨的排法
-   * （窗口化 16:9 网格 vs 全铺主舞台），而且此时预选的 pin 决定第二人加入后谁上大窗，
-   * 提前选好是正经需求。
+   * 不超过两人时整个控件藏起来：两人固定成「一个大窗 + 一个角落小窗」，一人只有一窗，
+   * 都没有第二种排法可切，留一个按了没反应的按钮比没有更糟。单人连点击也一并拦下
+   * （见 meetingScreen 的点击处理器）。票 06 翻面：此前一轮曾允许单人切换，实测判定
+   * 「没有可切的对象」——按钮带点击一起禁。
    *
    * The view switch. It shows the one state that is "who is pinned" rather than a second
    * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
    * pin, so the pressed state always agrees with what is on screen.
    *
-   * With exactly two people the whole control is hidden: they are fixed as one big window
-   * plus one corner window, and there is nothing to switch between — a button that does
-   * nothing is worse than no button. With one person it **shows**: even solo there are two
-   * distinguishable arrangements (the windowed 16:9 grid vs the full-bleed stage), and the
-   * pin preselected now decides who takes the big window when a second person joins, so
-   * picking it ahead of time is a real need.
+   * With at most two people the whole control is hidden: two people are fixed as one big
+   * window plus one corner window, one person has a single tile — neither has a second
+   * arrangement to switch to, and a button that does nothing is worse than no button. Solo
+   * blocks the click as well (see the meetingScreen click handler). Ticket 06 flipped this
+   * round's earlier allowance: field use decided there is nothing to switch — buttons and
+   * click are both off.
    */
   function renderViewSwitch(order, view) {
-    if (order.length === 2) {
+    if (order.length <= 2) {
       viewSeg.hidden = true;
       return;
     }
@@ -4743,6 +4743,12 @@
     if (!id) return;
 
     var visible = visibleTiles();
+    /* 单人禁切（票 06）：一人只有一窗，点击不该有任何布局后果——连 pin 的内部状态都不
+       动，否则一个看不见的 pin 会在第二人加入时突然决定谁上大窗。
+       No switching while solo (ticket 06): one person has one tile and a click must carry no
+       layout consequence at all — not even a hidden pin, which would suddenly decide who
+       takes the big window when a second person joins. */
+    if (visible.length === 1) return;
     if (visible.length === 2) {
       var current = session.pinned;
       if (!current || visible.every(function (t) { return t.id !== current; })) {
