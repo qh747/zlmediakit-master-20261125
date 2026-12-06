@@ -863,8 +863,6 @@ void installWebHook() {
 #endif
         GET_CONFIG(string, hook_sfu_join, Hook::kOnSfuJoin);
         if (!hook_enable || hook_sfu_join.empty()) {
-            // 未开启 hook 或未配置地址：默认放行
-            // Hook disabled or URL empty: allow by default
             invoker("");
             return;
         }
@@ -873,9 +871,6 @@ void installWebHook() {
         body["stream"] = user_id;
         body["ip"] = sender.get_peer_ip();
         body["port"] = sender.get_peer_port();
-        // 回包约定与全仓其它 hook 一致：err 非空（网络/状态码/JSON/code!=0）→ 拒绝；否则放行。
-        // Reply convention matches every other hook: non-empty err (network/status/JSON/code!=0)
-        // denies; otherwise allow. Do not read an err field from the JSON body.
         do_http_hook(hook_sfu_join, body, [invoker](const Value &obj, const string &err) mutable {
             invoker(err);
         });

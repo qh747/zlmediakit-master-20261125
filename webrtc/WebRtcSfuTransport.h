@@ -36,8 +36,6 @@ namespace mediakit {
 class WebRtcSfuTransport : public WebRtcTransportImp, public MediaSourceEvent {
 public:
     using Ptr = std::shared_ptr<WebRtcSfuTransport>;
-    // 与 WebRtcPusher::create 同签名，便于 sfu_plugin 沿用 push 的建 transport 写法
-    // Same signature as WebRtcPusher::create, so sfu_plugin can follow the push create style
     static Ptr create(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
                       WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);

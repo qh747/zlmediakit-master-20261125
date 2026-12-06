@@ -108,11 +108,8 @@ using AuthInvoker = std::function<void(const std::string &err)>;
 extern const std::string kBroadcastMediaPlayed;
 #define BroadcastMediaPlayedArgs const MediaInfo &args, const Broadcast::AuthInvoker &invoker, toolkit::SockInfo &sender
 
-// SFU 入会鉴权。入会接口 /index/api/webrtc?type=sfu 不校验 secret，本事件是唯一闸门。
-// room_id / user_id 对应 MediaTuple 的 app / stream。err 为空放行；无人监听时调用方默认放行。
-// Broadcast for SFU join authorization. The join API /index/api/webrtc?type=sfu does not
-// check secret, so this event is the only gate. room_id / user_id map to MediaTuple app /
-// stream. Empty err means allow; with no listener the caller defaults to allowing.
+// SFU入会鉴权事件广播，通过该事件控制入会鉴权
+// Broadcast for SFU join authentication. Control join authentication through this event.
 extern const std::string kBroadcastSfuJoinAuth;
 #define BroadcastSfuJoinAuthArgs const std::string &room_id, const std::string &user_id, toolkit::SockInfo &sender, const Broadcast::AuthInvoker &invoker
 

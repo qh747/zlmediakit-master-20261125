@@ -481,8 +481,8 @@ protected:
     float getLossRate(TrackType type);
     void onRtcpBye() override;
 
-    // 子类只读遍历发送映射；仅限本 transport 的 poller 线程访问。
-    // Subclasses may read-only walk the send map; transport poller thread only.
+    // 根据rtcp的ssrc获取发送侧track信息，rtp和rtx的ssrc都会记录；子类只读遍历，仅限本 transport 的 poller 线程
+    // Get send-side track info by rtcp ssrc; rtp and rtx both recorded. Subclass read-only walk; transport poller thread only.
     std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_send;
 
 private:
