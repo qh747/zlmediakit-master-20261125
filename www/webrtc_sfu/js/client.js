@@ -1247,6 +1247,24 @@
     /* The remote rails' "mute/restore" labels read the same frame: lagging the
        list would be incoherent. */
     syncRailLabels();
+    /* video_muted 也驱动远端 Tile 的占位：Host-muted 上行仍可能挂着黑画布轨，
+       不重画就会把黑帧当成「有画面」显示出来。 */
+    /* video_muted also drives the remote Tile placeholder: a Host-muted uplink may
+       still carry a black canvas track, and skipping a repaint would show that black
+       frame as "there is a picture". */
+    paintTilesForUser(state.from);
+  }
+
+  /* 按 user_id 重画其占用的远端 Tile。state 帧到了只知道人，不知道 seat。 */
+  /* Repaint the remote Tile(s) occupied by a user_id. A state frame names the person,
+     not the Seat. */
+  function paintTilesForUser(userID) {
+    if (!session || !userID || !session.tiles) return;
+    Object.keys(session.tiles).forEach(function (seatID) {
+      if (session.occupants[seatID] !== userID) return;
+      var tile = session.tiles[seatID];
+      paintTile(tile, tile.element.dataset.resolved === 'true');
+    });
   }
 
   /*
@@ -1784,6 +1802,14 @@
     }
   }
 
+  function paintBlackCanvas() {
+    if (!session || !session.blackCanvas) return;
+    var g = session.blackCanvas.getContext('2d');
+    if (!g) return;
+    g.fillStyle = '#000';
+    g.fillRect(0, 0, session.blackCanvas.width, session.blackCanvas.height);
+  }
+
   function ensureBlackVideoTrack() {
     if (!session) return null;
     if (session.blackVideoTrack && session.blackVideoTrack.readyState === 'live') {
@@ -1793,24 +1819,35 @@
       var canvas = document.createElement('canvas');
       canvas.width = 160;
       canvas.height = 90;
-      var g = canvas.getContext('2d');
-      if (g) {
-        g.fillStyle = '#000';
-        g.fillRect(0, 0, canvas.width, canvas.height);
-      }
       if (!canvas.captureStream) return null;
+      session.blackCanvas = canvas;
+      paintBlackCanvas();
       var stream = canvas.captureStream(5);
       var track = stream.getVideoTracks()[0] || null;
-      session.blackCanvas = canvas;
       session.blackVideoTrack = track;
+      /* 部分浏览器对静止 canvas 只出首帧；定时重画保证上行持续是黑帧而不是冻住的旧画面。 */
+      /* Some browsers emit only the first frame from a still canvas; a redraw keeps the
+         uplink black instead of a frozen earlier picture. */
+      if (!session.blackCanvasTimer) {
+        session.blackCanvasTimer = setInterval(paintBlackCanvas, 200);
+      }
       return track;
     } catch (err) {
+      session.blackCanvas = null;
       return null;
     }
   }
 
   function stopBlackVideoTrack() {
-    if (!session || !session.blackVideoTrack) return;
+    if (!session) return;
+    if (session.blackCanvasTimer) {
+      clearInterval(session.blackCanvasTimer);
+      session.blackCanvasTimer = null;
+    }
+    if (!session.blackVideoTrack) {
+      session.blackCanvas = null;
+      return;
+    }
     var track = session.blackVideoTrack;
     session.blackVideoTrack = null;
     session.blackCanvas = null;
@@ -2783,16 +2820,15 @@
     if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
-    /* 自己的窗格轨（票 05）：录制之外还有禁麦/禁摄。它们是**本端开关**——与底栏静音/
-       关摄同一状态、同一路径，不新增「对自己 host_mute」：Host 对自己操作没有「远程」
-       可言，语义就是关掉。轨先藏着，等快照确认本地用户是 Host 再打开（与录制同一道
-       门，见 syncRecordingChrome）。非 Host 打不开，非 Host 有底栏。 */
+    /* 自己的窗格轨（票 05）：录制之外还有禁麦/禁摄。它们是 **禁止**——关时走
+       applyHostMute（静音轨/黑画布上行），开时走 Host-muted 恢复；不另发对自己的
+       host_mute 帧。底栏仍是 **关掉**（enabled / stop）。轨先藏着，等快照确认本地
+       用户是 Host 再打开（与录制同一道门，见 syncRecordingChrome）。 */
     /* Your own tile's rail (ticket 05): record, plus mute-audio and mute-video. Those two
-       are **local toggles** — the same state and the same paths as the dock's mute and
-       camera-off, with no "host_mute aimed at yourself": the Host acting on the Host has
-       nothing "remote" about it, so the semantics are simply "off". The rail stays hidden
-       until a snapshot says the local user is Host (the same gate as record, see
-       syncRecordingChrome). A non-Host never sees it; a non-Host has the dock. */
+       are **禁止**: off goes through applyHostMute (silent/black uplink), on restores
+       Host-muted media; no self-aimed host_mute frame. The dock stays **关掉**
+       (enabled / stop). The rail stays hidden until a snapshot says the local user is
+       Host (the same gate as record, see syncRecordingChrome). */
     var rail = document.createElement('div');
     rail.className = 'tile-rail';
     rail.hidden = true;
@@ -2808,8 +2844,15 @@
         event.preventDefault();
         event.stopPropagation();
         if (!session) return;
-        if (kind === 'audio') setMicEnabled(!session.micOn);
-        else setCamEnabled(!session.camOn);
+        if (kind === 'audio') {
+          if (session.micOn) applyHostMute(true, false);
+          else if (session.hostMutedAudio) restoreHostMutedMic();
+          else setMicEnabled(true);
+        } else if (session.camOn) {
+          applyHostMute(false, true);
+        } else {
+          setCamEnabled(true);
+        }
       });
       return button;
     }
@@ -3113,9 +3156,18 @@
       hasVideo = tile.video.srcObject.getVideoTracks &&
                 tile.video.srcObject.getVideoTracks().length > 0;
     }
+    /* Host-muted / 关摄像头仍可能上行黑画布，轨还在；远端 Tile 要按 video_muted 显示占位，
+       不能把黑帧当成「有画面」。 */
+    /* Host-muted / camera-off may still uplink a black canvas, so the track remains; the
+       remote Tile follows video_muted and shows the placeholder instead of that black
+       frame as a picture. */
+    var seatID = tile.element.dataset.seatId;
+    var occupant = seatID && session.occupants ? session.occupants[seatID] : '';
+    var cameraOff = !!(occupant && session.videoMuted && session.videoMuted[occupant]);
+    var showPicture = hasVideo && !cameraOff;
 
-    tile.video.hidden = !hasVideo;
-    tile.placeholder.hidden = hasVideo;
+    tile.video.hidden = !showPicture;
+    tile.placeholder.hidden = showPicture;
 
     /* 有画面就尝试播放。autoplay 被策略拒绝时不该退回占位：占位表达的是「这个人还没有
        画面」，而 play() 失败仅仅是「浏览器没自动播」。把两者混为一谈会让画面永远不出现，
@@ -3125,12 +3177,15 @@
        the placeholder: the placeholder means "this person has no picture yet", while a
        failed play() only means "the browser did not start it". Conflating the two leaves
        the picture permanently absent even though the user could click play. */
-    if (hasVideo && tile.video.paused) {
+    if (showPicture && tile.video.paused) {
       var played = tile.video.play();
       if (played && played.catch) played.catch(function () { /* 交给浏览器控件 */ });
     }
 
-    if (hasVideo) {
+    if (showPicture) {
+      tile.hint.textContent = '';
+      tile.element.classList.remove('waiting');
+    } else if (cameraOff) {
       tile.hint.textContent = '';
       tile.element.classList.remove('waiting');
     } else if (!resolved) {
@@ -3422,16 +3477,16 @@
     button.setAttribute('aria-label', label);
   }
 
-  /* 档位文案与图标一份来源：远端轨与本地轨都从这里取「关着→恢复 / 开着→禁」，图标随
-     动作同翻——禁＝斜线关态，恢复＝开态。
+  /* 档位文案与图标一份来源：远端轨与本地轨都从这里取「关着→恢复 / 开着→禁」。
+     图标跟**状态**：关着＝斜线，开着＝无斜线；文案仍是下一步动作。
      One source for the action label and its icon: both the remote rails and the local
-     rail take "off -> restore / on -> mute" from here, the icon flipping with the
-     action — mute is the slashed-off glyph, restore the on one. */
+     rail take "off -> restore / on -> mute" from here. The icon follows **state**:
+     off is the slash glyph, on is the plain one; the words still name the next action. */
   function setMediaRailLabel(button, kind, off) {
     if (kind === 'audio') {
-      setRailButtonContent(button, off ? UI_ICONS.micOn : UI_ICONS.micOff, off ? '恢复麦' : '禁麦');
+      setRailButtonContent(button, off ? UI_ICONS.micOff : UI_ICONS.micOn, off ? '恢复麦' : '禁麦');
     } else {
-      setRailButtonContent(button, off ? UI_ICONS.camOn : UI_ICONS.camOff, off ? '恢复摄' : '禁摄');
+      setRailButtonContent(button, off ? UI_ICONS.camOff : UI_ICONS.camOn, off ? '恢复摄' : '禁摄');
     }
   }
 
@@ -4128,6 +4183,7 @@
                 silentOscillator: null,
                 blackVideoTrack: null,
                 blackCanvas: null,
+                blackCanvasTimer: null,
                 lastSelfState: null,
                 speechTimer: null,
                 qualityTimer: null };

@@ -148,7 +148,7 @@
           <div id="strip" class="strip"></div>
         </div>
 
-        <!-- 底栏悬浮，不占舞台的一行。顺序：麦克风、摄像头、聊天、麦设备、摄像设备、分辨率。
+        <!-- 底栏悬浮，不占舞台的一行。顺序：麦克风、摄像头、聊天、麦克风设备、摄像头设备、分辨率。
              select 仍在文档里，设备与档位的既有逻辑和测试钩子继续读它；眼睛看见的是按钮菜单。 -->
         <!-- The dock floats and does not take a layout row. Order: mic, camera, chat, mic
              device, camera device, resolution. The selects stay in the document so the existing
@@ -177,7 +177,7 @@
           <label class="meeting-field">
             <button id="btn-mic-device" type="button" class="meeting-btn menu-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="选择麦克风">
               <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3"/></svg>
-              <span class="meeting-btn-text">麦设备</span>
+              <span class="meeting-btn-text">麦克风设备</span>
               <svg class="chev" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
             </button>
             <select id="select-mic" class="meeting-select" aria-label="麦克风设备" tabindex="-1"></select>
@@ -185,7 +185,7 @@
           <label class="meeting-field">
             <button id="btn-cam-device" type="button" class="meeting-btn menu-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="选择摄像头">
               <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>
-              <span class="meeting-btn-text">摄像设备</span>
+              <span class="meeting-btn-text">摄像头设备</span>
               <svg class="chev" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
             </button>
             <select id="select-cam" class="meeting-select" aria-label="摄像头设备" tabindex="-1"></select>

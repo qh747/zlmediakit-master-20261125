@@ -818,6 +818,139 @@ async def test_resolved_without_video_keeps_placeholder(page, stack):
     print("ok resolved without a video track keeps the placeholder", flush=True)
 
 
+async def test_video_muted_keeps_placeholder_with_track(page, stack):
+    """Assertion: a resolved Seat with a live video track still shows the placeholder
+    when that occupant reports video_muted.
+
+    Host-muted keeps a black (or live) track on the wire so the last frame does not
+    freeze under the hood; the Tile must hide that track and show the avatar.
+    """
+    await join_as(page, stack, USER_ID + "-vm")
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+
+    result = await page.evaluate("""async () => {
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
+
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'vera', stream: 'vera', resolved: true}]);
+      for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
+      if (!tile()) return { error: 'tile never appeared' };
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 64, 48);
+      window.__sfuTestRemoteStream(window.__sfuTestSeatVideoMid(seatID), canvas.captureStream(5));
+      await new Promise(r => setTimeout(r, 300));
+
+      const before = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+      };
+
+      window.__sfuTestReceiveState({
+        kind: 'state', from: 'vera', audio_muted: false, video_muted: true,
+      });
+      await new Promise(r => setTimeout(r, 50));
+
+      const afterMuted = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+        rail: (tile().querySelector('.tile-mute-video') || {}).getAttribute('aria-label'),
+      };
+
+      window.__sfuTestReceiveState({
+        kind: 'state', from: 'vera', audio_muted: false, video_muted: false,
+      });
+      await new Promise(r => setTimeout(r, 50));
+
+      const afterUnmuted = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        rail: (tile().querySelector('.tile-mute-video') || {}).getAttribute('aria-label'),
+      };
+
+      return { seatID, before, afterMuted, afterUnmuted };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["before"]["video_hidden"] is False, \
+        "a live track must show before mute: %r" % (result,)
+    assert result["before"]["placeholder_hidden"] is True, \
+        "placeholder must hide before mute: %r" % (result,)
+    assert result["afterMuted"]["video_hidden"] is True, \
+        "video_muted must hide the picture even with a track: %r" % (result,)
+    assert result["afterMuted"]["placeholder_hidden"] is False, \
+        "video_muted must show the placeholder: %r" % (result,)
+    assert result["afterMuted"]["hint"] != "等待画面", \
+        "camera-off must not read as waiting for a picture: %r" % (result,)
+    assert result["afterMuted"]["rail"] == "恢复摄", \
+        "rail label must flip to restore when off: %r" % (result,)
+    assert result["afterUnmuted"]["video_hidden"] is False, \
+        "clearing video_muted must show the picture again: %r" % (result,)
+    assert result["afterUnmuted"]["placeholder_hidden"] is True, \
+        "clearing video_muted must hide the placeholder: %r" % (result,)
+    assert result["afterUnmuted"]["rail"] == "禁摄", \
+        "rail label must flip back to forbid when on: %r" % (result,)
+    print("ok video_muted keeps the placeholder while a track is attached", flush=True)
+
+
+async def test_media_rail_icons_follow_mute_state(page, stack):
+    """Assertion: mute/camera rail icons follow state (slash when off), not the
+    click-preview action glyph."""
+    await join_as(page, stack, USER_ID + "-ri")
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+
+    result = await page.evaluate("""async () => {
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'rita', stream: 'rita', resolved: true}]);
+      for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
+      if (!tile()) return { error: 'tile never appeared' };
+
+      /* micOff uses "m2 2 20 20"; camOff uses "M2 2l20 20". Both are the slash. */
+      const slash = (btn) => !!(btn && /m2 2 20 20|M2 2l20 20/i.test(btn.innerHTML));
+      const audio = () => tile().querySelector('.tile-mute-audio');
+      const video = () => tile().querySelector('.tile-mute-video');
+
+      const onState = {
+        audioSlash: slash(audio()),
+        videoSlash: slash(video()),
+        audioLabel: audio().getAttribute('aria-label'),
+        videoLabel: video().getAttribute('aria-label'),
+      };
+
+      window.__sfuTestReceiveState({
+        kind: 'state', from: 'rita', audio_muted: true, video_muted: true,
+      });
+      const offState = {
+        audioSlash: slash(audio()),
+        videoSlash: slash(video()),
+        audioLabel: audio().getAttribute('aria-label'),
+        videoLabel: video().getAttribute('aria-label'),
+      };
+      return { onState, offState };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["onState"]["audioSlash"] is False, \
+        "open mic must not show a slash: %r" % (result,)
+    assert result["onState"]["videoSlash"] is False, \
+        "open camera must not show a slash: %r" % (result,)
+    assert result["onState"]["audioLabel"] == "禁麦", result
+    assert result["onState"]["videoLabel"] == "禁摄", result
+    assert result["offState"]["audioSlash"] is True, \
+        "muted mic must show a slash: %r" % (result,)
+    assert result["offState"]["videoSlash"] is True, \
+        "muted camera must show a slash: %r" % (result,)
+    assert result["offState"]["audioLabel"] == "恢复麦", result
+    assert result["offState"]["videoLabel"] == "恢复摄", result
+    print("ok media rail icons follow mute state", flush=True)
+
+
 async def media_state(page):
     """The media controls as the page currently presents them."""
     return await page.evaluate("""() => {
@@ -2493,6 +2626,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_repeated_seat_update_is_idempotent,
                         test_resolution_flip_toggles_placeholder,
                         test_resolved_without_video_keeps_placeholder,
+                        test_video_muted_keeps_placeholder_with_track,
+                        test_media_rail_icons_follow_mute_state,
                         test_mute_does_not_renegotiate,
                         test_camera_off_shows_placeholder,
                         test_tier_switch_delivers_the_tier,

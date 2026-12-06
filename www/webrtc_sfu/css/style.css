@@ -1193,6 +1193,11 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   background: var(--tile, #171c26);
   border: 1px solid var(--line, rgba(255, 255, 255, .07));
   box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
+  /* 小窗里悬停轨文字一行放不下就藏字只留图标；title/aria-label 仍是全文。 */
+  /* In a narrow Tile, hide rail button words when they cannot fit one line; title and
+     aria-label still carry the full action. */
+  container-type: inline-size;
+  container-name: tile;
 }
 
 .tile video {
@@ -1327,6 +1332,20 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .tile-record svg,
 .tile-mute svg {
   flex: none;
+}
+
+.tile-rail .rail-text {
+  white-space: nowrap;
+}
+
+/* 约放不下「图标+禁麦」时藏文字。全局 data-labels=off 仍可整页关字。 */
+/* Hide words when icon+label no longer fits. The global data-labels=off switch still
+   turns labels off for the whole page. */
+@container tile (max-width: 260px) {
+  .tile-rail .rail-text { display: none; }
+  .tile-transfer,
+  .tile-record,
+  .tile-mute { padding: 0 8px; }
 }
 
 .tile-transfer:hover,

@@ -84,7 +84,7 @@ The single **Member** an occupied **Room** holds responsible for recording and f
 _Avoid_: 主持人, moderator, owner
 
 **Host-muted**
-A collaborative silence of a **Member**'s microphone, camera, or both, asked for by the **Host**, which that Member may lift.
+A collaborative silence of a **Member**'s microphone, camera, or both, asked for by the **Host**, which that Member may lift. The **Uplink** carries a silent audio track and/or black video frames; remote **Tile**s show the avatar placeholder rather than those black frames.
 _Avoid_: 关掉, 禁用, force-mute, 强制禁麦
 
 **Chat message**
@@ -116,7 +116,7 @@ A meeting control that has no device behind it, so it cannot be used.
 _Avoid_: 关掉
 
 **禁止**:
-The Host turns another Member's microphone or camera off remotely (`host_mute`). Either side can lift it: the target re-opens from their own dock, or the Host cancels with a restore (`host_unmute`) which re-opens the tracks for them.
+The **Host** turns a **Member**'s microphone or camera off (`host_mute`), including the Host acting on themselves from the local Tile rail. Either side can lift it: the target re-opens from their own dock, or the Host cancels with a restore (`host_unmute`) which re-opens the tracks for them. Distinct from **关掉**, which is the dock path and does not install silent/black uplink tracks.
 _Avoid_: 禁用, 关掉
 
 **Tile**:
