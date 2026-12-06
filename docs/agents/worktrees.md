@@ -10,7 +10,7 @@ Agents working in `git worktree` copies of this repo hit the same two traps ever
 cp -a /path/to/main-worktree/3rdpart/. 3rdpart/
 ```
 
-`build/` 目录不必拷。若主工作区子模块本身为空，先在主工作区 `git submodule update --init --recursive`（`.gitmodules` 指向 gitee，不可达时先 `cp .gitmodules_github .gitmodules && git submodule sync --recursive`，见 AGENTS.md 验证判据一节）。
+`build/` 目录不必拷。若主工作区子模块本身为空，先在主工作区 `git submodule update --init --recursive`（`.gitmodules` 指向 gitee，不可达时先 `cp .gitmodules_github .gitmodules && git submodule sync --recursive`，见 `docs/agents/verify-build.md`）。
 
 ## 陷阱二：拷贝来的子模块 `.git` 文件指向失效的相对路径
 

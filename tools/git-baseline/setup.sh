@@ -7,7 +7,7 @@
 #   仓库默认没有 pushurl 保护、没有 hooksPath、master 的 pull 方向也指向
 #   了自己的 fork。本脚本把这些约束重新装回去。
 #
-# 约束内容见 AGENTS.md 的「分支」段。
+# 硬门禁见 AGENTS.md「Git hard guards」；机制细则见 docs/agents/git-remotes.md。
 
 set -eu
 

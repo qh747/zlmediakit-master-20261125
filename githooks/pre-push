@@ -1,6 +1,7 @@
 #!/bin/sh
 #
-# 推送到 origin 之前的两道本地检查。服务端是第三道，见 AGENTS.md。
+# 推送到 origin 之前的两道本地检查。服务端是第三道。
+# 硬门禁见 AGENTS.md「Git hard guards」；机制见 docs/agents/git-remotes.md。
 #
 # 1. remote 白名单
 #    upstream 是 ZLMediaKit 官方基线，只读。本 hook 是第二道防线，第一道是
@@ -10,9 +11,9 @@
 #
 # 2. ref 规则
 #    - refs/heads/master 拒绝。master 是发布分支，只能通过合并验证过的分支
-#      进入。发版时的显式覆盖命令见 AGENTS.md 的「分支」段。
+#      进入。发版时的显式覆盖命令见 AGENTS.md（MLK_RELEASE_PUSH=1）。
 #    - refs/tags/* 必须匹配 RELEASE-V<主>.<次>.<修>-<YYYYMMDD>，且日期真实
-#      存在。校验不通过就拒绝。
+#      存在。校验不通过就拒绝。命名细则见 docs/agents/tag.md。
 #    - 删除远端 ref 时 stdin 首字段为 (delete)，此时跳过名字校验，否则旧
 #      tag 永远删不掉。
 #
