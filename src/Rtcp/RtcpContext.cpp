@@ -247,7 +247,15 @@ size_t RtcpContextForRecv::getLost() {
 
 size_t RtcpContextForRecv::getLostInterval() {
     auto lost = getLost();
-    auto ret = lost - _last_lost;
+    // 累计丢包数可以回调（重排 / 重传修正，RFC 3550 允许）——负差在无符号下回绕成天文
+    // 数字，会把 fraction 一路饱和到 255（优先级 bug 时代它被挤成 0 反而没人看见）。负
+    // 区间按 0 处理：这一小段没有净丢包可言。
+    // The cumulative lost count can go backwards (reordering / retransmission
+    // corrections; RFC 3550 allows it) — a negative delta wraps to an astronomical
+    // unsigned value and saturates the fraction at 255 (under the old precedence bug
+    // it collapsed to 0 instead and nobody saw it). A negative interval is 0: there is
+    // no net loss in it.
+    auto ret = lost > _last_lost ? lost - _last_lost : 0;
     _last_lost = lost;
     return ret;
 }

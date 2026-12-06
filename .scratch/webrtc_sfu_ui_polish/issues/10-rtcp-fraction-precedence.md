@@ -14,3 +14,7 @@
 **验收：** 编译通过、产物在位；RR 的 fraction 字段语义恢复 RFC 3550（比例而非计数）。
 
 ## Comments
+
+**优先级修复不充分（实测追加）：** 修复后浏览器实测首个视频 RR 仍报 fraction=255/256（自己格一闪 poor，累计丢包=0）。255 与 cumulative=0 并存指向 `getLostInterval` 的负差：重排/重传修正使累计 lost 回调（RFC 3550 允许），`lost - _last_lost` 无符号回绕成天文数字，经修复后的公式饱和到 255。旧优先级 bug 恰好把它挤成 0，掩盖了回绕——优先级修复让真值浮出，负差按 0 截断掐掉回绕，两处合成完整修复。
+
+**排查插曲（留档防再犯）：** clamp 后首轮探针仍见 255，一度判「下溢理论推翻」——实为探针指向 `release/linux/Debug/MediaServer`（19:43 编译，不含 clamp），而 build 目录已切 Release、clamp 编进了 `release/linux/Release/MediaServer`（20:41）。改指 Release 产物复测：t+5/10/15s 采样 video fraction 0/0/0，selfQ=good，255 绝迹。
