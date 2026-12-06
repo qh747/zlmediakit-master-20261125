@@ -130,7 +130,34 @@ func TestFrontendAssetsRevalidate(t *testing.T) {
 	}
 	ts := newTestServer(t, func(c *config.Config) { c.WWW = www })
 
-	for _, path := range []string{"/index.html", "/js/client.js", "/css/style.css"} {
+	// http.Get 会静默跟掉 301，先故意不跟：FileServer 把 /index.html 跳到 /，跳转响应
+	// 本身也得贴 no-cache——只盖真身不盖跳转，等于给浏览器留一条缓存的岔路。
+	// http.Get follows the 301 silently, so refuse to follow first: FileServer sends
+	// /index.html to /, and the redirect response itself must carry no-cache — covering
+	// only the destination leaves the browser a cached side road.
+	noFollow := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := noFollow.Get(ts.URL + "/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMovedPermanently {
+		t.Fatalf("GET /index.html = %d, want 301", resp.StatusCode)
+	}
+	// FileServer 的 localRedirect 发的是相对地址 "./"，浏览器对 /index.html 解析后落回 /。
+	// FileServer's localRedirect emits the relative "./"; a browser resolves it against
+	// /index.html and lands back on /.
+	if got := resp.Header.Get("Location"); got != "./" {
+		t.Errorf("GET /index.html Location = %q, want ./", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("GET /index.html (301) Cache-Control = %q, want no-cache", got)
+	}
+
+	for _, path := range []string{"/", "/js/client.js", "/css/style.css"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)
@@ -148,7 +175,7 @@ func TestFrontendAssetsRevalidate(t *testing.T) {
 	// 其他资产不贴：中间件只管两轮之间会变的文本，二进制资源照旧。
 	// Other assets are not tagged: the middleware covers only the text that
 	// changes between rounds; binaries keep the default behaviour.
-	resp, err := http.Get(ts.URL + "/assets/logo.ico")
+	resp, err = http.Get(ts.URL + "/assets/logo.ico")
 	if err != nil {
 		t.Fatal(err)
 	}

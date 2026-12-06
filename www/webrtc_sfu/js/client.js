@@ -1366,18 +1366,27 @@
        sender.getStats is missing or both scopes come up empty, fall back to the whole-PC
        mid match. */
     var selfReport = null;
+    var selfSession = session;
     try {
       if (session.videoSender && session.videoSender.getStats) {
         selfReport = SfuQuality.remoteInboundOfSender(statsToArray(await session.videoSender.getStats()));
       }
+    } catch (err) { selfReport = null; }
+    /* 麦的兜底单包一层 try：视频域抛异常不能把它一并吞掉——「视频优先音频兜底」的合同
+       是逐路的。 */
+    /* The audio fallback gets a try of its own: a throwing video scope must not swallow
+       it too — the "video first, audio as the fallback" contract is per stream. */
+    try {
       if (!selfReport && session.audioSender && session.audioSender.getStats) {
         selfReport = SfuQuality.remoteInboundOfSender(statsToArray(await session.audioSender.getStats()));
       }
     } catch (err) { selfReport = null; }
-    /* await 期间退会：后面读 session.layout 会抛，与上文的守卫同一条理由。 */
-    /* Left during the await: reading session.layout below would throw — the same reason
-       as the guard above. */
-    if (!session) return;
+    /* await 期间退会或换会（入会重赋 session）：旧 sender 的报告写进新会话会错档一拍。
+       置空也一并拦下——身份变了这一 tick 就不写。 */
+    /* Left or rejoined during the await (a join reassigns session): a report from the
+       old senders written into the new session misgrades it for a tick. The null-out is
+       stopped the same way — a changed identity skips this tick. */
+    if (session !== selfSession) return;
     if (!selfReport && session.layout && session.layout.mids) {
       var selfVideoMid = '';
       var selfAudioMid = '';
@@ -2867,7 +2876,7 @@
     button.type = 'button';
     button.className = 'tile-record';
     button.dataset.userId = userID || '';
-    setRailButtonContent(button, RAIL_ICONS.record, '录制', '录制上行');
+    setRailButtonContent(button, UI_ICONS.record, '录制', '录制上行');
     button.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -2898,7 +2907,7 @@
       /* 录↔停的图标随动作同翻（票 08）：录制＝圆点，停止＝方块停止符。 */
       /* The record/stop icon flips with the action (ticket 08): record is the dot,
          stop the square. */
-      setRailButtonContent(button, stopping ? RAIL_ICONS.stop : RAIL_ICONS.record,
+      setRailButtonContent(button, stopping ? UI_ICONS.stop : UI_ICONS.record,
         stopping ? '停止' : '录制', stopping ? '停止录制' : '录制上行');
     });
   }
@@ -3383,14 +3392,15 @@
     });
   }
 
-  /* 轨按钮的图标库（票 08）。麦/摄四枚与侧栏名单同款——同一枚斜线关态，两处视觉语言
-     一致；录制、停止、转让三枚按同一风格新画：24 视窗、1.8 描边、fill none（录制的
-     内点沿用信号柱的 fill currentColor）。
-     The rail button icon set (ticket 08). The mic/cam four are the same set the
-     participant list uses — same slashed-off variants, one visual language in both
-     places; record, stop and transfer are drawn new in the same style: a 24 box, 1.8
-     stroke, fill none (the record dot borrows the signal bars' fill currentColor). */
-  var RAIL_ICONS = {
+  /* 界面图标库（票 08 起唯一来源）。麦/摄四枚两处共用——侧栏名单与轨按钮画的是同一枚
+     斜线关态，视觉语言只有一份，改风格只改这里；录制、停止、转让三枚按同一风格新画：
+     24 视窗、1.8 描边、fill none（录制的内点沿用信号柱的 fill currentColor）。
+     The UI icon set (the single source since ticket 08). The mic/cam four are shared by
+     two places — the participant rows and the rail buttons draw the same slashed-off
+     variant, one visual language held in one place, a restyle lands here alone; record,
+     stop and transfer are drawn new in the same style: a 24 box, 1.8 stroke, fill none
+     (the record dot borrows the signal bars' fill currentColor). */
+  var UI_ICONS = {
     micOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>',
     micOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>',
     camOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>',
@@ -3419,9 +3429,9 @@
      action — mute is the slashed-off glyph, restore the on one. */
   function setMediaRailLabel(button, kind, off) {
     if (kind === 'audio') {
-      setRailButtonContent(button, off ? RAIL_ICONS.micOn : RAIL_ICONS.micOff, off ? '恢复麦' : '禁麦');
+      setRailButtonContent(button, off ? UI_ICONS.micOn : UI_ICONS.micOff, off ? '恢复麦' : '禁麦');
     } else {
-      setRailButtonContent(button, off ? RAIL_ICONS.camOn : RAIL_ICONS.camOff, off ? '恢复摄' : '禁摄');
+      setRailButtonContent(button, off ? UI_ICONS.camOn : UI_ICONS.camOff, off ? '恢复摄' : '禁摄');
     }
   }
 
@@ -3553,12 +3563,12 @@
       if (!target) return;
       sendFrame({ method: 'transfer_host', user_id: target });
     });
-    setRailButtonContent(transferButton, RAIL_ICONS.transfer, '转让');
+    setRailButtonContent(transferButton, UI_ICONS.transfer, '转让');
     var recordButton = railButton('tile-record', function (button) {
       if (button.disabled) return;
       sendRecordToggle(button.dataset.userId);
     });
-    setRailButtonContent(recordButton, RAIL_ICONS.record, '录制', '录制上行');
+    setRailButtonContent(recordButton, UI_ICONS.record, '录制', '录制上行');
     element.appendChild(rail);
 
     var hint = document.createElement('span');
@@ -3853,11 +3863,11 @@
   }
 
   /*
-   * 布局切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
+   * 视图切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
    * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
    *
    * 不超过两人时整个控件藏起来：两人固定成「一个大窗 + 一个角落小窗」，一人只有一窗，
-   * 都没有第二种排法可切，留一个按了没反应的按钮比没有更糟。单人连点击也一并拦下
+   * 都没有第二种视图可切，留一个按了没反应的按钮比没有更糟。单人连点击也一并拦下
    * （见 meetingScreen 的点击处理器）。票 06 翻面：此前一轮曾允许单人切换，实测判定
    * 「没有可切的对象」——按钮带点击一起禁。
    *
@@ -3867,7 +3877,7 @@
    *
    * With at most two people the whole control is hidden: two people are fixed as one big
    * window plus one corner window, one person has a single tile — neither has a second
-   * arrangement to switch to, and a button that does nothing is worse than no button. Solo
+   * view to switch to, and a button that does nothing is worse than no button. Solo
    * blocks the click as well (see the meetingScreen click handler). Ticket 06 flipped this
    * round's earlier allowance: field use decided there is nothing to switch — buttons and
    * click are both off.
@@ -3995,18 +4005,14 @@
     var mic = document.createElement('span');
     mic.className = 'people-icon people-mic' + (person.muted ? ' off' : '');
     mic.setAttribute('aria-label', person.muted ? '已静音' : '麦克风开着');
-    mic.innerHTML = person.muted
-      ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>'
-      : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>';
+    mic.innerHTML = person.muted ? UI_ICONS.micOff : UI_ICONS.micOn;
     status.appendChild(mic);
 
     var camOn = !person.cameraOff;
     var cam = document.createElement('span');
     cam.className = 'people-icon people-cam' + (camOn ? '' : ' off');
     cam.setAttribute('aria-label', camOn ? '摄像头开着' : '摄像头已关');
-    cam.innerHTML = camOn
-      ? '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>'
-      : '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h10v10H3z"/><path d="M15 11l6-3v8l-6-3"/><path d="M2 2l20 20"/></svg>';
+    cam.innerHTML = camOn ? UI_ICONS.camOn : UI_ICONS.camOff;
     status.appendChild(cam);
 
     var level = person.quality || 'unknown';

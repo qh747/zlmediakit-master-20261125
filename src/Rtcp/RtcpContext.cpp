@@ -270,15 +270,18 @@ Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ss
     uint8_t fraction = 0;
     auto expected_interval = getExpectedPacketsInterval();
     if (expected_interval) {
-        // RFC 3550 6.4.1：fraction lost = 256 * lost_interval / expected_interval，饱和到 255。
-        // 原写法 `lost << 8 / expected` 按优先级解析成 `lost << (8 / expected)`——除法比移位
-        // 结合得更紧，expected > 8 时整除为 0，fraction 填进的是原始丢包数而非比例；且
-        // 直接截断到 uint8_t 时 100% 丢包（256）会回绕成 0，所以这里显式饱和。
-        // RFC 3550 6.4.1: fraction lost = 256 * lost_interval / expected_interval, saturating at
-        // 255. The old `lost << 8 / expected` parsed as `lost << (8 / expected)` — division
-        // binds tighter than the shift, so with expected > 8 the division rounded to zero and
-        // the fraction carried the raw lost count instead of the ratio; and a plain truncation
-        // to uint8_t would wrap total loss (256) back to 0, hence the explicit saturation.
+        // RFC 3550 6.4.1：fraction lost = 256 * lost_interval / expected_interval（×256 定点
+        // 有原文支持；饱和到 255 不在条文里，是 8 位字段上限的推论——满丢是 256，直接截断
+        // uint8_t 会回绕成 0，与比例的本意相反，故显式饱和）。原写法 `lost << 8 / expected`
+        // 按优先级解析成 `lost << (8 / expected)`——除法比移位结合得更紧，expected > 8 时
+        // 整除为 0，fraction 填进的是原始丢包数而非比例。
+        // RFC 3550 6.4.1: fraction lost = 256 * lost_interval / expected_interval (the fixed-point
+        // scaling is the RFC's own wording; the saturation at 255 is not in the text but follows
+        // from the 8-bit field — total loss is 256, a plain truncation to uint8_t wraps it back
+        // to 0, the opposite of what a ratio means, hence the explicit clamp). The old
+        // `lost << 8 / expected` parsed as `lost << (8 / expected)` — division binds tighter
+        // than the shift, so with expected > 8 the division rounded to zero and the fraction
+        // carried the raw lost count instead of the ratio.
         auto lost_interval = getLostInterval();
         auto scaled = (lost_interval * 256) / expected_interval;
         fraction = uint8_t(scaled > 255 ? 255 : scaled);

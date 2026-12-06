@@ -36,5 +36,6 @@
 | [08](issues/08-rail-icon-labels.md) | ③禁麦/禁摄/录制/转让改图标+文字，文字随「文字」按钮显隐 |
 | [09](issues/09-remove-chat-close.md) | ④删聊天面板的关闭按钮 |
 | [10](issues/10-rtcp-fraction-precedence.md) | 顺手修 `RtcpContext.cpp` fractionLost 优先级 bug（C++） |
+| [11](issues/11-test-suite-latent-debt.md) | 评审补立：集成套件三处潜伏红债返修（4da5100c 事后归档） |
 
-第二轮六项已确认裁决：回到单人归一回网格；续用本目录编号；第 2 条修「加固匹配+杀缓存+产物卫生」三件套；停止图标用方块停止符；验证只跑单测、不重启运行中的 sfu 进程（Go 重启留给用户）；fractionLost bug 本轮加票修掉。
+第二轮六项已确认裁决：回到单人归一回网格；续用本目录编号；第 2 条修「加固匹配+杀缓存+产物卫生」三件套；停止图标用方块停止符；验证只跑单测、不重启运行中的 sfu 进程（Go 重启留给用户）；fractionLost bug 本轮加票修掉。票 11 为收尾评审补立，非用户实测需求。

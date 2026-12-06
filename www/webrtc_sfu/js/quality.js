@@ -54,16 +54,6 @@
   var MIN_PACKETS = 20;
 
   /*
-   * 从一条 inbound-rtp 报告算质量。
-   *
-   * 返回 'unknown' 的三种情形，都必须与 'poor' 区分开：流还没到、报告还没有、包太少。
-   * 「未知」是一个诚实的答案；把它显示成「差」会让用户以为对端有问题。
-   *
-   * Three situations return 'unknown', and all must stay apart from 'poor': the stream has not
-   * arrived, no report yet, too few packets. "Unknown" is the honest answer; showing it as
-   * "poor" would make the user believe the other side is broken.
-   */
-  /*
    * 从一条报告算档位：入站与 remote-inbound 共用这**一个**实现，两个导出名只是同一把
    * 尺子的两个读法——远端窗格喂入站报告，自己喂 remote-inbound。方向由「喂哪份报告」
    * 决定，阈值永远不随方向分叉：同一张名单里两套标准会让用户拿自己的绿格质疑别人的
@@ -74,8 +64,9 @@
    * （0..1 比例）——累计字段缺失时退到这个比例，阈值同一套（它正是票 10 修可信的
    * 字段）。两条路都只答「丢了多少」。
    *
-   * 'unknown' 的情形（流没到、没报告、两条路的字段都缺）都必须与 'poor' 区分开：
-   * 「未知」是诚实的答案，把它显示成「差」会让用户以为对端有问题。
+   * 'unknown' 的情形都必须与 'poor' 区分开：流没到、没报告、累计路上包太少
+   * （MIN_PACKETS 门槛只守累计路——比例本身已是整段区间的观测，无需样本门槛）、
+   * 两条路的字段都缺。「未知」是诚实的答案；把它显示成「差」会让用户以为对端有问题。
    *
    * Grades one report. Inbound and remote-inbound share this **one** implementation; the
    * two exported names are two readings of the same ruler — remote tiles feed an inbound
@@ -89,9 +80,11 @@
    * that ratio with the same thresholds (the very field ticket 10 made trustworthy). Both
    * roads answer one question: how much is being lost.
    *
-   * The 'unknown' situations (stream not arrived, no report, no usable field on either
-   * road) all stay apart from 'poor': "unknown" is the honest answer, and showing it as
-   * "poor" would make the user believe the other side is broken.
+   * The 'unknown' situations all stay apart from 'poor': the stream has not arrived, no
+   * report yet, too few packets on the cumulative road (the MIN_PACKETS gate guards that
+   * road only — the ratio is already an observation over the whole interval and needs no
+   * sample gate), or no usable field on either road. "Unknown" is the honest answer, and
+   * showing it as "poor" would make the user believe the other side is broken.
    */
   function fromLossReport(report) {
     if (!report) return 'unknown';
