@@ -3031,8 +3031,16 @@
     /* 被测试锁住的 mid 不接受真实 track，见 __sfuTestRemoteStream。 */
     /* A locked mid ignores real tracks; see __sfuTestRemoteStream. */
     if (isLockedMid(mid)) return;
+    if (!event.track) return;
 
-    session.remoteStreams[mid] = event.streams[0] || new MediaStream([event.track]);
+    /* 每个 mid 只装这一条 event.track。BUNDLE 下多路 ontrack 常共用同一个
+       event.streams[0]；若把整袋存下来再取 getVideoTracks()[0]，多个 Seat 的 Tile
+       会播同一条轨——Host-muted 黑画布一上，旁人的窗也一起黑。
+       Each mid gets only this event.track. Under BUNDLE, ontrack often shares one
+       event.streams[0]; storing that bag and later taking getVideoTracks()[0] makes
+       several Seat Tiles play the same track, so a Host-muted black canvas blanks
+       siblings too. */
+    session.remoteStreams[mid] = new MediaStream([event.track]);
     window.__sfuTrackInfo[mid] = {
       kind: event.track.kind,
       muted: event.track.muted,
@@ -3083,6 +3091,10 @@
     var tile = session.tiles[seatID];
     if (!tile || !stream) return;
 
+    /* stream 是该 audio mid 的单轨袋（bindRemoteTrack）。整袋挂上即可，不会再带上
+       别的座位的音轨。
+       stream is that audio mid's single-track bag (bindRemoteTrack). Attaching it whole
+       does not pull in another Seat's audio. */
     if (tile.audio.srcObject !== stream) {
       tile.audio.srcObject = stream;
       if (tile.audio.paused) {
@@ -3228,6 +3240,10 @@
        picture check. Nor can the video element's audio simply be muted: some browsers refuse
        autoplay on the audio element, and the video element may be the only way to hear. So the
        video track is attached explicitly and the audio element is the single audio path. */
+    /* remoteStreams[mid] 在生产路径上是单轨（见 bindRemoteTrack）。这里取 [0] 只因为
+       袋子里本来就只有这一条，不是「多轨里随便挑第一条」。
+       remoteStreams[mid] is single-track on the production path (see bindRemoteTrack).
+       [0] is that sole track, not "whichever video happens to be first in a shared bag". */
     var videoTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
     var videoOnly = null;
     if (videoTracks.length) {

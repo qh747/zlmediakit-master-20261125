@@ -951,6 +951,139 @@ async def test_media_rail_icons_follow_mute_state(page, stack):
     print("ok media rail icons follow mute state", flush=True)
 
 
+async def test_host_mute_camera_does_not_blank_other_tiles(page, stack, context, browser):
+    """Assertion: Host-muting one Member's camera must not blacken another Member's Tile.
+
+    BUNDLE often shares event.streams[0] across mids. Binding that bag and taking
+    getVideoTracks()[0] makes every Tile play the first video track; when that
+    Member is Host-muted to a 160x90 black canvas, siblings go black too while the
+    sidebar still says their camera is on.
+    """
+    room_user = USER_ID + "-iso"
+    await join_as(page, stack, room_user + "1")
+
+    ctx2 = await browser.new_context()
+    ctx3 = await browser.new_context()
+    try:
+        p2 = await ctx2.new_page()
+        p3 = await ctx3.new_page()
+        await join_as(p2, stack, room_user + "2")
+        await join_as(p3, stack, room_user + "3")
+
+        name2 = room_user + "2"
+        name3 = room_user + "3"
+        for _ in range(50):
+            names = await page.evaluate(
+                """() => [...document.querySelectorAll('.tile[data-seat-id] .tile-name')]
+                   .map(n => n.textContent)""")
+            if name2 in names and name3 in names:
+                break
+            await asyncio.sleep(0.2)
+        else:
+            raise AssertionError("remotes never appeared on the Host")
+
+        async def tile_probe():
+            return await page.evaluate("""(names) => {
+              const [n2, n3] = names;
+              const read = (name) => {
+                const t = [...document.querySelectorAll('.tile[data-seat-id]')].find(
+                  el => (el.querySelector('.tile-name') || {}).textContent === name);
+                if (!t) return null;
+                const v = t.querySelector('video');
+                const ph = t.querySelector('.tile-placeholder');
+                const cam = t.querySelector('.tile-mute-video');
+                const tr = v && v.srcObject && v.srcObject.getVideoTracks
+                  ? v.srcObject.getVideoTracks()[0] : null;
+                let luma = null;
+                if (v && !v.hidden && v.videoWidth) {
+                  try {
+                    const c = document.createElement('canvas');
+                    c.width = 16; c.height = 16;
+                    const g = c.getContext('2d');
+                    g.drawImage(v, 0, 0, 16, 16);
+                    const d = g.getImageData(0, 0, 16, 16).data;
+                    let s = 0;
+                    for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+                    luma = s / (16 * 16 * 3);
+                  } catch (err) { luma = null; }
+                }
+                return {
+                  has_picture: !!(v && !v.hidden),
+                  ph_hidden: !!(ph && ph.hidden),
+                  cam: cam ? cam.getAttribute('aria-label') : null,
+                  trackId: tr ? tr.id : null,
+                  wh: v ? [v.videoWidth, v.videoHeight] : null,
+                  luma: luma,
+                };
+              };
+              const people = window.__sfuTestSidebar ? window.__sfuTestSidebar() : null;
+              return { t2: read(n2), t3: read(n3), people };
+            }""", [name2, name3])
+
+        before = None
+        for _ in range(40):
+            before = await tile_probe()
+            if (before["t2"] and before["t2"]["has_picture"] and
+                    before["t3"] and before["t3"]["has_picture"] and
+                    before["t2"]["trackId"] and before["t3"]["trackId"]):
+                break
+            await asyncio.sleep(0.25)
+        assert before and before["t2"]["has_picture"] and before["t3"]["has_picture"], \
+            "both remotes need a picture before mute: %r" % (before,)
+        assert before["t2"]["trackId"] != before["t3"]["trackId"], \
+            "each Seat Tile must already own a distinct video track: %r" % (before,)
+
+        clicked = await page.evaluate("""(name) => {
+          const tile = [...document.querySelectorAll('.tile[data-seat-id]')].find(
+            el => (el.querySelector('.tile-name') || {}).textContent === name);
+          if (!tile) return { ok: false };
+          const rail = tile.querySelector('.tile-rail');
+          if (rail) rail.hidden = false;
+          const btn = tile.querySelector('.tile-mute-video');
+          btn.click();
+          return { ok: true, userId: btn.dataset.userId };
+        }""", name2)
+        assert clicked.get("ok"), "failed to click 禁摄 on %s" % name2
+
+        after = None
+        for _ in range(40):
+            after = await tile_probe()
+            if after["t2"] and (not after["t2"]["has_picture"] or after["t2"]["cam"] == "恢复摄"):
+                break
+            await asyncio.sleep(0.25)
+        await asyncio.sleep(0.5)
+        after = await tile_probe()
+
+        assert after["t2"]["cam"] == "恢复摄" or not after["t2"]["has_picture"], \
+            "user2 must show camera-off UI: %r" % (after,)
+        rows = (after.get("people") or {}).get("rows") or []
+        row2 = next((r for r in rows if r.get("name") == name2), None)
+        row3 = next((r for r in rows if r.get("name") == name3), None)
+        assert row2 and row2.get("cameraOff") is True, \
+            "sidebar must mark user2 camera off: %r" % (after.get("people"),)
+        assert row3 and row3.get("cameraOff") is False, \
+            "sidebar must keep user3 camera on: %r" % (after.get("people"),)
+
+        assert after["t3"]["has_picture"] is True, \
+            "user3 Tile must keep a visible picture: %r" % (after,)
+        assert after["t3"]["cam"] == "禁摄", \
+            "user3 rail must stay 禁摄: %r" % (after,)
+        # Black canvas from Host-mute is 160x90 with near-zero luma. A live fake
+        # camera stays larger / brighter.
+        wh = after["t3"]["wh"] or [0, 0]
+        luma = after["t3"]["luma"]
+        blanked = (wh[0] <= 160 and wh[1] <= 90 and (luma is None or luma < 5))
+        assert not blanked, \
+            "user3 must not show the Host-mute black canvas: %r" % (after,)
+        assert after["t3"]["trackId"] != after["t2"]["trackId"], \
+            "user3 must not share user2's video track after mute: %r" % (after,)
+
+        print("ok host-mute camera on one Member leaves the other Tile live", flush=True)
+    finally:
+        await ctx2.close()
+        await ctx3.close()
+
+
 async def media_state(page):
     """The media controls as the page currently presents them."""
     return await page.evaluate("""() => {
@@ -2243,11 +2376,11 @@ async def test_each_tile_has_a_hidden_playable_audio_element(page, stack):
     await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
     await asyncio.sleep(0.2)
 
-    # 造一条同时含视频轨与音频轨的流，挂到该座位的 video mid 上。生产路径里 ontrack 给
-    # 的 event.streams[0] 正是这个形状（一条流含两条轨），所以这不是编造的形状。
+    # 造一条同时含视频轨与音频轨的流，挂到该座位的 video mid 上。生产路径已按 mid
+    # 只存 event.track；测试钩子仍可注入多轨袋，attach 只取其中的视频轨。
     # Build a stream carrying both a video and an audio track and attach it to the Seat's video
-    # mid. In production ontrack's event.streams[0] is exactly this shape (one stream, two
-    # tracks), so the shape is not invented.
+    # mid. Production stores only event.track per mid; the test hook may still inject a
+    # multi-track bag, and attach takes the video track from it.
     injected = await page.evaluate("""s => {
       const mid = window.__sfuTestSeatVideoMid(s);
       if (!mid) return null;
@@ -2605,7 +2738,9 @@ async def run(media_binary, signaling_binary, headless):
     work = Path(tempfile.mkdtemp(prefix="sfu-web-"))
     failures = []
     try:
-        with Stack(media_binary, signaling_binary, work) as stack:
+        # max_peers 3: ordinary cases still use one or two Members; the Host-mute
+        # isolation regression needs a third downlink Seat in the same Room.
+        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -2628,6 +2763,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_resolved_without_video_keeps_placeholder,
                         test_video_muted_keeps_placeholder_with_track,
                         test_media_rail_icons_follow_mute_state,
+                        test_host_mute_camera_does_not_blank_other_tiles,
                         test_mute_does_not_renegotiate,
                         test_camera_off_shows_placeholder,
                         test_tier_switch_delivers_the_tier,
