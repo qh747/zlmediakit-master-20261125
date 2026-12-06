@@ -78,6 +78,14 @@ secret=e2e
 [http]
 port={http_port}
 sslport=0
+# 满员用例的实测值（chromium 159，沙箱无 ICE 候选）是 ~52.8KB，默认 40960 直接拒收
+# （Http body size is too huge: 52861 > 40960），九个 offer 全灭、bind/seat_update 全无。
+# 断言本来就是按 128KB 余量设计的（offer*2 < 131072），这里把余量真正配上。
+# The full-room offer measures ~52.8KB (chromium 159, no ICE candidates in the sandbox),
+# and the default 40960 rejects it outright ("Http body size is too huge: 52861 > 40960"):
+# all nine offers die, no bind, no seat_update. The assert was already designed around
+# 128KB headroom (offer*2 < 131072); this is where that headroom gets configured.
+maxReqSize=131072
 [hook]
 enable=1
 timeoutSec=10
@@ -468,6 +476,21 @@ async def join_as(page, stack, user_id):
     await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
 
 
+async def await_first_layout(page):
+    """Wait until the first seat_update has been rendered.
+
+    join_as returns when the offer is out, which is before the answer and the
+    media-plane bind, so the first real seat_update lands tens of milliseconds
+    later. Reading layout state before it lands sees the entering overlay —
+    measured to lose every run on a slow loopback (WSL2) and to race even where
+    it is fast. The negotiation counter is deliberately NOT this signal: it is
+    the "does not depend on media flowing" signal.
+    """
+    await page.wait_for_function(
+        "() => window.__sfuTestView() && window.__sfuTestView().gridHidden === false",
+        timeout=10000)
+
+
 async def join_without_media(page, stack, user_id):
     """Join with no camera and no microphone, so nothing is on the uplink.
 
@@ -727,16 +750,23 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
     assert result["afterResolved"]["hint"] == "", \
         "a resolved Seat must drop the connecting hint, got %r" % (result,)
 
-    # Going unresolved must hide the video element, or the last frame freezes on
-    # screen and looks like a stalled picture rather than a departure.
-    assert result["afterUnresolved"]["video_hidden"] is True, \
-        "an unresolved Seat must hide its video element, got %r" % (result,)
-    assert result["afterUnresolved"]["placeholder_hidden"] is False, \
-        "an unresolved Seat must show its placeholder, got %r" % (result,)
-    assert result["afterUnresolved"]["hint"] == "接入中", \
-        "an unresolved Seat must say it is connecting, got %r" % (result,)
+    # 53fb7074 的拍板：有轨时画面显隐只看 srcObject，不看 resolved——入会/换源的缝上
+    # resolved 会短暂翻假，此时藏画就是用户看到的「闪一下 → 黑屏 → 再出画」。所以
+    # unresolved 翻转**不得**拽走正在播的画面；「没轨时的占位」由
+    # test_resolved_without_video_keeps_placeholder 覆盖。
+    # The 53fb7074 call: with a track attached, visibility follows srcObject alone, not
+    # resolved — resolved briefly flips false on the join/re-source seam, and hiding the
+    # picture there is the flash -> black -> picture the user sees. An unresolved flip
+    # must therefore NOT yank a playing picture; the no-track placeholder is covered by
+    # test_resolved_without_video_keeps_placeholder.
+    assert result["afterUnresolved"]["video_hidden"] is False, \
+        "an unresolved flip must not yank a playing picture, got %r" % (result,)
+    assert result["afterUnresolved"]["placeholder_hidden"] is True, \
+        "the placeholder stays hidden while the picture plays, got %r" % (result,)
+    assert result["afterUnresolved"]["hint"] == "", \
+        "the hint stays empty while the picture plays, got %r" % (result,)
 
-    print("ok resolution flip toggles picture and placeholder", flush=True)
+    print("ok a resolution flip keeps a playing picture on the seam", flush=True)
 
 
 async def test_resolved_without_video_keeps_placeholder(page, stack):
@@ -1195,6 +1225,7 @@ async def test_grid_columns_follow_the_container(page, stack):
 async def test_solo_hides_name_and_letterboxes(page, stack):
     """Alone: hide the name pill (keep mute badge); short/wide viewport must not scroll."""
     await join_as(page, stack, USER_ID + "-solo-ui")
+    await await_first_layout(page)
 
     alone = await page.evaluate("""() => {
       const name = document.querySelector('.tile[data-mid="local"] .tile-name');
@@ -1249,6 +1280,7 @@ async def test_solo_hides_name_and_letterboxes(page, stack):
 async def test_solo_click_never_switches(page, stack):
     """Alone: the switch is hidden and clicking the tile changes nothing (ticket 06)."""
     await join_as(page, stack, USER_ID + "-solo-noswitch")
+    await await_first_layout(page)
 
     before = await layout_view(page)
     assert before["pinned"] is None, "precondition: solo starts unpinned: %r" % (before,)
