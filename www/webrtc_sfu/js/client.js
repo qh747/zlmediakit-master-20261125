@@ -469,8 +469,7 @@
        with a silent track, and turning it on puts the real track back. The dock
        stays clickable, so this is not a disabled control. */
     if (enabled && session.hostMutedAudio) {
-      restoreHostMutedMic();
-      return;
+      return restoreHostMutedMic();
     }
     session.micOn = enabled;
     if (session.audioTrack) session.audioTrack.enabled = enabled;
@@ -512,6 +511,10 @@
          exactly what "camera off" means. */
       renderLocalTile();
       renderSidebar();
+      /* 底栏跟 camOn 走：Host 恢复与自点共用这条路径，不能只靠 click.finally。
+         The dock follows camOn: Host restore and a self click share this path, so it
+         cannot rely on click.finally alone. */
+      renderMediaControls();
       sendSelfState();
       return;
     }
@@ -535,6 +538,7 @@
     session.camOn = true;
     renderLocalTile();
     renderSidebar();
+    renderMediaControls();
     sendSelfState();
   }
 
@@ -755,6 +759,9 @@
     session.camOn = false;
     session.videoTrack = null;
     renderLocalTile();
+    renderSidebar();
+    renderMediaControls();
+    sendSelfState();
     return false;
   }
 
@@ -1965,22 +1972,30 @@
    * 关是 Host 造成的还是成员自己关的，恢复语义是对座位媒体的对称控制；开着时是无操作，
    * 重复恢复不能把状态改乱。开关本身走既有路径：setMicEnabled(true) 在 Host-muted 时
    * 自动路由 restoreHostMutedMic，setCamEnabled(true) 重取流并清 hostMutedVideo，两
-   * 条路都自己广播 publish_state。
+   * 条路都自己广播 publish_state。恢复提示等这两条 job 结束：取流失败不能声称已恢复。
    *
    * After host_unmute: the Host takes the named tracks back (ticket 05). The test is
    * "currently off" — whoever turned it off, the restore is symmetric control over a
    * seat's media; already on is a no-op, so a repeated restore cannot scramble state. The
    * toggles reuse the existing paths: setMicEnabled(true) routes to restoreHostMutedMic
    * when Host-muted, setCamEnabled(true) re-acquires and clears hostMutedVideo, and both
-   * broadcast publish_state on their own.
+   * broadcast publish_state on their own. The restore tip waits for those jobs: a failed
+   * acquire must not claim the tracks came back.
    */
   function applyHostUnmute(audio, video) {
-    if (!session || (!audio && !video)) return;
+    if (!session || (!audio && !video)) return Promise.resolve();
     var restoreAudio = audio && !session.micOn;
     var restoreVideo = video && !session.camOn;
-    if (restoreAudio) setMicEnabled(true);
-    if (restoreVideo) setCamEnabled(true);
-    if (restoreAudio || restoreVideo) showHostRestoreTip(restoreAudio, restoreVideo);
+    var jobs = [];
+    if (restoreAudio) jobs.push(Promise.resolve(setMicEnabled(true)));
+    if (restoreVideo) jobs.push(Promise.resolve(setCamEnabled(true)));
+    if (!jobs.length) return Promise.resolve();
+    return Promise.all(jobs).then(function () {
+      if (!session) return;
+      var audioOk = restoreAudio && session.micOn;
+      var videoOk = restoreVideo && session.camOn;
+      if (audioOk || videoOk) showHostRestoreTip(!!audioOk, !!videoOk);
+    });
   }
 
   function restoreHostMutedMic() {
@@ -2007,6 +2022,8 @@
 
   function readHostMuteProbe() {
     if (!session) return null;
+    var camLabel = btnCam.querySelector('.meeting-btn-text');
+    var micLabel = btnMic.querySelector('.meeting-btn-text');
     return {
       tipVisible: !!(hostMuteTip && !hostMuteTip.hidden),
       tipText: hostMuteTipText ? hostMuteTipText.textContent : '',
@@ -2018,6 +2035,10 @@
       state: session.lastSelfState || null,
       dockMicDisabled: btnMic.disabled,
       dockCamDisabled: btnCam.disabled,
+      dockMicOn: btnMic.classList.contains('live'),
+      dockCamOn: btnCam.classList.contains('live'),
+      dockMicLabel: micLabel ? micLabel.textContent : '',
+      dockCamLabel: camLabel ? camLabel.textContent : '',
       invitePopover: !!document.getElementById('invite-pop'),
     };
   }
