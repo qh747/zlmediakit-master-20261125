@@ -1987,8 +1987,16 @@
     var restoreAudio = audio && !session.micOn;
     var restoreVideo = video && !session.camOn;
     var jobs = [];
-    if (restoreAudio) jobs.push(Promise.resolve(setMicEnabled(true)));
-    if (restoreVideo) jobs.push(Promise.resolve(setCamEnabled(true)));
+    /* 每条 job 自己吞掉拒绝：摄像头 replaceTrack 失败不能连累已恢复的麦，
+       提示只看最终 micOn/camOn。 */
+    /* Each job swallows its own rejection: a camera replaceTrack failure must not
+       cancel a mic that already came back; the tip reads final micOn/camOn. */
+    if (restoreAudio) {
+      jobs.push(Promise.resolve(setMicEnabled(true)).catch(function () {}));
+    }
+    if (restoreVideo) {
+      jobs.push(Promise.resolve(setCamEnabled(true)).catch(function () {}));
+    }
     if (!jobs.length) return Promise.resolve();
     return Promise.all(jobs).then(function () {
       if (!session) return;
