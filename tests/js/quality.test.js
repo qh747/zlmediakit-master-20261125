@@ -159,3 +159,35 @@ test('the sender-scoped pick grades end to end', () => {
   const report = quality.remoteInboundOfSender(senderSnapshot('OB3'));
   assert.strictEqual(quality.fromRemoteInbound(report), 'good');
 });
+
+/* ---------------- fractionLost 兜底（票 07 实测追加） ---------------- */
+
+test('a report without cumulative counters grades by the fraction field', () => {
+  // 实测：Chromium 的 remote-inbound 不带 packetsReceived，只带 RR 报文块本来就有的
+  // fractionLost（0..1）。累计字段缺失时判档器必须退到这个比例，阈值同一套。
+  // Measured: Chromium's remote-inbound carries no packetsReceived, only the
+  // fractionLost the RR block always had (0..1). When the cumulative counters are
+  // absent the grader must fall back to that ratio, same thresholds.
+  assert.strictEqual(quality.fromRemoteInbound({ fractionLost: 0 }), 'good');
+  assert.strictEqual(quality.fromRemoteInbound({ fractionLost: 0.003 }), 'good');
+  assert.strictEqual(quality.fromRemoteInbound({ fractionLost: 0.03 }), 'fair');
+  assert.strictEqual(quality.fromRemoteInbound({ fractionLost: 0.08 }), 'poor');
+});
+
+test('a fraction-only report with no usable fraction stays unknown', () => {
+  // 比例字段也缺（旧引擎/未收到 RR）——还是「未知」而不是「差」。
+  // No usable fraction either (an old engine, or no RR yet) — still "unknown",
+  // not "poor".
+  assert.strictEqual(quality.fromRemoteInbound({ packetsLost: 0 }), 'unknown');
+  assert.strictEqual(quality.fromRemoteInbound({ fractionLost: '0' }), 'unknown');
+  assert.strictEqual(quality.fromRemoteInbound({ fractionLost: NaN }), 'unknown');
+});
+
+test('cumulative counters keep precedence over the fraction', () => {
+  // inbound 路径（远端窗格）永远有累计字段，行为不得因兜底改变：有累计按累计。
+  // The inbound path (remote tiles) always has the cumulative counters, and the
+  // fallback must not change it: cumulative wins when present.
+  assert.strictEqual(
+    quality.fromInbound({ packetsReceived: 1000, packetsLost: 5, fractionLost: 0.08 }),
+    'good');
+});

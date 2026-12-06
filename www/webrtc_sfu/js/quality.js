@@ -69,8 +69,13 @@
    * 决定，阈值永远不随方向分叉：同一张名单里两套标准会让用户拿自己的绿格质疑别人的
    * 红格。
    *
-   * 'unknown' 的三种情形（流没到、没报告、包太少）都必须与 'poor' 区分开：「未知」是
-   * 诚实的答案，把它显示成「差」会让用户以为对端有问题。
+   * 判据主路径是累计字段（packetsReceived / packetsLost）；实测 Chromium 的
+   * remote-inbound **不带** packetsReceived，只带 RR 报文块本来就有的 fractionLost
+   * （0..1 比例）——累计字段缺失时退到这个比例，阈值同一套（它正是票 10 修可信的
+   * 字段）。两条路都只答「丢了多少」。
+   *
+   * 'unknown' 的情形（流没到、没报告、两条路的字段都缺）都必须与 'poor' 区分开：
+   * 「未知」是诚实的答案，把它显示成「差」会让用户以为对端有问题。
    *
    * Grades one report. Inbound and remote-inbound share this **one** implementation; the
    * two exported names are two readings of the same ruler — remote tiles feed an inbound
@@ -78,16 +83,22 @@
    * report is fed and never by divergent thresholds: two standards in one list would have
    * users doubting someone else's red bars against their own green one.
    *
-   * The three 'unknown' situations (stream not arrived, no report, too few packets) all
-   * stay apart from 'poor': "unknown" is the honest answer, and showing it as "poor" would
-   * make the user believe the other side is broken.
+   * The main test reads the cumulative counters (packetsReceived / packetsLost); measured,
+   * Chromium's remote-inbound carries **no** packetsReceived, only the fractionLost the RR
+   * block always had (a 0..1 ratio) — when the counters are absent the grader falls back to
+   * that ratio with the same thresholds (the very field ticket 10 made trustworthy). Both
+   * roads answer one question: how much is being lost.
+   *
+   * The 'unknown' situations (stream not arrived, no report, no usable field on either
+   * road) all stay apart from 'poor': "unknown" is the honest answer, and showing it as
+   * "poor" would make the user believe the other side is broken.
    */
   function fromLossReport(report) {
     if (!report) return 'unknown';
 
     var received = num(report.packetsReceived);
     var lost = num(report.packetsLost);
-    if (received === null) return 'unknown';
+    if (received === null) return levelFromFraction(num(report.fractionLost));
 
     /* packetsLost 可以为负（重复包导致的统计修正），按 0 处理而不是让比率变负。
        packetsLost can go negative from duplicate-packet corrections; clamp to 0 rather than
@@ -109,6 +120,19 @@
     var loss = lost / total;
     if (loss < GOOD_MAX_LOSS) return 'good';
     if (loss < FAIR_MAX_LOSS) return 'fair';
+    return 'poor';
+  }
+
+  /* fractionLost（RR 报文块的 8 位定点，浏览器翻成 0..1）→ 档位。累计字段缺失时的
+   * 兜底；它本身已是比例，不设最少包数门槛。没有可用比例就诚实回 unknown。
+   * fractionLost (the RR block's 8-bit fixed point, exposed by the browser as 0..1) to a
+   * level. The fallback when the cumulative counters are absent; it is already a ratio, so
+   * no minimum-packet gate. No usable ratio answers honestly: unknown.
+   */
+  function levelFromFraction(fraction) {
+    if (fraction === null || fraction < 0) return 'unknown';
+    if (fraction < GOOD_MAX_LOSS) return 'good';
+    if (fraction < FAIR_MAX_LOSS) return 'fair';
     return 'poor';
   }
 

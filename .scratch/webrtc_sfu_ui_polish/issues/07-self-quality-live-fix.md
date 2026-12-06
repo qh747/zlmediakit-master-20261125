@@ -20,3 +20,7 @@
 **验收：** 硬刷新入会，~10 秒后自己格出现档位（正常网络绿四格，弱网变黄/红）；`__sfuTestSidebar()` 的自己行 `data-quality` 非 unknown。
 
 ## Comments
+
+**Chromium 实测（追加）：** chromium 159 的 remote-inbound 三次采样一致不带 packetsReceived，sender 域与两跳匹配拿到的报告只有 RR 块的 fractionLost（0..1）——`fromLossReport` 加兜底：累计字段缺失时退到该比例判档，阈值与入站同一套（fractionLost 正是票 10 修可信的字段）。TDD +4 用例，全套 106/106。
+
+**首个 RR 的 poor 一闪（溯源关闭）：** 曾实测 t+10s 自己格一闪 poor（video fraction=255/256、累计=0）——根因在服务端 `getLostInterval` 无符号回绕，票 10 追加负差截断后 Release 产物复测 255 绝迹，t+10s 起 selfQ=good。验收达成：入会 ~10s 出档位、无瞬态红格。
