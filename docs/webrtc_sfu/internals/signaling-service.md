@@ -1,0 +1,86 @@
+# 信令服务内部分层
+
+模块是 `github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu`。进程从 `main.go` 读配置、起日志，然后 `sfu.Serve`。房间状态只活在这个进程里。见 [ADR 0004](../../adr/0004-room-state-owned-by-signaling-service.md)。
+
+| 路径 | 做什么 |
+| --- | --- |
+| `internal/protocol` | 方法名、信封、错误码。没有行为 |
+| `internal/layout` | 入会时发出的那份 m-line 清单 |
+| `internal/sdp` | 解析 m-line，并在调用媒体面之前 lint |
+| `internal/room` | Room、Member、Seat、口令、Host、录制槽。不做 I/O |
+| `internal/media` | 对媒体面的 HTTP 客户端 |
+| `internal/sfu` | WebSocket、事务、hook、静态文件、`/record/` |
+| `internal/config` | 只从 `-c` 指向的 ini 读配置 |
+| `internal/logger` | 标准错误和 `log/sfu` 下的按日切片 |
+| `internal/fakeplane`、`internal/testkit`、`test/e2e` | 测试。生产代码不引用 `testkit` |
+
+同一源上的路由在 `internal/sfu/server.go:70`。`/ws`、三条 `/hook/on_*`、占位的 `/hook/`（404）、`/record/`，以及 `signaling.www` 的静态文件。`/`、`.html`、`.js`、`.css` 带 `Cache-Control: no-cache`。
+
+线协议的字段表在 [信令协议](../reference/signaling-protocol.md)。
+
+## join
+
+`handleJoin` 在 offer 之前就把 Member 放进房间。`internal/sfu/signaling.go:108`
+
+`handleOffer` 再做这些事。
+
+1. 还没入会，或这条连接已经协商过，就拒绝。
+2. 在两把房间锁里做出座位表计划。新来的人排第一张。其他已经有 transport id 的 Member 按座位号跟在后面。还没有传输的人跳过。
+3. `sdp.Lint`。失败则回 `error`，不调用媒体面，座位留着，可以再发一次 offer。
+4. `POST /index/api/webrtc?type=sfu`。`app` 是房间 id，`stream` 是 `user_id`。
+5. answer 的 m-line 条数必须和 offer 相同，application 也算。
+6. 按计划逐张 bind。`resolved=false` 不是失败。
+7. 全部成功后才 `CommitTransport`，置 `negotiated`，写 `answer`，再 `publishSeatTables`。进入的人先拿到自己的表，并且不进随后那一轮广播。
+
+任一步媒体调用失败，`failJoin` 尽量删掉刚得到的传输，把新 Member 移出房间。若这是最后一人，房间删除。其余仍有传输的人按回滚后的表再 bind 一次。然后清掉这条连接的 `joined` 和 `negotiated`，让它还能再 `join`。调用者收到 `ZLM_ERROR`。
+
+## leave
+
+显式 `leave` 先问 `RecordingBlocksLeave`。只有「调用者是当前 Host 且 `recordingUserID` 非空」才拒绝，码是 `LEAVE_BLOCKED`。`signaling.go:164`
+
+套接字读失败或对端关掉时不经过 `handleLeave`，直接 `leave`。所以 Host 的浏览器被关掉时，录制槽还在，Host 传给下一位，下一位还能 `record_stop`。
+
+`Leave` 在两把锁里做。房间或 Member 已经不在就返回，重复离开不会把座位放两次。`removeMemberLocked` 把这个人移出 `members` 和 `joinOrder`。若他是录制目标，清掉录制槽。若他是 Host，Host 变成 `joinOrder` 的第一位。这个顺序是加入顺序，不是座位号。
+
+锁放开之后，离开仍会尽力做完下面几步。某一步 HTTP 失败只打日志。
+
+1. 若他是录制目标，先 `stopRecord`，再准备预览。先停再删传输，避免源看起来已经没了。
+2. 有 transport id 就 `delete_webrtc`。
+3. 给每个还有传输的剩余 Member 再 bind，空出的座位是空的。
+4. 发 `seat_update`。若有预览且还有 Host，Host 那一帧多一个 `record_file`，其他人没有。
+
+## takeover
+
+`Join` 在口令已经比对通过之后返回 `DUPLICATE_USER` 时，`handleJoin` 调用 `adoptTakeover`，不把这个码写成 `join_reject`。`signaling.go:123`
+
+`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接被标成未入会并关掉。它随后的清理看到 `joined` 已是 false，不会再把座位放掉，也不会删第二次。
+
+旧传输的 `delete_webrtc` 失败只打日志，Takeover 继续。然后这条新连接带着原 Seat 的 Layout 走和普通入会一样的 `join_accept`。
+
+offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预算 2 秒。其他错误立即返回。预算用尽时删掉新传输（如果已经有），不释放座位，清掉这条连接的入会标记，回 `ZLM_ERROR`。Member 仍在房间里，只是传输凭据是空的。其他人要等 bind 成功后的那一次 `seat_update` 才知道这次换了连接。
+
+## 锁
+
+房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。
+
+每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
+
+hook 自己不调用媒体面，也不直接写 WebSocket。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，不关套接字，也不发 `seat_update`。清空之后，连接上的 `joined` 仍可能是 true，而注册表已经是空的。
+
+## outbox
+
+每个会话一个队列，深度 64。`internal/sfu/outbox.go:24`。只缓冲 `seat_update`。`join_accept`、`answer`、`pong`、`error` 和 `host_mute` 中继都在调用者的 goroutine 里直接写。
+
+队列已满或已经关闭时，这一帧不入队。`sendSeatUpdate` 关掉套接字。读循环退出后走 `leave`，座位被放开。已经排在队列里的帧仍会写完。深度不是配置项。
+
+## Host、禁止和录制
+
+这些都在 `internal/sfu` 里，房间规则在 `internal/room`。
+
+- 第一位 Member 成为 Host。转让只有 Host 能发，目标必须是房间里的另一位。成功是一次 `seat_update`，没有单独的应答帧。
+- `host_mute` 和 `host_unmute` 要求调用者是 Host，目标是另一位还连着的 Member，并且 `audio` 或 `video` 至少一个为 true。服务器不保存禁止状态，只把一帧转给目标。房间里其他人要等目标自己的 `publish_state` 才看见开关。
+- `publish_state` 的两个布尔都必须在。存在 Member 上。没有应答，也不发 `seat_update`。还没上报过不等于未静音。
+- `record_start` 要求 Host、当前没有录制、目标是 Member、Seat 已 `resolved`、并且最近一次自报里麦和摄像头都开着。然后 `startRecord`，`type=1`。媒体调用失败会把槽清掉。媒体面明确拒绝时是 `RECORDING_DISABLED`。
+- `record_stop` 先停录制再清槽。停止失败不清槽。预览 URL 是 `/record/` 加上 16 字节随机数的十六进制，URL 里是 32 个字符。`internal/sfu/record_tx.go:154`secret 和磁盘路径留在服务器上。`GET` 和 `HEAD` 才提供文件，token 里不能有 `/`。
+
+关进程时，`SIGINT` 或 `SIGTERM` 让 `Serve` 返回。每个已经协商的传输会被删除。还没入会的连接只关掉，不删传输。某一次删除卡住时，等待上限是 5 秒，然后放弃剩余会话。
