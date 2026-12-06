@@ -1664,19 +1664,13 @@ async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
     assert opened["tab"] == "chat", "clicking the button switches to the chat pane: %r" % (opened,)
     assert opened["panelOpen"] is True, "the chat pane becomes visible: %r" % (opened,)
 
-    # 再点一次收起（票面：再点或关闭按钮收起）
-    # Clicking again collapses it (the ticket: toggling or the close button).
+    # 再点一次收起（票面：再点收起；小标题行的「×」已随票 09 删除，路径只剩这条与 tab）。
+    # Clicking again collapses it (the ticket: toggling collapses; the little title
+    # row's "x" is gone with ticket 09, so this and the tab are the ways back).
     await page.click("#btn-chat")
     closed = await chat_state(page)
     assert closed["tab"] == "people", "clicking again goes back to the participants pane: %r" % (closed,)
 
-    # 关闭按钮那条路径
-    # The close-button path.
-    await page.click("#btn-chat")
-    await page.click("#btn-chat-close")
-    viaButton = await chat_state(page)
-    assert viaButton["tab"] == "people", \
-        "the close button goes back to the participants pane too: %r" % (viaButton,)
     print("ok the chat panel starts closed and toggles on click", flush=True)
 
 

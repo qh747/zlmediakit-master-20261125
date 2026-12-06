@@ -115,7 +115,6 @@
   /* The note above the composer shown when nothing is on the uplink. See
      applyChatAvailability. */
   var chatBlocked = document.getElementById('chat-blocked');
-  var btnChatClose = document.getElementById('btn-chat-close');
   var grid = document.getElementById('grid');
   var stageView = document.getElementById('stage-view');
   var stage = document.getElementById('stage');
@@ -4699,14 +4698,6 @@
     });
     session.pinned = speaker || order[0];
     renderLayout();
-  });
-
-  btnChatClose.addEventListener('click', function () {
-    if (!session) return;
-    closeChat();
-    /* 焦点回到按钮：关闭后焦点留在已隐藏的输入框里会让键盘用户困住。
-       Return focus to the button: leaving it inside a hidden textarea traps keyboard users. */
-    btnChat.focus();
   });
 
   btnChatSend.addEventListener('click', function () {

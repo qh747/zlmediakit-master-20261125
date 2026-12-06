@@ -1009,31 +1009,6 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   .sidebar-resizer { display: none; }
 }
 
-/* 聊天面板的小标题行。它只放一个「×」，标题已经在上头的 tab 里写着「聊天」，
-   所以这里压到一行的高度。
-   The chat pane's little title row. It holds nothing but an "x": the tab above already says
-   "chat", so this is kept to a single line's height. */
-.chat-head {
-  flex: 0 0 auto;
-  height: 30px;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 0 8px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.chat-close {
-  color: #8b9ab2;
-  font-size: 20px;
-  line-height: 1;
-  padding: 4px 8px;
-  border-radius: 8px;
-}
-
-.chat-close:hover { color: #dfe6f2; background: rgba(255, 255, 255, .08); }
-
 .chat-messages {
   flex: 1;
   min-height: 0;

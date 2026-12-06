@@ -243,9 +243,9 @@
         <!-- 聊天面板。它不再是浮层，而是侧栏里的一个 tab。 -->
         <!-- The chat pane. It is one tab of the column. -->
         <div id="pane-chat" class="sidebar-pane" role="tabpanel" aria-labelledby="tab-chat" hidden>
-          <div class="chat-head">
-            <button id="btn-chat-close" type="button" class="chat-close" aria-label="切回参会者">×</button>
-          </div>
+          <!-- 没有小标题行：切回参会者走侧栏 tab 或坞里的聊天按钮（票 09 删掉了这里的 ×）。 -->
+          <!-- No little title row: going back to the participants is the sidebar tab or the
+               dock's chat button (ticket 09 removed the x that lived here). -->
           <div id="chat-messages" class="chat-messages" role="log" aria-live="polite"></div>
           <div class="chat-composer">
             <!-- 只有一条上行 media track 都没有时才会出现：那种情况下服务端的广播中继没有
