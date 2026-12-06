@@ -175,6 +175,43 @@
     return byLocalId || byMid;
   }
 
+  /*
+   * 从 sender.getStats() 的**域内**报告集里挑出这一路的 remote-inbound（票 07）。
+   *
+   * sender 域的集合小而封闭：只有这一个 sender 的 outbound 与它的 remote-inbound，连
+   * 线由浏览器自己配好。主路径经 outbound 的 localId 直连；个别实现不填 localId 时，
+   * 域内那枚 remote-inbound 就属于这个 sender，直接取。它与 remoteInboundFor（pc 全集
+   * 按 mid 两跳匹配）互补：sender 域最稳，pc 全集兜 sender.getStats 不可用的引擎。
+   *
+   * Picks the remote-inbound out of a **sender-scoped** getStats() set (ticket 07).
+   *
+   * A sender-scoped set is small and closed: just this sender's outbound and its
+   * remote-inbound, the link drawn by the browser itself. The main path follows the
+   * outbound's localId; when an implementation leaves localId empty, the one
+   * remote-inbound in the set belongs to this sender by construction. This and
+   * remoteInboundFor (the whole-PC two-hop match by mid) are complementary: the
+   * sender scope is the steady one, the whole-PC match covers engines without
+   * sender.getStats.
+   */
+  function remoteInboundOfSender(reports) {
+    if (!reports) return null;
+    var outboundID = null;
+    reports.forEach(function (report) {
+      if (!report || report.type !== 'outbound-rtp') return;
+      if (report.kind !== 'audio' && report.kind !== 'video') return;
+      outboundID = report.id;
+    });
+    var linked = null;
+    var only = null;
+    reports.forEach(function (report) {
+      if (!report || report.type !== 'remote-inbound-rtp') return;
+      if (report.kind !== 'audio' && report.kind !== 'video') return;
+      if (outboundID && report.localId === outboundID) linked = report;
+      if (!only) only = report;
+    });
+    return linked || only;
+  }
+
   /* 三档对应的可读标签与颜色类名。 'unknown' 有自己的标签，不能借用「差」。
      The readable label and colour class per level. 'unknown' has its own label and must not
      borrow "poor". */
@@ -219,6 +256,7 @@
     fromRemoteInbound: fromLossReport,
     inboundFor: inboundFor,
     remoteInboundFor: remoteInboundFor,
+    remoteInboundOfSender: remoteInboundOfSender,
     labelFor: labelFor,
     iconFor: iconFor,
   };

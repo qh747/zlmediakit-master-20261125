@@ -104,3 +104,57 @@ func TestRoutesDoNotShadowEachOther(t *testing.T) {
 		}
 	}
 }
+
+// TestFrontendAssetsRevalidate: the front-end pages are served with
+// Cache-Control: no-cache so the browser revalidates them on every load. Fixes
+// ride the same file names, and a browser that heuristically caches a stale
+// client.js keeps a whole round of fixes invisible while the page joins fine —
+// the worst kind of stale: working, but old (ticket 07).
+func TestFrontendAssetsRevalidate(t *testing.T) {
+	www := t.TempDir()
+	for _, dir := range []string{"js", "css", "assets"} {
+		if err := os.MkdirAll(filepath.Join(www, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"index.html":      "<h1>sfu</h1>",
+		"js/client.js":    "var x = 1;",
+		"css/style.css":   "body{}",
+		"assets/logo.ico": "\x00\x01",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(www, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts := newTestServer(t, func(c *config.Config) { c.WWW = www })
+
+	for _, path := range []string{"/index.html", "/js/client.js", "/css/style.css"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+			t.Errorf("GET %s Cache-Control = %q, want no-cache", path, got)
+		}
+	}
+
+	// 其他资产不贴：中间件只管两轮之间会变的文本，二进制资源照旧。
+	// Other assets are not tagged: the middleware covers only the text that
+	// changes between rounds; binaries keep the default behaviour.
+	resp, err := http.Get(ts.URL + "/assets/logo.ico")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "" {
+		t.Errorf("GET /assets/logo.ico Cache-Control = %q, want none", got)
+	}
+}

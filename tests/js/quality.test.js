@@ -110,3 +110,52 @@ test('the picked report grades through fromRemoteInbound end to end', () => {
   const report = quality.remoteInboundFor(snapshot(), '0');
   assert.strictEqual(quality.fromRemoteInbound(report), 'good');
 });
+
+/* ---------------- sender 域挑选（票 07） ---------------- */
+
+function senderSnapshot(localID) {
+  // sender.getStats() 的缩微样本：域内只有这一个 sender 的 outbound 与它的
+  // remote-inbound，外加干扰项（candidate-pair 与一份 data 报告）。
+  // A miniature sender.getStats() snapshot: just this sender's outbound and its
+  // remote-inbound, plus decoys (a candidate pair and a data report).
+  return [
+    { type: 'outbound-rtp', id: localID, kind: 'video', packetsSent: 900 },
+    { type: 'remote-inbound-rtp', localId: localID, kind: 'video', packetsReceived: 890, packetsLost: 4 },
+    { type: 'candidate-pair', state: 'succeeded' },
+    { type: 'remote-inbound-rtp', localId: 'other', kind: 'data', packetsReceived: 9, packetsLost: 0 },
+  ];
+}
+
+test('the sender-scoped set finds its remote-inbound through localId', () => {
+  // 主路径：sender 域报告集小而封闭，经 outbound 的 localId 直连，data 报告不该被选中。
+  // The main path: a sender-scoped set is small and closed, linked straight through the
+  // outbound's localId; the data report must not be the pick.
+  const found = quality.remoteInboundOfSender(senderSnapshot('OB1'));
+  assert.strictEqual(found.packetsReceived, 890);
+});
+
+test('a scoped set without localId still yields its one remote-inbound', () => {
+  // 兜底：个别实现不填 localId——sender 域内唯一的 remote-inbound 就属于这个 sender，
+  // 没有连线也知道。
+  // Fallback: some implementations leave localId empty — the one remote-inbound in a
+  // sender-scoped set belongs to this sender, link or no link.
+  const reports = [
+    { type: 'outbound-rtp', id: 'OB2', kind: 'audio' },
+    { type: 'remote-inbound-rtp', kind: 'audio', packetsReceived: 500, packetsLost: 0 },
+  ];
+  assert.strictEqual(quality.remoteInboundOfSender(reports).packetsReceived, 500);
+});
+
+test('an empty scoped set finds nothing', () => {
+  // 找不到回 null：调用方把 null 判成 unknown，不猜。
+  // Nothing found returns null: the caller grades null as unknown, no guessing.
+  assert.strictEqual(quality.remoteInboundOfSender([]), null);
+  assert.strictEqual(quality.remoteInboundOfSender(null), null);
+});
+
+test('the sender-scoped pick grades end to end', () => {
+  // 接缝断言：域内挑选喂给判档器，整条链路给得出档位。
+  // Seam assertion: the scoped pick fed to the grader yields a level, the whole path.
+  const report = quality.remoteInboundOfSender(senderSnapshot('OB3'));
+  assert.strictEqual(quality.fromRemoteInbound(report), 'good');
+});

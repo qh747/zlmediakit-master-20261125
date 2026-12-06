@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -80,8 +81,42 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/hook/on_server_keepalive", s.handleHookServerKeepalive)
 	mux.HandleFunc("/hook/", handleHookPlaceholder)
 	mux.HandleFunc("/record/", s.handleRecordFile)
-	mux.Handle("/", http.FileServer(http.Dir(s.cfg.WWW)))
+	mux.Handle("/", noCacheFileServer(http.Dir(s.cfg.WWW)))
 	return mux
+}
+
+// noCacheFileServer wraps the static front end with a revalidation cache
+// policy: the pages and scripts are tagged Cache-Control: no-cache, so the
+// browser revalidates them against Last-Modified on every load instead of
+// heuristically serving a stale copy. Fixes ride the same file names, and a
+// cached stale client.js joins the meeting fine while an entire round of
+// changes stays invisible — the worst kind of stale: working, but old
+// (ticket 07). Binaries (icons and the like) keep the default behaviour: they
+// do not change between rounds.
+func noCacheFileServer(root http.FileSystem) http.Handler {
+	fileServer := http.FileServer(root)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isFrontendAsset(r.URL.Path) {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+}
+
+// isFrontendAsset answers whether the path is one of the textual front-end
+// files that change between rounds. The root counts: http.FileServer serves
+// index.html there and 301-redirects the explicit /index.html to "./", so the
+// page usually arrives under "/" and must be tagged all the same.
+func isFrontendAsset(path string) bool {
+	if path == "/" {
+		return true
+	}
+	for _, suffix := range []string{".html", ".js", ".css"} {
+		if strings.HasSuffix(path, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // handleHookPlaceholder keeps the rest of the /hook/ subtree reserved: only

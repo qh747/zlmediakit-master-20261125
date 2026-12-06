@@ -1316,13 +1316,21 @@
    * stream is the uplink), so it is graded from the remote-inbound the SFU reports back via
    * RTCP RR — reversed direction, same meaning; the criteria live in the quality.js header.
    */
+  /* getStats() 的 RTCStatsReport 转数组。三处共用（pc 全集 + 两个 sender 域），各写
+     一份 forEach 只是重复。 */
+  /* An RTCStatsReport to a plain array. Shared by three callers (the whole-PC set and
+     the two sender scopes); a forEach each would be the same shape three times. */
+  function statsToArray(result) {
+    var out = [];
+    result.forEach(function (report) { out.push(report); });
+    return out;
+  }
+
   async function tickQuality() {
     if (!session || !session.pc) return;
     var reports;
     try {
-      var result = await session.pc.getStats();
-      reports = [];
-      result.forEach(function (report) { reports.push(report); });
+      reports = statsToArray(await session.pc.getStats());
     } catch (err) {
       return;
     }
@@ -1348,13 +1356,30 @@
       paintQuality(tile, level);
     });
 
-    /* 自己这一路：视频优先、音频兜底，与远端窗格同一取舍（画面流畅度看视频报告，
-       只推音频的设备也要有档位）。 */
-    /* The local stream: video first, audio as the fallback — the same trade-off as the
-       remote tiles (smoothness reads off the video report, and an audio-only device still
-       deserves a level). */
-    var selfLevel = 'unknown';
-    if (session.layout && session.layout.mids) {
+    /* 自己这一路（票 07 返工）：首选 sender 域统计——RTCRtpSender.getStats() 只含这个
+       sender 的 outbound 与它配好的 remote-inbound，不靠 mid 两跳匹配，缺 mid/localId
+       字段的引擎不再永远 unknown。视频优先音频兜底，与远端窗格同一取舍；sender.getStats
+       不可用或两域都无报告时，回落 pc 全集的 mid 匹配路径。 */
+    /* The local stream (ticket 07 rework): the sender scope first — RTCRtpSender.getStats()
+       carries just this sender's outbound and its pre-linked remote-inbound, no mid two-hop
+       matching, so engines that lack mid/localId fields stop grading unknown forever.
+       Video first, audio as the fallback, the same trade-off as the remote tiles; when
+       sender.getStats is missing or both scopes come up empty, fall back to the whole-PC
+       mid match. */
+    var selfReport = null;
+    try {
+      if (session.videoSender && session.videoSender.getStats) {
+        selfReport = SfuQuality.remoteInboundOfSender(statsToArray(await session.videoSender.getStats()));
+      }
+      if (!selfReport && session.audioSender && session.audioSender.getStats) {
+        selfReport = SfuQuality.remoteInboundOfSender(statsToArray(await session.audioSender.getStats()));
+      }
+    } catch (err) { selfReport = null; }
+    /* await 期间退会：后面读 session.layout 会抛，与上文的守卫同一条理由。 */
+    /* Left during the await: reading session.layout below would throw — the same reason
+       as the guard above. */
+    if (!session) return;
+    if (!selfReport && session.layout && session.layout.mids) {
       var selfVideoMid = '';
       var selfAudioMid = '';
       session.layout.mids.forEach(function (m) {
@@ -1362,11 +1387,10 @@
         if (m.type === 'video') selfVideoMid = m.mid;
         else if (m.type === 'audio') selfAudioMid = m.mid;
       });
-      var selfReport = selfVideoMid ? SfuQuality.remoteInboundFor(reports, selfVideoMid) : null;
+      selfReport = selfVideoMid ? SfuQuality.remoteInboundFor(reports, selfVideoMid) : null;
       if (!selfReport) selfReport = selfAudioMid ? SfuQuality.remoteInboundFor(reports, selfAudioMid) : null;
-      selfLevel = SfuQuality.fromRemoteInbound(selfReport);
     }
-    session.selfQualityLevel = selfLevel;
+    session.selfQualityLevel = SfuQuality.fromRemoteInbound(selfReport);
 
     /* 侧栏里的质量列跟着一起更新。侧栏只在布局重排时重画，而质量每 5 秒变一次，
        所以这里必须自己叫一次——否则名单里的档位会一直停在布局重排那一刻的值。

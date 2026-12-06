@@ -20,3 +20,4 @@
 ## Comments
 
 - code-review（标准轴）：fromInbound 与 fromRemoteInbound 的判档守卫各写一份（仅注释异）。已收敛为单一 fromLossReport 实现、双名导出——「两个名字、一把尺子」，阈值永不随方向分叉。测试不变全过。
+- 2026-12-06 返工：实测自己那格仍灰。根因不是「没实现」——浏览器加载的是源码树前端，头号嫌疑是 HTTP 启发式缓存了修复前的 client.js，其次是 mid 两跳匹配在部分引擎缺字段。返工见 [票 07](07-self-quality-live-fix.md)：sender 域统计优先 + no-cache 中间件 + 产物卫生。
