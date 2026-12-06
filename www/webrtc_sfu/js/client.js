@@ -2868,9 +2868,7 @@
     button.type = 'button';
     button.className = 'tile-record';
     button.dataset.userId = userID || '';
-    button.textContent = '录制';
-    button.title = '录制上行';
-    button.setAttribute('aria-label', '录制上行');
+    setRailButtonContent(button, RAIL_ICONS.record, '录制', '录制上行');
     button.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -2898,9 +2896,11 @@
       var id = button.dataset.userId || '';
       var stopping = !!target && id === target;
       button.disabled = !isHost || (!!target && !stopping);
-      button.textContent = stopping ? '停止' : '录制';
-      button.title = stopping ? '停止录制' : '录制上行';
-      button.setAttribute('aria-label', button.title);
+      /* 录↔停的图标随动作同翻（票 08）：录制＝圆点，停止＝方块停止符。 */
+      /* The record/stop icon flips with the action (ticket 08): record is the dot,
+         stop the square. */
+      setRailButtonContent(button, stopping ? RAIL_ICONS.stop : RAIL_ICONS.record,
+        stopping ? '停止' : '录制', stopping ? '停止录制' : '录制上行');
     });
   }
 
@@ -3384,14 +3384,46 @@
     });
   }
 
-  /* 档位文案一份来源：远端轨与本地轨都从这里取「关着→恢复 / 开着→禁」。
-     One source for the action label: both the remote rails and the local rail take
-     "off -> restore / on -> mute" from here. */
-  function setMediaRailLabel(button, kind, off) {
-    var label = kind === 'audio' ? (off ? '恢复麦' : '禁麦') : (off ? '恢复摄' : '禁摄');
-    button.textContent = label;
+  /* 轨按钮的图标库（票 08）。麦/摄四枚与侧栏名单同款——同一枚斜线关态，两处视觉语言
+     一致；录制、停止、转让三枚按同一风格新画：24 视窗、1.8 描边、fill none（录制的
+     内点沿用信号柱的 fill currentColor）。
+     The rail button icon set (ticket 08). The mic/cam four are the same set the
+     participant list uses — same slashed-off variants, one visual language in both
+     places; record, stop and transfer are drawn new in the same style: a 24 box, 1.8
+     stroke, fill none (the record dot borrows the signal bars' fill currentColor). */
+  var RAIL_ICONS = {
+    micOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>',
+    micOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>',
+    camOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>',
+    camOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h10v10H3z"/><path d="M15 11l6-3v8l-6-3"/><path d="M2 2l20 20"/></svg>',
+    record: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/></svg>',
+    stop: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>',
+    transfer: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg>',
+  };
+
+  /* 轨按钮的内容一颗心（票 08）：图标+文字一次写全，title/aria-label 恒为全文——文字
+     被 labels 开关藏起来时，悬停提示与读屏仍读得到完整动作。
+     One heart for rail button content (ticket 08): icon and text in one write, with
+     title/aria-label always carrying the full words — when the labels toggle hides the
+     text, the hover tip and the screen reader still read the whole action. */
+  function setRailButtonContent(button, icon, text, fullLabel) {
+    button.innerHTML = icon + '<span class="rail-text">' + text + '</span>';
+    var label = fullLabel || text;
     button.title = label;
     button.setAttribute('aria-label', label);
+  }
+
+  /* 档位文案与图标一份来源：远端轨与本地轨都从这里取「关着→恢复 / 开着→禁」，图标随
+     动作同翻——禁＝斜线关态，恢复＝开态。
+     One source for the action label and its icon: both the remote rails and the local
+     rail take "off -> restore / on -> mute" from here, the icon flipping with the
+     action — mute is the slashed-off glyph, restore the on one. */
+  function setMediaRailLabel(button, kind, off) {
+    if (kind === 'audio') {
+      setRailButtonContent(button, off ? RAIL_ICONS.micOn : RAIL_ICONS.micOff, off ? '恢复麦' : '禁麦');
+    } else {
+      setRailButtonContent(button, off ? RAIL_ICONS.camOn : RAIL_ICONS.camOff, off ? '恢复摄' : '禁摄');
+    }
   }
 
   /*
@@ -3467,13 +3499,15 @@
     var rail = document.createElement('div');
     rail.className = 'tile-rail';
     rail.hidden = true;
-    function railButton(className, label, onClick) {
+    /* railButton 只搭骨架（元素/类名/点击/入轨），内容一律由 setRailButtonContent 或
+       setMediaRailLabel 另起一笔——构造与更新走同一条内容路，才不会两处各写一份。 */
+    /* railButton scaffolds only (element/class/click/append); the content always comes
+       from setRailButtonContent or setMediaRailLabel — construction and updates share one
+       content path instead of two diverging ones. */
+    function railButton(className, onClick) {
       var button = document.createElement('button');
       button.type = 'button';
       button.className = className;
-      button.textContent = label;
-      button.title = label;
-      button.setAttribute('aria-label', label);
       button.addEventListener('click', function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -3497,28 +3531,35 @@
        on the snapshot from construction time. */
     function railMuteButton(kind) {
       var audio = kind === 'audio';
-      return railButton(
+      var button = railButton(
         'tile-mute ' + (audio ? 'tile-mute-audio' : 'tile-mute-video'),
-        audio ? '禁麦' : '禁摄',
-        function (button) {
-          var target = railTarget(button);
+        function (btn) {
+          var target = railTarget(btn);
           if (!target) return;
           var table = audio ? session.mutedUsers : session.videoMuted;
           var off = !!(table && table[target] === true);
           sendFrame({ method: off ? 'host_unmute' : 'host_mute', user_id: target, audio: audio, video: !audio });
         });
+      /* 初值马上交给档位函数起笔（票 08：图标与文字同翻），状态帧到了由
+         syncRailLabels 纠正。 */
+      /* The initial value goes straight through the level helper (ticket 08: the icon
+         starts with the text); later state frames correct it via syncRailLabels. */
+      setMediaRailLabel(button, kind, false);
+      return button;
     }
     railMuteButton('audio');
     railMuteButton('video');
-    railButton('tile-transfer', '转让', function (button) {
+    var transferButton = railButton('tile-transfer', function (button) {
       var target = railTarget(button);
       if (!target) return;
       sendFrame({ method: 'transfer_host', user_id: target });
     });
-    railButton('tile-record', '录制', function (button) {
+    setRailButtonContent(transferButton, RAIL_ICONS.transfer, '转让');
+    var recordButton = railButton('tile-record', function (button) {
       if (button.disabled) return;
       sendRecordToggle(button.dataset.userId);
     });
+    setRailButtonContent(recordButton, RAIL_ICONS.record, '录制', '录制上行');
     element.appendChild(rail);
 
     var hint = document.createElement('span');

@@ -355,6 +355,15 @@ h1, p { margin: 0; }
 html[data-labels="off"] .meeting-btn-text { display: none; }
 html[data-labels="off"] .meeting-btn { width: 36px; padding: 0; justify-content: center; }
 html[data-labels="off"] .menu-btn { width: auto; padding: 0 8px; }
+/* 悬停轨按钮的文字随同一个开关显隐（票 08）：藏掉文字后按钮收成纯图标胶囊；
+   title/aria-label 恒为全文（见 setRailButtonContent），读屏不丢信息。 */
+/* The rail buttons' text follows the same toggle (ticket 08): with the text hidden
+   the button shrinks to an icon capsule; title/aria-label keep the full words (see
+   setRailButtonContent), so the screen reader loses nothing. */
+html[data-labels="off"] .tile-rail .rail-text { display: none; }
+html[data-labels="off"] .tile-transfer,
+html[data-labels="off"] .tile-record,
+html[data-labels="off"] .tile-mute { padding: 0 8px; }
 html[data-labels="off"] .icon-eye { display: none; }
 html[data-labels="on"] .icon-eye-off { display: none; }
 
@@ -1331,6 +1340,18 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   background: transparent;
   color: #dfe6f2;
   font-size: 12px;
+  /* 图标+文字（票 08）：与顶栏 .meeting-btn 同一排法，文字 span 叫 .rail-text。 */
+  /* Icon + text (ticket 08): laid out like the top bar's .meeting-btn; the text
+     span is .rail-text. */
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tile-transfer svg,
+.tile-record svg,
+.tile-mute svg {
+  flex: none;
 }
 
 .tile-transfer:hover,
