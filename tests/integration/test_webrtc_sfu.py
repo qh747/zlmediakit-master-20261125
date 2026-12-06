@@ -332,9 +332,9 @@ def check_seat_bind_api(work, http_port, secret):
     assert rejected_dup['code'] != 0, 'duplicate mid across seats must be rejected: %s' % rejected_dup
 
     # 5c. 上行 m-line（mid 0/1 是 sendonly 的上行，answer 里是 recvonly）不可作为座位。
-    # 若放过，getSendTrackByMid 取不到 track，回显却会报 bound=true，让调用方误判成功。
+    # 若放过，findSendTrackByMid 取不到 track，回显却会报 bound=true，让调用方误判成功。
     # Uplink m-lines (mid 0/1 carry the uplink, so the answer makes them recvonly) cannot
-    # back a seat. Accepting one would make getSendTrackByMid return nothing while the echo
+    # back a seat. Accepting one would make findSendTrackByMid return nothing while the echo
     # still reported bound=true, so the caller would mistake failure for success.
     uplink_mid = [seat('1', '1', '0', 'bob'), table_bob_carol[1], table_bob_carol[2]]
     rejected_uplink = post_json(bind_api, {'id': alice_id, 'seats': uplink_mid})

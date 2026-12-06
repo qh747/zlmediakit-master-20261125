@@ -770,103 +770,56 @@ func waitSeatResolved(t *testing.T, mp *mediaPlane, transportID, seatID string) 
 }
 
 // TestE2EPublishGateRejectsUndeclaredStream: the media plane consults
-// on_sfu_join before creating a transport, so a stream the Room never declared
-// is refused and no transport exists afterwards. The rejection is asserted at
-// the media plane, not at this service: a client can bypass this service, and
-// the gate is what makes that harmless.
+// on_sfu_join before creating a type=sfu transport, so a stream the Room never
+// declared is refused and no MediaSource exists afterwards. Asserted at the
+// media plane: a client can bypass this service, and the gate makes that harmless.
 func TestE2EPublishGateRejectsUndeclaredStream(t *testing.T) {
 	binary := requireMediaPlane(t)
 	room := newE2ERoom(t, binary, true)
 
-	// Nobody declared "intruder", so publishing it must be refused. ffmpeg
-	// surfaces the media plane's verdict as the RTSP status: 401 is what the
-	// publish gate's rejection becomes on the RTSP path.
-	refused := publishRTSPStatus(t, room.mp, "e2e-room", "intruder")
-	if refused == nil {
-		t.Fatal("publishing an undeclared stream was accepted, want a refusal")
+	// Direct type=sfu join for "intruder" — no Member declared that stream.
+	joinURL := fmt.Sprintf("%s/index/api/webrtc?type=sfu&app=e2e-room&stream=intruder&secret=e2e",
+		room.mp.baseURL)
+	resp, err := http.Post(joinURL, "application/sdp", strings.NewReader(
+		"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"))
+	if err != nil {
+		t.Fatalf("type=sfu join: %v", err)
 	}
-	if !strings.Contains(refused.msg, "401") {
-		t.Errorf("refusal = %q, want the media plane's 401 for a rejected publish", refused.msg)
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var body struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		ID   string `json:"id"`
+		SDP  string `json:"sdp"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("type=sfu join body %s: %v", raw, err)
+	}
+	if body.Code == 0 || body.ID != "" || body.SDP != "" {
+		t.Fatalf("undeclared type=sfu join succeeded: %+v", body)
 	}
 
-	// The refusal happened before transport creation: the tuple has no source.
-	url := fmt.Sprintf("%s/index/api/getMediaList?secret=e2e&schema=rtsp&vhost=__defaultVhost__&app=e2e-room&stream=intruder",
+	listURL := fmt.Sprintf("%s/index/api/getMediaList?secret=e2e&schema=rtsp&vhost=__defaultVhost__&app=e2e-room&stream=intruder",
 		room.mp.baseURL)
-	resp, err := http.Get(url)
+	listResp, err := http.Get(listURL)
 	if err != nil {
 		t.Fatalf("getMediaList: %v", err)
 	}
-	defer resp.Body.Close()
+	defer listResp.Body.Close()
 	var media struct {
 		Code int               `json:"code"`
 		Data []json.RawMessage `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&media); err != nil {
+	if err := json.NewDecoder(listResp.Body).Decode(&media); err != nil {
 		t.Fatalf("getMediaList: bad JSON: %v", err)
 	}
 	if media.Code != 0 {
 		t.Fatalf("getMediaList answered code %d", media.Code)
 	}
 	if len(media.Data) != 0 {
-		t.Errorf("a refused publish left %d media sources behind, want none", len(media.Data))
+		t.Errorf("a refused join left %d media sources behind, want none", len(media.Data))
 	}
-}
-
-// publishRTSPStatus pushes an RTSP stream and reports the media plane's
-// on_sfu_join verdict: nil when the push was accepted and stayed up, or the
-// rejection when the media plane turned it away.
-func publishRTSPStatus(t *testing.T, mp *mediaPlane, app, stream string) *hookRefusal {
-	t.Helper()
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Fatalf("ffmpeg is required by the e2e suite: %v", err)
-	}
-	url := fmt.Sprintf("rtsp://127.0.0.1:%d/%s/%s", mp.rtspPort, app, stream)
-	cmd := exec.Command(ffmpeg,
-		"-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-		"-f", "rtsp", "-rtsp_transport", "tcp", url)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start ffmpeg: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	// An accepted push keeps running; a refused one dies quickly.
-	select {
-	case <-done:
-		if refusal := parsePublishRefusal(stderr.String()); refusal != nil {
-			return refusal
-		}
-		return nil
-	case <-time.After(6 * time.Second):
-		cmd.Process.Kill()
-		<-done
-		return nil
-	}
-}
-
-// hookRefusal is the media plane's on_sfu_join rejection as ffmpeg reports it.
-type hookRefusal struct{ msg string }
-
-// parsePublishRefusal pulls the rejection reason out of ffmpeg's stderr. The
-// media plane answers 401/403 with the reason from on_sfu_join, which ffmpeg
-// surfaces in its "method DESCRIBE failed" / "Server returned" lines.
-func parsePublishRefusal(stderr string) *hookRefusal {
-	for _, line := range strings.Split(stderr, "\n") {
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "unauthorized") || strings.Contains(lower, "forbidden") ||
-			strings.Contains(lower, "401") || strings.Contains(lower, "403") ||
-			strings.Contains(lower, "not allowed") {
-			return &hookRefusal{msg: strings.TrimSpace(line)}
-		}
-	}
-	if strings.Contains(stderr, "failed") || strings.Contains(stderr, "Failed") {
-		return &hookRefusal{msg: strings.TrimSpace(stderr)}
-	}
-	return nil
 }
 
 // TestE2EMissingBinaryFailsLoudly: a set gate naming a missing binary must fail

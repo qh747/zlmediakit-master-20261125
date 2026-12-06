@@ -397,7 +397,8 @@ type bindEcho struct {
 func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
 	if f.RequireBindSecret != "" && req.Query.Get("secret") != f.RequireBindSecret {
-		f.writeJSON(w, map[string]any{"code": -300, "msg": "unauthorized"})
+		// CHECK_SECRET → AuthException → API::AuthFailed (-100)
+		f.writeJSON(w, map[string]any{"code": -100, "msg": "Incorrect secret"})
 		return
 	}
 	f.mu.Lock()
@@ -423,7 +424,7 @@ func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 		f.writeJSON(w, map[string]any{"code": -400, "msg": "video_mid used by more than one seat: 2"})
 		return
 	case "unauthorized":
-		f.writeJSON(w, map[string]any{"code": -300, "msg": "unauthorized"})
+		f.writeJSON(w, map[string]any{"code": -100, "msg": "Incorrect secret"})
 		return
 	}
 

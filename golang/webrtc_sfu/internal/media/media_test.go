@@ -124,7 +124,7 @@ func TestBindAPIErrorsCarryMsg(t *testing.T) {
 	}{
 		{name: "unknown mid", mode: "unknown_mid", want: "unknown video_mid"},
 		{name: "duplicated mid", mode: "duplicate_mid", want: "video_mid used by more than one seat"},
-		{name: "unauthorized", mode: "unauthorized", want: "unauthorized"},
+		{name: "unauthorized", mode: "unauthorized", want: "Incorrect secret"},
 		{name: "echo names an unknown seat", mode: "echo_unknown_seat", want: ""},
 		{name: "echo names a duplicated seat", mode: "echo_duplicate_seat", want: ""},
 	}

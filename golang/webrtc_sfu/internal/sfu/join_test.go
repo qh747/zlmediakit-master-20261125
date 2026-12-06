@@ -223,7 +223,7 @@ func TestOfferRollbackMatrix(t *testing.T) {
 		{name: "non-200 status on an existing Member's bind", fail: []string{"", "status"}},
 		{name: "unknown mid in the bind response body", fail: []string{"", "unknown_mid"}},
 		{name: "duplicate mid in the bind response body", fail: []string{"", "duplicate_mid"}},
-		{name: "unauthorized secret surfaced as a bind error", fail: []string{"", "unauthorized"}},
+		{name: "Incorrect secret surfaced as a bind error", fail: []string{"", "unauthorized"}},
 		{name: "answer dropped an m-line (codec mismatch)", dropAnsMLine: true},
 	}
 	for _, c := range cases {

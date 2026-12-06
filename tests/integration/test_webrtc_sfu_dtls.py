@@ -2,7 +2,7 @@
 
 为什么需要这个脚本：tests/integration/test_webrtc_sfu.py 只做 SDP 交换，
 不建立 DTLS，因此 WebRtcTransportImp::_ssrc_to_track_send 永远是空表，
-getSendTrackByMid() 恒为 nullptr，ring->attach() 从未被执行过。
+findSendTrackByMid() 恒为 nullptr，ring->attach() 从未被执行过。
 那套用例验证的只是内存里的座位表结构，媒体通路完全未被覆盖。
 
 本脚本用 aiortc 建真实 PeerConnection：DTLS 握手完成后 onStartWebRTC()
