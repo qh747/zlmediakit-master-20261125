@@ -1,6 +1,8 @@
 # Issue tracker: Local Markdown
 
-Issues and specs for this repo live as markdown files in `.scratch/`.
+Issues and specs live as markdown files in `.scratch/`.
+
+`.scratch/` is gitignored. Tickets stay on the local working tree only and are not committed. A fresh clone will not contain them; create or copy the tree when you need the tracker.
 
 ## Conventions
 
