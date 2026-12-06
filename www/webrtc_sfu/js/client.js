@@ -1731,6 +1731,19 @@
     }, TOAST_TIMEOUT_MS);
   }
 
+  /* 写入 host_user_id 的唯一入口。prev 为空是第一次入会，当时还没有上一任，
+     自己当 Host 不提示；重复快照里 prev 与 next 相同，也不提示。 */
+  /* The only write of host_user_id. An empty prev is first join, when there was
+     no previous Host, so being Host stays quiet. A repeat has prev === next. */
+  function applyHostUserID(nextHost) {
+    if (!session) return;
+    var prev = session.hostUserID || '';
+    var next = nextHost || '';
+    var became = !!(session.joined && next && next === session.userID && prev && prev !== next);
+    session.hostUserID = next;
+    if (became) showToast('你已成为会议主持人');
+  }
+
   /* Host-muted 的提示用会议提示的颜色，但放在标题下面，不占用底部那条 toast。
      关闭这条提示不会把麦或摄像头打开。 */
   /* The Host-muted tip uses the meeting notice colours, and sits under the
@@ -2048,7 +2061,7 @@
     if (seatsOrMsg && !Array.isArray(seatsOrMsg)) {
       seats = seatsOrMsg.seats || [];
       if (Object.prototype.hasOwnProperty.call(seatsOrMsg, 'host_user_id')) {
-        session.hostUserID = seatsOrMsg.host_user_id || '';
+        applyHostUserID(seatsOrMsg.host_user_id);
       }
       /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉。 */
       /* A whole snapshot. A missing recording_user_id means nothing is recording;
@@ -4304,7 +4317,7 @@
            or reordered delivery cannot leave the view permanently wrong. host_user_id
            arrives with the seats, so the badge is not polled. */
         if (Object.prototype.hasOwnProperty.call(msg, 'host_user_id')) {
-          session.hostUserID = msg.host_user_id || '';
+          applyHostUserID(msg.host_user_id);
         }
         /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉。 */
         /* Whole-room snapshot. No recording_user_id means nothing is recording;
