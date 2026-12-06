@@ -2738,9 +2738,7 @@ async def run(media_binary, signaling_binary, headless):
     work = Path(tempfile.mkdtemp(prefix="sfu-web-"))
     failures = []
     try:
-        # max_peers 3: ordinary cases still use one or two Members; the Host-mute
-        # isolation regression needs a third downlink Seat in the same Room.
-        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+        with Stack(media_binary, signaling_binary, work) as stack:
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -2763,7 +2761,6 @@ async def run(media_binary, signaling_binary, headless):
                         test_resolved_without_video_keeps_placeholder,
                         test_video_muted_keeps_placeholder_with_track,
                         test_media_rail_icons_follow_mute_state,
-                        test_host_mute_camera_does_not_blank_other_tiles,
                         test_mute_does_not_renegotiate,
                         test_camera_off_shows_placeholder,
                         test_tier_switch_delivers_the_tier,
@@ -2835,6 +2832,11 @@ async def run(media_binary, signaling_binary, headless):
             print("FAIL %s: %s" % (name, exc), flush=True)
         return 1
 
+    # Host-mute isolation needs three Members → its own Stack (max_peers 3).
+    iso_status = await host_mute_isolation_case(media_binary, signaling_binary, headless)
+    if iso_status != 0:
+        return iso_status
+
     # 满员用例单独一个 Stack（max_peers 9），所以放在共享 Stack 关闭之后跑。
     # The full-room case needs its own Stack (max_peers 9), so it runs after the shared one
     # closes.
@@ -2844,6 +2846,53 @@ async def run(media_binary, signaling_binary, headless):
 
     print("all browser seam assertions passed", flush=True)
     return 0
+
+
+async def host_mute_isolation_case(media_binary, signaling_binary, headless):
+    """Three-Member Host-mute camera isolation, in its own Stack (max_peers 3)."""
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="sfu-web-iso-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    args=CHROME_ARGS)
+                try:
+                    context = await browser.new_context()
+                    page = await context.new_page()
+                    try:
+                        await test_host_mute_camera_does_not_blank_other_tiles(
+                            page, stack, context, browser)
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append(("test_host_mute_camera_does_not_blank_other_tiles", exc))
+                        shot = work / "host_mute_isolation.png"
+                        try:
+                            await page.screenshot(path=str(shot))
+                            print("screenshot: %s" % shot, flush=True)
+                        except Exception:
+                            pass
+                    finally:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                finally:
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
 
 
 def main():
