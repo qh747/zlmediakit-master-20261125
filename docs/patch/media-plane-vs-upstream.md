@@ -1,6 +1,6 @@
 # 媒体服务相对 `upstream/master` 的改动台账
 
-基线：`upstream/master` @ `a962ddef`（与当前 `feature/develop` merge-base 相同）。
+基线：`upstream/master` @ `44c2b033`（与当前 `feature/develop` merge-base 相同）。
 范围：`src/`、`server/`、`webrtc/`、`conf/config.ini`、媒体面测试与 CI。
 不含：`golang/webrtc_sfu/`、`www/webrtc_sfu/`、`tests/js/`。
 
