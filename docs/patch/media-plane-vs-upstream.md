@@ -26,7 +26,6 @@
 | `server/WebApi.cpp` | `type=sfu` 回 token；`/webrtc_sfu_bind`（`CHECK_SECRET`）、`/webrtc_sfu_info` | 入会可删、座位声明与排障；bind 用 secret | ADR-0010、ADR-0003 |
 | `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastSfuJoinAuth` / `on_sfu_join` | 入会闸门 | ADR-0010 |
 | `conf/config.ini` | `on_sfu_join` 指向本机；`on_publish`/`on_server_keepalive` 空；`maxReqSize=131072` | 开箱对接信令；满员 offer | ADR-0010 |
-| `src/Rtcp/RtcpContext.cpp` | `fraction lost` 移位优先级与饱和；负区间丢包按 0 | 修复伪丢包比例，质量条可读 | RFC 3550；见下行单独节 |
 | `tests/CMakeLists.txt` | 挂入 `test_webrtc_sfu` | 编译 SFU 单测 | ADR-0003 |
 | `.github/workflows/*.yml`（除 docker 仅 dispatch 外） | 分支触发等与 fork 对齐 | CI 矩阵 / 最小权限 | AGENTS.md |
 
@@ -34,12 +33,13 @@
 
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|
-| `src/Rtcp/RtcpContext.cpp` | 见上 | 质量条 / RFC 3550 实现正确性，服务前端质量指示，非入会鉴权 | RFC 3550 |
 | `.github/workflows/docker.yml` / `docker_py.yml` | `on:` 收窄为 `workflow_dispatch` 等 | 避免 fork 误推官方 Docker Hub | AGENTS.md |
 
 ## 历史
 
-（回退时在此留一行；现行表删对应条目。）
+| 日期 | 文件 | 说明 |
+| --- | --- | --- |
+| 2026-12-07 | `src/Rtcp/RtcpContext.cpp` | 撤销自研 fractionLost 修复（移位优先级、255 饱和、负区间按 0），改用 upstream `1f43ec3d`（#4887）。上游覆盖更全：签名累计丢包、RR 独立基线 `_rr_last_expected` / `_rr_last_lost`（`getLossRate()` 不再污染 RR 统计窗口）、`_packets` 归零守卫 |
 
 ## 维护规则
 
