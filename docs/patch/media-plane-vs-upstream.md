@@ -33,17 +33,9 @@
 |---|---|---|---|
 | `.github/workflows/docker.yml` / `docker_py.yml` | `on:` 收窄为 `workflow_dispatch` 等 | 避免 fork 误推官方 Docker Hub | AGENTS.md |
 
-## 历史
-
-| 日期 | 文件 | 说明 |
-| --- | --- | --- |
-| 2026-12-07 | `src/Rtcp/RtcpContext.cpp` | 撤销自研 fractionLost 修复（移位优先级、255 饱和、负区间按 0），改用 upstream `1f43ec3d`（#4887）。上游覆盖更全：签名累计丢包、RR 独立基线 `_rr_last_expected` / `_rr_last_lost`（`getLossRate()` 不再污染 RR 统计窗口）、`_packets` 归零守卫 |
-| 2026-12-07 | `.github/workflows/android.yml` 等 8 个平台 workflow | 触发条件回退基线 `[push, pull_request]`：fork 不再让 develop 只跑 `linux`，tag 推送也会触发平台构建 |
-| 2026-12-07 | `.github/workflows/linux_webrtc_sfu.yml`、`docs.yml` | 删除自建 workflow。SFU 的 Go 测试、Python 集成（真实 DTLS / 座位绑定 API / `maxReqSize`）、浏览器套件与文档相对链接检查不再有 CI 门禁，只能本地跑；C++ 单测 `test_webrtc_sfu` 仍随 `linux.yml` 的 `ctest` 运行 |
-
 ## 维护规则
 
 1. 改 `upstream/master` 已有文件或新增媒体面文件时，同一次提交追加本台账。
 2. 条目只写结论、理由与来源，不写代码细节。
-3. 回退时删现行条目，并在「历史」留一行。
+3. 回退时删掉对应现行条目，不留历史记录。
 4. 硬决策仍写 ADR，台账链过去。
