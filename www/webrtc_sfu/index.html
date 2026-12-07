@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议</title>
+<link rel="icon" href="assets/logo.ico">
+<script>
+/* 暗色固定；文字开关在画第一帧之前写上，避免入会页闪一下。
+   Dark theme is fixed. Label visibility is set before first paint so the join screen
+   does not flash. */
+(function () {
+  var labels = 'on';
+  try {
+    var storedLabels = localStorage.getItem('sfu-labels');
+    if (storedLabels === 'on' || storedLabels === 'off') labels = storedLabels;
+  } catch (err) {}
+  document.documentElement.setAttribute('data-theme', 'dark');
+  document.documentElement.setAttribute('data-labels', labels);
+})();
+</script>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="root">
+
+  <!-- 入会屏。三项全部合规之前提交按钮禁用；不合规的字段单独标红。 -->
+  <!-- The join screen. The submit button stays disabled until all three fields pass;
+       an invalid field is marked on its own. -->
+  <section id="join-screen" class="join-screen">
+    <div class="join-card">
+      <!-- 通栏贴齐卡片上沿。标志在左，标题和提示叠在右侧。 -->
+      <!-- The band sits flush with the top of the card. The mark is on the left;
+           the title and hint stack on the right. -->
+      <header class="join-band">
+        <img class="join-logo" src="assets/logo.png" alt="ZLMediaKit">
+        <div class="join-copy">
+          <h1>加入会议</h1>
+          <p class="join-sub">填写房间名称、用户名称和房间口令。</p>
+        </div>
+      </header>
+
+      <form id="join-form" novalidate>
+        <div class="field">
+          <label for="join-room">房间名称</label>
+          <input id="join-room" name="room" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="字母、数字、- 或 _">
+          <span class="field-err" data-err-for="room"></span>
+        </div>
+
+        <div class="field">
+          <label for="join-user">用户名称</label>
+          <input id="join-user" name="user" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="字母、数字、- 或 _">
+          <span class="field-err" data-err-for="user"></span>
+        </div>
+
+        <div class="field">
+          <label for="join-token">房间口令</label>
+          <div class="token-field">
+            <input id="join-token" name="token" type="password" autocomplete="off"
+                   placeholder="字母或数字">
+            <button id="join-token-eye" type="button" class="token-eye" aria-pressed="false" aria-label="显示口令">
+              <svg class="token-eye-shut" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 10.6A2 2 0 0 0 12 14a2 2 0 0 0 1.4-.6"/><path d="M9.9 5.1A10.8 10.8 0 0 1 12 5c5 0 9.3 3.1 11 7-1 2.2-2.6 4.1-4.6 5.4"/><path d="M6.1 6.1C4.3 7.4 2.8 9.2 2 12c.8 1.8 2.1 3.4 3.7 4.6"/></svg>
+              <svg class="token-eye-open" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <span class="field-err" data-err-for="token"></span>
+        </div>
+
+        <button id="join-submit" type="submit" class="join-submit" disabled>加入会议</button>
+      </form>
+
+      <!-- 连接与拒绝的提示都落在这里。静默停在按钮上是最糟的失败方式。 -->
+      <!-- Both connection failures and rejections land here. Stalling silently on the
+           button is the worst possible failure mode. -->
+      <p id="join-status" class="join-status" role="status" aria-live="polite"></p>
+    </div>
+  </section>
+
+  <!-- 会议屏。左侧窗格区 + 右侧常驻栏（参会者 / 聊天两个 tab）。
+       四个容器 id（#grid / #stage-view / #stage / #strip）保留不变：client.js 在模块加载时
+       抓的就是它们，浏览器接缝用例也按 id 找窗格。改结构不改 id。 -->
+  <!-- The meeting screen: a tile area on the left, a persistent column on the right (with
+       Participants and Chat tabs). The four container ids (#grid, #stage-view, #stage,
+       #strip) are kept: client.js captures them when the module loads and the browser seam
+       cases find tiles by id. The structure changes, the ids do not. -->
+  <section id="meeting-screen" class="meeting-screen" hidden>
+    <header class="meeting-top">
+      <span class="logo-plate"><img src="assets/logo.png" alt="ZLMediaKit"></span>
+      <div class="meeting-title">
+        <strong id="meeting-room-name"></strong>
+      </div>
+      <div class="meeting-top-actions">
+        <button id="btn-invite" type="button" class="meeting-btn icon-btn" aria-label="复制邀请链接">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
+          <span class="meeting-btn-text">链接</span>
+        </button>
+        <span id="meeting-fallback" class="meeting-fallback" hidden>只听模式</span>
+
+        <!-- 布局切换。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
+             取消钉住即网格。点按钮只是把钉住状态改掉。 -->
+        <!-- The layout switch. It shows the one state that is "who is pinned" rather than a
+             second source of truth: pinned means speaker, unpinned means grid. The buttons
+             only change the pin. -->
+        <div class="view-seg" role="group" aria-label="画面视图">
+          <button id="btn-view-grid" type="button" class="view-seg-btn" data-view="grid" aria-pressed="false">网格</button>
+          <button id="btn-view-focus" type="button" class="view-seg-btn" data-view="focus" aria-pressed="false">演讲</button>
+        </div>
+
+        <!-- 显示文字。默认睁开（按钮带文字）；点一下划掉眼睛则只留图标。 -->
+        <!-- Label visibility. Open eye by default (buttons show text); a click crosses it
+             and leaves icons only. -->
+        <button id="btn-labels" type="button" class="meeting-btn icon-btn" aria-pressed="false" aria-label="显示按钮文字">
+          <svg class="icon icon-eye-off" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 10.6A2 2 0 0 0 12 14a2 2 0 0 0 1.4-.6"/><path d="M9.9 5.1A10.8 10.8 0 0 1 12 5c5 0 9.3 3.1 11 7-1 2.2-2.6 4.1-4.6 5.4"/><path d="M6.1 6.1C4.3 7.4 2.8 9.2 2 12c.8 1.8 2.1 3.4 3.7 4.6"/><path d="M14 14.5A4.2 4.2 0 0 1 9.5 10"/></svg>
+          <svg class="icon icon-eye" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span class="meeting-btn-text">文字</span>
+        </button>
+        <button id="btn-leave" type="button" class="meeting-btn danger">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 7V4H4v16h6v-3"/><path d="M10 12h10M17 9l3 3-3 3"/></svg>
+          <span class="meeting-btn-text">离开</span>
+        </button>
+      </div>
+    </header>
+    <div id="host-mute-tip" class="host-mute-tip" role="status" aria-live="polite" hidden>
+      <span id="host-mute-tip-text"></span>
+      <button id="host-mute-tip-close" type="button" aria-label="关闭提示">×</button>
+    </div>
+
+    <div class="meeting-stage">
+      <!-- 窗格区。坞浮在它自己底下，不压到侧栏；高度链每一层都要确定高度，
+           否则网格的 1fr/auto 轨道算不出行高，窗格会塌成 0 高。 -->
+      <!-- The tile area. The dock floats over it rather than over the whole window, and the
+           height chain has a definite height at every level: without one the grid's
+           1fr/auto tracks cannot resolve a row height and the tiles collapse to zero. -->
+      <div class="meeting-canvas">
+        <!-- 第一次 seat_update 之前不排本地全屏，避免后加入者先闪自己的大窗。 -->
+        <!-- Until the first seat_update, do not lay out local-fullscreen, or a late joiner
+             briefly sees themselves on the big window. -->
+        <p id="meeting-joining" class="meeting-joining" hidden>正在进入会议…</p>
+        <p id="recording-capsule" class="recording-capsule" hidden>
+          <span class="recording-dot" aria-hidden="true"></span>
+          <span id="recording-capsule-text"></span>
+        </p>
+        <div id="grid" class="grid"></div>
+        <div id="stage-view" class="stage-view" hidden>
+          <div id="stage" class="stage"></div>
+          <div id="strip" class="strip"></div>
+        </div>
+
+        <!-- 底栏悬浮，不占舞台的一行。顺序：麦克风、摄像头、聊天、麦克风设备、摄像头设备、分辨率。
+             select 仍在文档里，设备与档位的既有逻辑和测试钩子继续读它；眼睛看见的是按钮菜单。 -->
+        <!-- The dock floats and does not take a layout row. Order: mic, camera, chat, mic
+             device, camera device, resolution. The selects stay in the document so the existing
+             device logic and test hooks keep reading them; the eye sees a button menu. -->
+        <div class="meeting-dock">
+          <button id="btn-mic" type="button" class="meeting-btn" aria-pressed="false">
+            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>
+            <span class="meeting-btn-text">麦克风</span>
+          </button>
+          <button id="btn-cam" type="button" class="meeting-btn" aria-pressed="false">
+            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>
+            <span class="meeting-btn-text">摄像头</span>
+          </button>
+          <button id="btn-people" type="button" class="meeting-btn chat-btn"
+                  aria-expanded="false" aria-controls="pane-people">
+            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+            <span class="meeting-btn-text">参会者</span>
+          </button>
+          <button id="btn-chat" type="button" class="meeting-btn chat-btn"
+                  aria-expanded="false" aria-controls="pane-chat">
+            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14v9H8l-3 3z"/></svg>
+            <span class="meeting-btn-text">聊天</span>
+            <span id="chat-dot" class="dot" hidden></span>
+          </button>
+
+          <label class="meeting-field">
+            <button id="btn-mic-device" type="button" class="meeting-btn menu-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="选择麦克风">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3"/></svg>
+              <span class="meeting-btn-text">麦克风设备</span>
+              <svg class="chev" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <select id="select-mic" class="meeting-select" aria-label="麦克风设备" tabindex="-1"></select>
+          </label>
+          <label class="meeting-field">
+            <button id="btn-cam-device" type="button" class="meeting-btn menu-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="选择摄像头">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>
+              <span class="meeting-btn-text">摄像头设备</span>
+              <svg class="chev" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <select id="select-cam" class="meeting-select" aria-label="摄像头设备" tabindex="-1"></select>
+          </label>
+          <label class="meeting-field">
+            <button id="btn-tier" type="button" class="meeting-btn menu-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="分辨率">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 12h8"/></svg>
+              <span class="meeting-btn-text">分辨率</span>
+              <svg class="chev" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <select id="select-tier" class="meeting-select" aria-label="分辨率" tabindex="-1"></select>
+          </label>
+        </div>
+
+        <!-- 会中提示。切换档位失败必须可见：静默失败会让用户以为已经切到 1080p 而实际还是
+             480p。role="status" 让读屏也能听到。 -->
+        <!-- In-meeting notices. A failed tier switch must be visible: failing silently leaves
+             the user believing they are on 1080p while still on 480p. role="status" also
+             announces it to a screen reader. -->
+        <p id="meeting-toast" class="meeting-toast" role="status" aria-live="polite" hidden></p>
+      </div>
+
+      <!-- 右侧常驻栏。不超过 900px 时它收成从右侧滑出的抽屉，窗格区拿回全宽。 -->
+      <!-- The persistent right column. At 900px and below it collapses into a drawer that slides in
+           from the right and the tile area takes the full width back. -->
+      <aside id="sidebar" class="sidebar" aria-label="侧栏">
+        <!-- 侧栏的拖宽手柄。只有常驻态（900px 以上）可拖；抽屉态由断点媒体查询整块隐藏。
+             只响应指针拖动，没有点击语义，所以 aria-hidden。 -->
+        <!-- The column's resize handle. Draggable only while docked (above 900px); the
+             drawer state hides it wholesale via the breakpoint media query. It answers to
+             pointer drags only and has no click semantics, hence aria-hidden. -->
+        <div id="sidebar-resizer" class="sidebar-resizer" aria-hidden="true"></div>
+        <div class="sidebar-tabs" role="tablist">
+          <button id="tab-people" type="button" class="sidebar-tab" role="tab"
+                  aria-selected="true" aria-controls="pane-people">
+            参会者 <span id="people-count" class="sidebar-count"></span>
+          </button>
+          <button id="tab-chat" type="button" class="sidebar-tab" role="tab"
+                  aria-selected="false" aria-controls="pane-chat">
+            聊天 <span id="chat-tab-dot" class="dot" hidden></span>
+          </button>
+          <!-- 抽屉的关闭按钮。只有窄窗口下侧栏收成抽屉时才出现。 -->
+          <!-- The drawer's close button. It appears only when the column collapses into a
+               drawer on a narrow window. -->
+          <button id="btn-sidebar-close" type="button" class="sidebar-close" aria-label="收起侧栏">×</button>
+        </div>
+
+        <!-- 参会者面板。只读：名字、麦克风状态、网络质量、本地那个标「你」。 -->
+        <!-- The participants pane. Read-only: names, mute state, connection quality, and a
+             "you" mark on the local one. -->
+        <div id="pane-people" class="sidebar-pane" role="tabpanel" aria-labelledby="tab-people">
+          <ul id="people-list" class="people-list"></ul>
+        </div>
+
+        <!-- 聊天面板。它不再是浮层，而是侧栏里的一个 tab。 -->
+        <!-- The chat pane. It is one tab of the column. -->
+        <div id="pane-chat" class="sidebar-pane" role="tabpanel" aria-labelledby="tab-chat" hidden>
+          <!-- 没有小标题行：切回参会者走侧栏 tab 或坞里的聊天按钮（票 09 删掉了这里的 ×）。 -->
+          <!-- No little title row: going back to the participants is the sidebar tab or the
+               dock's chat button (ticket 09 removed the x that lived here). -->
+          <div id="chat-messages" class="chat-messages" role="log" aria-live="polite"></div>
+          <div class="chat-composer">
+            <!-- 只有一条上行 media track 都没有时才会出现：那种情况下服务端的广播中继没有
+                 ring 可用，消息发不出去，所以直接禁用输入而不让用户以为发出去了。 -->
+            <!-- Shown only when there is not a single uplink media track: in that case the
+                 server-side relay has no ring to broadcast on, so the composer is disabled
+                 rather than letting the user believe a message went out. -->
+            <p id="chat-blocked" class="chat-blocked" hidden></p>
+            <textarea id="chat-input" class="chat-input" rows="1"
+                      placeholder="Enter 发送，Shift+Enter 换行"
+                      aria-label="消息内容"></textarea>
+            <button id="btn-chat-send" class="chat-send">发送</button>
+          </div>
+        </div>
+
+        <div id="record-tray" class="record-tray" hidden>
+          <p id="record-tray-copy"></p>
+          <video id="record-tray-video" controls playsinline></video>
+          <div class="record-tray-actions">
+            <a id="record-tray-download" download>下载</a>
+            <button id="record-tray-close" type="button">关闭</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="menu-pop" class="menu-pop" hidden></div>
+  </section>
+
+</div>
+
+<script src="js/layout.js"></script>
+<script src="js/chat.js"></script>
+<script src="js/speech.js"></script>
+<script src="js/devices.js"></script>
+<script src="js/quality.js"></script>
+<script src="js/client.js"></script>
+</body>
+</html>
+

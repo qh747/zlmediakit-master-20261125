@@ -24,7 +24,7 @@ The interface (`src/Extension/Track.h`) exposing `getTracks()` / `getTrack(type)
 One `m=` section of an SDP: `type`, `mid`, `direction`, codec plans, SSRCs, ICE/DTLS/extmap attributes (`webrtc/Sdp.h`). This is the parsed SDP model, not a live stream.
 
 **mid**
-The `a=mid:` label identifying one `RtcMedia` within a session. Under BUNDLE, all `mid`s share a single transport. In this repo `mid` is the stable key that survives source switching, so it is what conference seat slots are addressed by.
+The `a=mid:` label identifying one `RtcMedia` within a session. Under BUNDLE, all `mid`s share a single transport. A browser assigns `mid`s sequentially in transceiver creation order (`"0"`, `"1"`, …) and cannot produce a sparse set without munging SDP, so a `mid` is a positional index, not an identity. Do not use it to name a Seat; use `seat_id`. What a `mid` *does* do is survive source switching: a conference Seat keeps its `mid`s while the occupant changes.
 
 **MediaTrack**
 The runtime binding between an SDP `RtcMedia` and the packet path (`webrtc/WebRtcTransport.h`). Holds the pointer to `RtcMedia`, answer/offer SSRCs, the send-side `NackList`, and `RtpSwitchCorrector`. One `MediaTrack` per non-application `m=` section.
@@ -41,9 +41,100 @@ The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send),
 **WebRtcPluginManager**
 The registry mapping a `type` query parameter (e.g. `play`, `push`) to a transport factory. Registration is additive: a new type can be added without touching existing transport code.
 
+## Conference plane
+
+**Room**
+One conference, addressed by `roomId` (which doubles as the `MediaTuple.app` of every member's `MediaSource`). A Room is destroyed when its last Member leaves.
+_Avoid_: channel, session
+
+**Room password**
+The join secret owned by one **Room** and set by the **Member** who creates that Room. It admits later joins to that Room alone.
+_Avoid_: room_password, deployment password, ini 口令
+
+**Seat**
+The downlink slot for one remote participant in a Room: a pair of `m=` sections (one video, one audio) sharing one `seat_id`. A Seat is not owned by anyone; it is rebound from one participant to the next without renegotiation. Which `mid`s carry a Seat varies per Member (they are contiguous in transceiver creation order), so a Seat is identified by `seat_id`, never by a `mid` value.
+_Avoid_: 单条 m-line 当座位, track slot, 固定 mid 对
+
+**Uplink**
+A Member's own pair of `m=` sections (audio + video) carrying their published stream to the server. The Uplink is not a Seat.
+_Avoid_: 上行座位
+
+**Layout**
+The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
+_Avoid_: offer 模板, Layout Slot, 视觉布局（屏幕上的排布叫「视图」；前端 `client.js` 里那个 `renderLayout()` 是旧名遗留）
+
+**Occupant**
+The Member currently bound to a Seat.
+
+**Seat Declaration**
+What a Seat is asked to read, independent of whether that flow exists: an `rtp_id` (the Occupant's `userId`), a `stream`, and the pair of `mid`s. Stored for as long as the Seat is occupied, including across the target member going offline.
+
+**Seat Resolution**
+A Seat Declaration having been resolved to an actual `RtspMediaSource` in the global MediaSource table, keyed by `(vhost, app, stream)`. Resolution is a cache, not an identity: it is dropped when the source deregisters and redone when a source with the same tuple registers again, possibly as a different object.
+_Avoid_: bound, 绑定成功 (both conflate declaration with resolution)
+
+A Seat Declaration and its Resolution are orthogonal: `bound` reports the former, `resolved` the latter.
+
+**Member**
+A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
+_Avoid_: 参会者对象, peer
+
+**Host**
+The single **Member** an occupied **Room** holds responsible for recording and for **Host-muted**. The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
+_Avoid_: 主持人, moderator, owner
+
+**Host-muted**
+A collaborative silence of a **Member**'s microphone, camera, or both, asked for by the **Host**, which that Member may lift. The **Uplink** carries a silent audio track and/or black video frames; remote **Tile**s show the avatar placeholder rather than those black frames.
+_Avoid_: 关掉, 禁用, force-mute, 强制禁麦
+
+**Chat message**
+A line of text one **Member** addresses to the other **Members** of the same **Room**.
+_Avoid_: 消息
+
+**Takeover**
+A Member reconnecting with a `userId` that is still recorded in the Room: their previous transport is deleted, and they are re-joined into the same Seat rather than refused. Takeover is what makes a dropped connection recoverable without leaking a Seat.
+_Avoid_: 重连, DUPLICATE_USER
+
+**Signaling Service**
+The Go process that owns Room, Seat, and Layout state, and drives the media plane through HTTP. The media plane holds no Room semantics: it only knows which `MediaSource` a `mid` should read from.
+_Avoid_: 信令层, 服务端 (both too broad — the media plane is also a server)
+
+## Repository
+
+**基线**:
+The official ZLMediaKit commit history this fork tracks.
+_Avoid_: 上游
+
+## Meeting client
+
+**关掉**:
+The user has turned their own microphone or camera off. The control stays usable so they can turn it back on.
+_Avoid_: 禁用, muted-as-error
+
+**禁用**:
+A meeting control that has no device behind it, so it cannot be used.
+_Avoid_: 关掉
+
+**禁止**:
+The **Host** turns a **Member**'s microphone or camera off (`host_mute`), including the Host acting on themselves from the local Tile rail. Either side can lift it: the target re-opens from their own dock, or the Host cancels with a restore (`host_unmute`) which re-opens the tracks for them. Distinct from **关掉**, which is the dock path and does not install silent/black uplink tracks.
+_Avoid_: 禁用, 关掉
+
+**Tile**:
+The on-screen cell that stands for one **Seat** (or for the local preview). It is a view, not a stream: the same Seat can be moved between the grid, the big window and the row of small ones without anything being rebuilt.
+_Avoid_: 磁贴
+
+**Sidebar**:
+The column on the right of the meeting screen, holding the participants list and the chat. It is always there; its width can be dragged wider and the dragged width is remembered; below 900px it collapses into a drawer over the tile area whose width belongs to the breakpoint.
+_Avoid_: 右栏
+
+**Pinned**:
+The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own.
+_Avoid_: pin, 置顶, 焦点
+
 ## Naming notes
 
 Avoid these:
 - "stream" when you mean `MediaSource` — say `MediaSource`.
 - "track" when you mean `RtcMedia` — an `RtcMedia` is the SDP section; a `MediaTrack` is the runtime binding; a `Track` is a codec-level stream inside a `MediaSource`. All three are distinct.
 - "channel" for anything other than `RtpChannel`, which is the receive-side simulcast/RID path.
+- "上游" when you mean **基线**. In the media plane, upstream is the source currently bound through `rtp_id`.

@@ -23,7 +23,14 @@ This is a single-context repo:
 │   └── agents/
 │       ├── issue-tracker.md
 │       ├── triage-labels.md
-│       └── domain.md
+│       ├── domain.md
+│       ├── git-remotes.md
+│       ├── merge-baseline.md
+│       ├── verify-build.md
+│       ├── ci.md
+│       ├── tag.md
+│       ├── push.md
+│       └── git-baseline.md
 └── src/
 ```
 

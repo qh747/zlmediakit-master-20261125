@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+/*
+ * 聊天未读状态机与信封解析的单测。不需要浏览器：
+ *
+ *     node tests/js/chat.test.js
+ *
+ * 用 Node 内置的 node:test 与 node:assert，零依赖。
+ *
+ * Unit tests for the chat unread state machine and envelope parsing. No browser:
+ *
+ *     node tests/js/chat.test.js
+ *
+ * Built-in node:test and node:assert, no dependencies.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+
+const chat = require('../../www/webrtc_sfu/js/chat.js');
+
+/* ---------------- 初始状态 ---------------- */
+
+test('the participants pane is selected at the start, focused, nothing unread', () => {
+  // 票 11：聊天搬进右栏成为「聊天」tab，默认停在「参会者」上。有焦点是因为刚入会后
+  // 窗口确实是前台。
+  // Ticket 11: the chat moved into the sidebar as a "chat" tab, and the participants pane is
+  // selected at first. Focused because the window is in fact foreground after joining.
+  const s = chat.initialState();
+  assert.strictEqual(s.tab, 'people');
+  assert.strictEqual(s.focused, true);
+  assert.strictEqual(s.unread, false);
+  assert.strictEqual(chat.showsDot(s), false);
+});
+
+/* ---------------- 三条要求的转移 ---------------- */
+
+test('the participants pane plus a message means unread', () => {
+  // 参会者页 + 来消息 → 未读。票面第一条转移。
+  // Participants pane + a message -> unread. The ticket's first transition.
+  const s = chat.receive(chat.initialState());
+  assert.strictEqual(s.unread, true);
+  assert.strictEqual(chat.showsDot(s), true);
+  assert.strictEqual(s.tab, 'people', 'receiving must not switch the pane');
+});
+
+test('the chat pane with focus plus a message stays read', () => {
+  // 聊天页 + 有焦点 + 来消息 → 已读（就地消费，不加红点）。
+  // Chat pane + focused + a message -> read, consumed on the spot with no dot.
+  const onChat = chat.selectTab(chat.initialState(), 'chat');
+  const s = chat.receive(onChat);
+  assert.strictEqual(s.unread, false);
+  assert.strictEqual(chat.showsDot(s), false);
+});
+
+test('the chat pane without focus plus a message stays unread', () => {
+  // 聊天页 + 失焦 + 来消息 → 未读。这正是「不能因为开着就当作已读」。
+  // Chat pane + unfocused + a message -> unread. Exactly "showing it does not make it read".
+  const blurred = chat.setFocus(chat.selectTab(chat.initialState(), 'chat'), false);
+  const s = chat.receive(blurred);
+  assert.strictEqual(s.unread, true, 'a chat pane you cannot see must not swallow messages');
+  assert.strictEqual(chat.showsDot(s), true);
+});
+
+/* ---------------- 切换面板 ---------------- */
+
+test('switching to the chat pane with focus clears unread', () => {
+  // 在参会者页攒了未读，切到聊天页且在前台 → 清掉。
+  // Unread accumulated on the participants pane; switching to the chat pane in the
+  // foreground clears it.
+  const unread = chat.receive(chat.initialState());
+  const onChat = chat.selectTab(unread, 'chat');
+  assert.strictEqual(onChat.tab, 'chat');
+  assert.strictEqual(onChat.unread, false);
+});
+
+test('switching to the chat pane while unfocused keeps unread', () => {
+  // 失焦状态下切过去：看不见，不能算读过。
+  // Switching while unfocused: invisible, so not read.
+  const blurred = chat.setFocus(chat.initialState(), false);
+  const unread = chat.receive(blurred);
+  const onChat = chat.selectTab(unread, 'chat');
+  assert.strictEqual(onChat.tab, 'chat');
+  assert.strictEqual(onChat.unread, true, 'a pane you cannot see must not mark read');
+});
+
+test('switching back to the participants pane does not resurrect unread', () => {
+  // 读过的消息不会因为切走又变未读。
+  // A read message does not become unread by switching away.
+  const read = chat.receive(chat.selectTab(chat.initialState(), 'chat'));
+  assert.strictEqual(read.unread, false);
+  const back = chat.selectTab(read, 'people');
+  assert.strictEqual(back.tab, 'people');
+  assert.strictEqual(back.unread, false);
+});
+
+test('an unknown pane name is refused', () => {
+  // 状态机只认「参会者」与「聊天」两个面板。传进来一个别的名字就当没听见——认下它会让
+  // 「不是聊天页就算未读」那条规则把一个不存在的面板也判成未读。
+  // The state machine knows two panes. An unknown name is ignored: accepting it would make
+  // the "anything but the chat pane counts as unread" rule fire for a pane that does not exist.
+  const s = chat.initialState();
+  const after = chat.selectTab(s, 'bogus');
+  assert.strictEqual(after.tab, 'people');
+  assert.deepStrictEqual(after, s, 'an unknown pane must leave the state alone');
+});
+
+/* ---------------- 焦点 ---------------- */
+
+test('regaining focus with the chat pane selected clears unread', () => {
+  // 票面第 10 条：从后台切回前台且聊天页开着 → 红点与前缀一起消失。
+  // Ticket item 10: back to the foreground with the chat pane showing clears both.
+  const blurred = chat.setFocus(chat.selectTab(chat.initialState(), 'chat'), false);
+  const unread = chat.receive(blurred);
+  assert.strictEqual(unread.unread, true);
+
+  const refocused = chat.setFocus(unread, true);
+  assert.strictEqual(refocused.unread, false);
+  assert.strictEqual(refocused.tab, 'chat', 'focus must not switch the pane');
+});
+
+test('regaining focus with the participants pane selected keeps unread', () => {
+  // 停在参会者页就切回前台：没有可看的东西，红点要留着。
+  // Back to the foreground on the participants pane: nothing was shown, so the dot stays.
+  const blurred = chat.setFocus(chat.initialState(), false);
+  const unread = chat.receive(blurred);
+  const refocused = chat.setFocus(unread, true);
+  assert.strictEqual(refocused.unread, true, 'focus alone must not mark the chat read');
+});
+
+test('losing focus does not turn a read message unread', () => {
+  // 已读的不能因为窗口到后台又变未读。
+  // A read message must not become unread because the window went to the background.
+  const read = chat.receive(chat.selectTab(chat.initialState(), 'chat'));
+  const blurred = chat.setFocus(read, false);
+  assert.strictEqual(blurred.unread, false);
+});
+
+/* ---------------- 标题 ---------------- */
+
+test('the title carries no count', () => {
+  // 前缀是「● 房间名 - 会议」，不带数字。三条未读也只给一个点。
+  // The prefix is "● room - meeting" with no number. Three unread still yield one dot.
+  const unread = chat.receive(chat.receive(chat.receive(chat.initialState())));
+  assert.strictEqual(chat.titleFor(unread, 'demo'), '● demo - 会议');
+  assert.ok(!/\d/.test(chat.titleFor(unread, 'demo')), 'the title must contain no digits');
+});
+
+test('the plain title is restored when read', () => {
+  const s = chat.receive(chat.initialState());
+  const read = chat.selectTab(s, 'chat');
+  assert.strictEqual(chat.titleFor(read, 'demo'), 'demo - 会议');
+});
+
+/* ---------------- 收到的信封 ---------------- */
+
+test('a well-formed chat envelope is accepted', () => {
+  const got = chat.parseIncoming(JSON.stringify({ kind: 'chat', from: 'alice', text: 'hi' }));
+  assert.deepStrictEqual(got, { from: 'alice', text: 'hi' });
+});
+
+test('malformed input is dropped rather than thrown', () => {
+  // 每一种坏输入都返回 null，不抛。渲染层不该为对端送来的坏数据写 try/catch。
+  // Every bad input returns null instead of throwing; the renderer should not need a
+  // try/catch for data a peer sent.
+  const bad = [
+    null,
+    undefined,
+    42,
+    {},
+    '',
+    'not json',
+    '{',
+    JSON.stringify(null),
+    JSON.stringify('a string'),
+    JSON.stringify({}),                                    // no kind
+    JSON.stringify({ kind: 'state', from: 'a', text: 'x' }),
+    JSON.stringify({ kind: 'chat', from: 'a' }),            // no text
+    JSON.stringify({ kind: 'chat', from: 'a', text: 5 }),
+    JSON.stringify({ kind: 'chat', from: 'a', text: '' }),
+    JSON.stringify({ kind: 'chat', text: 'hi' }),           // no from
+    JSON.stringify({ kind: 'chat', from: '', text: 'hi' }),
+    JSON.stringify({ kind: 'chat', from: 7, text: 'hi' }),
+  ];
+
+  for (const raw of bad) {
+    assert.strictEqual(chat.parseIncoming(raw), null,
+      'must be dropped: ' + JSON.stringify(raw));
+  }
+});
+
+test('an oversized message is dropped', () => {
+  // 票面要求「超长消息被丢弃且界面不崩」。
+  // The ticket requires an oversized message to be discarded without breaking the UI.
+  const huge = 'x'.repeat(chat.MAX_TEXT_LENGTH + 1);
+  assert.strictEqual(chat.parseIncoming(JSON.stringify({ kind: 'chat', from: 'a', text: huge })), null);
+
+  // 正好在上限上的要接受：边界不能差一。
+  // Exactly at the limit is accepted: the boundary must not be off by one.
+  const exact = 'x'.repeat(chat.MAX_TEXT_LENGTH);
+  assert.notStrictEqual(chat.parseIncoming(JSON.stringify({ kind: 'chat', from: 'a', text: exact })), null);
+});
+
+test('a client-supplied from is not trusted for anything but display', () => {
+  // 服务端覆盖 from，所以这里拿到的就是服务端的值。断言只说明「解析用服务端给的那个」，
+  // 不额外拼一份。
+  // The server overwrites from, so whatever arrives here is the server's value. This only
+  // asserts parsing uses what the server sent rather than fabricating one.
+  const got = chat.parseIncoming(JSON.stringify({ kind: 'chat', from: 'server-value', text: 'hi' }));
+  assert.strictEqual(got.from, 'server-value');
+});
+
+/* ---------------- 发出的信封 ---------------- */
+
+test('outgoing carries kind and text but no from', () => {
+  // 不带 from：服务端会覆盖，带了也没用，多一个字段反而让后来的人以为它有效。
+  // No from: the server overwrites it, so it would do nothing while suggesting it might.
+  assert.deepStrictEqual(chat.outgoing('hello'), { kind: 'chat', text: 'hello' });
+});
+
+test('blank outgoing is refused', () => {
+  // 空白不发送。全空白（空格、制表、换行）也算空白。
+  // Blank is never sent; whitespace-only counts as blank.
+  for (const text of ['', '   ', '\n', '\t', '  \n\t ']) {
+    assert.strictEqual(chat.outgoing(text), null, 'must refuse: ' + JSON.stringify(text));
+  }
+});
+
+test('outgoing keeps internal whitespace and newlines intact', () => {
+  // 多行消息要原样发出：Shift+Enter 换行是票面要求。
+  // Multi-line text goes out unchanged: Shift+Enter newlines are a ticket requirement.
+  assert.deepStrictEqual(chat.outgoing('a\nb'), { kind: 'chat', text: 'a\nb' });
+});
+
+/* ---------------- 状态自报 ---------------- */
+
+test('outgoing state carries the two booleans and no from', () => {
+  // 与聊天共用一条通道（design.md §7.6.1）。字段名与服务端读的一致，不带 from。
+  // Shares the channel with chat (design.md §7.6.1). Field names match what the server reads,
+  // with no from.
+  assert.deepStrictEqual(chat.outgoingState(true, false),
+    { kind: 'state', audio_muted: true, video_muted: false });
+});
+
+test('outgoing state coerces truthiness to real booleans', () => {
+  // 服务端对类型不对的帧直接丢弃，所以这里必须是布尔而不是 undefined 或任意真值。
+  // The server drops a frame with wrong types, so these must be booleans rather than undefined
+  // or arbitrary truthy values.
+  const framed = chat.outgoingState(undefined, 'yes');
+  assert.strictEqual(framed.audio_muted, false);
+  assert.strictEqual(framed.video_muted, true);
+});
+
+test('a well-formed state report is accepted', () => {
+  const got = chat.parseState(JSON.stringify({
+    kind: 'state', from: 'bob', audio_muted: true, video_muted: false,
+  }));
+  assert.deepStrictEqual(got, { from: 'bob', audioMuted: true, videoMuted: false });
+});
+
+test('a state report with a non-boolean field is dropped', () => {
+  // 服务端也会丢，但客户端不该依赖服务端一定拦得住（它也走同一条转发路径，版本可能不齐）。
+  // The server drops it too, but the client must not rely on the server always catching it (it
+  // goes through the same forwarding path and versions may differ).
+  for (const framed of [
+    JSON.stringify({ kind: 'state', from: 'a', audio_muted: 1, video_muted: false }),
+    JSON.stringify({ kind: 'state', from: 'a', audio_muted: true }),
+    JSON.stringify({ kind: 'state', from: 'a', audio_muted: true, video_muted: 'no' }),
+    JSON.stringify({ kind: 'state', audio_muted: true, video_muted: false }),
+    JSON.stringify({ kind: 'state', from: '', audio_muted: true, video_muted: false }),
+  ]) {
+    assert.strictEqual(chat.parseState(framed), null, 'must be dropped: ' + framed);
+  }
+});
+
+test('frames are classified by kind, never by content', () => {
+  // 一条通道两种载荷，分流按 kind。靠「有没有 text 字段」猜会在将来加第三种载荷时悄悄
+  // 走错分支。
+  // One channel, two payloads, branched by kind. Guessing from "has a text field" would
+  // silently take the wrong branch once a third payload is added.
+  assert.strictEqual(chat.frameKind(JSON.stringify({ kind: 'chat', from: 'a', text: 'x' })), 'chat');
+  assert.strictEqual(chat.frameKind(JSON.stringify({ kind: 'state', from: 'a',
+    audio_muted: true, video_muted: false })), 'state');
+  assert.strictEqual(chat.frameKind(JSON.stringify({ kind: 'other' })), null);
+  assert.strictEqual(chat.frameKind('not json'), null);
+  assert.strictEqual(chat.frameKind(''), null);
+  assert.strictEqual(chat.frameKind(null), null);
+});
+
+/* ---------------- 转移的纯粹性 ---------------- */
+
+test('the transitions never mutate their input', () => {
+  // 状态是渲染层持有的对象；原地改会让「上一次的状态」在断言里消失。
+  // The state object is held by the renderer; mutating it would erase the previous state from
+  // any assertion.
+  const s = chat.initialState();
+  const snapshot = JSON.stringify(s);
+  chat.receive(s);
+  chat.selectTab(s, 'chat');
+  chat.selectTab(s, 'people');
+  chat.setFocus(s, false);
+  assert.strictEqual(JSON.stringify(s), snapshot);
+});

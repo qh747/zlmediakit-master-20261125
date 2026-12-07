@@ -1,0 +1,64 @@
+# 媒体面传输
+
+`WebRtcSfuTransport` 在 `webrtc/WebRtcSfuTransport.h`。它继承 `WebRtcTransportImp`，自己持有一条上行 `RtspMediaSource`，以及按 `seat_id` 索引的下行座位表。房间语义不在这里。见 [ADR 0004](../../adr/0004-room-state-owned-by-signaling-service.md)。
+
+插件名是 `sfu`，工厂在 `webrtc/WebRtcTransport.cpp` 的 `sfu_plugin`。它用参数里的 `app` 和 `stream` 找 RTSP 源。源已存在且所有权已经被拿走时，回调得到 `already publishing`。否则新建 `RtspMediaSourceImp` 并拿走所有权。入会鉴权在造传输之前，走 `kBroadcastSfuJoinAuth`。没有监听者就放行。
+
+传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`，写上行 SDP，再给每个已经声明的座位挂上读环。`close` 走 `onShutdown`，并把上行源指针清空。
+
+## 座位绑定
+
+入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:78`
+
+一次调用是整表声明，按差量应用。
+
+- 差量键是 `rtp_id`、两条 mid 和 `stream`。活着的源对象不参与比较。
+- 没变的行做一次 reconcile。
+- 变了的行先拆掉旧座位，再写入新的 `SeatBinding`，然后按 `(vhost, app, stream)` 查找 RTSP 源。查找失败不失败这次调用。`bound` 仍可以是 true，`resolved` 是 false。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。
+- 表里有、这次数组里没有的 `seat_id` 被拆掉。
+- `rtp_id` 为空表示空座，`stream` 一并清空。
+
+参数不合法时在改表之前失败，整次不生效。这包括空的 `seat_id`、两条 mid 相同或对不上 answer、方向不能发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`。
+
+头文件第 77 行仍写「任一座位取源失败则整次调用不生效」。实现和 `server/WebApi.cpp:2298` 的注释相反。以路由注释和 ADR 0003 为准。
+
+每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 app、vhost 和 `binding.stream`，不比较 schema。注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
+
+`[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。
+
+## DataChannel 中继
+
+`ENABLE_SCTP` 下，SFU 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=sfu` 无效。`conf/config.ini:641`
+
+转发前先看是不是一个 JSON 对象。
+
+- `kind` 必须是字符串。
+- `chat` 要求 `text` 是非空字符串。送出的对象是 `kind`、`from`、`text`。
+- `state` 要求 `audio_muted` 和 `video_muted` 都是布尔。送出的对象带上这两个字段和 `from`。
+- `from` 一律写成这条上行的 `stream`。客户端自己带的 `from` 不采用。
+
+不是 JSON 对象、缺 `kind`、聊天没有文本、状态帧缺布尔、以及其他 `kind`，都打一条 `WarnL` 然后丢掉，不中继。
+
+上行环还不存在时，消息也丢掉。日志要求先发布媒体。此时房间里没有人能从 DataChannel 收到它。
+
+订阅一侧只给一个座位的第一个还活着的 reader 装消息回调，避免同一句聊天发两次。RTP 读回调仍装在视频和音频两条上。发出时 PPID 用 51。`_sctp` 还没有时，发送是空操作。
+
+SCTP 关联在 DTLS 之后建立。单消息上限是 262144 字节。PPID 50 在 SCTP 层就被丢掉，到不了上面的 JSON 判断。
+
+RTP 往外送之前会丢掉和当前绑定 `rtp_id` 不一致的包。轨上的 `rtp_id` 还空着时，这一包会占上它。扩展头会被清零，但不改扩展 id。
+
+## RtpSwitchCorrector
+
+类还在，没有改名。定义在 `webrtc/WebRtcTransport.h:294`，挂在 `MediaTrack::switch_corrector` 上。
+
+`onSourceSwitch()` 只把 `_switch_pending` 设上。座位换源、拆座位，以及清掉发送轨上非空的 `rtp_id` 时都会叫它。
+
+重算发生在切换信号之后的第一个包，因为这时才同时有「上次送出去的 seq / timestamp」和「新源第一包的原始值」。`webrtc/WebRtcTransport.h:291`
+
+- 这条轨的第一包。偏移是 0，输出等于输入。
+- 带切换标志的后续包。seq 接成上次输出加 1。timestamp 接成上次输出加 `kDefaultFrameTicks`。这个常量是 `90000/30`，也就是 3000。`webrtc/WebRtcTransport.h:298`
+- 其余包沿用同一对偏移。
+
+头文件把 90000 写成视频时钟，并提到音频常见 48000。步进计算不接收每条轨自己的时钟，所以音频换源也走这 3000 个 tick。RTX 不进这个矫正器。
+
+真正改写出包的 payload type 和 SSRC 发生在加密前，按 answer 轨来，不在矫正器里。

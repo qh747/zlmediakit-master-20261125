@@ -481,6 +481,10 @@ protected:
     float getLossRate(TrackType type);
     void onRtcpBye() override;
 
+    // 根据rtcp的ssrc获取发送侧track信息，rtp和rtx的ssrc都会记录；子类只读遍历，仅限本 transport 的 poller 线程
+    // Get send-side track info by rtcp ssrc; rtp and rtx both recorded. Subclass read-only walk; transport poller thread only.
+    std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_send;
+
 private:
     void onSortedRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp);
     void onSendNack(MediaTrack &track, const FCI_NACK &nack, uint32_t ssrc);
@@ -511,7 +515,6 @@ private:
     // 根据rtcp的ssrc获取相关信息，收发rtp和rtx的ssrc都会记录  [AUTO-TRANSLATED:6c57cd48]
     // Get relevant information based on the ssrc of the rtcp, the ssrc of sending and receiving rtp and rtx will be recorded
     std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_recv;
-    std::unordered_map<uint32_t/*ssrc*/, MediaTrack::Ptr> _ssrc_to_track_send;
     // 根据接收rtp的rid和pt获取相关信息
     std::unordered_map<std::string/*mid*/, std::unordered_map<uint8_t/*pt*/, std::unique_ptr<WrappedMediaTrack>>> _mid_to_track_recv;
     // 发送rtp时，如果未指定Track信息，那么随机分配一个未使用的track

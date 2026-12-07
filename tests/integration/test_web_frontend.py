@@ -1,0 +1,2910 @@
+#!/usr/bin/env python3
+"""Browser seam test for the SFU conference front end (design.md section 9).
+
+Drives www/webrtc_sfu/index.html in a real Chromium with fake camera and
+microphone, against a real MediaServer and a real Signaling Service. This is the
+first place the browser meets the whole stack, so it asserts the two things that
+can only be observed there:
+
+  1. a wrong room password stops on the join screen with the matching message;
+  2. a correct one enters the meeting screen with exactly one local preview.
+
+The page's own Layout handling (transceiver count and mid ordering) is asserted
+through the offer the browser actually produces, because that is the contract the
+signaling service lints and ADR 0005 says the browser is the authority on mid
+assignment.
+
+Usage: test_web_frontend.py --media-server <MediaServer binary> \
+                            --signaling <signaling service binary>
+"""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# Fixed credentials: the assertions name the exact strings the UI must show.
+ROOM_ID = "e2e-room"
+USER_ID = "e2e-user"
+ROOM_PASSWORD = "e2epass"
+WRONG_PASSWORD = "wrongpass"
+
+# Max peers 2 keeps the offer small: this test is about the browser seam, not
+# about occupancy, which the Go suite already covers.
+MAX_PEERS = 2
+
+# Chromium's fake device flags. The camera and microphone are synthetic but the
+# whole negotiation, ICE, DTLS and SRTP path is real.
+CHROME_ARGS = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--use-fake-device-for-media-stream",
+    "--use-fake-ui-for-media-stream",
+    "--autoplay-policy=no-user-gesture-required",
+]
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_http(url, deadline_seconds=30):
+    deadline = time.time() + deadline_seconds
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                response.read()
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+MEDIA_CONFIG = """[api]
+apiDebug=1
+secret=e2e
+[http]
+port={http_port}
+sslport=0
+# 满员用例的实测值（chromium 159，沙箱无 ICE 候选）是 ~52.8KB，默认 40960 直接拒收
+# （Http body size is too huge: 52861 > 40960），九个 offer 全灭、bind/seat_update 全无。
+# 断言本来就是按 128KB 余量设计的（offer*2 < 131072），这里把余量真正配上。
+# The full-room offer measures ~52.8KB (chromium 159, no ICE candidates in the sandbox),
+# and the default 40960 rejects it outright ("Http body size is too huge: 52861 > 40960"):
+# all nine offers die, no bind, no seat_update. The assert was already designed around
+# 128KB headroom (offer*2 < 131072); this is where that headroom gets configured.
+maxReqSize=131072
+[hook]
+enable=1
+timeoutSec=10
+on_sfu_join={hook}/hook/on_sfu_join
+on_stream_changed={hook}/hook/on_stream_changed
+on_server_started={hook}/hook/on_server_started
+[general]
+enableVhost=0
+maxStreamWaitMS=15000
+[protocol]
+enable_hls=0
+enable_hls_fmp4=0
+enable_mp4=0
+enable_rtsp=1
+enable_rtmp=1
+enable_ts=0
+enable_fmp4=0
+enable_audio=1
+[rtsp]
+port={rtsp_port}
+sslport=0
+directProxy=1
+[rtmp]
+port={rtmp_port}
+sslport=0
+directProxy=1
+[rtc]
+port={rtc_port}
+# tcpPort 也要给。媒体面默认的 8000 是硬编码在 config.ini 里的，只改 port 不改它，
+# 于是那个 TCP 监听仍然占着 8000：机器上只要有别的东西占了它，媒体面就会
+# 「Listen on :: 8000 failed」然后整个退出，而失败落在用例看不见的地方（入会拿到
+# connection refused）。
+# tcpPort needs one too. The media plane's default 8000 is hardcoded in config.ini, so
+# changing only port leaves that TCP listener on 8000: anything else holding it makes the
+# media plane fail with "Listen on :: 8000 failed" and exit, and the failure lands where
+# the test cannot see it (the join comes back as connection refused).
+tcpPort={rtc_tcp_port}
+# externIP 必须显式给。不给时媒体面从本机网卡推导候选地址，在回环环境下会得出
+# 1.0.0.127 这类无效地址（实测，见 tests/integration/test_web_frontend.py 的注释），
+# 浏览器连不上，ICE 永远停在 new，页面表现为「入会成功但没有任何画面」。
+# externIP must be set explicitly. Without it the media plane derives the candidate
+# from a local interface and, on loopback, produces an invalid address such as
+# 1.0.0.127 (measured). The browser cannot reach it, ICE stays in "new", and the page
+# shows "joined successfully but nothing arrives".
+externIP=127.0.0.1
+# SRT 的默认端口是 9000。不改它的话，机器上只要有别的东西占了 9000，媒体面就会
+# 「Listen on :: 9000 failed」然后整个退出，而失败发生在测试看不到的地方：入会请求
+# 得到的是 connection refused。
+# SRT's default port is 9000. Left alone, anything else on the machine holding 9000 makes
+# the media plane fail with "Listen on :: 9000 failed" and exit, and the failure lands
+# where the test cannot see it: the join request comes back as connection refused.
+[srt]
+port={srt_port}
+[rtp_proxy]
+port={rtp_proxy_port}
+"""
+
+# 信令服务的配置。信令服务只从 ini 读配置（ADR-0006），所以这里写的是 ini 而不是
+# 命令行参数。相对路径按可执行文件所在目录解析，所以这里全给绝对路径。
+# The Signaling Service's configuration. It reads an ini file only (ADR-0006), so this is
+# an ini and not a row of command-line flags. Relative paths resolve against the
+# executable's directory, so everything here is absolute.
+SIGNALING_CONFIG = """[http]
+addr={addr}
+ssl_addr=
+ssl_pem=
+
+[signaling]
+www={www}
+max_peers={max_peers}
+room_password={room_password}
+read_timeout_sec=75
+
+[media]
+url={media_url}
+secret=e2e
+
+[log]
+level=1
+dir={log_dir}
+max_day=7
+max_count=100
+max_file_size=256
+"""
+
+
+class Stack:
+    """A real MediaServer plus a real Signaling Service, wired together."""
+
+    def __init__(self, media_binary, signaling_binary, work, max_peers=MAX_PEERS):
+        self.work = work
+        # 满员测试要 9 个座位，而普通用例只需 2 个。做成参数而不是另一个 Stack 子类：
+        # 两者除这一个数之外完全相同，重复一份启动逻辑只会让以后改配置漏掉一处。
+        # The full-room test needs nine Seats while the ordinary cases need two. A parameter
+        # rather than a Stack subclass: the two differ only in this number, and duplicating the
+        # startup logic would mean a future config change misses one copy.
+        self.max_peers = max_peers
+        self.media_port = free_port()
+        self.rtsp_port = free_port()
+        self.rtmp_port = free_port()
+        self.rtc_port = free_port()
+        self.rtc_tcp_port = free_port()
+        self.srt_port = free_port()
+        self.rtp_proxy_port = free_port()
+        self.signal_port = free_port()
+        self.hook_base = "http://127.0.0.1:%d" % self.signal_port
+        self.media_binary = media_binary
+        self.signaling_binary = signaling_binary
+        self.media = None
+        self.signaling = None
+
+    def __enter__(self):
+        cfg = MEDIA_CONFIG.format(
+            http_port=self.media_port,
+            rtsp_port=self.rtsp_port,
+            rtmp_port=self.rtmp_port,
+            rtc_port=self.rtc_port,
+            rtc_tcp_port=self.rtc_tcp_port,
+            srt_port=self.srt_port,
+            rtp_proxy_port=self.rtp_proxy_port,
+            hook=self.hook_base,
+        )
+        cfg_path = self.work / "config.ini"
+        cfg_path.write_text(cfg)
+
+        media_log = open(self.work / "media.log", "w")
+        self.media = subprocess.Popen(
+            [self.media_binary, "-c", str(cfg_path), "-t", "2"],
+            cwd=str(self.work), stdout=media_log, stderr=media_log)
+        self._media_log = media_log
+
+        if not wait_http("http://127.0.0.1:%d/index/api/getServerConfig?secret=e2e" % self.media_port):
+            raise RuntimeError("MediaServer did not start; see %s" % (self.work / "media.log"))
+
+        signal_log = open(self.work / "signaling.log", "w")
+        # 信令服务只从 ini 读配置（ADR-0006），启动参数只剩 -c。所以这里写一份
+        # sigConf.ini，而不是往命令行上塞一串 flag——那条路已经没有了。
+        # The Signaling Service reads its configuration from an ini file only (ADR-0006) and
+        # its only flag is -c. So this writes a sigConf.ini rather than passing a row of
+        # flags: that path no longer exists.
+        signal_cfg = self.work / "sigConf.ini"
+        signal_cfg.write_text(SIGNALING_CONFIG.format(
+            addr="127.0.0.1:%d" % self.signal_port,
+            media_url="http://127.0.0.1:%d" % self.media_port,
+            max_peers=str(self.max_peers),
+            # Not the join token. The ini key must not gate; the Room password
+            # is the token the creating Member sends.
+            room_password="not-the-token",
+            www=str(ROOT / "www" / "webrtc_sfu"),
+            log_dir=str(self.work / "log" / "sfu"),
+        ))
+        self.signaling = subprocess.Popen(
+            [self.signaling_binary, "-c", str(signal_cfg)],
+            cwd=str(ROOT), stdout=signal_log, stderr=signal_log)
+        self._signal_log = signal_log
+
+        if not wait_http("http://127.0.0.1:%d/" % self.signal_port):
+            raise RuntimeError("Signaling Service did not start; see %s" % (self.work / "signaling.log"))
+
+        return self
+
+    @property
+    def page_url(self):
+        return "http://127.0.0.1:%d/" % self.signal_port
+
+    def __exit__(self, *exc):
+        for proc in (self.signaling, self.media):
+            if proc is None:
+                continue
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        self._signal_log.close()
+        self._media_log.close()
+        return False
+
+    def dump_logs(self):
+        for name in ("media.log", "signaling.log"):
+            path = self.work / name
+            if path.exists():
+                print("--- %s ---" % name, flush=True)
+                print(path.read_text(errors="replace")[-8000:], flush=True)
+
+
+async def fill_join_form(page, room, user, token):
+    await page.fill("#join-room", room)
+    await page.fill("#join-user", user)
+    await page.fill("#join-token", token)
+
+
+async def test_wrong_password_stays_on_join_screen(page, stack, context, _browser):
+    """Assertion 1: a wrong password stops on the join screen with the matching text.
+
+    The point is that it does *not* enter the meeting screen. A rejection that
+    swapped screens and then bounced back would still be a bug the user sees as a
+    flicker, so the meeting screen is asserted hidden, not merely left.
+
+    A wrong token only exists once someone has created the Room. The holder stays
+    in the meeting so this attempt is a join, not a create with a different password.
+    """
+    holder = await context.new_page()
+    await holder.goto(stack.page_url)
+    await holder.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(holder, ROOM_ID, USER_ID + "-hold", ROOM_PASSWORD)
+    await holder.click("#join-submit")
+    await holder.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, USER_ID, WRONG_PASSWORD)
+    await page.click("#join-submit")
+
+    await page.wait_for_function(
+        "() => document.querySelector('#join-status').textContent.includes('口令')",
+        timeout=20000)
+    status = await page.text_content("#join-status")
+    assert "口令" in status, "expected a password message, got %r" % status
+
+    assert await page.is_hidden("#meeting-screen"), \
+        "a rejected join must not reveal the meeting screen"
+    assert await page.is_visible("#join-screen"), \
+        "a rejected join must stay on the join screen"
+
+    # The token field is cleared on failure? Not asserted: the requirement does not
+    # say so, and a test that pins unspecified behaviour makes the next change
+    # harder for no gain.
+    print("ok wrong password stays on the join screen with %r" % status, flush=True)
+
+
+async def test_host_record_hooks(page, stack):
+    """The host-record hooks are part of the browser seam.
+
+    Password eye, one-click invite, and the Host-muted tip are observable
+    through __sfuTestJoinForm, __sfuTestInvite, and __sfuTestHostMute.
+    """
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+
+    form = await page.evaluate("() => window.__sfuTestJoinForm()")
+    assert form["tokenType"] == "password", form
+    assert form["tokenPlaceholder"] == "字母或数字", form
+    assert form["tokenShown"] is False, form
+    assert form["inviteOnJoin"] is False, form
+    assert form["submitText"] == "加入会议", form
+
+    await page.click("#join-token-eye")
+    shown = await page.evaluate("() => window.__sfuTestJoinForm()")
+    assert shown["tokenShown"] is True, shown
+    assert shown["tokenType"] == "text", shown
+
+    room = "e2e-hooks"
+    user = "e2e-hooks"
+    token = "hookpass1"
+    await fill_join_form(page, room, user, token)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_selector(".host-badge", timeout=30000)
+    badges = await page.eval_on_selector_all(
+        ".host-badge", "els => els.map(e => e.textContent)")
+    assert badges and all(text == "主持" for text in badges), badges
+
+    await page.click("#btn-invite")
+    await page.wait_for_function(
+        "() => { const h = window.__sfuTestInvite(); return !!(h && h.url && h.toast); }",
+        timeout=5000)
+    invite = await page.evaluate("() => window.__sfuTestInvite()")
+    assert invite["popover"] is False, invite
+    assert ("room=" + room) in invite["url"], invite
+    assert token in invite["url"], invite
+    assert "邀请链接已复制" in invite["toast"], invite
+
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+    probe = await page.evaluate(
+        "() => window.__sfuTestHostMute({action:'apply', audio:true, video:false})")
+    assert probe["tipVisible"] is True, probe
+    assert probe["tipText"].startswith("Host 已禁止你的麦克风"), probe
+    assert "主持人" not in probe["tipText"], probe
+    assert probe["hostMutedAudio"] is True, probe
+    assert probe["invitePopover"] is False, probe
+
+    dismissed = await page.evaluate("() => window.__sfuTestHostMute({action:'dismiss'})")
+    assert dismissed["tipVisible"] is False, dismissed
+    assert dismissed["tipText"] == "", dismissed
+    print("ok host-record hooks", flush=True)
+
+
+async def test_correct_password_enters_with_one_local_preview(page, stack):
+    """Assertion 2: a correct password enters the meeting screen with exactly one
+    local preview video element."""
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, USER_ID + "-2", ROOM_PASSWORD)
+    await page.click("#join-submit")
+
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # The local preview is rendered before the offer, so its presence proves the
+    # media capture path ran; one element proves it did not run twice.
+    await page.wait_for_selector(".tile[data-mid='local'] video", timeout=30000)
+
+    local_tiles = await page.eval_on_selector_all(
+        ".tile[data-mid='local']", "els => els.length")
+    assert local_tiles == 1, "expected exactly one local preview, got %d" % local_tiles
+
+    local_videos = await page.eval_on_selector_all(
+        ".tile[data-mid='local'] video", "els => els.length")
+    assert local_videos == 1, "expected exactly one local video element, got %d" % local_videos
+
+    # A muted local preview is not optional: an unmuted one feeds the microphone back
+    # into the speakers, which is the single most common way this page becomes
+    # unusable.
+    muted = await page.evaluate(
+        "() => document.querySelector(\".tile[data-mid='local'] video\").muted")
+    assert muted is True, "the local preview must be muted"
+
+    # The room and user names in the top bar prove join_accept was applied, not just
+    # that the screen was unhidden.
+    room_shown = await page.text_content("#meeting-room-name")
+    assert room_shown == ROOM_ID, "expected room %r, got %r" % (ROOM_ID, room_shown)
+
+    # Exactly one negotiation for the whole meeting. This is the constraint the whole
+    # design rests on: if the page ever renegotiates, a Seat swap stops being a
+    # srcObject change and starts being a renegotiation, which the media plane cannot
+    # do mid-conference.
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "expected exactly 1 negotiation, got %r" % count
+
+    # The offer the browser produced must carry the Layout's mids in order plus one
+    # application m-line. The server lints this, so asserting it here names the
+    # contract at the place it is created rather than at the place it is rejected.
+    info = await page.evaluate("() => window.__sfuTrackInfo")
+    assert info["offerMids"] == ["0", "1", "2", "3"], \
+        "unexpected Layout mids: %r" % (info["offerMids"],)
+
+    # A vacant Seat must not produce a tile at all. Seat tiles are keyed by seat_id,
+    # never by mid, so this selector also asserts the key change.
+    # A vacant Seat fires ontrack too; without the seat_update gate it produced tiles.
+    visible_remote = await page.eval_on_selector_all(
+        ".tile[data-seat-id]", "els => els.length")
+    assert visible_remote == 0, \
+        "a vacant Seat must not show a tile, %d did" % visible_remote
+
+    print("ok joined with exactly one muted local preview and one negotiation", flush=True)
+
+
+async def test_no_media_permission_still_joins(page, stack):
+    """The listen-only branch: with capture blocked the join must still complete.
+
+    The ticket requires that a denied camera or microphone still admits the Member
+    and says so, rather than failing the join. The page reports it in the top bar.
+    """
+    await page.context.clear_permissions()
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => Promise.reject("
+        "new DOMException('denied', 'NotAllowedError'));")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, USER_ID + "-3", ROOM_PASSWORD)
+    await page.click("#join-submit")
+
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    fallback = await page.text_content("#meeting-fallback")
+    assert "只听" in fallback or "不可用" in fallback, \
+        "expected a listen-only notice, got %r" % fallback
+    print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
+
+
+async def join_as(page, stack, user_id):
+    """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
+
+    The meeting screen unhides as soon as join_accept arrives, before startMeeting has
+    finished: capture and the offer happen after it. So waiting on the screen alone
+    returns while the Layout may still be unset, and an assertion that reads Layout
+    state races the capture. That is what produced a null seat id in an earlier
+    revision of these tests.
+    """
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # The offer is the last thing startMeeting does before waiting for the answer, so
+    # the negotiation counter is the readiness signal that does not depend on media
+    # flowing.
+    await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
+
+
+async def await_first_layout(page):
+    """Wait until the first seat_update has been rendered.
+
+    join_as returns when the offer is out, which is before the answer and the
+    media-plane bind, so the first real seat_update lands tens of milliseconds
+    later. Reading layout state before it lands sees the entering overlay —
+    measured to lose every run on a slow loopback (WSL2) and to race even where
+    it is fast. The negotiation counter is deliberately NOT this signal: it is
+    the "does not depend on media flowing" signal.
+    """
+    await page.wait_for_function(
+        "() => window.__sfuTestView() && window.__sfuTestView().gridHidden === false",
+        timeout=10000)
+
+
+async def join_without_media(page, stack, user_id):
+    """Join with no camera and no microphone, so nothing is on the uplink.
+
+    The page must be told before it loads: captureLocalMedia runs during startMeeting, so
+    overriding getUserMedia after navigation is too late. An init script is the only hook
+    that runs first.
+
+    Both devices must fail for this path to trigger. Denying just video makes
+    captureLocalMedia fall back to audio-only, which is a different case (chat works there,
+    since one RTP stream exists). Rejecting everything is what leaves media.stream null and
+    the uplink silent.
+
+    The rejection reason has to look like a real denial — NotFoundError, which is what a
+    machine with no devices reports — because the fallback chain catches every error and
+    retries with narrower constraints, and a generic Error would still end in the same place
+    but would not be what a user without hardware sees.
+    """
+    await page.add_init_script("""
+      navigator.mediaDevices.getUserMedia = function () {
+        return Promise.reject(new DOMException('no devices', 'NotFoundError'));
+      };
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
+
+
+async def seat_tiles(page):
+    """The remote tiles currently shown, as {seat_id: {name, has_picture}}.
+
+    has_picture is whether a video element is visible, which is the page's own answer
+    to "am I showing a picture or a placeholder" — asserting a computed style instead
+    would test the CSS rather than the decision.
+
+    The lookup is document-wide, not scoped to #grid: with exactly two people the layout
+    is one big window plus one corner window, so the remote tile is not in the grid at
+    all. "Where the tile sits" is asserted separately, through __sfuTestView()'s
+    gridIDs / stageIDs / stripIDs.
+    """
+    return await page.evaluate("""() => {
+      const out = {};
+      document.querySelectorAll('.tile[data-seat-id]').forEach(t => {
+        const v = t.querySelector('video');
+        const ph = t.querySelector('.tile-placeholder');
+        const name = t.querySelector('.tile-name');
+        out[t.dataset.seatId] = {
+          name: name ? name.textContent : null,
+          has_picture: !!(v && !v.hidden),
+          has_placeholder: !!(ph && !ph.hidden),
+          hint: (t.querySelector('.tile-hint') || {}).textContent || '',
+        };
+      });
+      return out;
+    }""")
+
+
+async def test_second_joiner_appears_on_first(page, stack, context, browser):
+    """Assertion: after a second browser joins, the first gains one tile with the
+    other's name, and before that other publishes it shows a placeholder, not a black
+    box."""
+    await join_as(page, stack, USER_ID + "-a")
+
+    # Alone in the Room: no remote tile at all. This is the state a vacant Seat must
+    # not pollute.
+    tiles = await seat_tiles(page)
+    assert tiles == {}, "solo member should have no remote tiles, got %r" % (tiles,)
+
+    other_ctx = await browser.new_context()
+    try:
+        other = await other_ctx.new_page()
+        await join_as(other, stack, USER_ID + "-b")
+
+        # The first browser learns about the newcomer from seat_update, not from media.
+        await page.wait_for_function(
+            "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
+            timeout=20000)
+
+        tiles = await seat_tiles(page)
+        assert len(tiles) == 1, "expected 1 remote tile, got %r" % (tiles,)
+        seat = list(tiles.values())[0]
+        assert seat["name"] == USER_ID + "-b", \
+            "expected the newcomer's name, got %r" % (seat["name"],)
+
+        # 窗格存在还不够，它得被摆在某个容器里。存在性按文档范围查（两个人时窗格不在
+        # 网格里），位置由视图钩子说。
+        # Existence is not enough: the tile has to be laid out somewhere. Existence is
+        # looked up document-wide (with two people the tile is not in the grid); where it
+        # sits is what the view hook reports.
+        view = await layout_view(page)
+        placed = set(view["gridIDs"]) | set(view["stageIDs"]) | set(view["stripIDs"])
+        assert placed, "the newcomer must be laid out somewhere: %r" % (view,)
+        assert len(placed) == 2, \
+            "the newcomer and the local preview must both be on screen: %r" % (view,)
+
+        # A placeholder rather than a black box while the source has not registered or
+        # no video has arrived. Either the hint says so or the placeholder is visible.
+        assert seat["has_placeholder"] or seat["hint"] == "接入中", \
+            "a member with no picture yet must show a placeholder, got %r" % (seat,)
+
+        print("ok second joiner appears on the first with a placeholder", flush=True)
+
+        # And symmetrically: the newcomer sees the first member.
+        await other.wait_for_function(
+            "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
+            timeout=20000)
+        other_tiles = await seat_tiles(other)
+        assert list(other_tiles.values())[0]["name"] == USER_ID + "-a", \
+            "the newcomer should see the first member, got %r" % (other_tiles,)
+        print("ok first member appears on the second", flush=True)
+    finally:
+        await other_ctx.close()
+
+
+async def test_departure_removes_tile(page, stack, context, browser):
+    """Assertion: when one side leaves, the other loses exactly that tile."""
+    await join_as(page, stack, USER_ID + "-c")
+
+    other_ctx = await browser.new_context()
+    other = await other_ctx.new_page()
+    await join_as(other, stack, USER_ID + "-d")
+
+    await page.wait_for_function(
+        "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
+        timeout=20000)
+
+    # Close the second browser's context: the WebSocket dies without a leave frame,
+    # which exercises the same cleanup path a crashed tab does.
+    await other_ctx.close()
+
+    await page.wait_for_function(
+        "() => document.querySelectorAll('.tile[data-seat-id]').length === 0",
+        timeout=20000)
+    tiles = await seat_tiles(page)
+    assert tiles == {}, "expected no remote tiles after departure, got %r" % (tiles,)
+    print("ok departure removes the tile", flush=True)
+
+
+async def test_repeated_seat_update_is_idempotent(page, stack):
+    """Assertion: the same seat_update twice must not duplicate tiles.
+
+    seat_update is a whole-Room snapshot, and a duplicated delivery is possible (a
+    takeover pushes a table, then the media plane's resolved flip pushes another).
+    Rendering toward a target set rather than appending is what makes this safe, so it
+    is asserted directly by replaying a frame through the page's own handler.
+    """
+    await join_as(page, stack, USER_ID + "-e")
+
+    count = await page.evaluate("""() => {
+      const seats = [{seat_id: '1', user_id: 'ghost', stream: 'ghost', resolved: false}];
+      window.__sfuTestSeatUpdate(seats);
+      const first = document.querySelectorAll('.tile[data-seat-id]').length;
+      window.__sfuTestSeatUpdate(seats);
+      const second = document.querySelectorAll('.tile[data-seat-id]').length;
+      /* 同一份快照重放两次之后，占位与名字不应变化。 */
+      const name = document.querySelector('.tile[data-seat-id] .tile-name');
+      return { first, second, name: name ? name.textContent : null };
+    }""")
+    assert count["first"] == 1, "replaying a seat_update should create one tile, got %r" % count
+    assert count["second"] == 1, "a repeated seat_update must not duplicate tiles, got %r" % count
+    assert count["name"] == "ghost", "expected the replay's name, got %r" % count["name"]
+    print("ok repeated seat_update is idempotent", flush=True)
+
+
+async def test_resolution_flip_toggles_placeholder(page, stack):
+    """Assertion: a Seat going resolved then unresolved toggles between picture and
+    placeholder, and never leaves a frozen frame behind.
+
+    This one needs a picture to exist before it can assert one is cleared, so the
+    remote stream is faked: the page's own camera is handed in as the downlink stream
+    for that mid. Media delivery is not what is under test here — the placeholder
+    decision is — and faking the stream is what makes the "frozen frame" branch
+    observable at all in an environment where ICE cannot complete.
+    """
+    await join_as(page, stack, USER_ID + "-f")
+
+    # 这个测试只测渲染，不测信令。断开 WebSocket 之后服务端不会再推真实的 seat_update
+    # 把伪造的座位表覆盖掉——否则断言会与一个仍在运行的推送流竞争（实测 1/3 概率失败）。
+    # This test covers rendering only, not signaling. Closing the WebSocket stops the
+    # server from pushing real seat_updates over the fabricated table, which otherwise
+    # races the assertion (measured: 1 in 3 runs failed).
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+
+    result = await page.evaluate("""async () => {
+      /* 座位号不能写死：Locale 里只有「除本人外」的座位，本人那一号不存在。写死 1 时
+         若本人正好坐 1 号，bySeat 里就没有这一项，断言会静默退化成对空窗格的检查
+         （第一版正是如此）。从 Layout 取一个真实存在的下行座位。
+         The seat number must not be hard-coded: a Layout only carries Seats other than
+         the recipient's own, so "1" is absent whenever the recipient holds Seat 1. With
+         a hard-coded 1 the bySeat entry is missing and the assertion silently degrades
+         into checking an empty tile (the first version did exactly that). Take a real
+         downlink Seat from the Layout. */
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
+      const waitTile = async () => {
+        for (let i = 0; i < 100; i++) {
+          if (tile()) return true;
+          await new Promise(r => setTimeout(r, 20));
+        }
+        return false;
+      };
+
+      /* 先建窗格，再挂流：挂流要落到已存在的窗格上，顺序反了 attachStreamToSeat
+         会因为没有窗格而静默返回。
+         Tile first, stream second: attaching needs an existing tile, and the reverse
+         order makes attachStreamToSeat return silently. */
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: true}]);
+      if (!await waitTile()) return { error: 'tile never appeared for seat ' + seatID };
+      /* 不能假设此刻还没有流：ontrack 在入会协商时就已触发，空座位的下行 m-line 同样
+         会给出 track，所以窗格可能已经有画面。本节只观察「有流时的两种 resolved」，
+         「没流时的占位」由下面的 unresolved 分支覆盖。
+         Do not assume there is no stream yet: ontrack fires during join negotiation for
+         every downlink m-line, vacant or not, so the tile may already have a picture.
+         This section observes both resolved states with a stream present; the
+         no-stream placeholder is covered by the unresolved branch below. */
+      const mid = window.__sfuTestSeatVideoMid(seatID);      /* 用 canvas 造一条一定有 video track 的流。不能指望 getUserMedia：无摄像头的
+         环境里它可能返回没有视频轨的流，那样 hasVideo 为假，断言就测不到「有画面」
+         这一侧。
+         A canvas stream guarantees a video track. getUserMedia cannot be relied on: on a
+         machine with no camera it can return a stream without a video track, which makes
+         hasVideo false and leaves the "picture is shown" branch untested. */
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 64, 48);
+      const cam = canvas.captureStream(5);
+      window.__sfuTestRemoteStream(mid, cam);
+      await new Promise(r => setTimeout(r, 300));
+
+      const afterResolved = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+      };
+
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: false}]);
+      await new Promise(r => setTimeout(r, 100));
+      const afterUnresolved = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+      };
+      return { seatID, mid, afterResolved, afterUnresolved };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["mid"] is not None, \
+        "the Layout must map seat %r to a video mid: %r" % (result["seatID"], result)
+    # With a real video track attached, resolved must show the picture.
+    assert result["afterResolved"]["video_hidden"] is False, \
+        "a resolved Seat with a video track must show it, got %r" % (result,)
+    assert result["afterResolved"]["placeholder_hidden"] is True, \
+        "a resolved Seat must hide its placeholder, got %r" % (result,)
+    assert result["afterResolved"]["hint"] == "", \
+        "a resolved Seat must drop the connecting hint, got %r" % (result,)
+
+    # 53fb7074 的拍板：有轨时画面显隐只看 srcObject，不看 resolved——入会/换源的缝上
+    # resolved 会短暂翻假，此时藏画就是用户看到的「闪一下 → 黑屏 → 再出画」。所以
+    # unresolved 翻转**不得**拽走正在播的画面；「没轨时的占位」由
+    # test_resolved_without_video_keeps_placeholder 覆盖。
+    # The 53fb7074 call: with a track attached, visibility follows srcObject alone, not
+    # resolved — resolved briefly flips false on the join/re-source seam, and hiding the
+    # picture there is the flash -> black -> picture the user sees. An unresolved flip
+    # must therefore NOT yank a playing picture; the no-track placeholder is covered by
+    # test_resolved_without_video_keeps_placeholder.
+    assert result["afterUnresolved"]["video_hidden"] is False, \
+        "an unresolved flip must not yank a playing picture, got %r" % (result,)
+    assert result["afterUnresolved"]["placeholder_hidden"] is True, \
+        "the placeholder stays hidden while the picture plays, got %r" % (result,)
+    assert result["afterUnresolved"]["hint"] == "", \
+        "the hint stays empty while the picture plays, got %r" % (result,)
+
+    print("ok a resolution flip keeps a playing picture on the seam", flush=True)
+
+
+async def test_resolved_without_video_keeps_placeholder(page, stack):
+    """Assertion: a resolved Seat whose stream has no video track keeps the placeholder
+    and says it is waiting, rather than showing an empty element.
+
+    This is the state a member sits in between "the media plane registered my source"
+    and "my first video frame arrived", and also the state of a member publishing audio
+    only. Rendering a black rectangle here is the failure mode ticket 05 names.
+    """
+    await join_as(page, stack, USER_ID + "-g")
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+
+    result = await page.evaluate("""async () => {
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
+
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'erin', stream: 'erin', resolved: true}]);
+      for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
+      if (!tile()) return { error: 'tile never appeared' };
+
+      /* 用一条只有音频轨的流冒充该座位的下行流：这正是「已注册但没有画面」的形状。
+         Install a stream with only an audio track: that is exactly the shape of
+         "registered but no picture to show". */
+      const ac = new AudioContext();
+      const dest = ac.createMediaStreamDestination();
+      const osc = ac.createOscillator();
+      osc.connect(dest);
+      osc.start();
+      window.__sfuTestRemoteStream(window.__sfuTestSeatVideoMid(seatID), dest.stream);
+      await new Promise(r => setTimeout(r, 200));
+
+      return {
+        seatID,
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+      };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["video_hidden"] is True, \
+        "a stream with no video track must not show a video element, got %r" % (result,)
+    assert result["placeholder_hidden"] is False, \
+        "a resolved Seat with no picture must keep its placeholder, got %r" % (result,)
+    assert result["hint"] == "等待画面", \
+        "a resolved Seat with no picture must say it is waiting, got %r" % (result,)
+    print("ok resolved without a video track keeps the placeholder", flush=True)
+
+
+async def test_video_muted_keeps_placeholder_with_track(page, stack):
+    """Assertion: a resolved Seat with a live video track still shows the placeholder
+    when that occupant reports video_muted.
+
+    Host-muted keeps a black (or live) track on the wire so the last frame does not
+    freeze under the hood; the Tile must hide that track and show the avatar.
+    """
+    await join_as(page, stack, USER_ID + "-vm")
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+
+    result = await page.evaluate("""async () => {
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
+
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'vera', stream: 'vera', resolved: true}]);
+      for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
+      if (!tile()) return { error: 'tile never appeared' };
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 64, 48);
+      window.__sfuTestRemoteStream(window.__sfuTestSeatVideoMid(seatID), canvas.captureStream(5));
+      await new Promise(r => setTimeout(r, 300));
+
+      const before = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+      };
+
+      window.__sfuTestReceiveState({
+        kind: 'state', from: 'vera', audio_muted: false, video_muted: true,
+      });
+      await new Promise(r => setTimeout(r, 50));
+
+      const afterMuted = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        hint: tile().querySelector('.tile-hint').textContent,
+        rail: (tile().querySelector('.tile-mute-video') || {}).getAttribute('aria-label'),
+      };
+
+      window.__sfuTestReceiveState({
+        kind: 'state', from: 'vera', audio_muted: false, video_muted: false,
+      });
+      await new Promise(r => setTimeout(r, 50));
+
+      const afterUnmuted = {
+        video_hidden: tile().querySelector('video').hidden,
+        placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
+        rail: (tile().querySelector('.tile-mute-video') || {}).getAttribute('aria-label'),
+      };
+
+      return { seatID, before, afterMuted, afterUnmuted };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["before"]["video_hidden"] is False, \
+        "a live track must show before mute: %r" % (result,)
+    assert result["before"]["placeholder_hidden"] is True, \
+        "placeholder must hide before mute: %r" % (result,)
+    assert result["afterMuted"]["video_hidden"] is True, \
+        "video_muted must hide the picture even with a track: %r" % (result,)
+    assert result["afterMuted"]["placeholder_hidden"] is False, \
+        "video_muted must show the placeholder: %r" % (result,)
+    assert result["afterMuted"]["hint"] != "等待画面", \
+        "camera-off must not read as waiting for a picture: %r" % (result,)
+    assert result["afterMuted"]["rail"] == "恢复摄", \
+        "rail label must flip to restore when off: %r" % (result,)
+    assert result["afterUnmuted"]["video_hidden"] is False, \
+        "clearing video_muted must show the picture again: %r" % (result,)
+    assert result["afterUnmuted"]["placeholder_hidden"] is True, \
+        "clearing video_muted must hide the placeholder: %r" % (result,)
+    assert result["afterUnmuted"]["rail"] == "禁摄", \
+        "rail label must flip back to forbid when on: %r" % (result,)
+    print("ok video_muted keeps the placeholder while a track is attached", flush=True)
+
+
+async def test_media_rail_icons_follow_mute_state(page, stack):
+    """Assertion: mute/camera rail icons follow state (slash when off), not the
+    click-preview action glyph."""
+    await join_as(page, stack, USER_ID + "-ri")
+    await page.evaluate("() => window.__sfuTestDisconnect()")
+
+    result = await page.evaluate("""async () => {
+      const seatID = window.__sfuTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
+      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'rita', stream: 'rita', resolved: true}]);
+      for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
+      if (!tile()) return { error: 'tile never appeared' };
+
+      /* micOff uses "m2 2 20 20"; camOff uses "M2 2l20 20". Both are the slash. */
+      const slash = (btn) => !!(btn && /m2 2 20 20|M2 2l20 20/i.test(btn.innerHTML));
+      const audio = () => tile().querySelector('.tile-mute-audio');
+      const video = () => tile().querySelector('.tile-mute-video');
+
+      const onState = {
+        audioSlash: slash(audio()),
+        videoSlash: slash(video()),
+        audioLabel: audio().getAttribute('aria-label'),
+        videoLabel: video().getAttribute('aria-label'),
+      };
+
+      window.__sfuTestReceiveState({
+        kind: 'state', from: 'rita', audio_muted: true, video_muted: true,
+      });
+      const offState = {
+        audioSlash: slash(audio()),
+        videoSlash: slash(video()),
+        audioLabel: audio().getAttribute('aria-label'),
+        videoLabel: video().getAttribute('aria-label'),
+      };
+      return { onState, offState };
+    }""")
+
+    assert result.get("error") is None, "test setup failed: %r" % (result,)
+    assert result["onState"]["audioSlash"] is False, \
+        "open mic must not show a slash: %r" % (result,)
+    assert result["onState"]["videoSlash"] is False, \
+        "open camera must not show a slash: %r" % (result,)
+    assert result["onState"]["audioLabel"] == "禁麦", result
+    assert result["onState"]["videoLabel"] == "禁摄", result
+    assert result["offState"]["audioSlash"] is True, \
+        "muted mic must show a slash: %r" % (result,)
+    assert result["offState"]["videoSlash"] is True, \
+        "muted camera must show a slash: %r" % (result,)
+    assert result["offState"]["audioLabel"] == "恢复麦", result
+    assert result["offState"]["videoLabel"] == "恢复摄", result
+    print("ok media rail icons follow mute state", flush=True)
+
+
+async def test_host_mute_camera_does_not_blank_other_tiles(page, stack, context, browser):
+    """Assertion: Host-muting one Member's camera must not blacken another Member's Tile.
+
+    BUNDLE often shares event.streams[0] across mids. Binding that bag and taking
+    getVideoTracks()[0] makes every Tile play the first video track; when that
+    Member is Host-muted to a 160x90 black canvas, siblings go black too while the
+    sidebar still says their camera is on.
+    """
+    room_user = USER_ID + "-iso"
+    await join_as(page, stack, room_user + "1")
+
+    ctx2 = await browser.new_context()
+    ctx3 = await browser.new_context()
+    try:
+        p2 = await ctx2.new_page()
+        p3 = await ctx3.new_page()
+        await join_as(p2, stack, room_user + "2")
+        await join_as(p3, stack, room_user + "3")
+
+        name2 = room_user + "2"
+        name3 = room_user + "3"
+        for _ in range(50):
+            names = await page.evaluate(
+                """() => [...document.querySelectorAll('.tile[data-seat-id] .tile-name')]
+                   .map(n => n.textContent)""")
+            if name2 in names and name3 in names:
+                break
+            await asyncio.sleep(0.2)
+        else:
+            raise AssertionError("remotes never appeared on the Host")
+
+        async def tile_probe():
+            return await page.evaluate("""(names) => {
+              const [n2, n3] = names;
+              const read = (name) => {
+                const t = [...document.querySelectorAll('.tile[data-seat-id]')].find(
+                  el => (el.querySelector('.tile-name') || {}).textContent === name);
+                if (!t) return null;
+                const v = t.querySelector('video');
+                const ph = t.querySelector('.tile-placeholder');
+                const cam = t.querySelector('.tile-mute-video');
+                const tr = v && v.srcObject && v.srcObject.getVideoTracks
+                  ? v.srcObject.getVideoTracks()[0] : null;
+                let luma = null;
+                if (v && !v.hidden && v.videoWidth) {
+                  try {
+                    const c = document.createElement('canvas');
+                    c.width = 16; c.height = 16;
+                    const g = c.getContext('2d');
+                    g.drawImage(v, 0, 0, 16, 16);
+                    const d = g.getImageData(0, 0, 16, 16).data;
+                    let s = 0;
+                    for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+                    luma = s / (16 * 16 * 3);
+                  } catch (err) { luma = null; }
+                }
+                return {
+                  has_picture: !!(v && !v.hidden),
+                  ph_hidden: !!(ph && ph.hidden),
+                  cam: cam ? cam.getAttribute('aria-label') : null,
+                  trackId: tr ? tr.id : null,
+                  wh: v ? [v.videoWidth, v.videoHeight] : null,
+                  luma: luma,
+                };
+              };
+              const people = window.__sfuTestSidebar ? window.__sfuTestSidebar() : null;
+              return { t2: read(n2), t3: read(n3), people };
+            }""", [name2, name3])
+
+        before = None
+        for _ in range(40):
+            before = await tile_probe()
+            if (before["t2"] and before["t2"]["has_picture"] and
+                    before["t3"] and before["t3"]["has_picture"] and
+                    before["t2"]["trackId"] and before["t3"]["trackId"]):
+                break
+            await asyncio.sleep(0.25)
+        assert before and before["t2"]["has_picture"] and before["t3"]["has_picture"], \
+            "both remotes need a picture before mute: %r" % (before,)
+        assert before["t2"]["trackId"] != before["t3"]["trackId"], \
+            "each Seat Tile must already own a distinct video track: %r" % (before,)
+
+        clicked = await page.evaluate("""(name) => {
+          const tile = [...document.querySelectorAll('.tile[data-seat-id]')].find(
+            el => (el.querySelector('.tile-name') || {}).textContent === name);
+          if (!tile) return { ok: false };
+          const rail = tile.querySelector('.tile-rail');
+          if (rail) rail.hidden = false;
+          const btn = tile.querySelector('.tile-mute-video');
+          btn.click();
+          return { ok: true, userId: btn.dataset.userId };
+        }""", name2)
+        assert clicked.get("ok"), "failed to click 禁摄 on %s" % name2
+
+        after = None
+        for _ in range(40):
+            after = await tile_probe()
+            if after["t2"] and (not after["t2"]["has_picture"] or after["t2"]["cam"] == "恢复摄"):
+                break
+            await asyncio.sleep(0.25)
+        await asyncio.sleep(0.5)
+        after = await tile_probe()
+
+        assert after["t2"]["cam"] == "恢复摄" or not after["t2"]["has_picture"], \
+            "user2 must show camera-off UI: %r" % (after,)
+        rows = (after.get("people") or {}).get("rows") or []
+        row2 = next((r for r in rows if r.get("name") == name2), None)
+        row3 = next((r for r in rows if r.get("name") == name3), None)
+        assert row2 and row2.get("cameraOff") is True, \
+            "sidebar must mark user2 camera off: %r" % (after.get("people"),)
+        assert row3 and row3.get("cameraOff") is False, \
+            "sidebar must keep user3 camera on: %r" % (after.get("people"),)
+
+        assert after["t3"]["has_picture"] is True, \
+            "user3 Tile must keep a visible picture: %r" % (after,)
+        assert after["t3"]["cam"] == "禁摄", \
+            "user3 rail must stay 禁摄: %r" % (after,)
+        # Black canvas from Host-mute is 160x90 with near-zero luma. A live fake
+        # camera stays larger / brighter.
+        wh = after["t3"]["wh"] or [0, 0]
+        luma = after["t3"]["luma"]
+        blanked = (wh[0] <= 160 and wh[1] <= 90 and (luma is None or luma < 5))
+        assert not blanked, \
+            "user3 must not show the Host-mute black canvas: %r" % (after,)
+        assert after["t3"]["trackId"] != after["t2"]["trackId"], \
+            "user3 must not share user2's video track after mute: %r" % (after,)
+
+        print("ok host-mute camera on one Member leaves the other Tile live", flush=True)
+    finally:
+        await ctx2.close()
+        await ctx3.close()
+
+
+async def media_state(page):
+    """The media controls as the page currently presents them."""
+    return await page.evaluate("""() => {
+      const sel = document.querySelector('#select-tier');
+      const field = sel.closest('.meeting-field');
+      const local = document.querySelector('.tile[data-mid="local"]');
+      const video = local ? local.querySelector('video') : null;
+      const track = (video && video.srcObject) ? video.srcObject.getVideoTracks()[0] : null;
+      return {
+        tiers: [...sel.querySelectorAll('option')].map(o => o.value),
+        tier: sel.value,
+        tier_hidden: !!(field && field.hidden),
+        mic_text: document.querySelector('#btn-mic .meeting-btn-text').textContent,
+        mic_disabled: document.querySelector('#btn-mic').disabled,
+        cam_text: document.querySelector('#btn-cam .meeting-btn-text').textContent,
+        cam_disabled: document.querySelector('#btn-cam').disabled,
+        local_video_hidden: video ? video.hidden : null,
+        local_hint: local ? (local.querySelector('.tile-hint') || {}).textContent : null,
+        local_muted_badge: !!(local && local.querySelector('.tile-badge.muted')),
+        track_settings: track ? track.getSettings() : null,
+        toast: (() => { const t = document.querySelector('#meeting-toast');
+                        return t && !t.hidden ? t.textContent : ''; })(),
+        negotiations: window.__sfuNegotiationCount,
+      };
+    }""")
+
+
+async def test_mute_does_not_renegotiate(page, stack):
+    """Assertion: mute toggles track.enabled only — no SDP, no track removal.
+
+    If mute were implemented with removeTrack or by renegotiating, the negotiation count
+    would grow and the whole seat-swap model would break. Asserting the count is the only
+    way to see that from outside.
+    """
+    await join_as(page, stack, USER_ID + "-mic")
+    before = await media_state(page)
+    assert before["mic_disabled"] is False, "the fake device provides a microphone: %r" % (before,)
+    assert before["local_muted_badge"] is False, "should start unmuted: %r" % (before,)
+
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'true'",
+        timeout=5000)
+    muted = await media_state(page)
+
+    assert muted["mic_text"] == "已静音", "expected the muted label, got %r" % (muted,)
+    assert muted["local_muted_badge"] is True, \
+        "the local tile must show the mute badge, got %r" % (muted,)
+    assert muted["negotiations"] == 1, \
+        "muting must not renegotiate, got %r" % (muted,)
+
+    # The track is still attached, just disabled. A removed track would make the uplink
+    # m-line inactive, which is indistinguishable from a renegotiation at the media plane.
+    still_attached = await page.evaluate("""() => {
+      const v = document.querySelector('.tile[data-mid="local"] video');
+      const t = v.srcObject.getAudioTracks()[0];
+      return { exists: !!t, enabled: t ? t.enabled : null };
+    }""")
+    assert still_attached["exists"] is True, "the audio track must stay attached: %r" % (still_attached,)
+    assert still_attached["enabled"] is False, \
+        "mute must disable the track, not remove it: %r" % (still_attached,)
+
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'false'",
+        timeout=5000)
+    unmuted = await media_state(page)
+    assert unmuted["negotiations"] == 1, "unmuting must not renegotiate either: %r" % (unmuted,)
+    print("ok mute toggles the track without renegotiating", flush=True)
+
+
+async def test_camera_off_shows_placeholder(page, stack):
+    """Assertion: camera off hides the video and shows the avatar placeholder, with no
+    frozen frame and no renegotiation."""
+    await join_as(page, stack, USER_ID + "-cam")
+    before = await media_state(page)
+    assert before["local_video_hidden"] is False, "expected a visible preview: %r" % (before,)
+
+    await page.click("#btn-cam")
+    await page.wait_for_function(
+        "() => document.querySelector('.tile[data-mid=\"local\"] video').hidden === true",
+        timeout=15000)
+    off = await media_state(page)
+
+    assert off["local_video_hidden"] is True, \
+        "camera off must hide the video element, got %r" % (off,)
+    assert off["local_hint"] == "摄像头已关", \
+        "camera off must say so under the avatar, got %r" % (off,)
+    assert off["cam_text"] == "摄像头关", "expected the off label, got %r" % (off,)
+    assert off["negotiations"] == 1, \
+        "turning the camera off must not renegotiate, got %r" % (off,)
+
+    # The placeholder carries the initials, which is what makes the tile identifiable
+    # without a picture.
+    placeholder = await page.evaluate("""() => {
+      const p = document.querySelector('.tile[data-mid="local"] .tile-placeholder');
+      return { hidden: p.hidden, text: p.textContent };
+    }""")
+    assert placeholder["hidden"] is False, "the avatar must be visible: %r" % (placeholder,)
+    assert placeholder["text"] != "", "the avatar must carry initials: %r" % (placeholder,)
+
+    # 轨必须真的停掉，而不是只置 enabled=false。置 false 只是不再编码，设备仍被占用，
+    # 且「关摄像头」的语义是释放设备；只置 false 的实现能通过上面所有界面断言（实测），
+    # 因为关掉后 video 元素的 srcObject 本来就是空的。所以这里查的是页面的会话状态，
+    # 不是 DOM。
+    # The track must actually be stopped, not merely disabled. Disabling stops encoding but
+    # keeps the device open, and "camera off" means releasing it; a disable-only
+    # implementation passes every UI assertion above (measured) because the video element's
+    # srcObject is empty once the camera is off anyway. So this inspects the page's session
+    # state, not the DOM.
+    tracks_off = await page.evaluate("""() => {
+      const s = window.__sfuTestMediaState();
+      return { camOn: s.camOn, videoTrack: s.videoTrack };
+    }""")
+    assert tracks_off["camOn"] is False, "camera must be off: %r" % (tracks_off,)
+    assert tracks_off["videoTrack"] in (None, "ended"), \
+        "camera off must stop (not just disable) the video track, got %r" % (tracks_off,)
+
+    await page.click("#btn-cam")
+    await page.wait_for_function(
+        "() => document.querySelector('.tile[data-mid=\"local\"] video').hidden === false",
+        timeout=20000)
+    back = await media_state(page)
+    assert back["negotiations"] == 1, "re-opening the camera must not renegotiate: %r" % (back,)
+    assert back["local_hint"] == "", "the hint must clear once the picture is back: %r" % (back,)
+    print("ok camera off shows the avatar placeholder without renegotiating", flush=True)
+
+
+async def test_tier_switch_delivers_the_tier(page, stack):
+    """Assertion: switching tiers changes the delivered long edge and never renegotiates.
+
+    The long edge is read from the live track's settings, which is what actually reaches
+    the encoder — asserting the select's value would only prove the UI moved.
+    """
+    await join_as(page, stack, USER_ID + "-tier")
+    state = await media_state(page)
+    assert state["tiers"] == ["480", "720", "1080"], \
+        "the fake device supports all three tiers: %r" % (state,)
+    assert state["tier"] == "720", "the default tier is 720p: %r" % (state,)
+
+    expected = {"480": 480, "720": 720, "1080": 1080}
+    for tier in ("1080", "480", "720"):
+        await page.select_option("#select-tier", tier)
+        await page.wait_for_function(
+            "t => document.querySelector('#select-tier').value === t && !document.querySelector('#select-tier').disabled",
+            arg=tier, timeout=25000)
+        await page.wait_for_function(
+            """t => {
+                 const v = document.querySelector('.tile[data-mid="local"] video');
+                 const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+                 if (!tr) return false;
+                 const s = tr.getSettings();
+                 return s && Math.min(s.width, s.height) >= t * 0.9;
+               }""",
+            arg=expected[tier], timeout=25000)
+        got = await media_state(page)
+        settings = got["track_settings"]
+        short_edge = min(settings["width"], settings["height"])
+        assert short_edge >= expected[tier] * 0.9, \
+            "tier %s must deliver at least %d short edge, got %r" % (tier, expected[tier], settings)
+        assert got["negotiations"] == 1, \
+            "switching to %s must not renegotiate, got %r" % (tier, got)
+        print("ok tier %s delivers %dx%d without renegotiating"
+              % (tier, settings["width"], settings["height"]), flush=True)
+
+    # The old track must be stopped, or the camera indicator stays lit.
+    stopped = await page.evaluate("""() => {
+      const v = document.querySelector('.tile[data-mid="local"] video');
+      const tracks = v.srcObject.getVideoTracks();
+      return { count: tracks.length, readyState: tracks[0] ? tracks[0].readyState : null };
+    }""")
+    assert stopped["count"] == 1, \
+        "only the current video track may remain attached, got %r" % (stopped,)
+    assert stopped["readyState"] == "live", \
+        "the current track must be live, got %r" % (stopped,)
+    print("ok the replaced track is gone and the current one is live", flush=True)
+
+
+async def test_failed_tier_switch_keeps_the_old_tier(page, stack):
+    """Assertion: a failed switch keeps the previous tier and says why.
+
+    Failing silently is the dangerous case: the select would show 1080p while the stream
+    is still 480p, and the user would believe they had switched.
+    """
+    await join_as(page, stack, USER_ID + "-tierfail")
+
+    # Make exactly one acquisition fail, the way an occupied camera does. The rollback
+    # re-acquires at 720p and must succeed, so the patch keys on the requested height: a
+    # blanket rejection would also kill the rollback and leave the camera off, which is a
+    # different (also correct) outcome that this assertion is not about.
+    await page.evaluate("""() => {
+      window.__sfuTestOriginalGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = function (constraints) {
+        const wants1080 = constraints && constraints.video &&
+                          constraints.video.height && constraints.video.height.ideal >= 1080;
+        if (wants1080) {
+          return Promise.reject(new DOMException('in use', 'NotReadableError'));
+        }
+        return window.__sfuTestOriginalGetUserMedia(constraints);
+      };
+    }""")
+
+    await page.select_option("#select-tier", "1080")
+    await page.wait_for_function(
+        "() => { const t = document.querySelector('#meeting-toast'); return t && !t.hidden; }",
+        timeout=15000)
+
+    # 回滚是「停旧轨 → 重取原档位」，轨要过一会儿才回来。等它到位再断言，否则读到的是
+    # 中间态（实测：只等 toast 会拿到一条已 ended 的轨，getSettings 里没有尺寸）。
+    # The rollback is "stop old, re-acquire the old tier", so the track takes a moment to
+    # return. Waiting for it avoids asserting on the intermediate state (measured: waiting
+    # only for the toast read a track already ended, with no size in getSettings).
+    await page.wait_for_function(
+        """() => {
+             const v = document.querySelector('.tile[data-mid="local"] video');
+             const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+             if (!tr || tr.readyState !== 'live') return false;
+             const s = tr.getSettings();
+             return !!(s && s.height);
+           }""",
+        timeout=20000)
+    state = await media_state(page)
+
+    assert "占用" in state["toast"], \
+        "the failure must name the reason, got %r" % (state["toast"],)
+    assert state["tier"] == "720", \
+        "a failed switch must keep the old tier in the select, got %r" % (state,)
+    assert state["track_settings"]["height"] == 720, \
+        "a failed switch must keep the old stream, got %r" % (state,)
+    assert state["negotiations"] == 1, \
+        "a failed switch must not renegotiate, got %r" % (state,)
+    print("ok failed tier switch keeps the old tier and explains why", flush=True)
+
+
+async def test_tier_options_are_pruned_by_capability(page, stack):
+    """Assertion: a device that cannot do 1080p never offers it.
+
+    The pruning runs off getCapabilities, which is patched here to mimic a 480p-only
+    camera. Faking the capability rather than the device keeps the rest of the join path
+    real, so the assertion is about the pruning decision and nothing else.
+    """
+    # 必须是裸语句，不能包成 "() => {...}"：add_init_script 只求值这个表达式，不会
+    # 调用箭头函数，补丁于是静默不生效（实测：包上之后 getCapabilities 仍是原生实现）。
+    # Bare statements, not "() => {...}": add_init_script only evaluates the expression
+    # and never calls the arrow function, so the patch silently does nothing (measured:
+    # wrapped, getCapabilities stayed native).
+    await page.add_init_script("""
+      (() => {
+        /* 只保留 480 这一档：getCapabilities 报出的高度上界卡在 480，而实际取流仍按
+           无约束进行（不影响别的断言）。
+           Keep only the 480 tier: getCapabilities reports a 480 ceiling while acquisition
+           stays unconstrained, so no other assertion is affected. */
+        const original = MediaStreamTrack.prototype.getCapabilities;
+        Object.defineProperty(MediaStreamTrack.prototype, 'getCapabilities', {
+          configurable: true, writable: true,
+          value: function () {
+            const caps = original.call(this);
+            if (this.kind === 'video' && caps && caps.height) {
+              caps.height = { max: 480, min: caps.height.min };
+            }
+            return caps;
+          }
+        });
+      })();
+    """)
+    await join_as(page, stack, USER_ID + "-prune")
+    state = await media_state(page)
+
+    assert state["tiers"] == ["480"], \
+        "a 480p-only camera must offer only 480p, got %r" % (state,)
+    assert state["tier"] == "480", \
+        "with only 480p available the default must fall back to it, got %r" % (state,)
+    assert state["tier_hidden"] is False, "the control stays visible: %r" % (state,)
+    print("ok tier options are pruned to the device capability", flush=True)
+
+
+async def test_listen_only_hides_media_controls(page, stack):
+    """Assertion: with no video track there are no tiers and no camera button.
+
+    Listen-only is a supported mode, so the controls must degrade rather than pretend:
+    an empty tier select or a camera button that does nothing is worse than no control.
+    """
+    await page.context.clear_permissions()
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => Promise.reject("
+        "new DOMException('denied', 'NotAllowedError'));")
+    await join_as(page, stack, USER_ID + "-listen")
+    state = await media_state(page)
+
+    assert state["tier_hidden"] is True, \
+        "no video track means no tier control, got %r" % (state,)
+    assert state["cam_disabled"] is True, \
+        "no video track means the camera button is disabled, got %r" % (state,)
+    assert state["mic_disabled"] is True, \
+        "no audio track means the mic button is disabled, got %r" % (state,)
+    print("ok listen-only hides the tier control and disables the device buttons", flush=True)
+
+
+async def layout_view(page):
+    """The view shape the renderer currently has."""
+    return await page.evaluate("() => window.__sfuTestView()")
+
+
+def grid_column_count(columns_css):
+    """Parse the N out of `repeat(N, minmax(0px, …))` the renderer writes.
+
+    Tracks are capped at the computed tile width in pixels (letterbox-safe). Assert the
+    column *count*, not the old unbounded `1fr` string.
+    """
+    match = re.match(r"repeat\((\d+),\s*minmax\(0px,", columns_css or "")
+    assert match, "expected repeat(N, minmax(0px, …)), got %r" % (columns_css,)
+    return int(match.group(1))
+
+
+async def seed_seats(page, seat_ids):
+    """Fabricate occupied Seats through the real seat_update path.
+
+    The grid geometry and pinning are pure client logic; what matters here is that the
+    renderer builds one tile per occupied Seat. Fabricating the snapshot is the only way to
+    reach 5+ tiles, since a real room would need that many browsers.
+
+    The WebSocket is detached first: the server keeps pushing its own seat_update, and a
+    push landing between the fabricate and the assertion silently restores the real (nearly
+    empty) room. Measured — without this the pin assertions failed one round-trip later.
+    """
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    seats = [{"seat_id": sid, "user_id": "u" + sid, "resolved": False} for sid in seat_ids]
+    await page.evaluate("s => window.__sfuTestSeatUpdate(s)", seats)
+    await page.wait_for_function(
+        "n => document.querySelectorAll('.tile[data-seat-id]').length >= n",
+        arg=len(seat_ids), timeout=5000)
+
+
+async def test_grid_columns_follow_the_container(page, stack):
+    """Assertion: the grid's column count follows the container size, not a fixed table.
+
+    Measured from the inline grid-template-columns the renderer writes, because that is what
+    actually decides the layout — asserting the pure function alone would only re-test what
+    the unit suite already covers.
+
+    The expected counts below are the ones the container-driven rule produces at the default
+    1280x720 viewport, where the tile area is 924x558 (the 320px column and the dock both
+    take their share). The second half of the case is the point of ticket 11: the same head
+    count in a smaller area gives a different column count.
+    """
+    await join_as(page, stack, USER_ID + "-grid")
+
+    # 本地预览本身算一个可见窗格，所以远端座位数取「目标人数 - 1」。
+    # The local preview is itself a visible tile, so take (target - 1) remote Seats.
+    cases = [
+        (1, 1),  # only the local preview
+        (3, 2),
+        (4, 2),
+        (6, 3),
+        (9, 3),
+    ]
+
+    for total, expected_columns in cases:
+        remote = ["%d" % (100 + i) for i in range(total - 1)]
+        # 座位表是整房快照，重放会覆盖上一轮，所以每轮直接给全量。
+        # The snapshot is whole-room, so replaying replaces the previous round.
+        await seed_seats(page, remote)
+        view = await layout_view(page)
+        assert len(view["order"]) == total, \
+            "%d people should yield %d tiles, got %r" % (total, total, view)
+        assert grid_column_count(view["columns"]) == expected_columns, \
+            "%d people need %d columns at 1280x720, got %r" % (total, expected_columns, view["columns"])
+        assert view["gridHidden"] is False, "unpinned means the plain grid: %r" % (view,)
+        assert view["stageViewHidden"] is True, \
+            "unpinned must not show a strip, got %r" % (view,)
+        print("ok %d people use %d columns" % (total, expected_columns), flush=True)
+
+    # 正好两个人时布局是「一个大窗 + 一个角落小窗」，网格根本不出现，所以没有列数可看。
+    # 断言这一点，而不是去读一个不存在的网格几何。
+    # With exactly two people the layout is one big window plus one corner window; the grid
+    # is not on screen at all and has no column count to read. Assert that instead of
+    # reading a grid geometry that is not there.
+    await seed_seats(page, ["150"])
+    two = await layout_view(page)
+    assert two["gridHidden"] is True, "two people use the PiP view: %r" % (two,)
+    assert two["stageViewHidden"] is False, "the PiP view is on screen: %r" % (two,)
+
+    # 同一串人数，换一个更矮的容器，列数就得跟着变：磁贴区的高度装不下三行了。
+    # The same head count in a shorter area must give a different column count: the tile
+    # area is too short for three rows.
+    await seed_seats(page, ["%d" % (100 + i) for i in range(8)])
+    await page.set_viewport_size({"width": 1280, "height": 480})
+    await page.wait_for_timeout(150)
+    view = await layout_view(page)
+    assert grid_column_count(view["columns"]) == 5, \
+        "9 people in a 480px-tall window need 5 columns, got %r" % (view["columns"],)
+
+    # 算出来的几何要真的放得下：窗格区不能出现纵向滚动条。
+    # The computed geometry has to actually fit: the tile area must not scroll.
+    fits = await page.evaluate(
+        """() => {
+          const g = document.getElementById('grid');
+          return {scroll: g.scrollHeight, client: g.clientHeight};
+        }""")
+    assert fits["scroll"] <= fits["client"] + 1, \
+        "the tile area must not scroll: %r" % (fits,)
+    print("ok the column count follows the container", flush=True)
+
+
+async def test_solo_hides_name_and_letterboxes(page, stack):
+    """Alone: hide the name pill (keep mute badge); short/wide viewport must not scroll."""
+    await join_as(page, stack, USER_ID + "-solo-ui")
+    await await_first_layout(page)
+
+    alone = await page.evaluate("""() => {
+      const name = document.querySelector('.tile[data-mid="local"] .tile-name');
+      return { hidden: name ? name.hidden : null, text: name ? name.textContent : null };
+    }""")
+    assert alone["hidden"] is True, "solo room hides the name pill: %r" % (alone,)
+    assert alone["text"] and "本地预览" in alone["text"], \
+        "the pill still carries the local label when shown later: %r" % (alone,)
+
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'true'",
+        timeout=5000)
+    muted = await page.evaluate("""() => {
+      const badge = document.querySelector('.tile[data-mid="local"] .tile-badge.muted');
+      const name = document.querySelector('.tile[data-mid="local"] .tile-name');
+      return {
+        badgeVisible: !!(badge && !badge.hidden),
+        badgeText: badge ? badge.textContent : null,
+        nameHidden: name ? name.hidden : null,
+      };
+    }""")
+    assert muted["badgeVisible"] is True, "mute badge stays visible when alone: %r" % (muted,)
+    assert muted["badgeText"] == "已静音", "expected 已静音, got %r" % (muted,)
+    assert muted["nameHidden"] is True, "name stays hidden while muted alone: %r" % (muted,)
+
+    # 宽而矮：一人 letterbox，窗格区不能滚。
+    await page.set_viewport_size({"width": 1600, "height": 500})
+    await page.wait_for_timeout(150)
+    fits = await page.evaluate("""() => {
+      const g = document.getElementById('grid');
+      return {scroll: g.scrollHeight, client: g.clientHeight, columns: g.style.gridTemplateColumns};
+    }""")
+    assert fits["scroll"] <= fits["client"] + 1, \
+        "solo letterbox must not scroll: %r" % (fits,)
+    assert grid_column_count(fits["columns"]) == 1, \
+        "solo grid is one column: %r" % (fits,)
+
+    # 第三人进网格后名字回来（两人是 PiP，不算网格里的对照）。
+    await seed_seats(page, ["201", "202"])
+    named = await page.evaluate("""() => {
+      return Array.from(document.querySelectorAll('.tile .tile-name')).map(n => ({
+        hidden: n.hidden, text: n.textContent,
+      }));
+    }""")
+    assert len(named) >= 2, "expected name pills once others join: %r" % (named,)
+    assert all(not n["hidden"] for n in named), \
+        "names show once more than one tile is visible: %r" % (named,)
+    print("ok solo hides name, keeps mute badge, and letterboxes", flush=True)
+
+
+async def test_solo_click_never_switches(page, stack):
+    """Alone: the switch is hidden and clicking the tile changes nothing (ticket 06)."""
+    await join_as(page, stack, USER_ID + "-solo-noswitch")
+    await await_first_layout(page)
+
+    before = await layout_view(page)
+    assert before["pinned"] is None, "precondition: solo starts unpinned: %r" % (before,)
+    assert before["gridHidden"] is False, "precondition: solo starts on the grid: %r" % (before,)
+
+    seg = await page.evaluate(
+        "() => document.querySelector('.view-seg') ? document.querySelector('.view-seg').hidden : null")
+    assert seg is True, "the grid/speaker switch is hidden while alone: %r" % (seg,)
+
+    # 单人点自己的窗格：布局必须纹丝不动，连 pin 的内部状态都不该写。
+    # Clicking your own tile while alone: nothing may move, not even the hidden pin.
+    clicked = await page.evaluate("() => window.__sfuTestClickTile('local')")
+    assert clicked is True, "the local tile must exist to be clicked"
+    after = await layout_view(page)
+
+    assert after["pinned"] is None, "a solo click must not pin: %r" % (after,)
+    assert after["gridHidden"] is False, "a solo click must not leave the grid: %r" % (after,)
+    assert after["stageViewHidden"] is True, "a solo click must not raise the stage: %r" % (after,)
+    assert after["stripIDs"] == [], "a solo click must not create a strip: %r" % (after,)
+
+    # 第三人进网格后按钮组回来：单人禁的是「没有第二种排法」这个状态，不是控件本身。
+    # The third visible tile brings the switch back: what solo blocks is "nothing to
+    # switch", not the control itself.
+    await seed_seats(page, ["501", "502"])
+    seg_after = await page.evaluate(
+        "() => document.querySelector('.view-seg') ? document.querySelector('.view-seg').hidden : null")
+    assert seg_after is False, "the switch returns once three tiles are visible: %r" % (seg_after,)
+    print("ok a solo click never switches the view", flush=True)
+
+
+async def test_the_sidebar_lists_the_members(page, stack):
+    """Assertion: the column on the right lists the Members, with their mute state.
+
+    The list is read-only, so what it has to show is the name, the mute state and a marker
+    for the local one. A Host badge follows the snapshot and is not invented for a Seat
+    this page fabricated. There is still no screen-sharing marker.
+    """
+    await join_as(page, stack, USER_ID + "-sidebar")
+    await seed_seats(page, ["801", "802"])
+
+    state = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert state["tab"] == "people", "the participants pane is selected at first: %r" % (state,)
+    assert state["narrow"] is False, "a wide window keeps the column docked: %r" % (state,)
+    assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
+
+    names = [row["name"] for row in state["rows"]]
+    assert len(names) == 3, \
+        "three Members (the local one plus two Seats) must be listed: %r" % (state,)
+    assert names[0] == USER_ID + "-sidebar", "the local one comes first: %r" % (state,)
+    assert state["rows"][0]["self"] is True, "the local one is marked: %r" % (state,)
+    assert state["rows"][0]["muted"] is False, "the local mic is on: %r" % (state,)
+    assert "u801" in names and "u802" in names, \
+        "both remote Members are listed: %r" % (state,)
+
+    # 主持徽标只属于快照点名的 Host。这里的远端座位是页面自己塞进去的，没有 host_user_id，
+    # 不能带徽标。共享屏幕仍然没有。
+    # The Host badge belongs only to the Host named by the snapshot. The remote Seats
+    # here were fabricated by the page and carry no host_user_id, so they get no badge.
+    # There is still no screen-sharing marker.
+    for row in state["rows"]:
+        assert "共享" not in row["text"], "no invented sharing badge: %r" % (state,)
+        assert "cameraOff" in row, "each row reports the camera: %r" % (state,)
+        if row["id"] != "local":
+            assert not row.get("host"), "a fabricated Seat is not Host: %r" % (state,)
+            assert "主持" not in row["text"], "a fabricated Seat has no Host badge: %r" % (state,)
+
+    # 网络质量也在列表里。流还没到时档位是「未知」，不是「差」——所以断言的是「有一档」，
+    # 不是某一档。
+    # The connection quality is on the list too. Before the stream arrives the level is
+    # "unknown", not "poor", so the assertion is "there is a level", not a particular one.
+    for row in state["rows"][1:]:
+        assert row["quality"] is not None, \
+            "every remote Member carries a quality level: %r" % (state,)
+
+    # 点名单里的一行不能切换主舞台。
+    # Clicking a row of the list must not change the stage.
+    before = await layout_view(page)
+    await page.click(".people-row:nth-child(2)")
+    after = await layout_view(page)
+    assert after["pinned"] == before["pinned"], \
+        "a click on the list must not pin anybody: %r" % (after,)
+    print("ok the sidebar lists the members and does not steal clicks", flush=True)
+
+
+async def test_the_layout_switch_follows_the_pin(page, stack):
+    """Assertion: the grid/speaker switch shows the pin, and driving it drives the pin.
+
+    The switch is not a second source of truth: what it shows is derived from who is
+    pinned, and pressing it changes that one state.
+    """
+    await join_as(page, stack, USER_ID + "-layout")
+    await seed_seats(page, ["901", "902"])
+
+    grid_state = await page.evaluate(
+        """() => ({
+          grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+          focus: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+          pinned: window.__sfuTestView().pinned,
+        })""")
+    assert grid_state["grid"] == "true" and grid_state["focus"] == "false", \
+        "unpinned means the grid: %r" % (grid_state,)
+    assert grid_state["pinned"] is None, "nothing is pinned yet: %r" % (grid_state,)
+
+    await page.click("#btn-view-focus")
+    speaker_state = await page.evaluate(
+        """() => ({
+          grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+          focus: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+          view: window.__sfuTestView(),
+        })""")
+    assert speaker_state["focus"] == "true" and speaker_state["grid"] == "false", \
+        "the switch moves to the speaker view: %r" % (speaker_state,)
+    assert speaker_state["view"]["stageViewHidden"] is False, \
+        "the speaker view is on screen: %r" % (speaker_state["view"],)
+    assert len(speaker_state["view"]["stageIDs"]) == 1, \
+        "the speaker view holds one big window: %r" % (speaker_state["view"],)
+
+    await page.click("#btn-view-grid")
+    back_state = await page.evaluate(
+        """() => ({
+          grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+          view: window.__sfuTestView(),
+        })""")
+    assert back_state["grid"] == "true", "the switch moves back to the grid: %r" % (back_state,)
+    assert back_state["view"]["gridHidden"] is False, \
+        "the plain grid is back: %r" % (back_state["view"],)
+    print("ok the layout switch follows the pin", flush=True)
+
+
+async def test_a_narrow_window_turns_the_column_into_a_drawer(page, stack):
+    """Assertion: below 900px the column becomes a drawer and the tile area takes the
+    full width back."""
+    await join_as(page, stack, USER_ID + "-narrow")
+    await seed_seats(page, ["801", "802"])
+
+    await page.set_viewport_size({"width": 800, "height": 720})
+    await page.wait_for_timeout(200)
+
+    state = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert state["narrow"] is True, "800px is narrow: %r" % (state,)
+    assert state["drawerOpen"] is False, "the drawer starts closed: %r" % (state,)
+
+    # 抽屉关着的时候，磁贴区拿回全宽：磁贴区的宽度就是视口减去舞台的内边距，
+    # 侧栏那 320px 不再从里面扣。
+    # With the drawer closed the tile area has the full width back: its width is the
+    # viewport minus the stage padding, with the 320px column no longer taken out of it.
+    wide = await page.evaluate(
+        """() => Math.round(document.getElementById('grid').getBoundingClientRect().width)""")
+    assert wide == 800 - 24, "the tile area takes the full width with the drawer closed: %r" % (wide,)
+
+    await page.click("#btn-people")
+    await page.wait_for_timeout(150)
+    opened = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert opened["drawerOpen"] is True, "the drawer opens: %r" % (opened,)
+
+    await page.click("#btn-sidebar-close")
+    await page.wait_for_timeout(150)
+    closed = await page.evaluate("() => window.__sfuTestSidebar()")
+    assert closed["drawerOpen"] is False, "the drawer closes: %r" % (closed,)
+    print("ok a narrow window turns the column into a drawer", flush=True)
+
+
+async def test_clicking_a_grid_tile_pins_it(page, stack):
+    """Assertion: clicking a grid tile puts it on the stage and the rest in the strip."""
+    await join_as(page, stack, USER_ID + "-pin")
+    await seed_seats(page, ["201", "202"])
+    before = await layout_view(page)
+    assert before["pinned"] is None, "nothing is pinned at start: %r" % (before,)
+
+    # 入会那一下会发一帧 offer，所以这里比的是「点之前」与「点之后」的差，不是绝对值。
+    # Joining sends one offer frame, so what matters is the difference across the click,
+    # not the absolute count.
+    frames_before = await page.evaluate("() => window.__sfuTestWsSent()")
+
+    clicked = await page.evaluate("() => window.__sfuTestClickTile('201')")
+    assert clicked is True, "the tile must exist to be clicked"
+    after = await layout_view(page)
+
+    assert after["pinned"] == "201", "the clicked tile becomes pinned: %r" % (after,)
+    assert after["stageIDs"] == ["201"], "the stage holds just it: %r" % (after,)
+    assert sorted(after["stripIDs"]) == ["202", "local"], \
+        "everyone else goes to the strip: %r" % (after,)
+    assert after["gridHidden"] is True, "pinned hides the grid: %r" % (after,)
+    assert after["stageViewHidden"] is False, "pinned shows the stage view: %r" % (after,)
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "pinning must not renegotiate, got %r" % (count,)
+
+    # pin 是纯本地状态：不发任何报文。光看协商次数不够——pin 完全可能走一条不碰 SDP 的
+    # 报文，所以这里数协议帧。
+    # The pin is local state and sends no message. A steady negotiation count is not
+    # enough: a pin could travel in a frame that never touches the SDP, so the frames are
+    # counted here.
+    frames_after = await page.evaluate("() => window.__sfuTestWsSent()")
+    assert frames_after == frames_before, \
+        "pinning must not send a frame, got %r before and %r after" % (frames_before, frames_after)
+    print("ok clicking a grid tile pins it", flush=True)
+
+
+async def test_clicking_the_stage_unpins(page, stack):
+    """Assertion: clicking the stage returns to the plain grid."""
+    await join_as(page, stack, USER_ID + "-unpin")
+    await seed_seats(page, ["301", "302"])
+    await page.evaluate("() => window.__sfuTestClickTile('301')")
+    pinned = await layout_view(page)
+    assert pinned["stageIDs"] == ["301"], "precondition: pinned on 301: %r" % (pinned,)
+
+    await page.evaluate("() => window.__sfuTestClickTile('301')")
+    after = await layout_view(page)
+
+    assert after["pinned"] is None, "clicking the stage unpins: %r" % (after,)
+    assert after["gridHidden"] is False, "the plain grid is back: %r" % (after,)
+    assert after["stageViewHidden"] is True, "the stage view is gone: %r" % (after,)
+    assert sorted(after["gridIDs"]) == ["301", "302", "local"], \
+        "everyone is back in the grid: %r" % (after,)
+    assert after["stripIDs"] == [], "no strip when unpinned: %r" % (after,)
+
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "unpinning must not renegotiate, got %r" % (count,)
+    print("ok clicking the stage unpins back to the grid", flush=True)
+
+
+async def test_clicking_a_strip_tile_swaps_the_stage(page, stack):
+    """Assertion: clicking a strip tile swaps the stage; the old stage returns to the strip."""
+    await join_as(page, stack, USER_ID + "-swap")
+    await seed_seats(page, ["401", "402"])
+    await page.evaluate("() => window.__sfuTestClickTile('401')")
+    first = await layout_view(page)
+    assert first["stageIDs"] == ["401"], "precondition: 401 on the stage: %r" % (first,)
+
+    await page.evaluate("() => window.__sfuTestClickTile('402')")
+    after = await layout_view(page)
+
+    assert after["pinned"] == "402", "the strip tile takes the stage: %r" % (after,)
+    assert after["stageIDs"] == ["402"], "the stage holds just it: %r" % (after,)
+    assert "401" in after["stripIDs"], \
+        "the previous stage returns to the strip: %r" % (after,)
+    assert sorted(after["stripIDs"]) == ["401", "local"], \
+        "the strip keeps everyone but the new stage: %r" % (after,)
+
+    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert count == 1, "swapping must not renegotiate, got %r" % (count,)
+    print("ok clicking a strip tile swaps the stage", flush=True)
+
+
+async def test_pinned_member_leaving_restores_the_grid(page, stack):
+    """Assertion: when the pinned person leaves, the view falls back to a plain grid.
+
+    Leaving a stage holder is the case that would otherwise strand an empty stage: the pin
+    state outlives the tile, so the renderer has to notice the identity is gone.
+
+    Three remote Seats, so that one leaving still leaves three people in the room: with
+    exactly two the layout is the PiP view, not the grid, and there would be no grid to
+    come back to.
+    """
+    await join_as(page, stack, USER_ID + "-leave")
+    await seed_seats(page, ["501", "502", "503"])
+    await page.evaluate("() => window.__sfuTestClickTile('501')")
+    pinned = await layout_view(page)
+    assert pinned["stageIDs"] == ["501"], "precondition: 501 on the stage: %r" % (pinned,)
+
+    # 整房快照里去掉 501，等价于那个人离开。
+    # Drop 501 from the whole-room snapshot: equivalent to that person leaving.
+    await seed_seats(page, ["502", "503"])
+    await page.wait_for_function(
+        "() => window.__sfuTestView().pinned === null", timeout=5000)
+    after = await layout_view(page)
+
+    assert after["pinned"] is None, "a departed stage holder cannot stay pinned: %r" % (after,)
+    assert after["gridHidden"] is False, "the grid comes back: %r" % (after,)
+    assert after["stageViewHidden"] is True, "no empty stage is left: %r" % (after,)
+    assert sorted(after["gridIDs"]) == ["502", "503", "local"], \
+        "the survivors are in the grid: %r" % (after,)
+    print("ok a departed pinned member restores the grid", flush=True)
+
+
+async def test_a_departured_pin_leaves_no_stale_state(page, stack):
+    """Assertion: when the pinned person leaves, the pin state goes with them.
+
+    The two-person case is where this bites: the layout falls back to the PiP view, and that
+    fallback deliberately does not store its own choice in pinned. So the only thing that can
+    clear the departed identity is the renderer noticing it is gone. Without that, pinned
+    keeps naming somebody who has left the room.
+    """
+    await join_as(page, stack, USER_ID + "-stale")
+    await seed_seats(page, ["601", "602"])
+    await page.evaluate("() => window.__sfuTestClickTile('601')")
+    pinned = await layout_view(page)
+    assert pinned["pinned"] == "601", "precondition: 601 is pinned: %r" % (pinned,)
+
+    # 601 走了，房间里剩下两个人。
+    # 601 left; two people remain.
+    await seed_seats(page, ["602"])
+    await page.wait_for_function(
+        "() => window.__sfuTestView().pinned === null", timeout=5000)
+    after = await layout_view(page)
+    assert after["pinned"] is None, \
+        "a departed pinned member cannot stay in the pin state: %r" % (after,)
+    print("ok a departed pinned member leaves no stale pin state", flush=True)
+
+
+async def test_pin_survives_a_resize_without_collapsing(page, stack):
+    """Assertion: neither the stage nor a grid tile collapses to zero height on resize.
+
+    The height chain is the classic failure here: a flex/grid level with auto height makes
+    every descendant's fraction resolve to zero. Asserting non-zero heights at two viewport
+    sizes is the only way to catch it from outside.
+    """
+    await join_as(page, stack, USER_ID + "-resize")
+    await seed_seats(page, ["601", "602"])
+
+    for width, height in ((1280, 720), (640, 480)):
+        await page.set_viewport_size({"width": width, "height": height})
+        await page.wait_for_timeout(120)
+
+        # 网格态
+        # Unpinned.
+        box = await page.evaluate("""() => {
+          const el = document.querySelector('.tile');
+          const b = el.getBoundingClientRect();
+          return {w: Math.round(b.width), h: Math.round(b.height)};
+        }""")
+        assert box["w"] > 0 and box["h"] > 0, \
+            "a grid tile collapsed at %dx%d: %r" % (width, height, box)
+
+        # pin 态
+        # Pinned.
+        await page.evaluate("() => window.__sfuTestClickTile('601')")
+        await page.wait_for_timeout(120)
+        pinned = await page.evaluate("""() => {
+          const stage = document.querySelector('#stage .tile');
+          const strip = document.querySelector('#strip .tile');
+          const s = stage.getBoundingClientRect();
+          const t = strip ? strip.getBoundingClientRect() : null;
+          return {stage: {w: Math.round(s.width), h: Math.round(s.height)},
+                  strip: t ? {w: Math.round(t.width), h: Math.round(t.height)} : null};
+        }""")
+        assert pinned["stage"]["w"] > 0 and pinned["stage"]["h"] > 0, \
+            "the stage collapsed at %dx%d: %r" % (width, height, pinned)
+        if pinned["strip"]:
+            assert pinned["strip"]["w"] > 0 and pinned["strip"]["h"] > 0, \
+                "a strip tile collapsed at %dx%d: %r" % (width, height, pinned)
+
+        await page.evaluate("() => window.__sfuTestClickTile('601')")
+        print("ok no collapse at %dx%d" % (width, height), flush=True)
+
+
+async def test_pinning_keeps_the_same_element_and_stream(page, stack):
+    """Assertion: pinning moves the tile, it does not rebuild it.
+
+    Rebuilding would drop the attached MediaStream and the playback position, so a pinned
+    participant would go black until the next ontrack — which never comes for an already
+    negotiated transceiver. Marking the element and the stream before pinning, then checking
+    both survive, is the only way to see the difference from outside; every other pin
+    assertion passes on a rebuilt element too (measured).
+    """
+    await join_as(page, stack, USER_ID + "-move")
+    await seed_seats(page, ["701", "702"])
+
+    # 给窗格挂一条可识别的流并打上元素标记。
+    # Attach a recognisable stream to the tile and mark the element.
+    await page.evaluate("""() => {
+      const el = document.querySelector('.tile[data-seat-id="701"]');
+      el.dataset.testMarker = 'original';
+      el.querySelector('video').srcObject = new MediaStream();  // 空流，只验同一性
+      el.querySelector('video').dataset.testMarker = 'original-video';
+    }""")
+
+    await page.evaluate("() => window.__sfuTestClickTile('701')")
+    survived = await page.evaluate("""() => {
+      const el = document.querySelector('#stage .tile[data-seat-id="701"]');
+      if (!el) return { error: 'the pinned tile is not on the stage' };
+      const video = el.querySelector('video');
+      return {
+        tileMarker: el.dataset.testMarker || null,
+        videoMarker: video ? (video.dataset.testMarker || null) : null,
+        hasStream: !!(video && video.srcObject),
+      };
+    }""")
+
+    assert survived.get("error") is None, "test setup failed: %r" % (survived,)
+    assert survived["tileMarker"] == "original", \
+        "the pinned tile must be the same element, got %r" % (survived,)
+    assert survived["videoMarker"] == "original-video", \
+        "the video element must not be rebuilt, got %r" % (survived,)
+    assert survived["hasStream"] is True, \
+        "the attached stream must survive pinning, got %r" % (survived,)
+    print("ok pinning moves the tile and keeps its stream", flush=True)
+
+
+async def chat_state(page):
+    """The chat panel as the page currently presents it."""
+    return await page.evaluate("() => window.__sfuTestChat()")
+
+
+async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
+    """Assertion: the panel is closed by default, the button opens it, closing collapses it.
+
+    Also asserts the title carries the room name and no unread prefix at admission, which is
+    the baseline the unread assertions depend on.
+    """
+    await join_as(page, stack, USER_ID + "-chat")
+    state = await chat_state(page)
+
+    assert state["tab"] == "people", "the participants pane must be selected at start: %r" % (state,)
+    assert state["panelOpen"] is False, "the chat pane must be hidden at start: %r" % (state,)
+    assert state["dotHidden"] is True, "no dot at start: %r" % (state,)
+    assert state["tabDotHidden"] is True, "no dot on the chat tab at start: %r" % (state,)
+    assert state["title"] == "e2e-room - 会议", \
+        "the title carries the room and no prefix: %r" % (state,)
+
+    await page.click("#btn-chat")
+    opened = await chat_state(page)
+    assert opened["tab"] == "chat", "clicking the button switches to the chat pane: %r" % (opened,)
+    assert opened["panelOpen"] is True, "the chat pane becomes visible: %r" % (opened,)
+
+    # 再点一次收起（票面：再点收起；小标题行的「×」已随票 09 删除，路径只剩这条与 tab）。
+    # Clicking again collapses it (the ticket: toggling collapses; the little title
+    # row's "x" is gone with ticket 09, so this and the tab are the ways back).
+    await page.click("#btn-chat")
+    closed = await chat_state(page)
+    assert closed["tab"] == "people", "clicking again goes back to the participants pane: %r" % (closed,)
+
+    print("ok the chat panel starts closed and toggles on click", flush=True)
+
+
+async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
+    """Assertion: a message arriving with the panel closed shows the dot and the title prefix,
+    with no count."""
+    await join_as(page, stack, USER_ID + "-dot")
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'ping'})")
+    state = await chat_state(page)
+
+    assert state["unread"] is True, "a message on a closed panel is unread: %r" % (state,)
+    assert state["dotHidden"] is False, "the dot must appear: %r" % (state,)
+    assert state["tabDotHidden"] is False, \
+        "the chat tab must carry the dot too: %r" % (state,)
+    assert state["title"] == "● e2e-room - 会议", \
+        "the title gains the prefix: %r" % (state,)
+    assert "1" not in state["title"], "the prefix carries no count: %r" % (state,)
+    assert state["tab"] == "people", "receiving must not switch the pane: %r" % (state,)
+
+    # 再来两条也只给一个点、一个前缀，不带数字。
+    # Two more still yield one dot and one prefix, with no number.
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'ping again'})")
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'bob', text:'third'})")
+    three = await chat_state(page)
+    assert three["title"] == "● e2e-room - 会议", \
+        "three unread still show no count: %r" % (three,)
+    assert len(three["messages"]) == 3, "every message is listed: %r" % (three,)
+    print("ok a message on a closed panel sets the dot and prefix", flush=True)
+
+
+async def test_opening_the_panel_clears_the_dot_and_prefix(page, stack):
+    """Assertion: opening a focused panel clears both at once."""
+    await join_as(page, stack, USER_ID + "-clear")
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'hi'})")
+    before = await chat_state(page)
+    assert before["unread"] is True, "precondition: unread: %r" % (before,)
+
+    await page.click("#btn-chat")
+    after = await chat_state(page)
+
+    assert after["unread"] is False, "opening clears unread: %r" % (after,)
+    assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
+    assert after["tabDotHidden"] is True, "the tab dot goes away too: %r" % (after,)
+    assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
+    print("ok opening the panel clears the dot and prefix", flush=True)
+
+
+async def test_message_text_and_sender_are_rendered(page, stack):
+    """Assertion: the text and the server-supplied sender both appear, verbatim."""
+    await join_as(page, stack, USER_ID + "-text")
+
+    # 带换行与特殊字符的文本必须原样显示，不能被当 HTML 解析。
+    # Text with newlines and special characters must appear verbatim, never parsed as HTML.
+    await page.evaluate("""() => window.__sfuTestReceiveChat({
+      kind: 'chat', from: 'bob', text: 'a\\nb <script>x</script> & done'
+    })""")
+    await page.click("#btn-chat")
+    state = await chat_state(page)
+
+    assert len(state["messages"]) == 1, "exactly one message: %r" % (state,)
+    message = state["messages"][0]
+    assert message["who"] == "bob", "the sender comes from the envelope: %r" % (message,)
+    assert message["text"] == "a\nb <script>x</script> & done", \
+        "the text must be verbatim and not parsed as HTML: %r" % (message,)
+    assert message["self"] is False, "a received message is not self: %r" % (message,)
+    print("ok the message text and sender are rendered verbatim", flush=True)
+
+
+async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, stack):
+    """Assertion: an open panel does not make a message read while the window is unfocused."""
+    await join_as(page, stack, USER_ID + "-blur")
+    await page.click("#btn-chat")
+    await page.evaluate("() => window.__sfuTestSetFocus(false)")
+
+    await page.evaluate(
+        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'while away'})")
+    state = await chat_state(page)
+
+    assert state["tab"] == "chat", "the chat pane is still showing: %r" % (state,)
+    assert state["unread"] is True, \
+        "an open but unfocused panel must not swallow the message: %r" % (state,)
+    assert state["dotHidden"] is False, "the dot appears: %r" % (state,)
+    assert state["title"] == "● e2e-room - 会议", "the prefix appears: %r" % (state,)
+
+    # 切回前台就清掉（票面第 10 条）
+    # Coming back to the foreground clears both (ticket item 10).
+    await page.evaluate("() => window.__sfuTestSetFocus(true)")
+    after = await chat_state(page)
+    assert after["unread"] is False, "regaining focus clears it: %r" % (after,)
+    assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
+    assert after["tabDotHidden"] is True, "the tab dot goes away too: %r" % (after,)
+    assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
+    print("ok an open but blurred panel still counts as unread", flush=True)
+
+
+async def test_a_member_with_no_media_cannot_send_chat(page, stack):
+    """Assertion: with nothing on the uplink, the composer is disabled and says why.
+
+    This is the "listen-only" failure mode: captureLocalMedia's fallback chain ends with
+    media.stream null, both uplink transceivers carry no track, no RTP packet is ever sent, the
+    server-side ring is never created, and every chat message is dropped server-side with only a
+    log line. The user would see everyone else's messages and have their own vanish.
+
+    The assertion is about the visible state, because that is what the fix is: the box is
+    disabled and a note states the reason. Asserting the note's wording as a substring keeps it
+    from breaking on punctuation while still proving the reason reached the user.
+    """
+    await join_without_media(page, stack, USER_ID + "-nomedia")
+    await page.click("#btn-chat")
+    state = await chat_state(page)
+
+    assert state is not None, "the meeting must still start without media"
+    assert state["inputDisabled"] is True, \
+        "a member with no media must not be offered a chat box that cannot deliver: %r" % (state,)
+    assert state["sendDisabled"] is True, \
+        "the send button must be disabled too: %r" % (state,)
+    assert "无法发送" in state["blockedNote"], \
+        "the reason must be visible, not just a disabled control: %r" % (state,)
+    assert "接收" in state["blockedNote"], \
+        "the note must say receiving still works, or it reads as 'this meeting is broken': %r" \
+        % (state,)
+
+    # 发送路径本身也要拦住。Playwright 拒绝点击 disabled 元素，这本身就是"点不动"的证明；
+    # 再强行启用输入框并触发点击，验证 sendChat 自己的守卫也没漏。
+    # The send path is guarded too. Playwright refuses to click a disabled element, which is
+    # itself proof the control cannot be operated; forcing the box enabled and clicking again
+    # verifies sendChat's own guard has no hole.
+    try:
+        await page.click("#btn-chat-send", timeout=2000)
+        clicked = True
+    except Exception:
+        clicked = False
+    assert clicked is False, "the send button must not be clickable while nothing publishes"
+
+    await page.evaluate("""() => {
+      const box = document.getElementById('chat-input');
+      box.disabled = false;
+      box.value = 'sneaking one through';
+      const send = document.getElementById('btn-chat-send');
+      send.disabled = false;
+    }""")
+    await page.click("#btn-chat-send")
+    after = await chat_state(page)
+    assert after["messages"] == [], \
+        "a message that cannot be delivered must not appear as sent: %r" % (after,)
+    print("ok a member with no media is told chat cannot be sent", flush=True)
+
+
+async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
+    """Assertion: the ordinary case is not caught by the new guard.
+
+    A guard that disables the composer for everyone would pass the test above and break the
+    conference. This checks the enabled state on the fake-camera path the other cases use.
+    """
+    await join_as(page, stack, USER_ID + "-hasmedia")
+    await page.click("#btn-chat")
+    state = await chat_state(page)
+
+    assert state["inputDisabled"] is False, \
+        "a member publishing media must keep the chat box enabled: %r" % (state,)
+    assert state["sendDisabled"] is False, \
+        "the send button must stay enabled: %r" % (state,)
+    assert state["blockedNote"] == "", \
+        "no warning may appear when chat works: %r" % (state,)
+    print("ok a member with media keeps the chat box enabled", flush=True)
+
+
+async def test_blank_message_is_not_sent(page, stack):
+    """Assertion: blank input sends nothing and adds no bubble."""
+    await join_as(page, stack, USER_ID + "-blank")
+    await page.click("#btn-chat")
+
+    for text in ("", "   ", "\n\t"):
+        await page.fill("#chat-input", text)
+        await page.click("#btn-chat-send")
+    state = await chat_state(page)
+
+    assert state["messages"] == [], "blank input must add nothing: %r" % (state,)
+    print("ok a blank message is not sent", flush=True)
+
+
+async def test_the_send_button_explains_an_unready_channel(page, stack):
+    """Assertion: with the data channel not open, sending says so instead of dropping silently.
+
+    The channel is still 'connecting' here because ICE cannot complete in the sandbox (see
+    section 9 of the design doc) — which makes this the natural environment for the check.
+    """
+    await join_as(page, stack, USER_ID + "-unready")
+    await page.click("#btn-chat")
+    await page.fill("#chat-input", "does this go anywhere")
+
+    state = await chat_state(page)
+    # 前置：通道确实还没打开，否则这条断言测的不是它。
+    # Precondition: the channel really is not open, or this asserts something else.
+    assert state["channelState"] != "open", \
+        "precondition: the channel is not open yet, got %r" % (state,)
+
+    await page.click("#btn-chat-send")
+    toast = await page.evaluate("""() => {
+      const t = document.querySelector('#meeting-toast');
+      return t && !t.hidden ? t.textContent : '';
+    }""")
+    after = await chat_state(page)
+
+    assert "未发送" in toast, "the failure must be visible, got %r" % (toast,)
+    assert after["messages"] == [], "nothing is listed as sent: %r" % (after,)
+    assert await page.input_value("#chat-input") == "does this go anywhere", \
+        "the text must survive so the user can retry"
+    print("ok an unready channel is reported rather than dropping silently", flush=True)
+
+
+async def test_a_malformed_frame_is_dropped_without_breaking_the_ui(page, stack):
+    """Assertion: bad frames are discarded and light no dot.
+
+    A dropped frame must not mark unread, or the user opens the panel to find nothing.
+    """
+    await join_as(page, stack, USER_ID + "-bad")
+    baseline = await chat_state(page)
+
+    frames = [
+        "not json",
+        "{}",
+        '{"kind":"state","from":"a","audio_muted":true,"video_muted":false}',
+        '{"kind":"chat","from":"a"}',
+        '{"kind":"chat","from":"a","text":""}',
+        '{"kind":"chat","text":"no sender"}',
+    ]
+    for frame in frames:
+        await page.evaluate("f => window.__sfuTestReceiveChat(f)", frame)
+
+    # 超长消息单独一条：票面要求它被丢弃且界面不崩。
+    # The oversized one separately: the ticket requires it dropped without breaking the UI.
+    huge = "x" * 5000
+    await page.evaluate("t => window.__sfuTestReceiveChat({kind:'chat', from:'a', text:t})", huge)
+
+    after = await chat_state(page)
+    assert after["messages"] == [], "every bad frame must be dropped: %r" % (after,)
+    assert after["unread"] == baseline["unread"], \
+        "a dropped frame must not light the dot: %r" % (after,)
+    assert after["title"] == baseline["title"], \
+        "a dropped frame must not touch the title: %r" % (after,)
+    print("ok malformed and oversized frames are dropped without breaking the UI", flush=True)
+
+
+async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
+    """Assertion: Enter sends, Shift+Enter inserts a newline instead of sending."""
+    await join_as(page, stack, USER_ID + "-enter")
+    await page.click("#btn-chat")
+    await page.fill("#chat-input", "")
+    await page.focus("#chat-input")
+
+    await page.keyboard.type("line1")
+    await page.keyboard.down("Shift")
+    await page.keyboard.press("Enter")
+    await page.keyboard.up("Shift")
+    await page.keyboard.type("line2")
+
+    # Shift+Enter 必须留在输入框里，而不是发出去。
+    # Shift+Enter must stay in the box rather than send.
+    assert await page.input_value("#chat-input") == "line1\nline2", \
+        "Shift+Enter must insert a newline, got %r" % (await page.input_value("#chat-input"),)
+    assert (await chat_state(page))["messages"] == [], \
+        "Shift+Enter must not send"
+
+    # 单按 Enter 发送。通道没开，所以结果是一个提示而不是气泡；输入框清空与否取决于
+    # 通道状态，所以这里只断言「没有变成两行」这个反向特征消失。
+    # A plain Enter sends. The channel is not open, so the result is a notice rather than a
+    # bubble; whether the box clears depends on the channel state, so this only asserts the
+    # newline case no longer happens.
+    await page.keyboard.press("Enter")
+    toast = await page.evaluate("""() => {
+      const t = document.querySelector('#meeting-toast');
+      return t && !t.hidden ? t.textContent : '';
+    }""")
+    assert "未发送" in toast, "a plain Enter must attempt a send, got %r" % (toast,)
+    print("ok Enter sends and Shift+Enter breaks the line", flush=True)
+
+
+async def test_a_muted_participant_is_not_highlighted(page, stack):
+    """Assertion: a muted participant is never outlined, even while their stream is loud.
+
+    This is the ticket's own seam item. The filter lives in client.js, so the state machine's
+    unit tests cannot cover it: they prove the machine rejects a muted level, not that the page
+    passes the mute table in.
+
+    The mute fact arrives as a `state` report over the data channel, which is the only path
+    it takes in production, so it is injected in that frame shape rather than set directly.
+    """
+    await join_as(page, stack, USER_ID + "-speech")
+    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    assert seat is not None, "precondition: a downlink Seat exists"
+
+    await page.evaluate(
+        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
+        seat)
+
+    # 断开信令：服务器随时可能推一份「那个座位其实是空的」的快照，把 occupants 里的 bob
+    # 抹掉，于是静音表查不到这个人，断言就随机失败（实测 1/2 概率）。state 帧走的是
+    # datachannel 的函数路径而不是 WebSocket，所以断开不影响下面这条要验的东西。
+    # Disconnect signalling: the server may push a snapshot saying "that Seat is empty" at any
+    # moment, wiping bob from occupants, so the mute table cannot find the person and the
+    # assertion fails at random (measured: 1 in 2). State frames take the data channel's function
+    # path rather than the WebSocket, so disconnecting does not affect what is under test.
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await asyncio.sleep(0.2)
+
+    # 先确认没静音时高亮是成立的，否则「静音后不高亮」可能只是因为高亮本来就不work。
+    # First confirm the highlight works when unmuted, or "not highlighted when muted" could just
+    # mean the highlight never works.
+    unmuted = await page.evaluate(
+        """s => window.__sfuTestFeedSpeechFiltered([{id: s, rms: 0.5}], 1000)""", seat)
+    assert unmuted["speaking"] == [seat], \
+        "precondition: a loud unmuted participant is highlighted: %r" % (unmuted,)
+
+    # 收到 bob 的静音自报（生产路径：datachannel 的 state 帧）。
+    # Receive bob's mute report (the production path: a state frame on the data channel).
+    await page.evaluate(
+        """() => window.__sfuTestReceiveState(
+          {kind:'state', from:'bob', audio_muted:true, video_muted:false})""")
+    assert await page.evaluate("() => window.__sfuTestMutedUser('bob')") is True, \
+        "the state report must land in the mute table"
+
+    # 同一份响度再喂一次，这次必须不高亮。
+    # Feed the same loudness again; this time it must not highlight.
+    muted = await page.evaluate(
+        """s => window.__sfuTestFeedSpeechFiltered([{id: s, rms: 0.5}], 2000)""", seat)
+    assert muted["speaking"] == [], \
+        "a muted participant must not be highlighted: %r" % (muted,)
+
+    classes = await page.evaluate("""s => {
+      const el = document.querySelector('.tile[data-seat-id="' + s + '"]');
+      return el ? el.className : null;
+    }""", seat)
+    assert "is-speaking" not in classes, \
+        "the outline class must be gone: %r" % (classes,)
+    print("ok a muted participant is not highlighted", flush=True)
+
+
+async def test_the_quality_dot_is_unknown_before_the_stream(page, stack):
+    """Assertion: a fresh tile reads unknown, not poor.
+
+    "Unknown" and "poor" look alike in a naive implementation that defaults to the worst level,
+    and the difference matters: poor accuses the other side of a problem before any packet has
+    been counted.
+    """
+    await join_as(page, stack, USER_ID + "-quality")
+    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    await page.evaluate(
+        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: false}])""",
+        seat)
+    # 同 test_a_muted_participant_is_not_highlighted：先断开信令，免得服务器快照把注入的
+    # 座位抹掉。
+    # As in test_a_muted_participant_is_not_highlighted: disconnect first so a server snapshot
+    # cannot wipe the injected Seat.
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await asyncio.sleep(0.2)
+
+    dots = await page.evaluate("() => window.__sfuTestQuality()")
+    dot = dots[str(seat)]
+
+    assert "unknown" in dot["className"], \
+        "a fresh tile must read unknown: %r" % (dot,)
+    assert "poor" not in dot["className"], \
+        "unknown must not borrow poor: %r" % (dot,)
+    assert dot["label"] == "连接未知", \
+        "an unknown dot is labelled as unknown: %r" % (dot,)
+
+    # 三档各自落到正确的类名与文案：文案不共用「差」。
+    # The three levels reach their own class names and labels; the wording does not share "poor".
+    expect = {"good": "连接良好", "fair": "连接一般", "poor": "连接较差"}
+    for level, label in expect.items():
+        await page.evaluate("a => window.__sfuTestPaintQuality(a[0], a[1])", [seat, level])
+        painted = (await page.evaluate("() => window.__sfuTestQuality()"))[str(seat)]
+        assert level in painted["className"], \
+            "%s must reach its class: %r" % (level, painted,)
+        assert painted["label"] == label, \
+            "%s must carry its own label: %r" % (level, painted,)
+    print("ok the quality dot is unknown before the stream", flush=True)
+
+
+async def test_each_tile_has_a_hidden_playable_audio_element(page, stack):
+    """Assertion: audio lives in a hidden element of its own, and the video element carries no
+    audio.
+
+    Hiding the audio element must not stop the sound (hidden affects rendering, not audio), and
+    the analyser must hang off the same stream without echoing.
+
+    The audio track is injected explicitly rather than waited for: whether a real onttrack
+    arrives before this assertion reads the DOM is a race (measured — one run had the stream,
+    the next did not), and an assertion that depends on that race passes for the wrong reason.
+    Injecting the stream is exactly what __sfuTestRemoteStream exists for, and what is under
+    test is the attach decision, not where the packets come from.
+    """
+    await join_as(page, stack, USER_ID + "-audio")
+    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    await page.evaluate(
+        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
+        seat)
+    # 同上：先断开信令，保持注入的座位不被服务器快照覆盖。
+    # Same as above: disconnect so a server snapshot cannot overwrite the injected Seat.
+    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await asyncio.sleep(0.2)
+
+    # 造一条同时含视频轨与音频轨的流，挂到该座位的 video mid 上。生产路径已按 mid
+    # 只存 event.track；测试钩子仍可注入多轨袋，attach 只取其中的视频轨。
+    # Build a stream carrying both a video and an audio track and attach it to the Seat's video
+    # mid. Production stores only event.track per mid; the test hook may still inject a
+    # multi-track bag, and attach takes the video track from it.
+    injected = await page.evaluate("""s => {
+      const mid = window.__sfuTestSeatVideoMid(s);
+      if (!mid) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = 16; canvas.height = 16;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#123456';
+      ctx.fillRect(0, 0, 16, 16);
+      const videoStream = canvas.captureStream(5);
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = audioCtx.createOscillator();
+      const dest = audioCtx.createMediaStreamDestination();
+      osc.connect(dest);
+      osc.start();
+      const stream = new MediaStream([
+        ...videoStream.getVideoTracks(),
+        ...dest.stream.getAudioTracks(),
+      ]);
+      window.__sfuTestRemoteStream(mid, stream);
+      return { mid: mid, video: videoStream.getVideoTracks().length,
+               audio: dest.stream.getAudioTracks().length };
+    }""", seat)
+    assert injected and injected["video"] == 1 and injected["audio"] == 1, \
+        "precondition: the injected stream carries one of each: %r" % (injected,)
+
+    shape = await page.evaluate("""s => {
+      const tile = document.querySelector('.tile[data-seat-id="' + s + '"]');
+      if (!tile) return null;
+      const audio = tile.querySelector('audio');
+      const video = tile.querySelector('video');
+      return {
+        hasAudio: !!audio,
+        audioHidden: audio ? audio.hidden : null,
+        audioControls: audio ? audio.controls : null,
+        videoTracks: video && video.srcObject && video.srcObject.getVideoTracks
+          ? video.srcObject.getVideoTracks().length : 0,
+        /* 这一项就是回声的来源：video 元素若也挂了音频轨，声音会播两遍。 */
+        videoAudioTracks: video && video.srcObject && video.srcObject.getAudioTracks
+          ? video.srcObject.getAudioTracks().length : 0,
+      };
+    }""", seat)
+
+    assert shape["hasAudio"] is True, "each tile needs an audio element: %r" % (shape,)
+    assert shape["audioHidden"] is True, "the audio element is hidden: %r" % (shape,)
+    assert shape["audioControls"] is False, \
+        "the audio element must show no controls: %r" % (shape,)
+    assert shape["videoTracks"] >= 1, \
+        "the picture must still be attached: %r" % (shape,)
+    assert shape["videoAudioTracks"] == 0, \
+        "the video element must carry no audio, or the sound plays twice: %r" % (shape,)
+    print("ok each tile has a hidden playable audio element", flush=True)
+
+
+async def test_device_switching_does_not_renegotiate(page, stack):
+    """Assertion: switching the microphone and camera keeps the negotiation count at 1.
+
+    The ticket's seam item. A switch goes through replaceTrack, which produces no SDP; an
+    implementation that recreated the peer connection would show up here as 2.
+    """
+    await join_as(page, stack, USER_ID + "-devswitch")
+    before = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert before == 1, "precondition: one negotiation: %r" % (before,)
+
+    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    # 至少要有两个麦克风选项（系统默认 + 一颗真实设备）才谈得上切换。
+    # At least two microphone options (the default plus one real device) are needed to switch.
+    assert len(devices_state["micOptions"]) >= 2, \
+        "precondition: a microphone to switch to: %r" % (devices_state,)
+
+    # 挑一个非空且不等于当前值的麦克风。
+    # Choose a non-empty microphone that is not the current value.
+    target = None
+    for option in devices_state["micOptions"]:
+        if option["value"] and option["value"] != devices_state["micValue"]:
+            target = option["value"]
+            break
+    assert target, "precondition: another microphone exists: %r" % (devices_state,)
+
+    await page.select_option("#select-mic", target)
+    # 等切换落定：下拉被禁用过，恢复即可视为完成。
+    # Wait for the switch to settle: the select is disabled during it, and re-enabled means done.
+    await page.wait_for_function(
+        "() => { const s = document.querySelector('#select-mic'); return s && !s.disabled; }",
+        timeout=30000)
+
+    after = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert after == 1, \
+        "switching a device must not renegotiate, got %r" % (after,)
+    print("ok device switching does not renegotiate", flush=True)
+
+
+async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, stack):
+    """Assertion: a remembered device that vanished falls back to the default and says so.
+
+    The decision is unit-tested; what this covers is that it reaches the UI — the dropdown
+    shows the default and the notice is on screen.
+    """
+    await join_as(page, stack, USER_ID + "-fallback")
+
+    # 先记下一颗不存在的设备，再让界面按它刷新：这正是「上次选的设备被拔掉了」。
+    # Remember a device that does not exist and let the UI refresh against it: exactly "the device
+    # picked last time was unplugged".
+    await page.evaluate("""() => {
+      window.localStorage.setItem('sfu.devices',
+        JSON.stringify({ audio: 'ghost-mic-id', video: null }));
+    }""")
+    await page.evaluate("() => window.__sfuTestRefreshDevices()")
+    await page.wait_for_function(
+        """() => {
+          const t = document.querySelector('#meeting-toast');
+          return t && !t.hidden && t.textContent.indexOf('麦克风') >= 0;
+        }""",
+        timeout=10000)
+
+    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    assert devices_state["micValue"] == "", \
+        "the dropdown must move to the system default: %r" % (devices_state,)
+
+    # 记忆也要更新，否则下次入会仍旧指着那颗不存在的设备并再提示一遍。
+    # The memory must update too, or the next join points at the vanished device again and
+    # repeats the notice.
+    remembered = await page.evaluate(
+        "() => JSON.parse(window.localStorage.getItem('sfu.devices') || '{}').audio")
+    assert remembered in (None, ""), \
+        "the stale memory must be cleared: %r" % (remembered,)
+    print("ok the device fallback is visible and reaches the dropdown", flush=True)
+
+
+async def full_room_case(media_binary, signaling_binary, headless):
+    """The 9-seat full-room check, in its own Stack because it needs max_peers 9.
+
+    Nine browser contexts that all negotiate a 20-m-line offer is the one case that stresses the
+    request-body limit: a full-room offer is roughly 48KB against the 40960 default. Running it
+    in the shared Stack would give every other case nine Seats to reason about.
+
+    A separate function rather than an entry in run()'s list because the Stack differs, not just
+    the page. Both are called from run() so a single invocation still covers everything.
+
+    Every browser is joined sequentially, not concurrently: nine simultaneous getUserMedia calls
+    on one machine starve each other and produce timeouts that look like layout bugs. What the
+    ticket requires is that all nine can be in the room together, which a sequential join still
+    establishes.
+    """
+    from playwright.async_api import async_playwright
+
+    total = 9
+    work = Path(tempfile.mkdtemp(prefix="sfu-full-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=total) as stack:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    for index in range(total):
+                        context = await browser.new_context()
+                        contexts.append(context)
+                        page = await context.new_page()
+                        await join_as(page, stack, "%s-f%d" % (USER_ID, index + 1))
+
+                    # 每个人都要看到其余 8 路加自己的本地窗格。
+                    # Everyone must see the other eight plus their own local tile.
+                    #
+                    # 先等窗格数稳定到 8：最后一个入会者的 seat_update 到达其他人是异步的，
+                    # 立刻断言会读到 7（实测）。等的是服务端快照传播，不是渲染。
+                    # Wait for the tile count to settle at 8 first: the last joiner's seat_update
+                    # reaches the others asynchronously, and asserting at once reads 7 (measured).
+                    # What is awaited is snapshot propagation, not rendering.
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        await page.wait_for_function(
+                            """() => document.querySelectorAll('.tile[data-seat-id]').length === 8""",
+                            timeout=30000)
+                        counts = await page.evaluate("""() => ({
+                          remote: document.querySelectorAll('.tile[data-seat-id]').length,
+                          local: document.querySelectorAll('.tile[data-mid="local"]').length,
+                          negs: window.__sfuNegotiationCount,
+                          columns: window.__sfuTestView().columns,
+                          rows: window.__sfuTestView().rows,
+                        })""")
+                        who = index + 1
+                        assert counts["remote"] == total - 1, \
+                            "browser %d must show 8 remote tiles, got %r" % (who, counts)
+                        assert counts["local"] == 1, \
+                            "browser %d must have one local tile, got %r" % (who, counts)
+                        assert counts["negs"] == 1, \
+                            "browser %d must negotiate once, got %r" % (who, counts)
+                        # 9 人 3 列 3 行。列轨是算出来的像素封顶（letterbox 安全），
+                        # 行高是 auto 以保住 16:9。只断言列/行数，不钉死像素值。
+                        # Nine people: three columns by three rows. Column tracks are capped
+                        # at the computed tile width (letterbox-safe); row height stays auto
+                        # for 16:9. Assert counts, not pixel literals.
+                        assert grid_column_count(counts["columns"]) == 3, \
+                            "browser %d must be 3 columns, got %r" % (who, counts)
+                        assert counts["rows"] == "repeat(3, auto)", \
+                            "browser %d must be 3 rows, got %r" % (who, counts)
+
+                    # 窗格不能塌陷：9 个都得有真实高度，否则是「9 个窗格全 0 高」这种
+                    # 只在满员时才出现的退化。
+                    # No collapsing: all nine must have real height, or the degeneration is "nine
+                    # tiles all zero height", which only appears at full occupancy.
+                    heights = await contexts[0].pages[0].evaluate("""() => {
+                      return Array.from(document.querySelectorAll('.tile'))
+                        .map(t => Math.round(t.getBoundingClientRect().height));
+                    }""")
+                    assert len(heights) == total, \
+                        "nine tiles must be laid out, got %r" % (heights,)
+                    assert all(h > 0 for h in heights), \
+                        "no tile may collapse to zero height at full occupancy: %r" % (heights,)
+
+                    # 满员下聊天仍可用，且不串台。
+                    #
+                    # 真实的隔离由服务端的中继做，而它走 datachannel；沙箱里 datachannel 停在
+                    # connecting（ICE 建不起来，见 design.md §9 末尾），广播这条路走不通。
+                    # 所以这里给每个浏览器注入**不同**的一条，验的是「各自只看到自己那条、
+                    # 署名取自信封、没有别人的内容漏进来」。串台的表现正是某人的窗格里出现
+                    # 了别人的文本。
+                    #
+                    # Chat still works at full occupancy without crossing wires.
+                    #
+                    # The real isolation is the server relay's job, and it runs over the data
+                    # channel; in the sandbox the channel sits at connecting (ICE cannot complete,
+                    # see the end of design.md §9), so a broadcast cannot be exercised. Each
+                    # browser is therefore injected a **different** message, which verifies "each
+                    # sees only its own, the sender comes from the envelope, and nobody else's text
+                    # leaks in". A crossed wire is precisely another person's text appearing in
+                    # your tile.
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        await page.evaluate("""i => window.__sfuTestReceiveChat(
+                          {kind:'chat', from:'sender-' + i, text:'whisper to ' + i})""", index + 1)
+
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        state = await page.evaluate("() => window.__sfuTestChat()")
+                        who = index + 1
+                        assert len(state["messages"]) == 1, \
+                            "browser %d must hold exactly its own message, got %r" % (who, state)
+                        mine = state["messages"][0]
+                        assert mine["text"] == "whisper to %d" % who, \
+                            "browser %d must see only its own text, got %r" % (who, mine)
+                        assert mine["who"] == "sender-%d" % who, \
+                            "browser %d must see the envelope's sender, got %r" % (who, mine)
+                        assert mine["self"] is False, \
+                            "a relayed message is not self: %r" % (mine,)
+
+                    # 一人离开：其余人掉一个窗格，协商次数不变。
+                    # One leaves: the others lose one tile and the count does not move.
+                    await contexts[0].close()
+                    contexts.pop(0)
+                    for index, context in enumerate(contexts):
+                        page = context.pages[0]
+                        await page.wait_for_function(
+                            """() => document.querySelectorAll('.tile[data-seat-id]').length === 7""",
+                            timeout=30000)
+                        counts = await page.evaluate("""() => ({
+                          tiles: document.querySelectorAll('.tile[data-seat-id]').length,
+                          negs: window.__sfuNegotiationCount,
+                        })""")
+                        assert counts["tiles"] == total - 2, \
+                            "browser %d must drop to 7 remote tiles, got %r" % (index + 2, counts)
+                        assert counts["negs"] == 1, \
+                            "a departure must not renegotiate, got %r" % (counts,)
+
+                    # 补位：新来的人能入会，其余人回到 8 个窗格，仍不重协商。
+                    # A late joiner: they can join, the others return to eight tiles, still no
+                    # renegotiation.
+                    filler_context = await browser.new_context()
+                    contexts.append(filler_context)
+                    filler = await filler_context.new_page()
+                    await join_as(filler, stack, "%s-filler" % USER_ID)
+
+                    for index, context in enumerate(contexts[:-1]):
+                        page = context.pages[0]
+                        await page.wait_for_function(
+                            """() => document.querySelectorAll('.tile[data-seat-id]').length === 8""",
+                            timeout=30000)
+                        negs = await page.evaluate("() => window.__sfuNegotiationCount")
+                        assert negs == 1, \
+                            "a replacement must not renegotiate, got %r" % (negs,)
+
+                    filler_counts = await filler.evaluate("""() => ({
+                      tiles: document.querySelectorAll('.tile[data-seat-id]').length,
+                      negs: window.__sfuNegotiationCount,
+                    })""")
+                    assert filler_counts["tiles"] == total - 1, \
+                        "the replacement must see 8 remote tiles, got %r" % (filler_counts,)
+                    assert filler_counts["negs"] == 1, \
+                        "the replacement must negotiate once, got %r" % (filler_counts,)
+
+                    # 记录 offer 大小。票面要求一个实测数字，作为以后再调 [http] maxReqSize 的
+                    # 依据；这里顺带把构成也打印出来，因为沙箱里 ICE 收集不到候选，字节数比
+                    # 真机小，"这个数为什么不是 48KB"必须能在日志里回答。
+                    # Record the offer size. The ticket asks for one measured figure as the basis
+                    # for a later [http] maxReqSize change; the make-up is printed too, because
+                    # ICE gathers no candidates in the sandbox and the byte count is smaller than
+                    # on a real machine: "why is this not 48KB" has to be answerable from the log.
+                    offer = await filler.evaluate("""() => {
+                      const pc = window.__sfuTestPc();
+                      const sdp = pc && pc.localDescription ? pc.localDescription.sdp : '';
+                      return {
+                        bytes: window.__sfuTestOfferBytes(),
+                        mlines: (sdp.match(/^m=/gm) || []).length,
+                        candidates: (sdp.match(/^a=candidate:/gm) || []).length,
+                        gathering: pc ? pc.iceGatheringState : null,
+                      };
+                    }""")
+                    print("offer bytes: %r (9 seats; %r m-lines, %r candidates gathered)"
+                          % (offer["bytes"], offer["mlines"], offer["candidates"]), flush=True)
+                    assert offer["mlines"] == 2 * total + 1, \
+                        "a full room's offer must carry two m-lines per Seat plus one data " \
+                        "channel, got %r" % (offer,)
+                    # 请求体上限必须显著大于实测值。40960 的余量只剩几 KB，而真机的 ICE 候选
+                    # 与更多 codec 参数会把 SDP 推高，没有余量就等于下次满员才崩。
+                    # The body cap must be well above the measured size. 40960 leaves only a few
+                    # KB, and real ICE candidates plus more codec parameters push the SDP higher:
+                    # no headroom means it breaks the next time the room fills.
+                    assert offer["bytes"] * 2 < 131072, \
+                        "131072 must leave at least 2x headroom over a full-room offer, got %r" \
+                        % (offer,)
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    except Exception as exc:  # noqa: BLE001 - report every failure
+        failures.append(("full_room", exc))
+        shot = work / "full_room.png"
+        try:
+            await browser.screenshot(path=str(shot))
+            print("screenshot: %s" % shot, flush=True)
+        except Exception:
+            pass
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
+
+
+async def run(media_binary, signaling_binary, headless):
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="sfu-web-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work) as stack:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    args=CHROME_ARGS)
+                try:
+                    # Each entry takes (page, stack) or (page, stack, context, browser).
+                    # The multi-browser ones need their own second context, so they get
+                    # the browser handle; keeping one signature for both would force
+                    # every single-page test to accept arguments it never uses.
+                    for test in (
+                        test_wrong_password_stays_on_join_screen,
+                        test_host_record_hooks,
+                        test_correct_password_enters_with_one_local_preview,
+                        test_no_media_permission_still_joins,
+                        test_second_joiner_appears_on_first,
+                        test_departure_removes_tile,
+                        test_repeated_seat_update_is_idempotent,
+                        test_resolution_flip_toggles_placeholder,
+                        test_resolved_without_video_keeps_placeholder,
+                        test_video_muted_keeps_placeholder_with_track,
+                        test_media_rail_icons_follow_mute_state,
+                        test_mute_does_not_renegotiate,
+                        test_camera_off_shows_placeholder,
+                        test_tier_switch_delivers_the_tier,
+                        test_failed_tier_switch_keeps_the_old_tier,
+                        test_tier_options_are_pruned_by_capability,
+                        test_listen_only_hides_media_controls,
+                        test_grid_columns_follow_the_container,
+                        test_solo_hides_name_and_letterboxes,
+                        test_solo_click_never_switches,
+                        test_the_sidebar_lists_the_members,
+                        test_the_layout_switch_follows_the_pin,
+                        test_a_narrow_window_turns_the_column_into_a_drawer,
+                        test_clicking_a_grid_tile_pins_it,
+                        test_clicking_the_stage_unpins,
+                        test_clicking_a_strip_tile_swaps_the_stage,
+                        test_pinned_member_leaving_restores_the_grid,
+                        test_a_departured_pin_leaves_no_stale_state,
+                        test_pin_survives_a_resize_without_collapsing,
+                        test_pinning_keeps_the_same_element_and_stream,
+                        test_chat_panel_starts_closed_and_opens_on_click,
+                        test_message_while_closed_sets_dot_and_title_prefix,
+                        test_opening_the_panel_clears_the_dot_and_prefix,
+                        test_message_text_and_sender_are_rendered,
+                        test_an_open_panel_on_a_blurred_window_still_counts_as_unread,
+                        test_blank_message_is_not_sent,
+                        test_a_member_with_no_media_cannot_send_chat,
+                        test_a_member_with_media_keeps_the_chat_box_enabled,
+                        test_the_send_button_explains_an_unready_channel,
+                        test_a_malformed_frame_is_dropped_without_breaking_the_ui,
+                        test_enter_sends_and_shift_enter_breaks_the_line,
+                        test_a_muted_participant_is_not_highlighted,
+                        test_the_quality_dot_is_unknown_before_the_stream,
+                        test_each_tile_has_a_hidden_playable_audio_element,
+                        test_device_switching_does_not_renegotiate,
+                        test_the_device_fallback_is_visible_and_reaches_the_dropdown,
+                    ):
+                        context = await browser.new_context()
+                        page = await context.new_page()
+                        try:
+                            if test.__code__.co_argcount == 4:
+                                await test(page, stack, context, browser)
+                            else:
+                                await test(page, stack)
+                        except Exception as exc:  # noqa: BLE001 - report every failure
+                            failures.append((test.__name__, exc))
+                            shot = work / ("%s.png" % test.__name__)
+                            try:
+                                await page.screenshot(path=str(shot))
+                                print("screenshot: %s" % shot, flush=True)
+                            except Exception:
+                                pass
+                        finally:
+                            try:
+                                await context.close()
+                            except Exception:
+                                pass
+                finally:
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+
+    if failures:
+        for name, exc in failures:
+            print("FAIL %s: %s" % (name, exc), flush=True)
+        return 1
+
+    # Host-mute isolation needs three Members → its own Stack (max_peers 3).
+    iso_status = await host_mute_isolation_case(media_binary, signaling_binary, headless)
+    if iso_status != 0:
+        return iso_status
+
+    # 满员用例单独一个 Stack（max_peers 9），所以放在共享 Stack 关闭之后跑。
+    # The full-room case needs its own Stack (max_peers 9), so it runs after the shared one
+    # closes.
+    full_status = await full_room_case(media_binary, signaling_binary, headless)
+    if full_status != 0:
+        return full_status
+
+    print("all browser seam assertions passed", flush=True)
+    return 0
+
+
+async def host_mute_isolation_case(media_binary, signaling_binary, headless):
+    """Three-Member Host-mute camera isolation, in its own Stack (max_peers 3)."""
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="sfu-web-iso-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    args=CHROME_ARGS)
+                try:
+                    context = await browser.new_context()
+                    page = await context.new_page()
+                    try:
+                        await test_host_mute_camera_does_not_blank_other_tiles(
+                            page, stack, context, browser)
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append(("test_host_mute_camera_does_not_blank_other_tiles", exc))
+                        shot = work / "host_mute_isolation.png"
+                        try:
+                            await page.screenshot(path=str(shot))
+                            print("screenshot: %s" % shot, flush=True)
+                        except Exception:
+                            pass
+                    finally:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                finally:
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--media-server", required=True, help="MediaServer binary")
+    parser.add_argument("--signaling", required=True, help="signaling service binary")
+    parser.add_argument("--headful", action="store_true", help="show the browser")
+    args = parser.parse_args()
+
+    import asyncio
+    sys.exit(asyncio.run(run(args.media_server, args.signaling, not args.headful)))
+
+
+if __name__ == "__main__":
+    main()

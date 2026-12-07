@@ -1,0 +1,377 @@
+#!/usr/bin/env node
+/*
+ * 会议窗格布局的纯函数单测。不需要浏览器，也不需要 Playwright：
+ *
+ *     node tests/js/layout.test.js
+ *
+ * 也可以在 node --test 下跑。用 Node 内置的 node:test 与 node:assert，不引入任何依赖 ——
+ * 这个仓库的测试依赖都在 Python 侧，为十几条算术断言加一个 npm 工具链不值得。
+ *
+ * Unit tests for the conference grid layout. No browser, no Playwright:
+ *
+ *     node tests/js/layout.test.js
+ *
+ * It also runs under `node --test`. Uses the built-in node:test and node:assert so nothing
+ * is installed: this repo's test dependencies live on the Python side, and a small npm
+ * toolchain is not worth it for a dozen arithmetic assertions.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+
+const layout = require('../../www/webrtc_sfu/js/layout.js');
+
+/* 磁贴区在两种形态下的典型尺寸。右栏常驻时是视口减 320px 侧栏；侧栏收成抽屉时是全宽。
+   尺寸取自票 11 的讨论：1440×900 的窗口，减掉 320px 侧栏、左右各 12px 内边距、
+   顶栏 56px、坞占的 74px，磁贴区约 1084×746。
+   The tile area in its two shapes. With the sidebar docked it is the viewport minus the
+   320px column; with the sidebar collapsed into a drawer it is the full width. Sizes come
+   from ticket 11: a 1440x900 window minus the 320px column, 12px of padding on each side,
+   a 56px top bar and the 74px the dock reserves leaves roughly 1084x746.
+ */
+const WIDE = { width: 1084, height: 746 };
+const TALL = { width: 400, height: 900 };
+const SHORT = { width: 1600, height: 400 };
+
+const ASPECT = 16 / 9;
+
+/* ---------------- 列数由容器算，不由人数定 ---------------- */
+
+test('the column count follows the container, not the head count', () => {
+  // 票 11 推翻票 07 的那张写死的表：「9 人 → 3 列」是容器尺寸算出来的结论，不是人数
+  // 决定的。同样的 9 个人，在三种形状的磁贴区里给出三种列数：宽而扁的排成好几行，
+  // 窄而高的排成一两列。
+  // Ticket 11 supersedes ticket 07's fixed table: "9 people -> 3 columns" was a conclusion
+  // drawn from the container size, not from the head count. The same 9 people give three
+  // different column counts in three differently shaped tile areas: a wide flat one lays
+  // them out in several rows, a narrow tall one in one or two columns.
+  const wide = layout.gridFor(9, WIDE.width, WIDE.height);
+  const tall = layout.gridFor(9, TALL.width, TALL.height);
+  const short = layout.gridFor(9, SHORT.width, SHORT.height);
+
+  assert.strictEqual(wide.columns, 3, '9 people in a wide area is 3 columns');
+  assert.strictEqual(tall.columns, 2, '9 people in a tall narrow area is 2 columns');
+  assert.strictEqual(short.columns, 5, '9 people in a wide short area is 5 columns');
+});
+
+test('a narrow area gives smaller tiles at the same column count', () => {
+  // 容器变窄但形状没变时，列数可能不变，但每块变小。磁贴区宽度跟着右栏是否常驻而变，
+  // 所以这一条是常事，不是边角情况。
+  // A narrower area of the same shape may keep the column count while every tile shrinks.
+  // The tile area's width follows whether the sidebar is docked, so this is the common
+  // case rather than a corner one.
+  const wide = layout.gridFor(9, 1084, 746);
+  const narrow = layout.gridFor(9, 620, 520);
+  assert.strictEqual(narrow.columns, 3);
+  assert.ok(narrow.tileWidth < wide.tileWidth,
+    `narrow area gave ${narrow.tileWidth}px against ${wide.tileWidth}px`);
+});
+
+test('a wide short area uses one row', () => {
+  // 又宽又扁的容器（磁贴区被压扁）应该排成一行，而不是把每格挤成细条。
+  // A wide, short area lays out in one row rather than squeezing every tile into a sliver.
+  const g = layout.gridFor(6, 1200, 200);
+  assert.strictEqual(g.columns, 6);
+  assert.strictEqual(g.rows, 1);
+});
+
+test('one person is one tile', () => {
+  const g = layout.gridFor(1, WIDE.width, WIDE.height);
+  assert.strictEqual(g.columns, 1);
+  assert.strictEqual(g.rows, 1);
+  assert.strictEqual(g.emptySlots, 0);
+});
+
+test('a narrow area falls back to fewer columns, never to zero', () => {
+  // 容器窄到放不下两列时退到一列。零列会让 grid-template-columns 变成非法值，整块塌陷。
+  // An area too narrow for two columns falls back to one. Zero columns makes
+  // grid-template-columns invalid and the whole thing collapses.
+  const g = layout.gridFor(4, 260, 700);
+  assert.ok(g.columns >= 1, 'at least one column');
+  assert.ok(g.rows >= 1, 'at least one row');
+  assert.ok(g.columns * g.rows >= 4, 'every tile has a slot');
+});
+
+test('an empty room still has a legal geometry', () => {
+  // 空房间也要有一个合法几何，否则 grid-template-columns 是非法值。
+  // An empty room still needs a legal geometry, or grid-template-columns is invalid.
+  const g = layout.gridFor(0, WIDE.width, WIDE.height);
+  assert.ok(g.columns >= 1);
+  assert.ok(g.rows >= 1);
+  assert.strictEqual(g.emptySlots, 0);
+});
+
+test('a degenerate container does not throw', () => {
+  // 容器宽高为零（还没布局完就量了一次）也不能崩。
+  // A zero-sized container (measured before layout settled) must not throw.
+  const g = layout.gridFor(4, 0, 0);
+  assert.ok(g.columns >= 1);
+  assert.ok(g.rows >= 1);
+  assert.ok(Number.isFinite(g.tileWidth));
+});
+
+/* ---------------- 几何性质 ---------------- */
+
+test('every tile fits inside the container', () => {
+  // 关键性质：磁贴排出来的总宽不超过容器宽，总高不超过容器高。先靠加列缩小窗格；
+  // 列数用尽仍放不下时 letterbox（按高度反推宽度），仍保持 16:9，而不是靠滚动。
+  // The property that matters: the laid-out tiles fit inside the container. Extra columns
+  // shrink tiles first; when even that overflows, letterbox by width-from-height, still at
+  // 16:9 — never by scrolling the tile area.
+  const cases = [
+    [1, 1084, 746], [2, 1084, 746], [3, 1084, 746], [5, 1084, 746],
+    [9, 1084, 746], [9, 620, 520], [6, 1200, 200], [4, 260, 700],
+    [7, 900, 300], [2, 320, 240],
+    /* 一人 + 宽而矮：列数旋钮用不上，必须 letterbox。 */
+    [1, 1600, 400],
+    /* 多人 + 极矮：最多列仍超高，同样 letterbox。 */
+    [4, 1600, 200],
+  ];
+  for (const [count, width, height] of cases) {
+    const g = layout.gridFor(count, width, height);
+    const usedWidth = g.columns * (g.tileWidth + layout.TILE_GAP) - layout.TILE_GAP;
+    const usedHeight = g.rows * (g.tileHeight + layout.TILE_GAP) - layout.TILE_GAP;
+    assert.ok(usedWidth <= width,
+      `${count} people in ${width}x${height}: ${usedWidth}px wide exceeds the container`);
+    assert.ok(usedHeight <= height,
+      `${count} people in ${width}x${height}: ${usedHeight}px tall exceeds the container`);
+  }
+});
+
+test('a single tile letterboxes into a short wide container', () => {
+  // 一人时列数只能是 1。宽 1600 的 16:9 窗格高约 900，装不进高 400 的容器；
+  // 必须把宽度压到高度允许的上限，而不是报出会溢出的尺寸。
+  const g = layout.gridFor(1, 1600, 400);
+  assert.strictEqual(g.columns, 1);
+  assert.strictEqual(g.rows, 1);
+  assert.ok(g.tileHeight <= 400,
+    `solo tile height ${g.tileHeight} must fit in 400px`);
+  assert.ok(g.tileWidth < 1600,
+    `solo tile must be narrower than the container when letterboxing, got ${g.tileWidth}`);
+  assert.ok(Math.abs(g.tileWidth / g.tileHeight - ASPECT) < 0.02,
+    `letterboxed tile must stay 16:9, got ${g.tileWidth / g.tileHeight}`);
+});
+
+test('tiles keep the 16:9 aspect', () => {
+  // 磁贴保持 16:9，画面不被裁切。这是与「磁贴铺满格子」那条路线的分界线。
+  // The tiles keep 16:9 so the picture is not cropped. This is the line against the
+  // "tiles fill the cell" alternative.
+  for (const [count, width, height] of [
+    [4, 1084, 746], [9, 1084, 746], [3, 620, 520],
+    [1, 1600, 400], [4, 1600, 200],
+  ]) {
+    const g = layout.gridFor(count, width, height);
+    const ratio = g.tileWidth / g.tileHeight;
+    assert.ok(Math.abs(ratio - ASPECT) < 0.02,
+      `${count} people: tile ratio ${ratio} is not 16:9`);
+  }
+});
+
+test('every tile has a slot', () => {
+  // columns * rows 必须 >= 人数，否则有窗格排不进网格、溢出或被压成 0 高。
+  // columns * rows must cover the count, or a tile overflows or is squeezed to zero height.
+  for (let count = 1; count <= 20; count++) {
+    const g = layout.gridFor(count, WIDE.width, WIDE.height);
+    assert.ok(g.columns * g.rows >= count,
+      `${count} people need columns*rows >= count, got ${g.columns}x${g.rows}`);
+    assert.strictEqual(g.emptySlots, g.columns * g.rows - count);
+  }
+});
+
+test('more room gives bigger tiles', () => {
+  // 同样的 9 个人，容器越大每块越大。列数变多变少是另一回事，块本身不该变小。
+  // The same 9 people in a bigger container get bigger tiles. The column count may change;
+  // the tile itself must not shrink.
+  const small = layout.gridFor(9, 700, 500);
+  const big = layout.gridFor(9, 1400, 900);
+  assert.ok(big.tileWidth > small.tileWidth,
+    `bigger container gave ${big.tileWidth}px against ${small.tileWidth}px`);
+});
+
+/* ---------------- 三种点击 ---------------- */
+
+test('clicking a grid tile pins it and sends the rest to the strip', () => {
+  // 未 pin 时点某个窗格：它进大窗，其余进底部那一行小窗。
+  // With nothing pinned, clicking a tile puts it in the big window and the rest in the row
+  // of small ones.
+  assert.strictEqual(layout.nextPinned(null, 'alice'), 'alice');
+
+  const view = layout.viewFor(['local', 'alice', 'bob'], layout.nextPinned(null, 'alice'));
+  assert.strictEqual(view.pinned, 'alice');
+  assert.strictEqual(view.stage, 'alice');
+  assert.deepStrictEqual(view.strip, ['local', 'bob']);
+  assert.strictEqual(view.grid, false, 'pinned means the plain grid is gone');
+});
+
+test('clicking the stage unpins back to the grid', () => {
+  // 点大窗还原。大窗只有一个，点它没有第二种解释。
+  // Clicking the big window unpins. There is one and clicking it has no other reading.
+  assert.strictEqual(layout.nextPinned('alice', 'alice'), null);
+
+  const view = layout.viewFor(['local', 'alice', 'bob'], null);
+  assert.strictEqual(view.pinned, null);
+  assert.strictEqual(view.stage, null);
+  assert.strictEqual(view.grid, true);
+  assert.deepStrictEqual(view.strip, ['local', 'alice', 'bob'],
+    'unpinned puts everyone back in the grid, none in a row of small ones');
+});
+
+test('clicking a small tile swaps the big window and keeps the rest in the row', () => {
+  // 点底部小窗里的另一个窗格：大窗换成它，其余仍留在那一行 —— 原大窗也要回到那一行。
+  // Clicking another small tile swaps the big window; everything else stays in the row, the
+  // previous big window included.
+  assert.strictEqual(layout.nextPinned('alice', 'bob'), 'bob');
+
+  const view = layout.viewFor(['local', 'alice', 'bob'], layout.nextPinned('alice', 'bob'));
+  assert.strictEqual(view.stage, 'bob');
+  assert.deepStrictEqual(view.strip, ['local', 'alice'],
+    'the previous big window returns to the row');
+});
+
+test('the row of small tiles never contains the big window', () => {
+  // 所有人数、所有点击下都要成立，否则同一个窗格会同时出现在大窗与那一行里。
+  // Must hold at every occupancy for every click, or one tile appears in both places at once.
+  for (let count = 1; count <= 9; count++) {
+    const ids = [];
+    for (let i = 0; i < count; i++) ids.push(i === 0 ? 'local' : 'seat' + i);
+
+    for (const target of ids) {
+      const view = layout.viewFor(ids, target);
+      assert.ok(!view.strip.includes(view.stage),
+        `${count} people, stage ${view.stage}: the row must not contain the big window`);
+      assert.strictEqual(view.strip.length + 1, count,
+        `${count} people, stage ${view.stage}: big window + row must cover everyone`);
+    }
+  }
+});
+
+/* ---------------- 被 pin 者离开 ---------------- */
+
+test('a departed pinned tile falls back to the grid', () => {
+  // 票面：「被 pin 的人离开时自动还原为网格，不留空大窗」。
+  // 落点在 viewFor：pinned 不在可见集合里就等于没有 pin。
+  // "Unpin when the pinned person leaves, leaving no empty big window." It lands in viewFor:
+  // a pinned id absent from the visible set is not pinned at all.
+  const before = layout.viewFor(['local', 'alice', 'bob'], 'alice');
+  assert.strictEqual(before.stage, 'alice');
+
+  const after = layout.viewFor(['local', 'bob'], 'alice');
+  assert.strictEqual(after.pinned, null, 'the departed tile cannot stay pinned');
+  assert.strictEqual(after.stage, null);
+  assert.strictEqual(after.grid, true);
+  assert.deepStrictEqual(after.strip, ['local', 'bob'],
+    'the survivors go back to a plain grid');
+});
+
+test('a pinned tile that was never visible is ignored', () => {
+  // 同一条规则的另一种触发方式：pin 状态被外部塞进一个不存在的身份。
+  // The same rule from another direction: an identity forced in from outside.
+  const view = layout.viewFor(['local'], 'ghost');
+  assert.strictEqual(view.pinned, null);
+  assert.strictEqual(view.grid, true);
+});
+
+test('pinning the only tile still works and leaves an empty row', () => {
+  // 单人房间里点自己：大窗有内容，底部那一行是空的。渲染层因此必须能处理空的行，
+  // 不能假设它至少有一个元素。
+  // A one-person room pinned on itself: a big window with content and an empty row. The
+  // renderer must therefore handle an empty row rather than assuming one element.
+  const view = layout.viewFor(['local'], 'local');
+  assert.strictEqual(view.stage, 'local');
+  assert.deepStrictEqual(view.strip, []);
+  assert.strictEqual(view.grid, false);
+});
+
+/* ---------------- 顺序 ---------------- */
+
+test('viewFor keeps the caller\'s order', () => {
+  // 渲染顺序由调用方决定（本地在前），viewFor 只做过滤、不重排。重排会让本地预览在
+  // 网格里跳位置。
+  // The caller owns render order (local first); viewFor filters and never resorts.
+  // Resorting would make the local preview jump around the grid.
+  const view = layout.viewFor(['local', 'bob', 'alice'], 'bob');
+  assert.deepStrictEqual(view.strip, ['local', 'alice']);
+});
+
+test('a newly pinned id moves to the front and the rest keep their order', () => {
+  // 图钉是显示顺序，不是另一套成员关系。新钉的排到最前，没钉的仍按调用方原来的顺序。
+  // The pin is a display order, not a second membership. The newly pinned id leads; the
+  // unpinned ids stay in the caller's order.
+  assert.deepStrictEqual(
+    layout.orderStrip(['local', 'bob', 'carol', 'dave'], ['carol']),
+    ['carol', 'local', 'bob', 'dave']
+  );
+});
+
+test('unpinning restores the caller order', () => {
+  // 取消固定就是不再把这个 id 放进前置列表，那一行回到原来的顺序。
+  // Unpinning is an empty front list: the row returns to the caller's order.
+  assert.deepStrictEqual(
+    layout.orderStrip(['local', 'bob', 'carol'], []),
+    ['local', 'bob', 'carol']
+  );
+});
+
+test('a front id that is not in the row is ignored', () => {
+  // 被钉的人可能已经离开那一行（比如换成了大窗）。不在里面的 id 不能占一个空位。
+  // The pinned person may have left the row (they took the big window). An id absent from
+  // the row must not leave an empty slot.
+  assert.deepStrictEqual(
+    layout.orderStrip(['local', 'bob'], ['ghost', 'bob']),
+    ['bob', 'local']
+  );
+});
+
+test('orderStrip does not mutate its inputs', () => {
+  const strip = ['local', 'bob'];
+  const front = ['bob'];
+  layout.orderStrip(strip, front);
+  assert.deepStrictEqual(strip, ['local', 'bob']);
+  assert.deepStrictEqual(front, ['bob']);
+});
+
+test('viewFor does not mutate its input', () => {
+  // 输入是渲染层持有的数组；改动它会让下一次重排基于被污染的数据。
+  // The input is the array the renderer holds; mutating it would poison the next relayout.
+  const ids = ['local', 'alice'];
+  layout.viewFor(ids, 'alice');
+  layout.viewFor(ids, null);
+  assert.deepStrictEqual(ids, ['local', 'alice']);
+});
+
+/* ---------------- 两份拷贝 ---------------- */
+
+test('the CSS fallbacks match the constants', () => {
+  // 比例与间隙在 layout.js 里定义，渲染层写进 CSS 自定义属性；CSS 里另有一份兜底默认值
+  // （第一次重排之前那一帧要用）。两份拷贝迟早会对不上，而对不上的表现是「算好的几何排
+  // 下去多出半行」，极难排查，所以这里直接读那份 CSS 把两边钉住。
+  // The ratio and the gap are defined in layout.js and written out as CSS custom
+  // properties; the CSS carries a second copy as the fallback for the frame before the
+  // first relayout. Two copies drift apart eventually, and the symptom of drift is "the
+  // geometry that was computed leaves half a row over", which is very hard to track down.
+  // So this reads that CSS and pins the two sides together.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webrtc_sfu', 'css', 'style.css'), 'utf8');
+
+  const aspect = css.match(/--sfu-tile-aspect,\s*([0-9]+)\s*\/\s*([0-9]+)/);
+  assert.ok(aspect, 'the CSS must carry a fallback for the tile aspect');
+  assert.strictEqual(Number(aspect[1]) / Number(aspect[2]), layout.TILE_ASPECT,
+    'the CSS aspect fallback and layout.js disagree');
+
+  const gap = css.match(/--sfu-tile-gap,\s*([0-9]+)px/);
+  assert.ok(gap, 'the CSS must carry a fallback for the tile gap');
+  assert.strictEqual(Number(gap[1]), layout.TILE_GAP,
+    'the CSS gap fallback and layout.js disagree');
+});
+
+/* ---------------- 常量 ---------------- */
+
+test('the local preview identity is distinct from every seat id', () => {
+  // 'local' 与座位号（数字字符串）不会撞。撞了的话本地预览会被当成远端座位。
+  // 'local' cannot collide with a seat id (a numeric string). A collision would make the
+  // local preview look like a remote seat.
+  assert.ok(isNaN(Number('local')), "the local identity must not parse as a seat number");
+});

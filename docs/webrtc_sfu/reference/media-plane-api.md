@@ -1,0 +1,105 @@
+# 媒体面 HTTP 接口
+
+SFU 专用路由都在 `server/WebApi.cpp`，并且包在 `ENABLE_WEBRTC` 里。JSON 接口的 `code` 预设为 0。业务异常多数仍回 HTTP 200，用 JSON `code` 表示失败。
+
+API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数错误是 `-300`。异常是 `-400`。找不到是 `-500`。
+
+入会鉴权是 `on_sfu_join`。座位绑定鉴权是 `CHECK_SECRET`。见 [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。代码里没有 `on_sfu_bind`。
+
+## POST /index/api/webrtc
+
+`server/WebApi.cpp:2211`。请求体是原始 offer SDP，不是 JSON。
+
+查询参数：
+
+| 参数 | 要求 |
+| --- | --- |
+| `type` | 必填。SFU 会议用 `sfu` |
+| `app` | 必填。信令服务传 Room id |
+| `stream` | 必填。信令服务传 `user_id` |
+
+`type=sfu` 不调用 `CHECK_SECRET`。信令客户端仍会在查询串里带上 `secret`，媒体面的这条路由不读它做鉴权。`golang/webrtc_sfu/internal/media/media.go:97`
+
+插件 `sfu_plugin` 在造传输之前广播 `kBroadcastSfuJoinAuth`，参数是 `app` 和 `stream`。没有监听者就放行。监听者按下一节的 hook 决定。
+
+成功体：
+
+| 字段 | 值 |
+| --- | --- |
+| `code` | `0` |
+| `sdp` | answer |
+| `id` | 传输标识 |
+| `type` | `"answer"` |
+| `token` | 仅 `type=sfu` 时有。32 字符随机串，留给 `delete_webrtc` |
+
+失败仍是 HTTP 200，`code` 为 `-400`，`msg` 是异常文本。这包括 hook 拒绝、`already publishing`，以及不认识的 `type`。
+
+`/index/api/whip` 和 `/index/api/whep` 走 `push` 和 `play`，不是 `sfu`。
+
+## DELETE /index/api/delete_webrtc
+
+`server/WebApi.cpp:2269`。不专属于 SFU，但 SFU 的删除只用这条。
+
+查询参数是 `id` 和 `token`。方法必须是 `DELETE`。不检查 secret。
+
+| HTTP | 正文 |
+| --- | --- |
+| 404 | `id not found` |
+| 401 | `token incorrect` |
+| 200 | 空。匹配后 `safeShutdown` |
+
+## POST /index/api/webrtc_sfu_bind
+
+`server/WebApi.cpp:2307`。`Content-Type` 必须包含 `application/json`，否则 `-300`，并关闭连接。
+
+先 `CHECK_SECRET()`。查询串、正文或头里的 `secret` 必须等于 `[api] secret`。失败是 `-100`，并关闭连接。
+
+| 字段 | 要求 |
+| --- | --- |
+| `id` | 必填。必须是一个 `WebRtcSfuTransport`。否则 `-500`，`webrtc transport not found or not an sfu transport` |
+| `seats` | 必须是 JSON 数组。缺了或不是数组则 `-300`，`seats array is required`。显式 `[]` 是清空，合法 |
+
+`seats` 的每一项含 `seat_id`、`video_mid`、`audio_mid`、`rtp_id`、`stream`。`rtp_id` 为空表示该座位空置，此时 `stream` 也被清掉。这次数组里没有、但传输上还有的 `seat_id` 会被拆掉。
+
+成功是 HTTP 200，`{"code":0,"seats":[...]}`。每一项含 `seat_id`、`rtp_id`、`bound`、`resolved`、`stream`。
+
+参数在改表之前就失败的，回调一个带 `code` 的对象，HTTP 仍是 200，正文就是这个对象。传输已经销毁时 `code` 为 `-500`，`msg` 是 `webrtc sfu transport destroyed`。
+
+`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`WebRtcSfuTransport.h` 里仍有一句「任一座位取源失败则整次调用不生效」。以本路由的注释和 ADR 0003 为准。`webrtc/WebRtcSfuTransport.h:77`，`server/WebApi.cpp:2298`
+
+校验失败（座位号空、两条 mid 相同、mid 不在 answer 里、方向不是可发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`）在改 `_seats` 之前抛出，整次不生效。
+
+## POST /index/api/webrtc_sfu_info
+
+`server/WebApi.cpp:2340`。同样要求 JSON。只要求 `id`。不调用 `CHECK_SECRET`。
+
+成功时 `seats` 里除了 bind 的五个字段，还有 `video` 和 `audio`。每一侧有 `mid`。DTLS 完成且找得到发送轨时，另有 `ssrc`、`rtp_id`、`bytes`、`packets`。DTLS 之前只有 `mid`。
+
+找不到传输或传输已销毁时的错误形状与 bind 相同。
+
+## 录制用的既有接口
+
+SFU 不另注册录制路由。信令服务对一路上行调用既有的 MP4 接口。`media.go:353`
+
+- `POST /index/api/startRecord?type=1&vhost=__defaultVhost__&app=<room>&stream=<user>&secret=<secret>`
+- `POST /index/api/stopRecord`，查询参数相同
+
+`type=1` 表示 MP4。secret 留在这一跳，不进浏览器。停止后的预览由信令服务自己的 `GET /record/<token>` 提供，见 [信令协议](signaling-protocol.md)。
+
+## 三个 hook
+
+信令服务接这三条，别的 `/hook/` 路径回 404。`golang/webrtc_sfu/internal/sfu/server.go:73`
+
+| 配置键 | 信令路径 | 作用 |
+| --- | --- | --- |
+| `hook.on_sfu_join` | `POST /hook/on_sfu_join` | 入会鉴权。正文里有 `app`、`stream`、`ip`、`port`，外加媒体面加上的 `mediaServerId` 和 `hook_index` |
+| `hook.on_stream_changed` | `POST /hook/on_stream_changed` | 流注册或注销。信令服务据此翻转 `resolved` 并广播 `seat_update` |
+| `hook.on_server_started` | `POST /hook/on_server_started` | 媒体面起来了。信令服务清空全部房间 |
+
+`on_sfu_join` 的应答是 JSON，整数 `code`。`0` 放行。非 0 拒绝，`getAnswerSdp` 失败。网络错误、非 200、`code` 不是整数时，按 `hook.retry` 重试，然后拒绝入会。
+
+`[hook] enable=0` 或 `on_sfu_join` 为空时，媒体面不发这条 HTTP，入会直接放行。`server/WebHook.cpp` 里 `hook.enable` 为假或 URL 为空就调用允许。座位表的进程内 `kBroadcastMediaChanged` 不受 `hook.enable` 影响。信令服务要收到 `on_stream_changed`，仍然需要 `[hook] enable=1` 且 URL 非空。
+
+样本配置把这三条指到 `http://127.0.0.1:8080/hook/...`，并且 `enable=0`。`conf/config.ini:302`，`conf/config.ini:343`，`conf/config.ini:362`，`conf/config.ini:377`。部署时要打开 enable，见 [部署](../guides/deployment.md)。
+
+`on_publish` 不参与 SFU 入会。`on_server_keepalive` 信令服务不再消费。

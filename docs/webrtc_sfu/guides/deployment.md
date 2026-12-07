@@ -1,0 +1,90 @@
+# 部署
+
+先有媒体面，再有信令服务。浏览器只打开信令服务。两边的 hook 和 secret 必须互相指到对方。
+
+## 编译媒体面
+
+WebRTC 默认打开。没有 OpenSSL 或 libsrtp 时 CMake 会关掉它。仓库根目录：
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+```
+
+gitee 上的子模块不可达时，先按 [验证编译](../../agents/verify-build.md) 换源。产物是 `release/linux/Release/MediaServer`。Debug 或不指定类型时目录名是 `Debug`。CMake 会把 `conf/config.ini`、`www` 和 `default.pem` 拷进这个目录。
+
+## 编译信令服务
+
+模块路径是 `github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu`，Go 1.23。
+
+```sh
+golang/webrtc_sfu/scripts/build.sh Release
+```
+
+不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 保持原样。
+
+启动参数只有 `-c`。见 [ADR 0006](../../adr/0006-signaling-config-file.md)。
+
+```sh
+golang/webrtc_sfu/scripts/run.sh
+golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
+```
+
+不带 `-c` 时读可执行文件旁边的 `sigConf.ini`。文件里的相对路径也相对可执行文件所在目录解析。
+
+## sigConf.ini
+
+模板在 `golang/webrtc_sfu/conf/sigConf.ini`。
+
+| 节和键 | 模板值 | 约束 |
+| --- | --- | --- |
+| `http.addr` | `:8080` | 非空的 `host:port`。页面、`/ws`、hook、`/record/` 都在这里 |
+| `http.ssl_addr` | `:8443` | 留空则不起 HTTPS |
+| `http.ssl_pem` | `default.pem` | HTTPS 打开时必须能载入 |
+| `signaling.www` | 空。`build.sh` 第一次拷贝时填 `www/webrtc_sfu` | 必须是已存在的目录 |
+| `signaling.max_peers` | `9` | 整数，闭区间 2 到 9 |
+| `signaling.read_timeout_sec` | `75` | 至少 1 秒 |
+| `media.url` | 空。`build.sh` 填 `http://127.0.0.1:<port>` | 绝对的 `http` 或 `https`。主机只能是 IP 或 `localhost` |
+| `media.secret` | 空。`build.sh` 从 `[api] secret` 填入 | 非空 |
+| `log.level` | `1` | 0 Trace 到 4 Error |
+| `log.dir` | `log/sfu` | 不要和 MediaServer 的 `log/` 混用 |
+| `log.max_day` | `7` | 至少 1 |
+| `log.file_max_count` | `100` | 至少 1 |
+| `log.file_max_size` | `256` | 单位 MB，至少 1 |
+
+`[signaling] room_password` 如果还留在旧文件里，加载时忽略，不挡入会。
+
+## config.ini 里和会议有关的项
+
+媒体面实际读的是 `release/<os>/<type>/config.ini`，除非启动时用 `-c` 指到别处。改仓库里的 `conf/config.ini` 之后要重新配置那份运行副本。
+
+| 键 | 样本 | 会议里的作用 |
+| --- | --- | --- |
+| `[hook] enable` | `0` | 为 `0` 时不发 `on_sfu_join`，入会不做 HTTP 鉴权。要让信令服务当门闩，设为 `1` |
+| `on_sfu_join` | `http://127.0.0.1:8080/hook/on_sfu_join` | 入会鉴权 |
+| `on_stream_changed` | `http://127.0.0.1:8080/hook/on_stream_changed` | 翻转 `resolved`。置空则座位一直 `resolved=false` |
+| `on_server_started` | `http://127.0.0.1:8080/hook/on_server_started` | 媒体面重启后让信令服务清空房间 |
+| `[http] maxReqSize` | `131072` | offer 正文的缓冲上限。超过则连接被关掉，没有 HTTP 错误。满员 offer 大约几十 KB，旧的 `40960` 会把 9 人入会掐断。`conf/config.ini:425` |
+| `[api] secret` | 样本里有一把 | `webrtc_sfu_bind`、`startRecord`、`stopRecord` 要它。必须和 `sigConf.ini` 的 `media.secret` 相同 |
+| `[rtc] datachannel_echo` | `1` | `type=sfu` 不读这个开关。会议 DataChannel 走房间中继 |
+| `[rtsp] directProxy` | `1` | `0` 时上行源的环不走同一条写路径。座位仍按全局 RTSP 表查找。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md) |
+
+`[shell] maxReqSize` 是 telnet 缓冲，和 HTTP 的不是同一个键。
+
+接口字段见 [媒体面接口](../reference/media-plane-api.md)。
+
+## 启动顺序
+
+1. 改好运行目录里的 `config.ini` 和 `sigConf.ini`。
+2. 启动 `MediaServer`。
+3. 启动 `webrtc_sfu`。日志里应有 `signaling started`，以及 `http`、`zlm`、`www`、`max_peers`。
+4. 浏览器打开 `http://<signaling addr>/`。模板是 `http://127.0.0.1:8080/`。
+
+媒体面的 hook 指回信令的 `addr`。信令的 `media.url` 指回媒体面的 `[http] port`。页面、`/ws` 和 `/record/` 必须是同一个源，邀请链接和预览才不会跨源。
+
+## 怎样算起来了
+
+用两个不同的用户名和同一口令打开两次。第二个人应出现在第一个人的 Tile 上。信令日志里有 `accepted`。媒体面在对方还没推流时，bind 回显可以是 `bound=true` 且 `resolved=false`。对方的流登记之后，`seat_update` 里的 `resolved` 变为 true。
+
+只想检查二进制和链接，不开会，用 [测试](testing.md) 里的 Go 单测和 `test_webrtc_sfu.py`。

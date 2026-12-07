@@ -1,0 +1,571 @@
+"""真实 DTLS 通路验证：座位绑定后下行必须真的有 RTP 包发出去。
+
+为什么需要这个脚本：tests/integration/test_webrtc_sfu.py 只做 SDP 交换，
+不建立 DTLS，因此 WebRtcTransportImp::_ssrc_to_track_send 永远是空表，
+findSendTrackByMid() 恒为 nullptr，ring->attach() 从未被执行过。
+那套用例验证的只是内存里的座位表结构，媒体通路完全未被覆盖。
+
+本脚本用 aiortc 建真实 PeerConnection：DTLS 握手完成后 onStartWebRTC()
+才会填充 track 表，绑定才能挂上 reader。判据只有一条：
+绑定之后，被绑定座位的 packets 必须从 0 增长。
+"""
+import argparse
+import asyncio
+import configparser
+import fractions
+import json
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+import av
+from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc.mediastreams import AudioStreamTrack
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def reserve_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def post_json(url, payload, timeout=20):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method='POST',
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b'{}')
+
+
+def post_sdp(url, sdp, timeout=20):
+    req = urllib.request.Request(url, data=sdp.encode(), method='POST',
+                                 headers={'Content-Type': 'application/sdp'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b'{}')
+
+
+def build_offer(pc, seat_count):
+    """1 组上行（audio+video sendonly）+ seat_count 组下行（audio+video recvonly）。
+
+    与 design.md 的 m-line 布局一致：mid 0/1 是上行，之后每两个 mid 一个座位。
+    """
+    pc.addTransceiver('audio', direction='sendonly')
+    pc.addTransceiver('video', direction='sendonly')
+    for _ in range(seat_count):
+        pc.addTransceiver('video', direction='recvonly')
+        pc.addTransceiver('audio', direction='recvonly')
+
+
+def count_log(log_file, needle):
+    """Count occurrences of `needle` in one MediaServer log copy.
+
+    The logger writes every line to both the console and its own log
+    directory, so only the console copy (work/server.log) is counted and a
+    single event is never counted twice.
+    """
+    try:
+        return log_file.read_text(errors='replace').count(needle)
+    except OSError:
+        return 0
+
+
+def start_pusher(rtsp_port, stream, work):
+    """Start ffmpeg pushing real audio+video into /room1/<stream>.
+
+    Every call creates a fresh publisher and therefore a fresh MediaSource
+    instance for the same MediaTuple — the "source replacement" unit for the
+    reconcile source_switch log scenario.
+    """
+    return subprocess.Popen(
+        ['ffmpeg', '-re', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15',
+         '-f', 'lavfi', '-i', 'sine=frequency=800', '-t', '120',
+         '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30',
+         '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+         '-f', 'rtsp', '-rtsp_transport', 'tcp',
+         'rtsp://127.0.0.1:%d/room1/%s' % (rtsp_port, stream)],
+        cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stop_pusher(pusher):
+    pusher.terminate()
+    try:
+        pusher.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pusher.kill()
+        pusher.wait()
+
+
+def wait_media_state(http_port, secret, stream, present, timeout):
+    """Poll getMediaList until `stream` is registered (present=True) or gone."""
+    deadline = time.time() + timeout
+    while True:
+        media = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+            timeout=5).read())
+        if any(d['stream'] == stream for d in media.get('data', [])) == present:
+            return
+        if time.time() > deadline:
+            raise AssertionError('stream %r did not become %s in time'
+                                 % (stream, 'registered' if present else 'deregistered'))
+        time.sleep(0.5)
+
+
+async def run(seed, http_port, secret, wait_seconds):
+    pc = RTCPeerConnection()
+    try:
+        seat_count = 2
+        build_offer(pc, seat_count)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=alice&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+
+        # 等 DTLS 握手完成。onStartWebRTC() 在这里之后才会填充 _ssrc_to_track_send。
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+        print('DTLS connected, connectionState=%s' % pc.connectionState)
+
+        # 绑定 seat 1 -> seed（seed 是那路真实推流的 stream 名）
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': answer['id'], 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': seed, 'stream': seed},
+                         ]})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+
+        # 判据：packets 必须增长。这是唯一能证明 ring->attach 真的执行了的信号。
+        first = None
+        for _ in range(wait_seconds * 2):
+            await asyncio.sleep(0.5)
+            info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                             {'id': answer['id']})
+            seat = next(s for s in info['seats'] if s['seat_id'] == '1')
+            packets = seat['video'].get('packets')
+            if packets:
+                if first is None:
+                    first = packets
+                    print('video packets=%s (first non-zero)' % packets)
+                elif packets > first:
+                    print('video packets grew %s -> %s' % (first, packets))
+                    print('REAL MEDIA PATH OK')
+                    return
+        raise AssertionError('no downlink RTP was sent: bound seat never produced packets')
+
+    finally:
+        await pc.close()
+
+
+class ToneTrack(AudioStreamTrack):
+    """最小音频推流实现：不依赖 numpy，按 20ms 节拍产出静音帧。
+
+    用于让一个已协商但尚未开流的成员发出首个 RTP 包，
+    这正是触发 RtspMediaSource 建 ring 并 regist() 的唯一途径。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._pts = 0
+        # 闸门：bind 完成前不发帧，确保 alice 绑定的是"还没有 ring 的源"，
+        # 这样补挂只能由 regist() 触发，也就是跨线程路径。
+        self.gate = asyncio.Event()
+
+    async def recv(self):
+        await self.gate.wait()
+        await asyncio.sleep(0.02)
+        frame = av.AudioFrame(format='s16', layout='mono', samples=960)
+        frame.sample_rate = 48000
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, 48000)
+        frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+        self._pts += frame.samples
+        return frame
+
+
+async def run_late_publisher(http_port, secret, wait_seconds):
+    """alice 先绑定 bob 的源，随后 bob 才发出首个 RTP 包。
+
+    这是唯一能覆盖跨线程补挂的场景：alice 的 transport 在 pool 线程 A 上，
+    bob 的 transport 在 pool 线程 B 上。bob 的首包让 RtspMediaSource 建 ring 并调
+    regist()，kBroadcastMediaChanged 因此在线程 B 触发 alice 的监听器。补挂 reader
+    走 ring->attach，而 RingBuffer 断言只能在 ring 所属 poller（线程 A）调用。
+    若监听器直接在 B 线程上补挂，attach 抛出的异常会穿过 NOTICE_EMIT 打断 bob 的
+    推流链路，alice 座位永远收不到包。判据：alice 座位 packets 必须增长。
+    """
+    # alice：接收方 transport，绑定一个尚未开流的成员
+    alice = RTCPeerConnection()
+    # bob：发布方 transport，稍后才开始发帧
+    bob = RTCPeerConnection()
+    bob_tone = ToneTrack()
+    try:
+        # 两个 peer 都必须协商出上行 m-line（mid 0/1），否则座位 mid 布局不一致。
+        # 但只有 bob 真的挂 track 发帧，alice 的上行保持静默，避免它自己也被当作发布者占用同名源。
+        for pc in (alice, bob):
+            pc.addTransceiver('audio', direction='sendonly')
+            pc.addTransceiver('video', direction='sendonly')
+            for _ in range(2):
+                pc.addTransceiver('video', direction='recvonly')
+                pc.addTransceiver('audio', direction='recvonly')
+        # bob 用真实 track 发包，首包触发其源建 ring 并 regist()
+        bob_sender = bob.addTrack(bob_tone)
+
+        async def negotiate(pc, stream):
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=%s&secret=%s'
+                   % (http_port, stream, secret))
+            resp = post_sdp(api, pc.localDescription.sdp)
+            assert resp.get('code') == 0, 'sfu offer rejected for %s: %s' % (stream, resp)
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=resp['sdp'], type='answer'))
+            deadline = time.time() + 45
+            while pc.connectionState not in ('connected', 'completed'):
+                if time.time() > deadline:
+                    raise AssertionError('%s DTLS did not complete, state=%s' % (stream, pc.connectionState))
+                await asyncio.sleep(0.2)
+            return resp
+
+        alice_resp = await negotiate(alice, 'alice')
+        bob_resp = await negotiate(bob, 'bob')
+
+        # 此刻 bob 的源已登记（transport 构造时登记），但一个 RTP 包都没发，所以没有 ring
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': alice_resp['id'], 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': 'bob', 'stream': 'bob'},
+                         ]})
+        assert bind.get('code') == 0, 'binding a not-yet-published member must be accepted: %s' % bind
+
+        info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                         {'id': alice_resp['id']})
+        seat = next(s for s in info['seats'] if s['seat_id'] == '1')
+        assert seat['bound'] is True, 'declarative bind must echo bound=true before media starts: %s' % seat
+        # bind 已完成，且此刻 bob 一个 RTP 包都还没发（源无 ring）。现在才开闸，
+        # 首包将触发 regist()，从 bob 的线程走跨线程补挂。
+        bob_tone.gate.set()
+
+        # bob 开始发帧：其源建 ring 并 regist()，从 bob 的线程触发 alice 的补挂
+        first = None
+        for _ in range(wait_seconds * 2):
+            await asyncio.sleep(0.5)
+            info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                             {'id': alice_resp['id']})
+            if not info.get('seats'):
+                continue
+            seat = next(s for s in info['seats'] if s['seat_id'] == '1')
+            packets = seat['audio'].get('packets')
+            if packets and first is None:
+                first = packets
+            elif packets and first is not None and packets > first:
+                print('cross-thread attach: packets grew %s -> %s' % (first, packets))
+                print('LATE PUBLISHER PATH OK (cross-thread attach survived)')
+                return
+        raise AssertionError('cross-thread attach failed: bound seat never produced downlink packets')
+    finally:
+        await alice.close()
+        await bob.close()
+
+
+async def run_close_stream(seed, http_port, secret, server_proc, wait_seconds):
+    """Bound seats + /index/api/close_stream after the uplink MediaSource regist()'s.
+
+    Needs real RTP so getMediaList can see alice and close_stream can find her.
+    Asserts the transport disappears and MediaServer stays alive.
+    """
+    pc = RTCPeerConnection()
+    try:
+        seat_count = 2
+        build_offer(pc, seat_count)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=alice&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        alice_id = answer['id']
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': alice_id, 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': seed, 'stream': seed},
+                         ]})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+
+        # Uplink regist() needs the first outbound RTP after DTLS.
+        wait_media_state(http_port, secret, 'alice', True, wait_seconds * 3)
+
+        media = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+            timeout=5).read())
+        alice_src = next(d for d in media.get('data', []) if d.get('stream') == 'alice')
+        close_api = (
+            'http://127.0.0.1:%d/index/api/close_stream?schema=%s&vhost=%s'
+            '&app=%s&stream=%s&force=1&secret=%s' % (
+                http_port, alice_src['schema'], alice_src['vhost'],
+                alice_src['app'], alice_src['stream'], secret))
+        closed = json.loads(urllib.request.urlopen(close_api, timeout=5).read())
+        assert closed.get('code') == 0, 'close_stream should succeed: %s' % closed
+
+        info = None
+        for _ in range(50):
+            assert server_proc.poll() is None, 'MediaServer must stay alive during close_stream'
+            info = post_json(
+                'http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                {'id': alice_id})
+            if info.get('code') != 0:
+                break
+            await asyncio.sleep(0.05)
+        assert info is not None and info.get('code') != 0, \
+            'after close_stream the transport must be gone: %s' % info
+        assert server_proc.poll() is None, 'MediaServer must still be alive after close_stream'
+        print('CLOSE STREAM PATH OK (bound seats cleared, process alive)')
+    finally:
+        await pc.close()
+
+
+async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_seconds):
+    """Reconcile-time source replacement must be logged exactly once (ticket 01).
+
+    A Takeover necessarily replaces a Seat's MediaSource instance — the old
+    transport's destruction destroys the old object, and the rejoining member
+    registers a fresh one for the same MediaTuple — but reconcileSeatLocked
+    used to do that substitution silently. This scenario replaces seat 2's
+    source the same way (the old publisher dies, a new one appears) and locks
+    down the log contract:
+
+      - the replacement emits exactly one `[seat=N] reconcile source_switch`
+        line, and the line names the Seat;
+      - re-resolution to the same instance emits no such line;
+      - a bare deregistration with no replacement emits no such line.
+
+    Seat 2 is used so this scenario cannot collide with the seat-1 log lines
+    the other scenarios in this file may produce.
+    """
+    log_file = work / 'server.log'
+    needle = '[seat=2] reconcile source_switch'
+    pusher = start_pusher(rtsp_port, 'repl', work)
+    pc = RTCPeerConnection()
+    try:
+        # The publisher must be registered before the bind, so the bind
+        # resolves the seat right away and the replacement below is the only
+        # reconcile-time resolution change this scenario produces.
+        wait_media_state(http_port, secret, 'repl', True, 30)
+
+        build_offer(pc, 2)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=viewer&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+
+        table = [{'seat_id': '2', 'video_mid': '4', 'audio_mid': '5',
+                  'rtp_id': 'repl', 'stream': 'repl'}]
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': answer['id'], 'seats': table})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+        seat = next(s for s in bind['seats'] if s['seat_id'] == '2')
+        assert seat['resolved'] is True, 'seat 2 must resolve the live source at bind: %s' % seat
+        assert count_log(log_file, needle) == 0, \
+            'bind-time resolution must not log a reconcile source_switch'
+
+        # (c) Deregistration alone: the seat drops its resolution cache, which
+        # is not a source switch and must stay silent.
+        stop_pusher(pusher)
+        pusher = None
+        wait_media_state(http_port, secret, 'repl', False, 30)
+        await asyncio.sleep(2)  # let the queued deregistration event be handled
+        assert count_log(log_file, needle) == 0, \
+            'a bare source deregistration must not log a reconcile source_switch'
+
+        # (a) Replacement: a fresh publisher registers a fresh instance for
+        # the same tuple. Exactly one line, naming seat 2.
+        pusher = start_pusher(rtsp_port, 'repl', work)
+        wait_media_state(http_port, secret, 'repl', True, 30)
+        deadline = time.time() + wait_seconds * 3
+        while count_log(log_file, needle) < 1:
+            if time.time() > deadline:
+                raise AssertionError('no reconcile source_switch line for the replaced source')
+            await asyncio.sleep(0.5)
+        await asyncio.sleep(2)  # catch spurious extra lines
+        assert count_log(log_file, needle) == 1, \
+            'a replaced source must log exactly one reconcile source_switch, got %d' \
+            % count_log(log_file, needle)
+        assert count_log(log_file, 'reconcile source_switch rtp_id=repl') == 1, \
+            'the line must name the seat and its rtp_id exactly once'
+
+        # (b) Re-resolution to the same instance: the unchanged branch of a
+        # whole-table rebind goes through reconcileSeatLocked again and must
+        # stay silent.
+        replay = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                           {'id': answer['id'], 'seats': table})
+        assert replay.get('code') == 0, 'replay should succeed: %s' % replay
+        await asyncio.sleep(1)
+        assert count_log(log_file, needle) == 1, \
+            're-resolving the same instance must not log a reconcile source_switch'
+        print('RECONCILE SOURCE SWITCH LOG OK (one line on replacement, none otherwise)')
+    finally:
+        await pc.close()
+        if pusher:
+            stop_pusher(pusher)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--server', type=Path, required=True)
+    parser.add_argument('--wait-seconds', type=int, default=10)
+    parser.add_argument('--dtls-timeout', type=int, default=45)
+    # rtsp.directProxy=0 让源走解复用：真正承载媒体的是 muxer 内那颗 RtspMediaSource，
+    # 而不是 SFU transport 持有的 RtspMediaSourceImp。座位必须按 tuple 找到它。
+    # directProxy=0 makes the source go through demultiplexing: the source that
+    # actually carries media is the RtspMediaSource inside the muxer, not the
+    # RtspMediaSourceImp held by the SFU transport. Seats must resolve it by tuple.
+    parser.add_argument('--rtsp-direct-proxy', type=int, choices=(0, 1), default=1,
+                        help='value of [rtsp] directProxy (0 = demux/transcode path)')
+    args = parser.parse_args()
+
+    server = args.server.resolve()
+    with tempfile.TemporaryDirectory(prefix='zlm-sfu-dtls-') as tmp:
+        work = Path(tmp)
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.optionxform = str
+        cfg.read(ROOT / 'conf/config.ini')
+        secret = secrets.token_hex(16)
+        http_port = reserve_port()
+        rtsp_port = reserve_port()
+        rtc_port = reserve_port()
+        overrides = {
+            'general': {'listen_ip': '127.0.0.1',
+                        # 解复用模式下，源要等 muxer 内所有 track 就绪才注册；late publisher
+                        # 场景里 bob 只推音频，而 SDP 声明的 video m-line 永远没有帧，于是
+                        # MediaSink 卡满 wait_track_ready_ms（默认 10s）才放行。这不是座位
+                        # 解析的问题，但默认值会把本用例拖到超时边界，故在本场景收窄它。
+                        # In the demultiplexing path a source registers only once every track
+                        # inside the muxer is ready. In the late-publisher scenario bob sends
+                        # audio only, while the video m-line declared in the SDP never carries
+                        # a frame, so MediaSink waits out wait_track_ready_ms (10s by default).
+                        # That is unrelated to seat resolution, but the default drags this case
+                        # to its timeout edge, so narrow it here.
+                        'wait_track_ready_ms': '2000'},
+            'rtc': {'port': str(rtc_port), 'tcpPort': str(rtc_port),
+                    'externIP': '127.0.0.1'},
+            'api': {'secret': secret},
+            'http': {'port': str(http_port), 'sslport': '0', 'rootPath': str(work), 'maxReqSize': '131072'},
+            'rtmp': {'port': '0', 'sslport': '0'},
+            'rtsp': {'port': str(rtsp_port), 'sslport': '0',
+                     'directProxy': str(args.rtsp_direct_proxy)},
+            'rtp_proxy': {'port': '0'},
+            'srt': {'port': '0'},
+            'shell': {'port': '0'},
+            'protocol': {'continue_push_ms': '0', 'enable_audio': '1', 'add_mute_audio': '0',
+                         'enable_rtmp': '1', 'enable_rtsp': '1', 'enable_hls': '0',
+                         'enable_hls_fmp4': '0', 'enable_mp4': '0', 'enable_ts': '0', 'enable_fmp4': '0'},
+        }
+        for section, values in overrides.items():
+            if section not in cfg:
+                cfg.add_section(section)
+            cfg[section].update(values)
+
+        # 发布配置里的 hook 指向信令服务，本测试不启动它；留着会让 type=sfu 的入会
+        # 以 connection refused 失败（同 test_webrtc_sfu.py 的情况）。
+        # The shipped config's hooks point at the signaling service, which this test does not
+        # run; leaving them set fails the type=sfu join with connection refused (same as
+        # test_webrtc_sfu.py).
+        if 'hook' not in cfg:
+            cfg.add_section('hook')
+        for key in list(cfg['hook'].keys()):
+            if key != 'enable':
+                cfg['hook'][key] = ''
+
+        with (work / 'config.ini').open('w') as out:
+            cfg.write(out)
+
+        logfile = (work / 'server.log').open('w+')
+        proc = subprocess.Popen([str(server), '-c', str(work / 'config.ini')], cwd=work,
+                                stdout=logfile, stderr=subprocess.STDOUT)
+        pusher = None
+        try:
+            # 等 HTTP 就绪
+            deadline = time.time() + 20
+            while True:
+                try:
+                    urllib.request.urlopen(
+                        'http://127.0.0.1:%d/index/api/getServerConfig?secret=%s' % (http_port, secret),
+                        timeout=1).read()
+                    break
+                except Exception:
+                    if time.time() > deadline:
+                        raise AssertionError('server did not start')
+                    time.sleep(0.3)
+
+            # 推一路真实流，让源产生 ring（RtspMediaSource 的 ring 在首个 RTP 包时才创建）
+            pusher = subprocess.Popen(
+                ['ffmpeg', '-re', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15',
+                 '-f', 'lavfi', '-i', 'sine=frequency=800', '-t', '120',
+                 '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30',
+                 '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+                 '-f', 'rtsp', '-rtsp_transport', 'tcp',
+                 'rtsp://127.0.0.1:%d/room1/seed' % rtsp_port],
+                cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            deadline = time.time() + 20
+            while True:
+                media = json.loads(urllib.request.urlopen(
+                    'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+                    timeout=5).read())
+                if any(d['stream'] == 'seed' for d in media.get('data', [])):
+                    break
+                if time.time() > deadline:
+                    raise AssertionError('ffmpeg pusher did not register a source in time')
+                time.sleep(0.5)
+            print('seed source online')
+
+            asyncio.run(run('seed', http_port, secret, args.wait_seconds))
+            print('--- close_stream with bound seats ---')
+            asyncio.run(run_close_stream('seed', http_port, secret, proc, args.wait_seconds))
+            print('--- late publisher scenario ---')
+            asyncio.run(run_late_publisher(http_port, secret, args.wait_seconds))
+            print('--- reconcile source-switch log scenario ---')
+            asyncio.run(run_reconcile_source_switch(http_port, secret, rtsp_port, work, args.wait_seconds))
+        finally:
+            if pusher:
+                pusher.terminate()
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            logfile.close()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except AssertionError as error:
+        print("FAILED: %s" % error)
+        sys.exit(1)
