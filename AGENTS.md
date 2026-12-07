@@ -36,8 +36,8 @@ Single-context: one `GLOSSARY.md` plus `docs/adr/` at the repo root. See `docs/a
 
 `docs/webrtc_sfu/` 是 SFU 会议的长期文档入口。凡改动涉及
 `webrtc/**`、`golang/webrtc_sfu/**`、`www/webrtc_sfu/**`、`server/WebApi.*`
-的 SFU 端点、`conf/config.ini` 的 SFU hook/`maxReqSize`、`tests/**` 的 SFU 测试
-或 `.github/workflows/linux_webrtc_sfu.yml`，必须在同一次改动中更新受影响文档，
+的 SFU 端点、`conf/config.ini` 的 SFU hook/`maxReqSize`、`tests/**` 的 SFU 测试，
+必须在同一次改动中更新受影响文档，
 并在 `docs/webrtc_sfu/README.md` 索引中登记新增/删除的文档。
 
 改动类型到文档的映射、术语与 ADR 的更新规则见 `docs/agents/docs.md`。

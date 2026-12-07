@@ -10,7 +10,6 @@
 - `server/WebApi.cpp` / `server/WebApi.h` 的 SFU 端点
 - `conf/config.ini` 的 SFU hook、`maxReqSize`
 - `tests/**` 的 SFU 测试
-- `.github/workflows/linux_webrtc_sfu.yml`
 - 以及任何会改变上述文档所述行为的改动
 
 ## 改动类型 → 必更文档
@@ -39,4 +38,4 @@
 
 - 相对链接全部有效。
 - 每篇 `docs/webrtc_sfu/**/*.md`（根 README 除外）都在 `README.md` 索引里。
-- `tools/docs/check-links.py` 通过。
+- `python3 tools/docs/check-links.py` 通过（无 CI 门禁，本地执行）。

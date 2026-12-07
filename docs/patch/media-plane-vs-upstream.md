@@ -16,7 +16,6 @@
 | `tests/test_webrtc_sfu.cpp` | 媒体面 SFU 单元测 | 锁座位绑定与解析行为 | ADR-0003 |
 | `tests/integration/test_webrtc_sfu.py` 等 | SFU / DTLS / 前端 / body limit 集成测 | 闸门与浏览器套件 | ADR-0001 |
 | `tests/integration/requirements.txt` | 集成测依赖 | 同上 | — |
-| `.github/workflows/linux_webrtc_sfu.yml` | SFU CI workflow | 推 develop 跑 SFU 门禁 | AGENTS.md |
 
 ### 修改（基线文件上的叠加）
 
@@ -27,7 +26,6 @@
 | `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastSfuJoinAuth` / `on_sfu_join` | 入会闸门 | ADR-0010 |
 | `conf/config.ini` | `on_sfu_join` 指向本机；`on_publish`/`on_server_keepalive` 空；`maxReqSize=131072` | 开箱对接信令；满员 offer | ADR-0010 |
 | `tests/CMakeLists.txt` | 挂入 `test_webrtc_sfu` | 编译 SFU 单测 | ADR-0003 |
-| `.github/workflows/*.yml`（除 docker 仅 dispatch 外） | 分支触发等与 fork 对齐 | CI 矩阵 / 最小权限 | AGENTS.md |
 
 ### 不属于 SFU 会议主线、单独成节
 
@@ -40,6 +38,8 @@
 | 日期 | 文件 | 说明 |
 | --- | --- | --- |
 | 2026-12-07 | `src/Rtcp/RtcpContext.cpp` | 撤销自研 fractionLost 修复（移位优先级、255 饱和、负区间按 0），改用 upstream `1f43ec3d`（#4887）。上游覆盖更全：签名累计丢包、RR 独立基线 `_rr_last_expected` / `_rr_last_lost`（`getLossRate()` 不再污染 RR 统计窗口）、`_packets` 归零守卫 |
+| 2026-12-07 | `.github/workflows/android.yml` 等 8 个平台 workflow | 触发条件回退基线 `[push, pull_request]`：fork 不再让 develop 只跑 `linux`，tag 推送也会触发平台构建 |
+| 2026-12-07 | `.github/workflows/linux_webrtc_sfu.yml`、`docs.yml` | 删除自建 workflow。SFU 的 Go 测试、Python 集成（真实 DTLS / 座位绑定 API / `maxReqSize`）、浏览器套件与文档相对链接检查不再有 CI 门禁，只能本地跑；C++ 单测 `test_webrtc_sfu` 仍随 `linux.yml` 的 `ctest` 运行 |
 
 ## 维护规则
 

@@ -1,6 +1,6 @@
 # 测试
 
-C++ 单测不建 DTLS，盖不住真实媒体通路。那部分在 Python 集成脚本里，并由 `linux_webrtc_sfu` 这条 workflow 守着。workflow 文件开头写了这个原因。`.github/workflows/linux_webrtc_sfu.yml:3`
+C++ 单测不建 DTLS，盖不住真实媒体通路。那部分在 Python 集成脚本与 Go 测试里；这些用例没有 CI workflow，只能本地跑。
 
 下面的命令都从仓库根目录出发，除非写了要先 `cd`。
 
@@ -14,7 +14,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure -R '^test_webrtc_sfu$'
 ```
 
-没有编进 WebRTC 时，这个测试会被跳过。`linux.yml` 的 `ctest` 会带上它。`linux_webrtc_sfu.yml` 不跑 ctest。
+没有编进 WebRTC 时，这个测试会被跳过。`ENABLE_WEBRTC` 默认 ON，`linux.yml` 的 `ctest` 会带上它。
 
 ## Go
 
@@ -66,11 +66,15 @@ python3 tests/integration/test_web_frontend.py \
 
 ## CI
 
-`.github/workflows/linux_webrtc_sfu.yml` 在任意分支的 `push` 上跑，但只在这些路径变化时触发：`src/**`、`webrtc/**`、`server/**`、`tests/**`、`cmake/**`、`conf/config.ini`、`CMakeLists.txt`、`golang/webrtc_sfu/**`、`www/webrtc/**`、`www/webrtc_sfu/**`，以及这个 workflow 自己。`pull_request` 的 `opened`、`synchronize`、`reopened` 不过滤路径。
+SFU 的这些用例不跑在任何 CI workflow 上：
 
-权限是 `contents: read`。任务在 `ubuntu-24.04` 上编译 Release 的 `MediaServer`，然后依次跑 `go build`、`go vet`、`go test -race`、带 `ZLM_SFU_BINARY` 的 `TestE2E`，再跑上面的三个 Python 脚本和浏览器套件。超时 30 分钟。
+- `go build` / `go vet` / `go test -race` / 带 `ZLM_SFU_BINARY` 的 `TestE2E`
+- 上面的 Python 集成脚本（座位绑定 API、真实 DTLS、`maxReqSize` 上限）
+- 浏览器套件（接缝与满员）
 
-文档链接检查是另一条 workflow，`.github/workflows/docs.yml`。它不编译。触发范围见 [CI 触发矩阵](../../agents/ci.md)。
+只有 C++ 单测 `test_webrtc_sfu` 随 `linux.yml` 的 `ctest` 在 CI 里跑。改动 SFU
+相关代码后，上面的命令必须在本地跑过。文档相对链接检查同样没有 CI，提交前本地
+执行 `python3 tools/docs/check-links.py`。
 
 ## 覆盖不到的地方
 
