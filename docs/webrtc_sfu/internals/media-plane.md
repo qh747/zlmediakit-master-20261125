@@ -4,7 +4,7 @@
 
 插件名是 `sfu`，工厂在 `webrtc/WebRtcTransport.cpp` 的 `sfu_plugin`。它用参数里的 `app` 和 `stream` 找 RTSP 源。源已存在且所有权已经被拿走时，回调得到 `already publishing`。否则新建 `RtspMediaSourceImp` 并拿走所有权。入会鉴权在造传输之前，走 `kBroadcastSfuJoinAuth`。没有监听者就放行。
 
-传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`。answer 带 simulcast（任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空）时，随即 `onShutdown`（清上行源、置 `_ex`、从管理器摘掉），再 `CHECK` 关掉当前套接字；不写上行 SDP，也不挂读环。否则写上行 SDP，再给每个已经声明的座位挂上读环。`close` 走 `onShutdown`，并把上行源指针清空。
+传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`。answer 带 simulcast（任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空）时，随即 `onShutdown`（清上行源、置 `_ex`、从管理器摘掉），再 `CHECK` 关掉当前套接字；不写上行 SDP，也不挂读环。否则写上行 SDP，再给每个已经声明的座位挂上读环。`close` 只把关流交给 `onShutdown`，调用方线程不写上行源指针。指针在 `onShutdown` 确认当前是本传输 poller 之后才置空，因此关流不会和收包、DataChannel 广播并发读写同一颗 `shared_ptr`。这两处使用前都允许指针为空。DTLS close notify 仍在 poller 上先置空，再进入同一条 `onShutdown`。
 
 ## 座位绑定
 
@@ -20,7 +20,7 @@
 
 参数不合法时在改表之前失败，整次不生效。这包括空的 `seat_id`、两条 mid 相同或对不上 answer、方向不能发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`。
 
-头文件第 77 行仍写「任一座位取源失败则整次调用不生效」。实现和 `server/WebApi.cpp:2298` 的注释相反。以路由注释和 ADR 0003 为准。
+源缺失不失败这次调用，与头文件和 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md) 一致。参数不合法仍在改表之前失败，整次不生效。
 
 每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
 

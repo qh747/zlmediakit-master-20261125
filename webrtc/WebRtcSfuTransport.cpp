@@ -285,10 +285,15 @@ void WebRtcSfuTransport::onCreate() {
 }
 
 bool WebRtcSfuTransport::close(MediaSource &sender) {
+    // 不在这里写 _uplink_src。MediaSource::close 从调用方线程进来，而 onRecvRtp
+    // 与 DataChannel 在 poller 上读这颗非原子 shared_ptr。onShutdown 不在本线程时
+    // 经 safeShutdown 转回 poller，并在那里置空，主动关闭因此也不会走延时注销。
+    // Do not write _uplink_src here. MediaSource::close enters on the caller's
+    // thread, while onRecvRtp and the DataChannel path read this non-atomic
+    // shared_ptr on the poller. onShutdown hops back via safeShutdown when it is
+    // not already on that thread and nulls the pointer there, so a deliberate
+    // close still skips delayed deregistration.
     onShutdown(SockException(Err_shutdown, "close media: " + sender.getUrl()));
-    // 主动关闭上行，那么不延时注销
-    // The uplink is closed deliberately, so skip the delayed deregistration
-    _uplink_src = nullptr;
     return true;
 }
 
@@ -407,6 +412,9 @@ void WebRtcSfuTransport::onShutdown(const SockException &ex) {
         detachSeatLocked(pr.second);
     }
     _seats.clear();
+    // close() 不在调用方线程置空。这里已经在 poller 上，置空后 onDestory 不会延时注销。
+    // close() does not null on the caller thread. This runs on the poller; nulling here
+    // keeps onDestory from delaying deregistration.
     _uplink_src = nullptr;
     WebRtcTransportImp::onShutdown(ex);
 }
@@ -545,13 +553,13 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 strong_self->onSendRtp(out, flush, false, track, nullptr, &rtp_id, &mid);
             });
         });
-        // 会议 datachannel 中继只装在该座位一个活着的 reader 上（design.md §7.6.1）。
+        // 会议 datachannel 中继只装在该座位一个活着的 reader 上（docs/webrtc_sfu/internals/media-plane.md「DataChannel 中继」）。
         // sendMessage 会调用每一个 reader 的 onMessage，视频和音频都装就会把同一条
         // 聊天或状态自报 sendDatachannel 两次。先挂上的 reader 拿走中继；后补上的
         // 另一条轨不再装，它的 onMessage 保持 RingReader 的默认空函数。RTP 的
         // setReadCB 仍是两条各管各的。
         // The conference datachannel relay lives on one live reader of this seat
-        // (design.md §7.6.1). sendMessage invokes every reader's onMessage, so
+        // (docs/webrtc_sfu/internals/media-plane.md "DataChannel 中继"). sendMessage invokes every reader's onMessage, so
         // installing it on both video and audio would sendDatachannel the same chat
         // or state frame twice. The reader that attaches first takes the relay; a
         // track attached later does not, and its onMessage stays the RingReader

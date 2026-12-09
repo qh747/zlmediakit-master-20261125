@@ -18,14 +18,14 @@
 namespace mediakit {
 
 /**
- * 单 Transport 承载的 SFU 会议 transport（design.md §7）。
+ * 单 Transport 承载的 SFU 会议 transport（ADR 0001；docs/webrtc_sfu/overview/architecture.md「信令面与媒体面」）。
  * 上行与 push 链路完全同构：_uplink_src 是参会者自己的 RtspMediaSource，
  * 生命周期沿用 WebRtcPusher（含断连续推认领与延迟注销）。
  * 下行由座位表承担：每个 Seat 是一对 m-line（video+audio），绑定同一颗源，
  * 换人/解绑不重新协商，由 RtpSwitchCorrector 抹平 seq/ts。
  */
 /*
- * SFU conference transport carried over a single Transport (design.md §7).
+ * SFU conference transport carried over a single Transport (ADR 0001; docs/webrtc_sfu/overview/architecture.md "信令面与媒体面").
  * The uplink is structurally identical to the push path: _uplink_src is the
  * participant's own RtspMediaSource, with the same lifetime as WebRtcPusher
  * (including publisher-reconnection ownership claiming and delayed deregistration).
@@ -40,8 +40,8 @@ public:
                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
                       WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
 
-    // 一个下行座位：video/audio 一对 m-line 绑定同一颗源（design.md §7.3）
-    // One downlink seat: a video/audio pair of m-lines bound to one source (design.md §7.3)
+    // 一个下行座位：video/audio 一对 m-line 绑定同一颗源（ADR 0003）
+    // One downlink seat: a video/audio pair of m-lines bound to one source (ADR 0003)
     struct SeatBinding {
         // 上游标识，userId
         // Upstream identity, the userId
@@ -73,8 +73,8 @@ public:
     };
 
     /**
-     * 整表声明座位绑定，按差量应用（design.md §7.4）。
-     * 未出现在 seats 里的已绑定座位视为空置。任一座位取源失败则整次调用不生效。
+     * 整表声明座位绑定，按差量应用（ADR 0003）。
+     * 未出现在 seats 里的已绑定座位视为空置。
      *
      * 注意：本方法会切到 transport 自己的 poller 线程执行后回调 cb。
      * 原因是 ring->attach 只能在源所属的 poller 线程调用（见 ZLToolKit RingBuffer.h 的断言），
@@ -83,9 +83,8 @@ public:
      * @param cb 在 transport 线程回调，参数为每个座位的应用结果（seat_id / rtp_id / bound）
      */
     /*
-     * Declare the whole seat table; apply it as a diff (design.md §7.4).
-     * Any bound seat absent from `seats` is treated as vacant. If resolving the
-     * source of any seat fails, the entire call takes no effect.
+     * Declare the whole seat table; apply it as a diff (ADR 0003).
+     * Any bound seat absent from `seats` is treated as vacant.
      *
      * Note: this method hops to the transport's own poller thread before invoking
      * cb, because ring->attach may only be called on the source's poller thread
@@ -97,8 +96,8 @@ public:
      */
     void bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb);
 
-    // 回显当前座位表的绑定与发送统计（design.md §6.4），同样切到 transport 线程后回调
-    // Echo the current seat bindings and send statistics (design.md §6.4); also hops to the transport thread
+    // 回显当前座位表的绑定与发送统计（docs/webrtc_sfu/overview/architecture.md「入会」、ADR 0003），同样切到 transport 线程后回调
+    // Echo the current seat bindings and send statistics (docs/webrtc_sfu/overview/architecture.md "入会", ADR 0003); also hops to the transport thread
     void getSeatInfoListAsync(const std::function<void(Json::Value)> &cb);
 
 protected:
@@ -114,10 +113,10 @@ protected:
 
 #ifdef ENABLE_SCTP
     // 覆写 datachannel 收包：不调用基类实现，因此既有的回显对本 transport 不再
-    // 生效，改为按会议中继规则转发（design.md §7.6）。
+    // 生效，改为按会议中继规则转发（docs/webrtc_sfu/internals/media-plane.md「DataChannel 中继」）。
     // Override the datachannel receive hook: the base implementation is not called,
     // so the built-in echo no longer applies to this transport; frames are instead
-    // relayed by the conference rule (design.md §7.6).
+    // relayed by the conference rule (docs/webrtc_sfu/internals/media-plane.md "DataChannel 中继").
     void OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation, uint16_t streamId,
                                           uint32_t ppid, const uint8_t *msg, size_t len) override;
 #endif

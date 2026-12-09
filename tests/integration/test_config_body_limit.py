@@ -127,37 +127,39 @@ def check_the_offer_actually_needs_a_raised_limit():
 
 
 def check_the_hook_wiring_a_conference_needs_is_present():
-    """The three hook URLs the conference cannot work without must be set.
+    """The three conference hooks must be present in the shipped file, and empty.
 
-    Measured: with hooks empty, two browsers join a room and remote tiles stay empty —
-    a Seat's resolved flag only flips on `on_stream_changed`. `on_sfu_join` is the only
-    join gate (the webrtc?type=sfu API has no secret). `on_server_started` clears Rooms
-    after a media-plane restart. Bind uses CHECK_SECRET, not a hook.
+    Conference deploys fill the URLs from the deployment guide. The keys stay in the
+    sample so that step has something to edit. A missing key hides the option. A
+    non-empty value, including http://127.0.0.1:8080/hook/<key>, makes a
+    non-conference enable=1 POST to that port.
     """
     values = hook_section(CONFIG.read_text(encoding="utf-8"))
     for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
-        assert values.get(key), (
-            "[hook] %s is empty. A conference deployed this way joins successfully and shows no "
-            "remote tiles at all, with no error anywhere: resolved never flips without "
-            "on_stream_changed, and the join gate is off without on_sfu_join. "
-            "Values: %r" % (key, values))
+        assert key in values, (
+            "[hook] %s must be present in conf/config.ini. Conference deploys set it from "
+            "the deployment guide. Values: %r" % (key, values))
+        assert values[key] == "", (
+            "[hook] %s must ship empty. A non-empty value, including "
+            "http://127.0.0.1:8080/hook/%s, sends hooks when enable is turned on. Got %r"
+            % (key, key, values[key]))
 
 
 def check_the_hook_urls_point_at_the_signaling_default():
-    """A stale port in these URLs is the same failure as an empty one, only harder to see.
+    """The three conference hooks must ship empty.
 
-    The signaling service listens on :8080 by default (`defaultAddr` in internal/config). The
-    shipped config must agree, or a default deployment silently sends every hook to a port
-    nobody is listening on — which looks exactly like an empty hook.
+    A non-empty value fails, including the old http://127.0.0.1:8080/hook/<key> URLs.
+    Those made a non-conference deploy that turned [hook] enable on POST to a local
+    signaling port and stall on retry. Conference deploys set the URLs themselves.
     """
     values = hook_section(CONFIG.read_text(encoding="utf-8"))
     for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
-        url = values.get(key) or ""
-        assert ":8080/" in url, (
-            "[hook] %s must point at the signaling service's default port 8080, got %r"
-            % (key, url))
-        assert url.endswith("/hook/" + key), (
-            "[hook] %s must post to its own route /hook/%s, got %r" % (key, key, url))
+        assert key in values, (
+            "[hook] %s must be present in conf/config.ini, got keys %r" % (key, sorted(values)))
+        assert values[key] == "", (
+            "[hook] %s must ship empty. A non-empty value, including "
+            "http://127.0.0.1:8080/hook/%s, sends hooks when enable is turned on. Got %r"
+            % (key, key, values[key]))
 
 
 if __name__ == "__main__":
@@ -169,9 +171,9 @@ if __name__ == "__main__":
          check_it_is_the_buffer_threshold_not_the_streaming_cap),
         ("a full-room offer still needs a raised limit",
          check_the_offer_actually_needs_a_raised_limit),
-        ("the conference's hook wiring is present",
+        ("the three conference hooks are present",
          check_the_hook_wiring_a_conference_needs_is_present),
-        ("the hook URLs point at the signaling default",
+        ("the three conference hooks ship empty",
          check_the_hook_urls_point_at_the_signaling_default),
     ]
     for name, check in checks:

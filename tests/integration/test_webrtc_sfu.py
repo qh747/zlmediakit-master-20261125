@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-transport SFU conference integration test (design.md §12).
+"""Single-transport SFU conference integration test (docs/webrtc_sfu/overview/architecture.md "入会", ADR 0005).
 
 Starts a local MediaServer on loopback with a temporary config, then checks the
 `type=sfu` negotiation path end to end:
@@ -244,7 +244,7 @@ def check_sfu_answer(http_port, secret):
 
 
 def check_seat_bind_api(work, http_port, secret):
-    """Seat binding lifecycle (design.md §6.4 / §7.4): bind, info echo, differential
+    """Seat binding lifecycle (docs/webrtc_sfu/overview/architecture.md "入会", ADR 0003): bind, info echo, differential
     replay without source switches, rebind with exactly one switch, invalid mid
     rejected without touching the table, unbind, and the delete token."""
     api_base = 'http://127.0.0.1:%d' % http_port
@@ -415,7 +415,7 @@ def check_seat_bind_api(work, http_port, secret):
                                                                members['bob']['token'])
     status, body = request_status(delete_api, 'DELETE')
     assert status == 200 and body == '', 'DELETE with id+token should succeed: %s %s' % (status, body)
-    # a POST is rejected by method check (design.md §5.2 uses DELETE, not POST)
+    # a POST is rejected by method check (docs/webrtc_sfu/reference/media-plane-api.md DELETE /index/api/delete_webrtc uses DELETE, not POST)
     status, body = request_status(delete_api, 'POST')
     assert status != 200 or 'method' in body.lower(), \
         'POST to delete_webrtc must be rejected: %s %s' % (status, body)

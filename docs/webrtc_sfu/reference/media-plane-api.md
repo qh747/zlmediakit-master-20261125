@@ -67,7 +67,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 参数在改表之前就失败的，回调一个带 `code` 的对象，HTTP 仍是 200，正文就是这个对象。传输已经销毁时 `code` 为 `-500`，`msg` 是 `webrtc sfu transport destroyed`。
 
-`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`WebRtcSfuTransport.h` 里仍有一句「任一座位取源失败则整次调用不生效」。以本路由的注释和 ADR 0003 为准。`webrtc/WebRtcSfuTransport.h:77`，`server/WebApi.cpp:2298`
+`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`webrtc/WebRtcSfuTransport.h:77`，`server/WebApi.cpp:2298`
 
 校验失败（座位号空、两条 mid 相同、mid 不在 answer 里、方向不是可发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`）在改 `_seats` 之前抛出，整次不生效。
 
@@ -111,6 +111,6 @@ SFU 不另注册录制路由。信令服务对一路上行调用既有的 MP4 �
 
 `[hook] enable=0` 或 `on_sfu_join` 为空时，媒体面不发这条 HTTP，入会直接放行。`server/WebHook.cpp` 里 `hook.enable` 为假或 URL 为空就调用允许。座位表的进程内 `kBroadcastMediaChanged` 不受 `hook.enable` 影响。信令服务要收到 `on_stream_changed`，仍然需要 `[hook] enable=1` 且 URL 非空。
 
-样本配置把这三条指到 `http://127.0.0.1:8080/hook/...`，并且 `enable=0`。`conf/config.ini:302`，`conf/config.ini:343`，`conf/config.ini:362`，`conf/config.ini:377`。部署时要打开 enable，见 [部署](../guides/deployment.md)。
+样本 `conf/config.ini` 里这三条留空，并且 `[hook] enable=0`。非会议部署打开 hook 开关时不会向本机 8080 发请求。会议要自己打开 enable 并填上三条 URL，见 [部署](../guides/deployment.md)。
 
 `on_publish` 不参与 SFU 入会。`on_server_keepalive` 信令服务不再消费。

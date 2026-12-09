@@ -59,12 +59,14 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 
 媒体面实际读的是 `release/<os>/<type>/config.ini`，除非启动时用 `-c` 指到别处。改仓库里的 `conf/config.ini` 之后要重新配置那份运行副本。
 
+样本里 `[hook] enable` 是 `0`，`on_sfu_join`、`on_stream_changed`、`on_server_started` 留空。非会议部署打开 hook 开关时因此不会向本机 8080 发请求。会议部署必须在运行副本里做成下表的必配：`enable=1`，三条 URL 都要写上。主机和端口跟信令的 `http.addr` 走，模板是 `127.0.0.1:8080`。缺一条时入会协议仍能对上，远端窗格或重启后的房间对不上。
+
 | 键 | 样本 | 会议里的作用 |
 | --- | --- | --- |
-| `[hook] enable` | `0` | 为 `0` 时不发 `on_sfu_join`，入会不做 HTTP 鉴权。要让信令服务当门闩，设为 `1` |
-| `on_sfu_join` | `http://127.0.0.1:8080/hook/on_sfu_join` | 入会鉴权 |
-| `on_stream_changed` | `http://127.0.0.1:8080/hook/on_stream_changed` | 翻转 `resolved`。置空则座位一直 `resolved=false` |
-| `on_server_started` | `http://127.0.0.1:8080/hook/on_server_started` | 媒体面重启后让信令服务清空房间 |
+| `[hook] enable` | `0` | 必改为 `1`。为 `0` 时不发 `on_sfu_join`，入会不做 HTTP 鉴权 |
+| `on_sfu_join` | 空 | 必配 `http://127.0.0.1:8080/hook/on_sfu_join`。入会鉴权 |
+| `on_stream_changed` | 空 | 必配 `http://127.0.0.1:8080/hook/on_stream_changed`。翻转 `resolved`。留空则座位一直 `resolved=false` |
+| `on_server_started` | 空 | 必配 `http://127.0.0.1:8080/hook/on_server_started`。媒体面重启后让信令服务清空房间 |
 | `[http] maxReqSize` | `131072` | offer 正文的缓冲上限。超过则连接被关掉，没有 HTTP 错误。满员 offer 大约几十 KB，旧的 `40960` 会把 9 人入会掐断。`conf/config.ini:425` |
 | `[api] secret` | 样本里有一把 | `webrtc_sfu_bind`、`startRecord`、`stopRecord` 要它。必须和 `sigConf.ini` 的 `media.secret` 相同 |
 | `[rtc] datachannel_echo` | `1` | `type=sfu` 不读这个开关。会议 DataChannel 走房间中继 |
@@ -76,7 +78,7 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 
 ## 启动顺序
 
-1. 改好运行目录里的 `config.ini` 和 `sigConf.ini`。
+1. 在运行目录的 `config.ini` 里完成上表的 hook 必配：`[hook] enable=1`，以及 `on_sfu_join`、`on_stream_changed`、`on_server_started` 三条 URL。样本留空，不会代填。同时改好 `sigConf.ini`。
 2. 启动 `MediaServer`。
 3. 启动 `webrtc_sfu`。日志里应有 `signaling started`，以及 `http`、`zlm`、`www`、`max_peers`。
 4. 浏览器打开 `http://<signaling addr>/`。模板是 `http://127.0.0.1:8080/`。

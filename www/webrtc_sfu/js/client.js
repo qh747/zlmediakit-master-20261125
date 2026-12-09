@@ -1,7 +1,7 @@
 /*
  * webrtc_sfu 会议前端：信令、协商与窗格绑定。
  *
- * 设计约束来自 docs/webrtc_sfu/design.md 与 ADR 0005，两条决定了整个文件的形状：
+ * 设计约束来自 docs/webrtc_sfu/overview/architecture.md「入会」与 ADR 0005，两条决定了整个文件的形状：
  *
  * 1. **一次协商固定到会议结束。** 入会时按 Layout 建好全部 transceiver 与
  *    datachannel，此后换人、静音、关摄像头、切换分辨率都不得再产生 SDP。
@@ -11,7 +11,7 @@
  *    按 Layout 的数组顺序建 transceiver，不能跳、不能换序。ADR 0005 记录了为什么
  *    放弃「每座位固定 Slot」。
  *
- * Design constraints from docs/webrtc_sfu/design.md and ADR 0005 shape this file:
+ * Design constraints from docs/webrtc_sfu/overview/architecture.md "入会" and ADR 0005 shape this file:
  * one negotiation fixes the conference (seat swaps, mute, camera off and tier changes
  * must never produce SDP), and mid is assigned by the browser in transceiver creation
  * order, so the Layout array order is the contract.
@@ -2230,11 +2230,11 @@
   };
 
   /* 测试钩子：按服务端会发出的帧形状喂一条消息给接收路径。存在的理由是集成测试里两个
-     浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上（见设计文档 §9 末尾）。
+     浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上（见 docs/webrtc_sfu/guides/testing.md 浏览器套件）。
      这里走的是 onmessage 会走的那条函数，只是绕开了传输层。
      Feeds one message to the receive path in the shape the server sends. It exists because a
      real datachannel between two browsers needs ICE to complete, which the sandbox cannot do
-     (see the end of section 9). This calls the same function onmessage would, skipping only
+     (see the browser suite in docs/webrtc_sfu/guides/testing.md). This calls the same function onmessage would, skipping only
      the transport. */
   window.__sfuTestReceiveChat = function (framed) {
     receiveChat(typeof framed === 'string' ? framed : JSON.stringify(framed));

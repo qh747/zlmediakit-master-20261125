@@ -64,8 +64,8 @@ string makeVideoMline(int mid, const char *direction) {
                      "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n");
 }
 
-// 按 design.md §6.1 构造满员 offer
-// Build a full-capacity offer per design.md §6.1
+// 按 docs/webrtc_sfu/overview/architecture.md「入会」与 ADR 0005 构造满员 offer
+// Build a full-capacity offer per docs/webrtc_sfu/overview/architecture.md "入会" and ADR 0005
 string makeSfuOffer() {
     string s;
     s += "v=0\r\n";
@@ -92,10 +92,10 @@ string makeSfuOffer() {
 }
 
 // answer 必须逐条镜像 offer：m-line 数相同、mid 一一对应、direction 反转，
-// 且 BUNDLE 组包含全部 mid（design.md §12 验收 1）
+// 且 BUNDLE 组包含全部 mid（docs/webrtc_sfu/overview/architecture.md「入会」、ADR 0005）
 // The answer must mirror the offer one-to-one: the same number of m-lines, mids
 // corresponding one-to-one, directions inverted, and the BUNDLE group containing
-// every mid (design.md §12 criterion 1).
+// every mid (docs/webrtc_sfu/overview/architecture.md "入会", ADR 0005).
 void testSfuAnswerMirrorsOffer() {
     RtcSession offer;
     offer.loadFrom(makeSfuOffer());
