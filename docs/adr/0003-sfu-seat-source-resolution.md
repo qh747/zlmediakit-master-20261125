@@ -105,7 +105,7 @@ tuple、schema 与事件类型：schema 构造时赋值，注销事件发自 `~M
 record stop 场景（修复前 `resolved` 翻 false、packets 停涨；修复后保持 true 且
 继续增长）。
 
-**2026-12-10**：`directProxy=0` 时关掉 muxer 里的兄弟源，会在
-`MultiMediaSourceMuxer::close` 里放下 `RtspMediaSourceImp` 的最后一个强引用。
-muxer 在 `close` 返回前析构，SFU 传输留在管理器里。现在 `close` 在函数剩余部分
-握住 `shared_from_this()`。
+**2026-12-10**：`directProxy=0` 时关掉 muxer 里已注册的那份源，若在
+`MultiMediaSourceMuxer::close` 还没返回时放下 `RtspMediaSourceImp` 的最后一个强引用，
+muxer 会在 `close` 返回前析构，SFU 传输留在管理器里。`WebRtcSfuTransport::close`
+把 `onShutdown` 排到调用栈返回之后再放下这颗引用。基线的 `MultiMediaSourceMuxer::close` 不改。

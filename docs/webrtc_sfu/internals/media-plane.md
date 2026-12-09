@@ -24,15 +24,15 @@
 
 每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
 
-`[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。`close_stream` 关的是 muxer 里已注册的兄弟源；`MultiMediaSourceMuxer::close` 在回调推流端放下 `RtspMediaSourceImp` 之前握住自身，避免 muxer 在 `close` 返回前析构，传输才能从管理器摘掉。
+`[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。`close_stream` 关的是 muxer 里已注册的那份源。`WebRtcSfuTransport::close` 不在这次调用里拆掉推流对象，而是把 `onShutdown` 排到调用栈返回之后。muxer 才能把各协议那份源的指针清掉，传输随后从管理器摘掉，晚一轮事件循环。
 
 ## 下行发送与 flush
 
-每个座位两条 reader（video/audio）挂同一颗源环，各按 `rtp->type` 过滤后走 `onSendRtp`。flush 标记在过滤**之前**计数：批内末包落在哪个 reader，哪个 reader 就随批恰好发出一次 flush，语义与 Talk/Player 的批次末包 flush 同源。`webrtc/WebRtcSfuTransport.cpp` 的 `attachReadersLocked`。
+每个座位挂一个 reader 到源环上。回调按包类型把视频和音频分到对应的发送轨，缺哪条轨就跳过哪类包。flush 对整批计数，最后一包必 flush，与包类型无关，语义与 Talk/Player 的批次末包 flush 同源。`webrtc/WebRtcSfuTransport.cpp` 的 `attachReadersLocked`。
 
 flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被关掉（`setSendFlushFlag(false)`，`webrtc/WebRtcTransport.cpp` 的 `onIceTransportSelectedTuple`），写入只进发送缓冲，真正出网靠 `flushAll`。常态发送路径里随媒体包触发它的只有这条批末 flush；NACK 重传包也带 flush（`onSendRtp(rtp, true, true, …)`），但它以客户端已收到过包为前提，救不了滞留的混排批尾。批末 flush 失效时，兜底只剩 `onSendRtp` 里每 5 秒一次的周期 SR。
 
-批次由源的 `PacketCache` 刷新策略决定：按类型记最后时间戳，时间戳一变就整批交出、触发包自己进下一批，所以常态批次是单类型连续段；另一类型的包插进同戳分片帧的中段时才出现混排批，且必然与纯批交替。因此批末 flush 失效的可观测影响有界：混排批的包多等一个批次间隔（约一帧），只有源恰好停在混排批尾时才会拖到周期 SR（≤5s）。
+批次由源的 `PacketCache` 刷新策略决定：按类型记最后时间戳，时间戳一变就整批交出、触发包自己进下一批，所以常态批次是单类型连续段；另一类型的包插进同戳分片帧的中段时才出现混排批，且必然与纯批交替。批末 flush 落在这一批的最后一包上，不管它是视频还是音频。
 
 ## DataChannel 中继
 
@@ -51,7 +51,7 @@ flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被�
 
 上行环还不存在时，消息也丢掉。日志要求先发布媒体。此时房间里没有人能从 DataChannel 收到它。
 
-订阅一侧只给一个座位的第一个还活着的 reader 装消息回调，避免同一句聊天发两次。RTP 读回调仍装在视频和音频两条上。发出时 PPID 用 51。`_sctp` 还没有时，发送是空操作。
+订阅一侧把消息回调装在这个座位唯一的 reader 上，每条聊天只转发一次。发出时 PPID 用 51。`_sctp` 还没有时，发送是空操作。
 
 SCTP 关联在 DTLS 之后建立。单消息上限是 262144 字节。PPID 50 在 SCTP 层就被丢掉，到不了上面的 JSON 判断。
 

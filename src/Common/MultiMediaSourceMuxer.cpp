@@ -684,15 +684,6 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
 }
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
-    // 回调会让推流端放下 RtspMediaSourceImp。directProxy=0 时被关的是 muxer 里的兄弟源，
-    // Imp 的最后一个强引用往往就在这次回调里放下，muxer 会在本函数返回前析构。
-    // 先握住自己，后面的成员清零才还落在活对象上，传输也才能走完 onShutdown。
-    // The callback drops the publisher's RtspMediaSourceImp. With directProxy=0 the
-    // closed object is a sibling inside this muxer, so that drop is often the last
-    // strong ref and would destroy the muxer before this function returns. Hold a
-    // ref so the member reset below still runs on a live object and the transport
-    // can finish onShutdown.
-    auto self = shared_from_this();
     MediaSourceEventInterceptor::close(sender);
     _rtmp = nullptr;
     _rtsp = nullptr;

@@ -14,6 +14,7 @@
 - [ADR 0008](../../adr/0008-room-password-owned-by-room.md)。口令属于 Room，不来自部署配置。
 - [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。侧栏宽度可拖，并记在 localStorage。
 - [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。入会走 `on_sfu_join`。座位绑定走 `CHECK_SECRET`。
+- [ADR 0011](../../adr/0011-sfu-one-ring-reader-per-seat.md)。每个座位只挂一个 ring reader。
 
 术语表是仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md)。
 

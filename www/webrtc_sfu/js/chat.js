@@ -198,7 +198,7 @@
   /*
    * 自己的静音状态，供别人判断「这个人静音了所以不参与说话高亮」。
    *
-   * 状态自报与聊天共用一条通道（见 docs/webrtc_sfu/internals/media-plane.md「DataChannel 中继」）：两者都是「小、低频」，为状态单开
+   * 状态自报与聊天共用一条通道：两者都是「小、低频」，为状态单开
    * 一条通道要多一条 m-line，而 m-line 在入会时就被冻结了。
    *
    * 不发 from：服务端用 user_id 覆盖。字段名与服务端读的一致（audio_muted / video_muted），
@@ -207,7 +207,7 @@
    * Your own mute state, so others can tell "this person is muted and takes no part in the
    * speech highlight".
    *
-   * State shares the chat channel (see docs/webrtc_sfu/internals/media-plane.md "DataChannel 中继"): both are small and infrequent, and a
+   * State shares the chat channel: both are small and infrequent, and a
    * second channel for state would need another m-line, which is frozen at join.
    *
    * No from: the server overwrites it with user_id. The field names match what the server reads

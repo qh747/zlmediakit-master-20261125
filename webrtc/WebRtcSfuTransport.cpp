@@ -17,7 +17,8 @@ using namespace toolkit;
 
 namespace mediakit {
 
-// 不缓存源对象：directProxy=0 与 1 的承载对象不同，只有查全局表能覆盖两种模式（ADR 0003）。
+// 不缓存源对象。directProxy=0 和 1 拿着的不是同一种对象，只有查全局表两种都能找到。
+// Do not cache the source object. directProxy=0 and 1 hold different objects; only a global-table lookup finds both.
 static RtspMediaSource::Ptr resolveSeatSource(const MediaTuple &self, const std::string &target_stream) {
     if (self.app.empty() || target_stream.empty()) {
         return nullptr;
@@ -159,7 +160,10 @@ void WebRtcSfuTransport::onCreate() {
             if (!strong_self) {
                 return;
             }
-            // 注销事件在 ~MediaSource 引用计数已归零时发出，不能把 sender 或 shared_from_this() 带进异步任务；不拷 schema 则兄弟源注销无法与 RTSP 源之死区分。
+            // 注销通知发出时对象的引用已经归零，不能把 sender 或 shared_from_this() 带进后面的任务。
+            // 必须把协议名拷出来。不拷的话，HLS 那份注销和 RTSP 这份注销分不开，会把还在看的人拆掉。
+            // The unregister notice runs after the refcount has hit zero, so the task must not keep sender or shared_from_this().
+            // Copy the protocol name. Without it, an HLS copy unregistering cannot be told apart from the RTSP copy, and viewers still watching get detached.
             auto tuple = sender.getMediaTuple();
             auto schema = sender.getSchema();
             // bRegist 是宏展开的引用形参，按值拷贝以免异步任务里悬垂。
@@ -175,8 +179,17 @@ void WebRtcSfuTransport::onCreate() {
 }
 
 bool WebRtcSfuTransport::close(MediaSource &sender) {
-    // 不在调用方线程写 _uplink_src：它不是原子量，收包与 DataChannel 在 poller 上读；置空留在 onShutdown 转回 poller 之后，主动关闭才不会走延时注销。
-    onShutdown(SockException(Err_shutdown, "close media: " + sender.getUrl()));
+    // 不在这里拆推流对象。muxer 的 close 还要接着把各协议那份源的指针清掉，人必须还活着。
+    // 已经在 poller 上时，async 的默认参数会当场执行，所以第二个参数必须是 false。
+    // Do not drop the publisher here. muxer::close still has to clear the per-protocol source pointers, and the publisher must still be alive.
+    // When this already runs on the poller, async's default runs the task immediately, so the second argument must be false.
+    SockException ex(Err_shutdown, "close media: " + sender.getUrl());
+    weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
+    getPoller()->async([weak_self, ex]() {
+        if (auto self = weak_self.lock()) {
+            self->onShutdown(ex);
+        }
+    }, false);
     return true;
 }
 
@@ -260,18 +273,26 @@ void WebRtcSfuTransport::OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTra
 }
 
 void WebRtcSfuTransport::onShutdown(const SockException &ex) {
-    // 座位表只在本 poller 上读写；SDP 失败时基类从信令线程进来，mk_media_source_close 也会从调用方线程经 close() 进来。
+    // 座位表只在本 poller 上读写。信令线程进来时先排回这条线程。
+    // The seat table is read and written only on this poller. A call from the signaling thread hops here first.
     if (!getPoller()->isCurrentThread()) {
         safeShutdown(ex);
         return;
     }
+    // close() 排进来的一次和 DTLS 关掉再进来的一次，只关一遍套接字。
+    // The task queued by close() and a DTLS close that arrives as well shut the sockets only once.
+    if (_shutdown_done) {
+        return;
+    }
+    _shutdown_done = true;
 
     NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
     for (auto &pr : _seats) {
         detachSeatLocked(pr.second);
     }
     _seats.clear();
-    // close() 不在调用方线程置空；此处已在 poller 上，置空后 onDestory 不会延时注销。
+    // 先把上行指针清空，onDestory 才不会按断连续推再留一段时间。
+    // Clear the uplink pointer first so onDestory does not keep the stream alive for continue-push.
     _uplink_src = nullptr;
     WebRtcTransportImp::onShutdown(ex);
 }
@@ -296,11 +317,8 @@ void WebRtcSfuTransport::switchSeatTracksLocked(const SeatBinding &binding, cons
     }
 }
 
-// 标记留着的话，reader 已空，下次挂上会以为中继还在、谁也不装，这条座位的聊天就停了。
 static void dropSeatReaders(WebRtcSfuTransport::SeatBinding &binding) {
-    binding.video_reader.reset();
-    binding.audio_reader.reset();
-    binding.message_relay = false;
+    binding.reader.reset();
 }
 
 void WebRtcSfuTransport::detachSeatLocked(SeatBinding &binding) {
@@ -325,19 +343,31 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
         return;
     }
 
-    auto attach_track = [&](TrackType type, const std::string &mid,
-                            RtspMediaSource::RingType::RingReader::Ptr &reader, const std::string &rtp_id) {
-        if (reader || !findSendTrackByMid(mid)) {
+    if (binding.reader) {
+        return;
+    }
+    if (!findSendTrackByMid(binding.video_mid) && !findSendTrackByMid(binding.audio_mid)) {
+        return;
+    }
+
+    binding.reader = ring->attach(getPoller(), true);
+    weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
+    auto video_mid = binding.video_mid;
+    auto audio_mid = binding.audio_mid;
+    auto rtp_id = binding.rtp_id;
+    // rtp_id 比对只兜住 reader 还在、座位上的人已经换了的窗口。真正防串流靠 detachSeatLocked，改断读逻辑时这里必须留下。
+    // The rtp_id check only covers the window where the reader is still attached and the person on the seat has changed. detachSeatLocked is what actually stops the mix-up; keep this check if that detach changes.
+    binding.reader->setReadCB([weak_self, video_mid, audio_mid, rtp_id](const RtspMediaSource::RingDataType &pkt) {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
             return;
         }
-        reader = ring->attach(getPoller(), true);
-        weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
-        // rtp_id 比对只兜住 reader 未释放但归属已变的窗口，防串流靠 detachSeatLocked，改断读逻辑时这里必须留下。
-        reader->setReadCB([weak_self, mid, type, rtp_id](const RtspMediaSource::RingDataType &pkt) {
-            auto strong_self = weak_self.lock();
-            if (!strong_self) {
-                return;
-            }
+        // flush 按整批计数，最后一包必 flush，跟这一包是视频还是音频无关。缺哪条发送轨就跳过哪类包。
+        // Flush counts the whole batch, so the last packet always flushes, whether it is video or audio. A missing send track skips that kind of packet.
+        size_t i = 0;
+        pkt->for_each([&](const RtpPacket::Ptr &rtp) {
+            bool flush = ++i == pkt->size();
+            const std::string &mid = (rtp->type == TrackVideo) ? video_mid : audio_mid;
             auto track = strong_self->findSendTrackByMid(mid);
             if (!track) {
                 return;
@@ -346,45 +376,32 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 return;
             }
             if (track->rtp_id.empty()) {
-                // 先绑定后开流时 MediaTrack 尚未建好，预置 rtp_id 落空，这里补上 onSendRtp 才能记成该座位的流。
+                // 先绑定后开流时 MediaTrack 还没建好，预置的 rtp_id 落空。这里补上，onSendRtp 才能把包记到这个座位。
+                // When the seat is bound before the stream starts, the MediaTrack does not exist yet and the preset rtp_id is lost. Fill it here so onSendRtp counts the packet for this seat.
                 track->rtp_id = rtp_id;
             }
-
-            // flush 必须在按类型过滤之前计数，否则混排批永远追不上 pkt->size()，已入队数据只能等周期 SR；这与 Talk/Player 的批次末包计数同一口径。
-            size_t i = 0;
-            pkt->for_each([&](const RtpPacket::Ptr &rtp) {
-                bool flush = ++i == pkt->size();
-                if (rtp->type != type) {
-                    // 同一颗源上 video/audio reader 按轨道类型过滤。
-                    return;
-                }
-                RtpPacket::Ptr out = stripUpstreamRtpExt(rtp);
-                // 显式传 track 与 mid，避免 onSendRtp 按类型自动挑 track。
-                strong_self->onSendRtp(out, flush, false, track, nullptr, &rtp_id, &mid);
-            });
+            RtpPacket::Ptr out = stripUpstreamRtpExt(rtp);
+            // 显式传 track 与 mid，避免 onSendRtp 按类型自动挑 track。
+            strong_self->onSendRtp(out, flush, false, track, nullptr, &rtp_id, &mid);
         });
-        // sendMessage 会走进每个 reader，两条轨都装就把同一条聊天发两次；后挂的轨保持默认空 onMessage（docs/webrtc_sfu/internals/media-plane.md「DataChannel 中继」）。
-        if (!binding.message_relay) {
-            binding.message_relay = true;
-            reader->setMessageCB([weak_self](const toolkit::Any &data) {
-                auto strong_self = weak_self.lock();
-                if (!strong_self) {
-                    return;
-                }
-                if (!data.is<toolkit::Buffer>()) {
-                    WarnL << "datachannel from " << strong_self->_media_info.shortUrl()
-                          << " dropped: unexpected payload type " << data.type_name();
-                    return;
-                }
-                auto &buffer = data.get<toolkit::Buffer>();
-                // PPID 51 是 RFC 8831 的 WebRTC String，浏览器才会把载荷当字符串，与 WebRtcTalk、WebRtcPlayer 同一取值。
-                strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
-            });
+    });
+    // 环上每来一条聊天，每个 reader 都会收到一次。一个座位只挂这一个 reader，所以每条聊天只转发一次。
+    // Every reader on the ring receives each chat message. A seat attaches only this one reader, so each chat message is forwarded once.
+    binding.reader->setMessageCB([weak_self](const toolkit::Any &data) {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
         }
-    };
-
-    attach_track(TrackVideo, binding.video_mid, binding.video_reader, binding.rtp_id);
-    attach_track(TrackAudio, binding.audio_mid, binding.audio_reader, binding.rtp_id);
+        if (!data.is<toolkit::Buffer>()) {
+            WarnL << "datachannel from " << strong_self->_media_info.shortUrl()
+                  << " dropped: unexpected payload type " << data.type_name();
+            return;
+        }
+        auto &buffer = data.get<toolkit::Buffer>();
+        // PPID 51 是 RFC 8831 的 WebRTC String，浏览器才会把载荷当字符串。WebRtcTalk、WebRtcPlayer 用的也是这个值。
+        // PPID 51 is the WebRTC String from RFC 8831; the browser treats the payload as a string only then. WebRtcTalk and WebRtcPlayer use the same value.
+        strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
+    });
 }
 
 void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist) {
@@ -393,12 +410,16 @@ void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, const std:
         return;
     }
 
-    // 只认 RTSP：兄弟源共享 tuple，其注销若当成座位源之死会拆掉仍有效的 reader；守卫放入口，绑定直连路径不该被 schema 过滤。
+    // 只处理 RTSP。同一条流还会按 HLS 等协议再注册一份，名字相同。
+    // 那些份注销时如果也拆掉正在读的人，画面会停，但 RTSP 这份还在。
+    // Handle RTSP only. The same stream is also registered again under HLS and other protocols, with the same name.
+    // Detaching viewers when those copies unregister stops the picture while this RTSP copy is still there.
     if (schema != RTSP_SCHEMA) {
         return;
     }
 
-    // 对账只动这次事件能改善或恶化的声明；源切已在 bind 时留痕，另一个源实例才是真换源。
+    // 只更新 stream 名字和这次事件相同的座位。换人在绑定里已经做过；这里要认的是同一个名字换成了另一个对象。
+    // Update only seats whose stream name matches this event. Changing who is on the seat is done at bind time; here the same name has been replaced by another object.
     for (auto &pr : _seats) {
         if (pr.second.stream == tuple.stream) {
             reconcileSeatLocked(pr.first, pr.second, regist);
@@ -425,7 +446,7 @@ void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBin
         // 解析不到就保持现状，事件的 vhost/app/stream 可能与本 transport 不完全一致。
         return;
     }
-    if (src.get() == current.get() && current->getRing() && binding.video_reader && binding.audio_reader) {
+    if (src.get() == current.get() && current->getRing() && binding.reader) {
         return;
     }
     if (src.get() != current.get()) {
@@ -486,10 +507,12 @@ static void fillSeatState(Json::Value &item, const std::string &seat_id, const s
                           const std::string &stream, bool resolved) {
     item["seat_id"] = seat_id;
     item["rtp_id"] = rtp_id.empty() ? Json::Value(Json::nullValue) : Json::Value(rtp_id);
-    // bound 只表示有占用者，resolved 表示源已存在，成员断线时前者仍真、后者转假（ADR 0003）。
+    // bound 只表示有人占着这个座位，resolved 表示要看的那路流已经存在。人断线时 bound 仍为真，resolved 变为假。
+    // bound means someone occupies the seat. resolved means the stream to watch exists. When that person drops, bound stays true and resolved becomes false.
     item["bound"] = !rtp_id.empty();
     item["resolved"] = resolved;
-    // 回显 stream：拼错不再当场报错，这是解析失败时唯一的排查线索（ADR 0003）。
+    // 回显 stream。名字拼错不再当场报错，这是找不到流时唯一的排查线索。
+    // Echo stream. A misspelled name is no longer an immediate error; it is the only clue when the stream cannot be found.
     item["stream"] = stream.empty() ? Json::Value(Json::nullValue) : Json::Value(stream);
 }
 
@@ -537,7 +560,8 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         }
     }
 
-    // rtp_id 非空必须有 stream，但源缺失不失败整次调用：首包之前源可能尚未注册（ADR 0003）。
+    // rtp_id 非空必须有 stream。流还没注册也不让整次调用失败：第一包到来之前，流可能还不在全局表里。
+    // A non-empty rtp_id requires a stream. A stream that is not registered yet does not fail the whole call: before the first packet, the stream may not be in the global table.
     for (auto &d : desired) {
         if (d.rtp_id.empty()) {
             // 空 rtp_id 无声明，stream 必须丢掉，否则会出现 bound=false 且 resolved=true。
@@ -560,7 +584,8 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
                          && it->second.audio_mid == d.audio_mid
                          && it->second.stream == d.stream;
         if (unchanged) {
-            // 声明没变也要走同一条对账，源可能刚注册或重建，避免两处规则分叉。
+            // 声明没变也走这同一个函数。流可能刚注册，或同一个名字换成了新对象。两处各写一套规则会分叉。
+            // An unchanged declaration still goes through this function. The stream may have just registered, or the same name may now point at a new object. A second copy of the rules would drift.
             reconcileSeatLocked(it->first, it->second, true);
             continue;
         }
