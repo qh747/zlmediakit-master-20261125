@@ -59,6 +59,6 @@ Takeover 是同一 `user_id` 带着正确口令再入会。旧传输被删，Sea
 
 每个连接有一个读循环，另有一个 goroutine 按顺序写出 `seat_update`。这条队列每个 Member 最多 64 帧。满了就关掉这个套接字，并走离开路径。
 
-媒体面的座位表只在该传输自己的 poller 上读写。`bind` 和 `info` 都切到这条线程再回调。
+媒体面的座位表只在该传输自己的 poller 上读写。`bind` 和 `info` 都切到这条线程再回调。`close` 从调用方线程进来只把 shutdown 交回这条 poller，自己不写上行源指针；置空发生在 poller 上的 `onShutdown`。收包和 DataChannel 使用前允许它为空。
 
 信令进程收到 `on_server_started` 会清空全部房间，不主动关已经连上的套接字。媒体面重启后，旧的 transport id 不再可用，客户端需要重新入会。
