@@ -9,8 +9,9 @@
 #   - 幂等：重复执行不产生额外状态。
 #
 # 用法：
-#   tools/git-baseline/sync-baseline.sh            预检 + 同步（merge 策略，见下文）
-#   tools/git-baseline/sync-baseline.sh --check    只预检，不改任何东西
+#   tools/git-baseline/sync-baseline.sh [--check] [--merge|--rebase]
+#   --check 只预检。--merge / --rebase 选择分叉策略（默认 merge）。
+#   --check 可与其中一个策略同时给出，书写顺序不限；两个策略不能同时给。
 #
 # 分支约束：
 #   本脚本只在 feature/merge_upstream 上运行。基线合并必须先在这个分支上
@@ -24,28 +25,86 @@
 
 set -eu
 
-cd "$(git rev-parse --show-toplevel)"
-
 BASE_REMOTE=upstream
 BASE_REF="$BASE_REMOTE/master"
 MERGE_BRANCH=feature/merge_upstream
 CHECK_ONLY=0
 STRATEGY=merge
+strategy_chosen=
+old_subs_file=
+new_subs_file=
 
-case "${1:-}" in
-    --check) CHECK_ONLY=1 ;;
-    --rebase) STRATEGY=rebase ;;
-    --merge) STRATEGY=merge ;;
-    "")
-        ;;
-    *)
-        echo "用法: $0 [--check] [--merge|--rebase]" >&2
-        exit 2
-        ;;
-esac
+usage() {
+    printf '用法: %s [--check] [--merge|--rebase]\n' "$0" >&2
+}
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+cleanup_temp() {
+    if [ -n "$old_subs_file" ]; then
+        rm -f "$old_subs_file"
+        old_subs_file=
+    fi
+    if [ -n "$new_subs_file" ]; then
+        rm -f "$new_subs_file"
+        new_subs_file=
+    fi
+}
+
+trap cleanup_temp EXIT
+trap 'cleanup_temp; exit 1' INT TERM
+
+# --check 与 --merge/--rebase 都要认，不能只看 $1。
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check)
+            CHECK_ONLY=1
+            ;;
+        --merge|--rebase)
+            chosen=${1#--}
+            if [ -n "$strategy_chosen" ] && [ "$strategy_chosen" != "$chosen" ]; then
+                usage
+                printf 'error: --merge 与 --rebase 不能同时使用\n' >&2
+                exit 2
+            fi
+            strategy_chosen=$chosen
+            STRATEGY=$chosen
+            ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+cd "$(git rev-parse --show-toplevel)"
+
+# git merge-tree --write-tree 从 2.38 起才有。更早的 git 会因未知选项失败，
+# 若直接拿去当预检结果，版本不兼容会被报成一次没有冲突文件的合并冲突。
+require_merge_tree_git() {
+    ver=$(git --version 2>/dev/null | awk '{ print $3 }')
+    major=$(printf '%s\n' "$ver" | cut -d. -f1)
+    minor=$(printf '%s\n' "$ver" | cut -d. -f2)
+    case "$major" in
+        ''|*[!0-9]*)
+            die "无法识别 git 版本（${ver:-unknown}）。需要 git >= 2.38 才能使用 git merge-tree --write-tree。请升级 git 后重试。"
+            ;;
+    esac
+    case "$minor" in
+        ''|*[!0-9]*)
+            die "无法识别 git 版本（${ver:-unknown}）。需要 git >= 2.38 才能使用 git merge-tree --write-tree。请升级 git 后重试。"
+            ;;
+    esac
+    if [ "$major" -gt 2 ]; then
+        return 0
+    fi
+    if [ "$major" -eq 2 ] && [ "$minor" -ge 38 ]; then
+        return 0
+    fi
+    die "需要 git >= 2.38 才能使用 git merge-tree --write-tree（当前: $ver）。请升级 git 后重试。"
+}
 
 # --- 1. 前置检查 ---------------------------------------------------------
 
@@ -99,6 +158,8 @@ if [ "$behind" -eq 0 ]; then
 fi
 
 # --- 3. 冲突预检，不污染工作区 -------------------------------------------
+
+require_merge_tree_git
 
 say "==> 冲突预检 (git merge-tree --write-tree)"
 if ! merge_out=$(git merge-tree --write-tree "$BASE_REF" HEAD 2>&1); then
@@ -177,11 +238,15 @@ else
     say ""
     say "    子模块 SHA 有变化，需要同步子模块内容:"
     say ""
-    printf '%s\n' "$old_subs" > /tmp/.sync-baseline-old-subs.$$
-    printf '%s\n' "$new_subs" > /tmp/.sync-baseline-new-subs.$$
-    diff -u /tmp/.sync-baseline-old-subs.$$ /tmp/.sync-baseline-new-subs.$$ |
+    command -v mktemp >/dev/null 2>&1 ||
+        die "需要 mktemp 生成不可预测的临时文件"
+    old_subs_file=$(mktemp)
+    new_subs_file=$(mktemp)
+    printf '%s\n' "$old_subs" > "$old_subs_file"
+    printf '%s\n' "$new_subs" > "$new_subs_file"
+    diff -u "$old_subs_file" "$new_subs_file" |
         grep -E '^[-+][^-+]' | sed 's/^/      /' || true
-    rm -f /tmp/.sync-baseline-old-subs.$$ /tmp/.sync-baseline-new-subs.$$
+    cleanup_temp
     say ""
     say "    子模块 .gitmodules 指向 gitee。若 gitee 不可达，改用 github 源:"
     say "      cp .gitmodules_github .gitmodules && git submodule sync --recursive"
