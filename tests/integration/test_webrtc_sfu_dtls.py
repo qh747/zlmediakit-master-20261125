@@ -118,8 +118,16 @@ def stop_pusher(pusher):
         pusher.wait()
 
 
-def wait_media_state(http_port, secret, stream, present, timeout):
-    """Poll getMediaList until `stream` is registered (present=True) or gone."""
+async def wait_media_state(http_port, secret, stream, present, timeout):
+    """Poll getMediaList until `stream` is registered (present=True) or gone.
+
+    The sleep must yield. close_stream's publisher is a ToneTrack on this
+    same loop: demux (directProxy=0) only regist()s the muxer sibling after
+    MediaSink has seen frames for wait_track_ready_ms, and that check runs
+    when a frame arrives. A blocking sleep freezes the sender, the video
+    m-line never becomes ready, and the source stays unregistered until the
+    transport times out.
+    """
     deadline = time.time() + timeout
     while True:
         media = json.loads(urllib.request.urlopen(
@@ -130,7 +138,7 @@ def wait_media_state(http_port, secret, stream, present, timeout):
         if time.time() > deadline:
             raise AssertionError('stream %r did not become %s in time'
                                  % (stream, 'registered' if present else 'deregistered'))
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
 
 
 async def run(seed, http_port, secret, wait_seconds):
@@ -375,8 +383,11 @@ async def run_close_stream(seed, http_port, secret, server_proc, wait_seconds):
                          ]})
         assert bind.get('code') == 0, 'bind failed: %s' % bind
 
-        # Uplink regist() needs the first outbound RTP after DTLS.
-        wait_media_state(http_port, secret, 'alice', True, wait_seconds * 3)
+        # Uplink regist() needs RTP after DTLS. directProxy=1 regist()s on the
+        # first packet; directProxy=0 waits out wait_track_ready_ms because the
+        # declared video m-line never sends a frame. The wait has to yield or
+        # that timer never sees another frame.
+        await wait_media_state(http_port, secret, 'alice', True, wait_seconds * 3)
 
         media = json.loads(urllib.request.urlopen(
             'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
@@ -433,7 +444,7 @@ async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_s
         # The publisher must be registered before the bind, so the bind
         # resolves the seat right away and the replacement below is the only
         # reconcile-time resolution change this scenario produces.
-        wait_media_state(http_port, secret, 'repl', True, 30)
+        await wait_media_state(http_port, secret, 'repl', True, 30)
 
         build_offer(pc, 2)
         offer = await pc.createOffer()
@@ -463,7 +474,7 @@ async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_s
         # is not a source switch and must stay silent.
         stop_pusher(pusher)
         pusher = None
-        wait_media_state(http_port, secret, 'repl', False, 30)
+        await wait_media_state(http_port, secret, 'repl', False, 30)
         await asyncio.sleep(2)  # let the queued deregistration event be handled
         assert count_log(log_file, needle) == 0, \
             'a bare source deregistration must not log a reconcile source_switch'
@@ -471,7 +482,7 @@ async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_s
         # (a) Replacement: a fresh publisher registers a fresh instance for
         # the same tuple. Exactly one line, naming seat 2.
         pusher = start_pusher(rtsp_port, 'repl', work)
-        wait_media_state(http_port, secret, 'repl', True, 30)
+        await wait_media_state(http_port, secret, 'repl', True, 30)
         deadline = time.time() + wait_seconds * 3
         while count_log(log_file, needle) < 1:
             if time.time() > deadline:
@@ -519,7 +530,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
         # The publisher must be registered before the bind, so the bind
         # resolves the seat right away; the scenario is only about the
         # sibling lifecycle that follows.
-        wait_media_state(http_port, secret, 'sibl', True, 30)
+        await wait_media_state(http_port, secret, 'sibl', True, 30)
 
         build_offer(pc, 2)
         offer = await pc.createOffer()
