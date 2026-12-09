@@ -22,7 +22,7 @@
 
 头文件第 77 行仍写「任一座位取源失败则整次调用不生效」。实现和 `server/WebApi.cpp:2298` 的注释相反。以路由注释和 ADR 0003 为准。
 
-每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 app、vhost 和 `binding.stream`，不比较 schema。注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
+每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
 
 `[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。
 

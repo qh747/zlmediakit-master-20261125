@@ -176,11 +176,19 @@ private:
     // Attach the source's video/audio readers to a seat (skipped when the source is not
     // resolved yet or has no ring); the caller must invoke this on the transport poller thread
     void attachReadersLocked(SeatBinding &binding);
-    // 源注册/注销时按 tuple 对账：注册则重新解析并补挂，注销则断开并清缓存
+    // 源注册/注销时按 tuple 对账：注册则重新解析并补挂，注销则断开并清缓存。
+    // 只认 RTSP schema 的事件：兄弟源（hls/rtmp/ts/fmp4…）按 tuple 发同名事件，
+    // 不按 schema 过滤会把兄弟源的注销当成 RTSP 源之死，拆掉仍然有效的 reader。
+    // 入口守卫同时覆盖注册与注销两分支；绑定直连路径不经过这里（见 bindSeats）。
     // Reconcile seats against a source registration/deregistration, matched by tuple:
     // re-resolve and attach on registration, detach and drop the cache on deregistration.
+    // Only RTSP-schema events are honored: sibling sources (hls/rtsp/ts/fmp4...) emit
+    // same-tuple events, and without a schema filter a sibling's deregistration would
+    // read as the RTSP source dying and tear down readers that are still valid. The
+    // entry guard covers both the regist and the unregist branch; the bind-time direct
+    // path does not go through here (see bindSeats).
     // Invoked by the kBroadcastMediaChanged listener.
-    void onRoomSourceChanged(const MediaTuple &tuple, bool regist);
+    void onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist);
     // bindSeatsAsync / getSeatInfoListAsync 在 transport 线程上的实际实现
     // The actual implementations of bindSeatsAsync / getSeatInfoListAsync on the transport thread
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);

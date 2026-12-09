@@ -12,6 +12,10 @@ The abstract base for anything that can be published to and played from: `class 
 **MediaTuple**
 The `vhost / app / stream` triple (plus optional `params`) that addresses a `MediaSource`; `shortUrl()` returns `vhost/app/stream`. Not the full URL — schema lives on the `MediaSource` itself.
 
+**Sibling source**
+One of the several `MediaSource`s a `MultiMediaSourceMuxer` keeps under one `MediaTuple`, one per schema (rtsp/rtmp/ts/fmp4/hls…). Siblings register and deregister independently of each other — `startRecord`/`stopRecord` toggles exactly one, so a sibling can die while the RTSP source stays registered — and each of those events is a same-tuple `kBroadcastMediaChanged`. A tuple alone therefore cannot tell a sibling's deregistration from the death of the source a Seat reads; reconciliation must compare schema as well.
+_Avoid_: 兄弟流, 同名源当同一颗
+
 **Track**
 A single audio or video stream inside a `MediaSource`, obtained via `TrackSource::getTracks()` / `getTrack(TrackType)`. Distinguished by `TrackType` (`TrackVideo`, `TrackAudio`). One `MediaSource` normally has one video and/or one audio `Track`.
 

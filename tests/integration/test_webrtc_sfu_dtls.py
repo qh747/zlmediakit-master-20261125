@@ -501,6 +501,153 @@ async def run_reconcile_source_switch(http_port, secret, rtsp_port, work, wait_s
             stop_pusher(pusher)
 
 
+async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_seconds):
+    """A sibling source's deregistration must not tear down a live seat (ticket 03).
+
+    startRecord(hls) then stopRecord(hls) on the upstream stream is the
+    deterministic way to kill one sibling source while the RTSP source stays
+    registered: MultiMediaSourceMuxer::setupRecord drops only _hls, and the
+    HlsMediaSource unregisters from its destructor, while the RTSP source
+    keeps serving. The seat reconcile listener used to match
+    kBroadcastMediaChanged by tuple only, so that HLS deregistration tore
+    down readers still attached to the live RTSP source — the remote picture
+    froze and resolved flipped to false. Assertions: resolved stays true
+    across the sibling deregistration and the seat's packets keep growing.
+    """
+    pusher = start_pusher(rtsp_port, 'sibl', work)
+    pc = RTCPeerConnection()
+    try:
+        # The publisher must be registered before the bind, so the bind
+        # resolves the seat right away; the scenario is only about the
+        # sibling lifecycle that follows.
+        wait_media_state(http_port, secret, 'sibl', True, 30)
+
+        build_offer(pc, 2)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=siblviewer&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': answer['id'], 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': 'sibl', 'stream': 'sibl'},
+                         ]})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+
+        async def seat_state():
+            # token 字段：04 落地前是服务端忽略的冗余字段，落地后即本 transport 凭据。
+            # The token field: redundant and ignored by the server until ticket 04
+            # lands; afterwards it is this transport's credential.
+            info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                             {'id': answer['id'], 'token': answer['token']})
+            return next(s for s in info['seats'] if s['seat_id'] == '1')
+
+        # 基线：兄弟源生命周期开始前，座位必须已解析且开始出包，否则后面的
+        # 增长断言什么也证明不了。
+        # Baseline: the seat must be resolved and flowing before the sibling
+        # lifecycle starts, or the growth assertion below proves nothing.
+        first = None
+        deadline = time.time() + wait_seconds * 3
+        while True:
+            seat = await seat_state()
+            assert seat['resolved'] is True, 'seat must resolve the live RTSP source: %s' % seat
+            packets = seat['video'].get('packets')
+            if packets:
+                first = packets
+                break
+            if time.time() > deadline:
+                raise AssertionError('no downlink packets before the sibling lifecycle')
+            await asyncio.sleep(0.5)
+
+        # 源实际登记的 vhost（enableVhost 关闭时一切并进 __default_vhost__）。
+        # The vhost the sources actually registered under (enableVhost off
+        # collapses everything into __default_vhost__).
+        media = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+            timeout=5).read())
+        sibl = next(d for d in media.get('data', []) if d.get('stream') == 'sibl')
+        # Recorder::type_hls == 0
+        record_args = 'type=0&vhost=%s&app=%s&stream=sibl&secret=%s' % (
+            sibl['vhost'], sibl['app'], secret)
+
+        def wait_schema(schema, present, timeout):
+            deadline = time.time() + timeout
+            while True:
+                media = json.loads(urllib.request.urlopen(
+                    'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+                    timeout=5).read())
+                seen = any(d.get('schema') == schema and d.get('stream') == 'sibl'
+                           for d in media.get('data', []))
+                if seen == present:
+                    return
+                if time.time() > deadline:
+                    raise AssertionError('the %s sibling of sibl did not become %s in time'
+                                         % (schema, 'registered' if present else 'deregistered'))
+                time.sleep(0.5)
+
+        # startRecord 建 muxer 内的 HLS 兄弟源；首个切片写出时它 regist。
+        # startRecord creates the HLS sibling inside the muxer; it registers
+        # once the first segment is written.
+        started = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/startRecord?%s' % (http_port, record_args),
+            timeout=5).read())
+        assert started.get('code') == 0, 'startRecord(hls) failed: %s' % started
+        wait_schema('hls', True, 30)
+
+        # stopRecord 只拆 _hls：HLS 兄弟源注销而 RTSP 源仍注册——
+        # “兄弟先死、RTSP 仍活”的确定路径。
+        # stopRecord drops only _hls: the HLS sibling unregisters while the
+        # RTSP source stays registered — the "sibling dies first, RTSP alive"
+        # deterministic path.
+        stopped = json.loads(urllib.request.urlopen(
+            'http://127.0.0.1:%d/index/api/stopRecord?%s' % (http_port, record_args),
+            timeout=5).read())
+        assert stopped.get('code') == 0, 'stopRecord(hls) failed: %s' % stopped
+        wait_schema('hls', False, 30)
+
+        # 让排队的注销事件落到 transport poller 上（与换源日志场景相同的
+        # settle），然后守线：RTSP 源没死，座位必须保持 resolved。
+        # Let the queued deregistration event land on the transport poller
+        # (the same settle the reconcile log scenario uses), then hold the
+        # line: the RTSP source never died, so the seat must stay resolved.
+        await asyncio.sleep(2)
+        seat = await seat_state()
+        assert seat['resolved'] is True, (
+            'a sibling (hls) deregistration must not clear the seat resolution '
+            'while the RTSP source is still registered: %s' % seat)
+
+        # reader 也不能被拆：packets 继续增长。
+        # The readers must not have been dropped either: packets keep growing.
+        deadline = time.time() + wait_seconds * 3
+        while True:
+            seat = await seat_state()
+            assert seat['resolved'] is True, (
+                'a sibling (hls) deregistration must not clear the seat resolution '
+                'while the RTSP source is still registered: %s' % seat)
+            packets = seat['video'].get('packets')
+            if packets and packets > first:
+                print('SIBLING RECORD STOP PATH OK (resolved stayed true, packets grew %s -> %s)'
+                      % (first, packets))
+                return
+            if time.time() > deadline:
+                raise AssertionError(
+                    'downlink packets stopped growing after the sibling (hls) '
+                    'deregistration: %s' % seat)
+            await asyncio.sleep(0.5)
+    finally:
+        await pc.close()
+        stop_pusher(pusher)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=Path, required=True)
@@ -618,6 +765,8 @@ def main():
             asyncio.run(run_late_publisher(http_port, secret, args.wait_seconds))
             print('--- reconcile source-switch log scenario ---')
             asyncio.run(run_reconcile_source_switch(http_port, secret, rtsp_port, work, args.wait_seconds))
+            print('--- sibling record stop scenario ---')
+            asyncio.run(run_sibling_record_stop(http_port, secret, rtsp_port, work, args.wait_seconds))
         finally:
             if pusher:
                 pusher.terminate()

@@ -245,15 +245,24 @@ void WebRtcSfuTransport::onCreate() {
             if (!strong_self) {
                 return;
             }
-            // 只按值拷出 tuple 与事件类型，绝不把 sender 的引用或 shared_from_this()
-            // 带进异步任务：注销事件是在 ~MediaSource 里发出的，那一刻对象引用计数已归零，
-            // shared_from_this() 会抛 bad_weak_ptr。tuple 是唯一在两种时机都可靠的判据。
-            // Capture only the tuple and the event kind by value; never carry the sender
-            // reference or shared_from_this() into the async task. The deregistration event
-            // is emitted from ~MediaSource, when the object's refcount is already zero and
-            // shared_from_this() throws bad_weak_ptr. The tuple is the only key that holds
-            // at both moments.
+            // 只按值拷出 tuple、schema 与事件类型，绝不把 sender 的引用或
+            // shared_from_this() 带进异步任务：注销事件是在 ~MediaSource 里发出的，
+            // 那一刻对象引用计数已归零，shared_from_this() 会抛 bad_weak_ptr。schema 与
+            // tuple 一样在两种时机都可靠：构造时赋值，注销事件从析构函数体的 unregist()
+            // 发出，成员此时仍存活。不拷 schema 的话，兄弟源（hls/rtmp/ts/fmp4…）按
+            // tuple 同名发出的注销事件无法与 RTSP 源之死区分开。
+            // Capture only the tuple, the schema and the event kind by value; never
+            // carry the sender reference or shared_from_this() into the async task.
+            // The deregistration event is emitted from ~MediaSource, when the
+            // object's refcount is already zero and shared_from_this() throws
+            // bad_weak_ptr. Like the tuple, the schema holds at both moments:
+            // it is assigned in the constructor, and the deregistration event is
+            // emitted from unregist() inside the destructor body, where the member
+            // is still alive. Without copying the schema, a sibling source's
+            // (hls/rtmp/ts/fmp4...) same-tuple deregistration event cannot be told
+            // apart from the RTSP source dying.
             auto tuple = sender.getMediaTuple();
+            auto schema = sender.getSchema();
             // bRegist 是宏展开出来的引用式形参，按值拷一份再进异步任务，避免引用悬垂
             // bRegist is a reference-like macro parameter; copy it by value before entering
             // the async task so the reference cannot dangle
@@ -267,9 +276,9 @@ void WebRtcSfuTransport::onCreate() {
             // affinity: a cross-thread call throws and would propagate through NOTICE_EMIT
             // into the publishing or teardown path. So the work is dispatched back onto the
             // transport thread.
-            strong_self->getPoller()->async([weak_self, tuple, regist]() {
+            strong_self->getPoller()->async([weak_self, tuple, schema, regist]() {
                 if (auto self = weak_self.lock()) {
-                    self->onRoomSourceChanged(tuple, regist);
+                    self->onRoomSourceChanged(tuple, schema, regist);
                 }
             }, false);
         });
@@ -561,11 +570,27 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
     attach_track(TrackAudio, binding.audio_mid, binding.audio_reader, binding.rtp_id);
 }
 
-void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, bool regist) {
+void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist) {
     // 房间 ID 就是 app；vhost 也要匹配，否则同名流在另一个 vhost 上的注册/注销会动到本房间的座位。
     // The room id is the app, and vhost must match too: otherwise a registration or
     // deregistration of a same-named flow under another vhost would disturb this room's seats.
     if (tuple.app != _media_info.app || !vhostMatches(tuple.vhost, _media_info.vhost)) {
+        return;
+    }
+    // 座位只读 RTSP 源，对账也只认 RTSP schema 的事件。兄弟源（hls/rtmp/ts/fmp4…）与
+    // RTSP 源共享 tuple、各自注册注销（如 startRecord/stopRecord 差量启停一种录制），
+    // 只按 tuple 匹配会把兄弟源的注销当成座位那颗源的死讯，拆掉仍然有效的 reader，
+    // 远端画面定格。守卫放入口而非 reconcileSeatLocked 内：后者还有绑定直连这条
+    // 调用路径，其解析（resolveSeatSource）本就只查 RTSP 表，不该被 schema 过滤。
+    // Seats only read RTSP sources, so reconciliation only honors RTSP-schema events.
+    // Sibling sources (hls/rtmp/ts/fmp4...) share the tuple and register/deregister on
+    // their own (e.g. startRecord/stopRecord toggling one recording type); matching by
+    // tuple alone would read a sibling's deregistration as the seat's source dying and
+    // tear down readers that are still valid, freezing the remote picture. The guard
+    // lives at this entry, not inside reconcileSeatLocked: that function also serves
+    // the bind-time direct path, whose resolution (resolveSeatSource) queries only the
+    // RTSP table to begin with and must not be schema-filtered.
+    if (schema != RTSP_SCHEMA) {
         return;
     }
     // 整条 transport 只注册一个监听（tag==this），避免多座位共用 tag 互相覆盖。

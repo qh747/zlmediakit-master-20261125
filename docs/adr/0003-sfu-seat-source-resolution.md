@@ -89,3 +89,18 @@ muxer 内那颗普通 `RtspMediaSource`），于是返回 `already publishing`�
 - 差量判定只看声明。把源纳入比较会让一次源注销看起来像整表都变了，逐座位重打
   `source_switch`。"声明未变但源可能已就绪"的补解析走与注册事件同一条对账函数，
   避免两处各写一遍解析 + 挂读而规则分叉。
+
+## 修订注
+
+**2026-12-09**：对账判据从 tuple 补上 schema 维。原设计只按 `(vhost, app, stream)`
+匹配 `kBroadcastMediaChanged`，但兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与
+座位读的那颗 RTSP 源共享 tuple、各自注册注销——`stopRecord(hls)` 只拆 muxer 内的
+`_hls`，HLS 兄弟源注销而 RTSP 源仍注册，事件却与"座位那颗源之死"无法区分，仍然
+有效的 reader 被误拆、远端画面定格。现在对账入口 `onRoomSourceChanged` 对非 RTSP
+schema 的事件早退，注册与注销两分支同被入口守卫覆盖；绑定直连路径不经过该入口，
+其解析（`resolveSeatSource`）本就只查 RTSP 表，不加判据。事件回调改为按值拷出
+tuple、schema 与事件类型：schema 构造时赋值，注销事件发自 `~MediaSource` 内的
+`unregist()`，成员仍存活，与 tuple 一样两种时机都可安全读；sender 引用照旧不能
+带进异步任务。回归钉子：`tests/integration/test_webrtc_sfu_dtls.py` 的 sibling
+record stop 场景（修复前 `resolved` 翻 false、packets 停涨；修复后保持 true 且
+继续增长）。
