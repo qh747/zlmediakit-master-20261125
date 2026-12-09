@@ -35,6 +35,9 @@ The string on a `MediaTrack` identifying which upstream stream is currently boun
 **RtpSwitchCorrector**
 Maintains a fixed seq/timestamp offset per send-side `MediaTrack` so that swapping the upstream source does not make the receiver's jitter buffer see a jump. Offsets are recomputed only when signalled (`onSourceSwitch`), not inferred from packet discontinuities.
 
+**Mixed batch**（混排批）
+A ring batch (one `PacketCache` flush) that carries packets of both track types. `FlushPolicy` compares each arriving packet's timestamp against *its own type's* last stamp, and the triggering packet joins the *next* batch (`src/Common/MediaSource.cpp`), so batches are normally single-type runs; a mixed batch occurs only when one type's packet interrupts a same-timestamp multi-fragment run of the other, and it always alternates with pure batches. In the SFU seat forwarder this is the only batch shape whose end-of-batch flush matters for latency: pure batches flush even when the flush flag is computed after the type filter, which is why that defect's observable impact is one batch interval of extra latency rather than a permanent stall.
+
 **WebRtcTransportImp**
 The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send), and `WebRtcTalk`. Owns the SDP pair, the SRTP sessions, and the per-`mid` lookup tables. New transport types are added by subclassing this and registering via `WebRtcPluginManager`.
 

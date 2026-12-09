@@ -37,6 +37,15 @@ from aiortc.mediastreams import AudioStreamTrack
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# 绑定完成到客户端实际收到首个下行 RTP 的时延预算。健康链路实测 ~0.5s
+# （首个轮询周期）；2.0s 容忍慢机上的调度抖动，同时拦得住挂读延迟、批末
+# flush 被整体破坏这类时延回归。
+# Budget from bind completion to the client actually receiving the first
+# downlink RTP. A healthy path measures ~0.5s (the first poll); 2.0s tolerates
+# scheduling jitter on slow machines while still catching regressions such as
+# a slow reader attach or a broken end-of-batch flush.
+BIND_FIRST_PACKET_BUDGET_S = 2.0
+
 
 def reserve_port():
     with socket.socket() as s:
@@ -196,9 +205,10 @@ async def run(seed, http_port, secret, wait_seconds):
                 client_first_at = time.monotonic()
                 elapsed = client_first_at - t_bind
                 print('client received first video packets %.1fs after bind' % elapsed)
-                assert elapsed <= 2.0, (
+                assert elapsed <= BIND_FIRST_PACKET_BUDGET_S, (
                     'first downlink RTP reached the client %.1fs after bind, expected '
-                    '<=2.0s: the bind->attach->first-media path is too slow' % elapsed)
+                    '<=%.1fs: the bind->attach->first-media path is too slow'
+                    % (elapsed, BIND_FIRST_PACKET_BUDGET_S))
             if first is not None and packets and packets > first and client_first_at is not None:
                 print('video packets grew %s -> %s' % (first, packets))
                 print('REAL MEDIA PATH OK')
