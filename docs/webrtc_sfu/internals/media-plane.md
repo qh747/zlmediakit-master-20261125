@@ -8,7 +8,7 @@
 
 ## 座位绑定
 
-入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:78`
+入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:46`
 
 一次调用是整表声明，按差量应用。
 
