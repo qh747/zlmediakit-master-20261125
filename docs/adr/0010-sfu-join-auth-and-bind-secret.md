@@ -5,6 +5,8 @@
 Accepted（取代 ADR-0002 中「入会靠 `on_publish`、bind 靠 `on_sfu_bind`」的鉴权方式；人数上限仍归信令服务的结论不变）
 
 > **修订（2026-12-10）**：后果里「`webrtc_sfu_info` 仍不校验 secret（只读排障）」作废。`POST /index/api/webrtc_sfu_info` 只认该 transport 的 `deleteRandStr()`：先按 `id` 查找，找不到的错误形状不变；token 不匹配回 HTTP 401，正文 `token incorrect`。不接受全局 api secret 代替 token。运维后果：仅凭 api secret 不能再查询他人 transport。这个接口面向持有成员 token 的自查与测试。
+>
+> **修订（2026-12-10）**：随包样本把 `on_sfu_join`、`on_stream_changed`、`on_server_started` 留空，因此打开 `[hook] enable` 不再向 `127.0.0.1:8080` 发请求。`on_sfu_join` 为空仍然表示允许入会。会议部署按部署文档填写这三条 URL。上面的决定不变。
 
 ## Context
 

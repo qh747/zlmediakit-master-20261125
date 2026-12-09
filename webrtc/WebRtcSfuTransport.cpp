@@ -459,7 +459,7 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
         try {
             result = strong_self->bindSeatsOnTransportThread(seats);
         } catch (std::exception &ex) {
-            // CHECK 抛 ApiRetException；-400 对齐 API::Exception，且不依赖 server 头文件。
+            // CHECK 抛 toolkit::AssertFailedException；-400 对齐 API::Exception，且不依赖 server 头文件。
             Json::Value err;
             err["code"] = -400;
             err["msg"] = ex.what();

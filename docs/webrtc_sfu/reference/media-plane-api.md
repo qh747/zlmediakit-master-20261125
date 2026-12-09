@@ -67,7 +67,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 参数在改表之前就失败的，回调一个带 `code` 的对象，HTTP 仍是 200，正文就是这个对象。传输已经销毁时 `code` 为 `-500`，`msg` 是 `webrtc sfu transport destroyed`。
 
-`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`webrtc/WebRtcSfuTransport.h:77`，`server/WebApi.cpp:2298`
+`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`webrtc/WebRtcSfuTransport.h:46`，`server/WebApi.cpp:2298`
 
 校验失败（座位号空、两条 mid 相同、mid 不在 answer 里、方向不是可发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`）在改 `_seats` 之前抛出，整次不生效。
 

@@ -126,36 +126,19 @@ def check_the_offer_actually_needs_a_raised_limit():
         % (FULL_ROOM_MLINES,))
 
 
-def check_the_hook_wiring_a_conference_needs_is_present():
+def check_conference_hooks_are_present_and_empty():
     """The three conference hooks must be present in the shipped file, and empty.
 
     Conference deploys fill the URLs from the deployment guide. The keys stay in the
     sample so that step has something to edit. A missing key hides the option. A
-    non-empty value, including http://127.0.0.1:8080/hook/<key>, makes a
-    non-conference enable=1 POST to that port.
+    non-empty value, including the old http://127.0.0.1:8080/hook/<key> URLs, makes
+    a non-conference enable=1 POST to that port and stall on retry.
     """
     values = hook_section(CONFIG.read_text(encoding="utf-8"))
     for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
         assert key in values, (
             "[hook] %s must be present in conf/config.ini. Conference deploys set it from "
             "the deployment guide. Values: %r" % (key, values))
-        assert values[key] == "", (
-            "[hook] %s must ship empty. A non-empty value, including "
-            "http://127.0.0.1:8080/hook/%s, sends hooks when enable is turned on. Got %r"
-            % (key, key, values[key]))
-
-
-def check_the_hook_urls_point_at_the_signaling_default():
-    """The three conference hooks must ship empty.
-
-    A non-empty value fails, including the old http://127.0.0.1:8080/hook/<key> URLs.
-    Those made a non-conference deploy that turned [hook] enable on POST to a local
-    signaling port and stall on retry. Conference deploys set the URLs themselves.
-    """
-    values = hook_section(CONFIG.read_text(encoding="utf-8"))
-    for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
-        assert key in values, (
-            "[hook] %s must be present in conf/config.ini, got keys %r" % (key, sorted(values)))
         assert values[key] == "", (
             "[hook] %s must ship empty. A non-empty value, including "
             "http://127.0.0.1:8080/hook/%s, sends hooks when enable is turned on. Got %r"
@@ -171,10 +154,8 @@ if __name__ == "__main__":
          check_it_is_the_buffer_threshold_not_the_streaming_cap),
         ("a full-room offer still needs a raised limit",
          check_the_offer_actually_needs_a_raised_limit),
-        ("the three conference hooks are present",
-         check_the_hook_wiring_a_conference_needs_is_present),
-        ("the three conference hooks ship empty",
-         check_the_hook_urls_point_at_the_signaling_default),
+        ("the three conference hooks are present and empty",
+         check_conference_hooks_are_present_and_empty),
     ]
     for name, check in checks:
         try:

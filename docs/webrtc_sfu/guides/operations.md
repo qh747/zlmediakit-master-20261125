@@ -27,7 +27,7 @@
 
 `ROOM_FULL`。这间房的 Member 数已经达到 `max_peers`。Takeover 不受这一条限制。
 
-offer 发出去连接直接断了，没有 JSON 错误。多半是 `[http] maxReqSize` 仍是代码默认的 `40960`。样本配置是 `131072`。超限时媒体面直接关掉连接，文案在日志里是 `http post content is too huge`，不回 HTTP 错误。`conf/config.ini:427`
+offer 发出去连接直接断了，没有 JSON 错误。多半是 `[http] maxReqSize` 仍是代码默认的 `40960`。样本配置是 `131072`。超限时媒体面直接关掉连接，文案在日志里是 `http post content is too huge`，不回 HTTP 错误。`conf/config.ini:445`
 
 `BAD_LAYOUT`。offer 的非 application m-line 数量或 mid 集合和 `join_accept.layout` 不一致，或 application m-line 超过一条。浏览器必须按 Layout 数组顺序建 transceiver，DataChannel 只能有一条。
 
@@ -49,7 +49,7 @@ Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`
 | --- | --- | --- |
 | 每间房 Seat | `max_peers`，闭区间 2 到 9，默认 9 | `sigConf.ini` 与 `internal/config/config.go:69` |
 | Layout 的 m-line | `2 * max_peers`。offer 可以再加 1 条 application | `internal/layout/layout.go:45` |
-| offer 正文 | `[http] maxReqSize=131072`。代码默认 `40960` | `conf/config.ini:438` |
+| offer 正文 | `[http] maxReqSize=131072`。代码默认 `40960` | `conf/config.ini:445` |
 | `seat_update` 队列 | 每个 Member 64 帧。再满就断开这个人并离开 | `internal/sfu/outbox.go:24` |
 | 口令 | 创建时 4 到 32 位字母或数字 | `internal/room/room.go` |
 | 读空闲 | `read_timeout_sec`，默认 75，最小 1。服务器不发 ping | `sigConf.ini` |
