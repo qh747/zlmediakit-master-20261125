@@ -46,7 +46,7 @@
 | --- | --- |
 | `join_accept` | `room_id`、`user_id`、`layout`、`ice_servers`。ICE 关闭时 `ice_servers` 是空数组 |
 | `join_reject` | `code`、`reason` |
-| `answer` | `sdp`、`transport_id`。每张座位表都 bind 成功之后才发 |
+| `answer` | `sdp`、`transport_id`、`token`。`token` 是该 transport 的媒体面随机串，取自入会事务里已经保存的值，供 `webrtc_sfu_info` 使用。它不是 `join` 上的房间口令。前端可以忽略。每张座位表都 bind 成功之后才发 |
 | `error` | `code`、`reason` |
 | `pong` | 只有头 |
 | `host_mute`、`host_unmute` | `user_id`、`audio`、`video`。`false` 也会出现 |

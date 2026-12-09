@@ -165,6 +165,18 @@ def post_json(api, payload):
         return json.load(response)
 
 
+def post_json_status(api, payload):
+    """POST JSON and return (status, body text). webrtc_sfu_info answers HTTP 401
+    with a plain-text body when the token is wrong, which is not JSON."""
+    request = urllib.request.Request(api, data=json.dumps(payload).encode(), method='POST')
+    request.add_header('Content-Type', 'application/json')
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, response.read().decode(errors='replace')
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(errors='replace')
+
+
 def request_status(api, method):
     """Perform a request and return (status, body text). Some APIs answer with an
     empty body on success (delete_webrtc), so the body is not parsed as JSON."""
@@ -294,8 +306,19 @@ def check_seat_bind_api(work, http_port, secret):
         and seat3.get('stream') is None, \
         'a seat declared without rtp_id must ignore its stream: %s' % seat3
 
+    # info 只认该 transport 的 token。查询串里的 secret 不能代替它；错 token 是 HTTP 401，
+    # 正文与 delete_webrtc 相同。缺 token 仍是参数错误（JSON code != 0），不是 401。
+    # info accepts only this transport's token. The secret in the query is not a
+    # substitute; a wrong token is HTTP 401 with the same body as delete_webrtc.
+    # A missing token stays a parameter error (JSON code != 0), not 401.
+    status, body = post_json_status(info_api, {'id': alice_id, 'token': 'not-the-token'})
+    assert status == 401 and body.strip() == 'token incorrect', \
+        'a wrong info token must be rejected: %s %s' % (status, body)
+    missing = post_json(info_api, {'id': alice_id})
+    assert missing.get('code') != 0, 'info without a token must fail: %s' % missing
+
     # 2. info echo matches the bind table
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert info['code'] == 0, 'info should succeed: %s' % info
     seats = {s['seat_id']: s for s in info['seats']}
     assert seats['1']['rtp_id'] == 'bob' and seats['1']['video']['mid'] == '2' \
@@ -314,7 +337,7 @@ def check_seat_bind_api(work, http_port, secret):
     rebound = post_json(bind_api, {'id': alice_id, 'seats': table_alice_carol})
     assert rebound['code'] == 0, 'rebind should succeed: %s' % rebound
     assert count_log(work, '[seat=1] source_switch') == 2, 'rebind should switch seat 1 exactly once'
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
         'info should echo the rebound occupant'
 
@@ -322,7 +345,7 @@ def check_seat_bind_api(work, http_port, secret):
     bad = [seat('1', '99', '3', 'bob'), table_bob_carol[1], table_bob_carol[2]]
     rejected = post_json(bind_api, {'id': alice_id, 'seats': bad})
     assert rejected['code'] != 0, 'a nonexistent mid must be rejected: %s' % rejected
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
         'a rejected bind must not change the seat table'
 
@@ -343,7 +366,7 @@ def check_seat_bind_api(work, http_port, secret):
     # Assert the rejection reason really is "not sendable", not some other check catching it
     assert 'not a sendable m-line' in rejected_uplink.get('msg', ''), \
         'rejection must cite the sendable check: %s' % rejected_uplink
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
         'rejecting an uplink mid must not change the seat table'
 
@@ -359,7 +382,7 @@ def check_seat_bind_api(work, http_port, secret):
         'rejection must cite the seats requirement: %s' % rejected_missing
     rejected_scalar = post_json(bind_api, {'id': alice_id, 'seats': 'nope'})
     assert rejected_scalar['code'] != 0, 'a non-array seats must be rejected: %s' % rejected_scalar
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert {s['seat_id']: s for s in info['seats']}['1']['rtp_id'] == 'alice', \
         'rejecting a bad seats field must not change the seat table'
 
@@ -372,7 +395,7 @@ def check_seat_bind_api(work, http_port, secret):
     assert cleared['code'] == 0, 'an explicit empty seats must clear the table: %s' % cleared
     assert not any(s.get('bound') or s.get('rtp_id') for s in cleared['seats']), \
         'after an explicit clear every seat must be vacant: %s' % cleared['seats']
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert not any(s.get('rtp_id') for s in info['seats']), \
         'the info view must show every seat vacant after the clear: %s' % info['seats']
     # 恢复 6 的前置状态，后续用例继续基于 alice/carol 的表操作
@@ -384,7 +407,7 @@ def check_seat_bind_api(work, http_port, secret):
     table_unbound = [table_alice_carol[0], seat('2', '4', '5', None), table_bob_carol[2]]
     unbound = post_json(bind_api, {'id': alice_id, 'seats': table_unbound})
     assert unbound['code'] == 0, 'unbind should succeed: %s' % unbound
-    info = post_json(info_api, {'id': alice_id})
+    info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
     assert {s['seat_id']: s for s in info['seats']}['2']['rtp_id'] is None, 'seat 2 should be empty again'
 
     # 7. the delete token works with the DELETE method; the response body is empty on success
@@ -436,7 +459,7 @@ def check_sfu_shutdown_with_seats(http_port, secret, server_proc):
     info = None
     for _ in range(50):
         assert server_proc.poll() is None, 'MediaServer must stay alive during shutdown'
-        info = post_json(info_api, {'id': alice_id})
+        info = post_json(info_api, {'id': alice_id, 'token': members['alice']['token']})
         if info.get('code') != 0:
             break
         time.sleep(0.05)

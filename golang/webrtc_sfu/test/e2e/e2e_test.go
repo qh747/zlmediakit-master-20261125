@@ -461,7 +461,7 @@ func TestE2EJoinerSeatPushesDownlink(t *testing.T) {
 	assertSeatUpdateMethod(t, firstMessage(t, alice))
 
 	// Nothing is publishing yet: the Seat is bound but must not resolve.
-	if s := sfuSeat(t, room.mp, aliceAns.TransportID, "2"); s != nil && s.Resolved {
+	if s := sfuSeat(t, room.mp, aliceAns.TransportID, aliceAns.Token, "2"); s != nil && s.Resolved {
 		t.Fatalf("seat 2 resolved before bob published: %+v", s)
 	}
 
@@ -480,7 +480,7 @@ func TestE2EJoinerSeatPushesDownlink(t *testing.T) {
 	// Bob registers a real source; alice's transport must pick it up, which is
 	// exactly what the reconcile path exists for.
 	publishRTSP(t, room.mp, "e2e-room", "bob")
-	seat := waitSeatResolved(t, room.mp, aliceAns.TransportID, "2")
+	seat := waitSeatResolved(t, room.mp, aliceAns.TransportID, aliceAns.Token, "2")
 	if seat.Stream == nil || *seat.Stream != "bob" {
 		t.Errorf("seat 2 stream = %v, want bob", seat.Stream)
 	}
@@ -527,7 +527,7 @@ func TestE2ETakeoverKeepsTheSeat(t *testing.T) {
 
 	// bob observes alice's Seat as a downlink declaration.
 	_, bobAns := joinAs("bob")
-	seat := sfuSeat(t, room.mp, bobAns.TransportID, "1")
+	seat := sfuSeat(t, room.mp, bobAns.TransportID, bobAns.Token, "1")
 	if seat == nil {
 		t.Fatal("bob's transport has no Seat 1 for alice")
 	}
@@ -567,7 +567,7 @@ func TestE2ETakeoverKeepsTheSeat(t *testing.T) {
 
 	// The Seat identity is unchanged: bob's declaration for Seat 1 still names
 	// alice, so the Room never re-allocated her place to somebody else.
-	seat = sfuSeat(t, room.mp, bobAns.TransportID, "1")
+	seat = sfuSeat(t, room.mp, bobAns.TransportID, bobAns.Token, "1")
 	if seat == nil || !seat.Bound || seat.Stream == nil || *seat.Stream != "alice" {
 		t.Fatalf("after takeover, bob's seat 1 = %+v, want alice still there", seat)
 	}
@@ -705,11 +705,12 @@ type sfuMedia struct {
 
 // sfuInfo asks the media plane for one transport's Seat table. The API is what
 // proves a downlink is flowing: the signaling service's own seat_update says
-// nothing about packets.
-func sfuInfo(t *testing.T, mp *mediaPlane, transportID string) []sfuSeatInfo {
+// nothing about packets. The credential is the per-transport token from Answer,
+// not the global api secret.
+func sfuInfo(t *testing.T, mp *mediaPlane, transportID, token string) []sfuSeatInfo {
 	t.Helper()
 	url := fmt.Sprintf("%s/index/api/webrtc_sfu_info", mp.baseURL)
-	body, err := json.Marshal(map[string]any{"id": transportID, "secret": "e2e"})
+	body, err := json.Marshal(map[string]any{"id": transportID, "token": token})
 	if err != nil {
 		t.Fatalf("webrtc_sfu_info: marshal: %v", err)
 	}
@@ -718,6 +719,10 @@ func sfuInfo(t *testing.T, mp *mediaPlane, transportID string) []sfuSeatInfo {
 		t.Fatalf("webrtc_sfu_info: %v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("webrtc_sfu_info: HTTP %d: %s", resp.StatusCode, raw)
+	}
 	var answer struct {
 		Code  int           `json:"code"`
 		Seats []sfuSeatInfo `json:"seats"`
@@ -732,9 +737,9 @@ func sfuInfo(t *testing.T, mp *mediaPlane, transportID string) []sfuSeatInfo {
 }
 
 // sfuSeat returns one Seat row by id, or nil.
-func sfuSeat(t *testing.T, mp *mediaPlane, transportID, seatID string) *sfuSeatInfo {
+func sfuSeat(t *testing.T, mp *mediaPlane, transportID, token, seatID string) *sfuSeatInfo {
 	t.Helper()
-	for _, s := range sfuInfo(t, mp, transportID) {
+	for _, s := range sfuInfo(t, mp, transportID, token) {
 		if s.SeatID == seatID {
 			seat := s
 			return &seat
@@ -748,12 +753,12 @@ func sfuSeat(t *testing.T, mp *mediaPlane, transportID, seatID string) *sfuSeatI
 // `_ssrc_to_track_send` entry, so packet counters stay zero no matter how much
 // the media plane sends; packet growth is asserted by the DTLS suite
 // (tests/integration/test_webrtc_sfu_dtls.py), which has a real peer.
-func waitSeatResolved(t *testing.T, mp *mediaPlane, transportID, seatID string) *sfuSeatInfo {
+func waitSeatResolved(t *testing.T, mp *mediaPlane, transportID, token, seatID string) *sfuSeatInfo {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	var last *sfuSeatInfo
 	for time.Now().Before(deadline) {
-		if s := sfuSeat(t, mp, transportID, seatID); s != nil {
+		if s := sfuSeat(t, mp, transportID, token, seatID); s != nil {
 			last = s
 			if s.Bound && s.Resolved {
 				return s

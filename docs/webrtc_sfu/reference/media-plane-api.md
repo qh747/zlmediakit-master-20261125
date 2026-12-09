@@ -4,7 +4,7 @@ SFU 专用路由都在 `server/WebApi.cpp`，并且包在 `ENABLE_WEBRTC` 里。
 
 API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数错误是 `-300`。异常是 `-400`。找不到是 `-500`。
 
-入会鉴权是 `on_sfu_join`。座位绑定鉴权是 `CHECK_SECRET`。见 [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。代码里没有 `on_sfu_bind`。
+入会鉴权是 `on_sfu_join`。座位绑定鉴权是 `CHECK_SECRET`。`webrtc_sfu_info` 只认该 transport 的 token，不认全局 api secret。见 [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。代码里没有 `on_sfu_bind`。
 
 ## POST /index/api/webrtc
 
@@ -30,7 +30,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 | `sdp` | answer |
 | `id` | 传输标识 |
 | `type` | `"answer"` |
-| `token` | 仅 `type=sfu` 时有。32 字符随机串，留给 `delete_webrtc` |
+| `token` | 仅 `type=sfu` 时有。32 字符随机串，留给 `delete_webrtc` 和 `webrtc_sfu_info` |
 
 失败仍是 HTTP 200，`code` 为 `-400`，`msg` 是异常文本。这包括 hook 拒绝、`already publishing`，以及不认识的 `type`。
 
@@ -71,11 +71,20 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 ## POST /index/api/webrtc_sfu_info
 
-`server/WebApi.cpp:2340`。同样要求 JSON。只要求 `id`。不调用 `CHECK_SECRET`。
+`server/WebApi.cpp:2347`。同样要求 JSON。不调用 `CHECK_SECRET`。全局 api secret 不是这个接口的凭据，查询串或正文里带上它也不代替 token。
+
+| 字段 | 要求 |
+| --- | --- |
+| `id` | 必填。必须是一个 `WebRtcSfuTransport` |
+| `token` | 必填。该 transport 的 32 字符随机串，来自 `type=sfu` 入会响应，或信令 `answer` 里的同名字段 |
+
+先按 `id` 查找。找不到，或找到的不是 SFU transport，错误形状与 bind 相同：HTTP 200，`code` 为 `-500`，`msg` 是 `webrtc transport not found or not an sfu transport`。传输在异步执行期间销毁时，同样是 HTTP 200，`code` 为 `-500`，`msg` 是 `webrtc sfu transport destroyed`。
+
+`id` 或 `token` 缺失是 `-300`，`Required parameter missed: "id", "token"`。
+
+transport 还在、token 与 `deleteRandStr()` 不一致时，HTTP 401，正文是 `token incorrect`。形状与 `delete_webrtc` 的 401 相同，不是 JSON `code`。
 
 成功时 `seats` 里除了 bind 的五个字段，还有 `video` 和 `audio`。每一侧有 `mid`。DTLS 完成且找得到发送轨时，另有 `ssrc`、`rtp_id`、`bytes`、`packets`。DTLS 之前只有 `mid`。
-
-找不到传输或传输已销毁时的错误形状与 bind 相同。
 
 ## 录制用的既有接口
 

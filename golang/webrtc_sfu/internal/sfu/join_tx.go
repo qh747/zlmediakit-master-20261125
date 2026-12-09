@@ -83,6 +83,7 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	s.writeJSON(protocol.Answer{Header: protocol.Header{Method: protocol.MethodAnswer, TransactionID: msg.TransactionID},
 		SDP:         neg.SDP,
 		TransportID: neg.TransportID,
+		Token:       neg.Token,
 	})
 
 	// Then the table the client renders from: the whole Room except their own

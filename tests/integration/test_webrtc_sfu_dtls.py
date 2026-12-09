@@ -189,9 +189,8 @@ async def run(seed, http_port, secret, wait_seconds):
         client_first_at = None
         for _ in range(wait_seconds * 2):
             await asyncio.sleep(0.5)
-            # token 字段：04 落地前是服务端忽略的冗余字段，落地后即本 transport 凭据。
-            # The token field: redundant and ignored by the server until ticket 04
-            # lands; afterwards it is this transport's credential.
+            # token 是该 transport 的凭据；查询串里的 secret 不能代替它。
+            # The token is this transport's credential; the secret in the query is not a substitute.
             info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
                              {'id': answer['id'], 'token': answer['token']})
             seat = next(s for s in info['seats'] if s['seat_id'] == '1')
@@ -302,7 +301,7 @@ async def run_late_publisher(http_port, secret, wait_seconds):
         assert bind.get('code') == 0, 'binding a not-yet-published member must be accepted: %s' % bind
 
         info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
-                         {'id': alice_resp['id']})
+                         {'id': alice_resp['id'], 'token': alice_resp['token']})
         seat = next(s for s in info['seats'] if s['seat_id'] == '1')
         assert seat['bound'] is True, 'declarative bind must echo bound=true before media starts: %s' % seat
         # bind 已完成，且此刻 bob 一个 RTP 包都还没发（源无 ring）。现在才开闸，
@@ -314,7 +313,7 @@ async def run_late_publisher(http_port, secret, wait_seconds):
         for _ in range(wait_seconds * 2):
             await asyncio.sleep(0.5)
             info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
-                             {'id': alice_resp['id']})
+                             {'id': alice_resp['id'], 'token': alice_resp['token']})
             if not info.get('seats'):
                 continue
             seat = next(s for s in info['seats'] if s['seat_id'] == '1')
@@ -396,7 +395,7 @@ async def run_close_stream(seed, http_port, secret, server_proc, wait_seconds):
             assert server_proc.poll() is None, 'MediaServer must stay alive during close_stream'
             info = post_json(
                 'http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
-                {'id': alice_id})
+                {'id': alice_id, 'token': answer['token']})
             if info.get('code') != 0:
                 break
             await asyncio.sleep(0.05)
@@ -544,9 +543,8 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
         assert bind.get('code') == 0, 'bind failed: %s' % bind
 
         async def seat_state():
-            # token 字段：04 落地前是服务端忽略的冗余字段，落地后即本 transport 凭据。
-            # The token field: redundant and ignored by the server until ticket 04
-            # lands; afterwards it is this transport's credential.
+            # token 是该 transport 的凭据；查询串里的 secret 不能代替它。
+            # The token is this transport's credential; the secret in the query is not a substitute.
             info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
                              {'id': answer['id'], 'token': answer['token']})
             return next(s for s in info['seats'] if s['seat_id'] == '1')

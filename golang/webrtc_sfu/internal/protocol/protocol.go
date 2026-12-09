@@ -30,12 +30,12 @@ const (
 	// mute is reversible from the same rail that started it.
 	MethodHostUnmute = "host_unmute"
 	MethodPing       = "ping"
-	MethodJoinAccept   = "join_accept"
-	MethodJoinReject   = "join_reject"
-	MethodAnswer       = "answer"
-	MethodSeatUpdate   = "seat_update"
-	MethodError        = "error"
-	MethodPong         = "pong"
+	MethodJoinAccept = "join_accept"
+	MethodJoinReject = "join_reject"
+	MethodAnswer     = "answer"
+	MethodSeatUpdate = "seat_update"
+	MethodError      = "error"
+	MethodPong       = "pong"
 )
 
 // Error codes carried in join_reject and error messages. The strings are wire
@@ -155,10 +155,15 @@ type ErrorMessage struct {
 // Answer delivers the negotiated SDP and the transport id. It is sent only
 // after every Seat table has been bound, so a rolled-back join leaves the
 // client with no answer at all.
+//
+// Token is the per-transport random string the media plane returned on
+// negotiate (deleteRandStr). A member uses it for webrtc_sfu_info. The
+// browser may ignore the field. It is not the Room password on join.
 type Answer struct {
 	Header
 	SDP         string `json:"sdp"`
 	TransportID string `json:"transport_id"`
+	Token       string `json:"token"`
 }
 
 // Pong answers a ping.

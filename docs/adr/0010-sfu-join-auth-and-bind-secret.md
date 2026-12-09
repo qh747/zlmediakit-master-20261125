@@ -4,6 +4,8 @@
 
 Accepted（取代 ADR-0002 中「入会靠 `on_publish`、bind 靠 `on_sfu_bind`」的鉴权方式；人数上限仍归信令服务的结论不变）
 
+> **修订（2026-12-10）**：后果里「`webrtc_sfu_info` 仍不校验 secret（只读排障）」作废。`POST /index/api/webrtc_sfu_info` 只认该 transport 的 `deleteRandStr()`：先按 `id` 查找，找不到的错误形状不变；token 不匹配回 HTTP 401，正文 `token incorrect`。不接受全局 api secret 代替 token。运维后果：仅凭 api secret 不能再查询他人 transport。这个接口面向持有成员 token 的自查与测试。
+
 ## Context
 
 入会入口仍是 `POST /index/api/webrtc?type=sfu`，该接口不校验 secret。原先借用 `on_publish`（`push_plugin`）做入会闸门，并用 `on_sfu_bind` 校验「这次 bind 是不是本进程发的」。两套 hook 回包约定并存（`code!=0` vs `code:0` + `err`），且 `on_server_keepalive` / `liveness` 没有任何生产消费者。
@@ -22,5 +24,5 @@ Accepted（取代 ADR-0002 中「入会靠 `on_publish`、bind 靠 `on_sfu_bind`
 - bind 鉴权范围是全局 `api_secret`，不再表达「这场会议谁能改座位表」——接受该折中以换掉进程内 in-flight 集合。
 - 信令服务不再感知媒体面存活（spec story 30 放弃）。媒体面挂死未重启时，只能由下一次 `Negotiate` 失败暴露；房间清理仍靠 `on_server_started`。
 - `push_plugin` 与 `sfu_plugin` 建源体双份复制，后续改动需同步。
-- `webrtc_sfu_info` 仍不校验 secret（只读排障）。
+- `webrtc_sfu_info` 不认全局 api secret，只认该 transport 的 token。见文首 2026-12-10 修订。仅凭 api secret 不能查询他人 transport。
 - 入会响应仍带 `token`，供 `delete_webrtc` / takeover / 回滚使用。

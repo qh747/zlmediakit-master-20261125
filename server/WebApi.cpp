@@ -2336,13 +2336,24 @@ void installWebApi() {
         });
     });
 
-    // 回显当前座位绑定与发送统计（design.md §6.4），供排障与幂等判断
+    // 回显当前座位绑定与发送统计（design.md §6.4）。只认该 transport 的 deleteRandStr()。
+    // 先按 id 查找：找不到时错误形状与 bind 相同（销毁后轮询仍是 JSON code != 0，而不是 401）。
+    // 找到后再比对 token；不匹配回 HTTP 401。全局 api secret 不是替代凭据。
+    // Echo the current seat bindings and send stats. Only this transport's
+    // deleteRandStr() is accepted. Look up by id first so a missing transport
+    // keeps the bind error shape (a post-destroy poll stays JSON code != 0,
+    // not HTTP 401). Compare the token only after that; a mismatch is HTTP 401.
+    // The global api secret is not a substitute credential.
     api_regist("/index/api/webrtc_sfu_info", [](API_ARGS_JSON_ASYNC) {
-        CHECK_ARGS("id");
+        CHECK_ARGS("id", "token");
         auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
         auto sfu = dynamic_pointer_cast<WebRtcSfuTransport>(transport);
         if (!sfu) {
             throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
+        }
+        if (sfu->deleteRandStr() != allArgs["token"]) {
+            invoker(401, headerOut, "token incorrect");
+            return;
         }
         auto val_ptr = std::make_shared<Json::Value>(val);
         sfu->getSeatInfoListAsync([invoker, headerOut, val_ptr](Json::Value seats) mutable {

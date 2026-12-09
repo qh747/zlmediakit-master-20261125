@@ -48,6 +48,11 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	if aliceAns.TransportID != "transport-1" {
 		t.Errorf("transport_id = %q, want transport-1", aliceAns.TransportID)
 	}
+	// The media-plane token is already on the negotiate result. Answer must
+	// carry it so a member can call webrtc_sfu_info; the browser may ignore it.
+	if aliceAns.Token != "token-1" {
+		t.Errorf("token = %q, want the media-plane token token-1", aliceAns.Token)
+	}
 
 	reqs := fake.Requests()
 	if len(reqs) != 2 {
