@@ -330,10 +330,13 @@ void WebRtcSfuTransport::onStartWebRTC() {
     // The transport stays in the manager, the next STUN binding reattaches it, and
     // onRecvRtp keeps writing every layer into one source. onShutdown first: drop
     // the uplink, set _ex, and leave the manager, so later packets cannot enter.
-    if (_answer_sdp->supportSimulcast()) {
+    bool is_simulcast = _answer_sdp->supportSimulcast();
+    if (is_simulcast) {
         onShutdown(SockException(Err_shutdown, "simulcast is not supported"));
     }
-    CHECK(!_answer_sdp->supportSimulcast());
+
+    CHECK(!is_simulcast);
+    
     if (canRecvRtp() && _uplink_src) {
         _uplink_src->setSdp(_answer_sdp->toRtspSdp());
     }
