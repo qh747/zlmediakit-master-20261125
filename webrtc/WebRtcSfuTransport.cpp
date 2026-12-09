@@ -285,10 +285,15 @@ void WebRtcSfuTransport::onCreate() {
 }
 
 bool WebRtcSfuTransport::close(MediaSource &sender) {
+    // 不在这里写 _uplink_src。MediaSource::close 从调用方线程进来，而 onRecvRtp
+    // 与 DataChannel 在 poller 上读这颗非原子 shared_ptr。onShutdown 不在本线程时
+    // 经 safeShutdown 转回 poller，并在那里置空，主动关闭因此也不会走延时注销。
+    // Do not write _uplink_src here. MediaSource::close enters on the caller's
+    // thread, while onRecvRtp and the DataChannel path read this non-atomic
+    // shared_ptr on the poller. onShutdown hops back via safeShutdown when it is
+    // not already on that thread and nulls the pointer there, so a deliberate
+    // close still skips delayed deregistration.
     onShutdown(SockException(Err_shutdown, "close media: " + sender.getUrl()));
-    // 主动关闭上行，那么不延时注销
-    // The uplink is closed deliberately, so skip the delayed deregistration
-    _uplink_src = nullptr;
     return true;
 }
 
@@ -407,6 +412,9 @@ void WebRtcSfuTransport::onShutdown(const SockException &ex) {
         detachSeatLocked(pr.second);
     }
     _seats.clear();
+    // close() 不在调用方线程置空。这里已经在 poller 上，置空后 onDestory 不会延时注销。
+    // close() does not null on the caller thread. This runs on the poller; nulling here
+    // keeps onDestory from delaying deregistration.
     _uplink_src = nullptr;
     WebRtcTransportImp::onShutdown(ex);
 }

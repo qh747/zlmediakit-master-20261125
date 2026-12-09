@@ -12,7 +12,7 @@
 
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|
-| `webrtc/WebRtcSfuTransport.h` / `.cpp` | SFU 会议 transport：整表座位绑定、源解析、转发（下行批末 flush 对齐 Talk/Player，计在类型过滤之前；对账按 tuple+schema 认源，兄弟源注销不拆 reader；DTLS 完成后先 onShutdown 再 CHECK 拒绝 simulcast answer，避免套接字关掉后传输仍收多层 RTP） | 单 transport SFU 会议 | ADR-0001、ADR-0003 |
+| `webrtc/WebRtcSfuTransport.h` / `.cpp` | SFU 会议 transport：整表座位绑定、源解析、转发（下行批末 flush 对齐 Talk/Player，计在类型过滤之前；对账按 tuple+schema 认源，兄弟源注销不拆 reader；DTLS 完成后先 onShutdown 再 CHECK 拒绝 simulcast answer，避免套接字关掉后传输仍收多层 RTP；关流时上行源只在本传输 poller 上置空，避免与收包线程的数据竞争） | 单 transport SFU 会议 | ADR-0001、ADR-0003 |
 | `tests/test_webrtc_sfu.cpp` | 媒体面 SFU 单元测 | 锁座位绑定与解析行为 | ADR-0003 |
 | `tests/integration/test_webrtc_sfu.py` 等 | SFU / DTLS / 前端 / body limit 集成测 | 闸门与浏览器套件 | ADR-0001 |
 | `tests/integration/requirements.txt` | 集成测依赖 | 同上 | — |
