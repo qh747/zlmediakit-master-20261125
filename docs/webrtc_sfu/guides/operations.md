@@ -65,4 +65,4 @@ Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`
 
 头文件 `webrtc/WebRtcSfuTransport.h` 与 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md) 一致：取源失败不失败这次 bind。参数不合法仍在改表之前失败，整次不生效。排障时见 [媒体面接口](../reference/media-plane-api.md)。
 
-若干注释仍指向已删除的 `docs/webrtc_sfu/design.md`。那些章节号不再对应一份还在仓库里的文档。
+代码、配置和测试注释指向现存文档，不再引用已删除的 `docs/webrtc_sfu/design.md`。

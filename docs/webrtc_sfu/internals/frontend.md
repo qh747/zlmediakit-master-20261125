@@ -2,7 +2,7 @@
 
 会议页是 `www/webrtc_sfu/` 里的一张静态页。它用一条 WebSocket 完成入会和协商，用 `seat_update` 画 Tile，用一条协商好的 DataChannel 聊天。WebSocket 方法与错误码的完整字段见 [信令协议](../reference/signaling-protocol.md)。一次协商为什么能换座，见 [架构](../overview/architecture.md) 和 [ADR 0001](../../adr/0001-single-transport-sfu-meeting.md)。术语以仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md) 为准。
 
-`client.js` 开头仍写着已删除的 `docs/webrtc_sfu/design.md`。约束以该文件前两条注释和 [ADR 0005](../../adr/0005-contiguous-mid-layout.md) 为准。`www/webrtc_sfu/js/client.js:4`
+`client.js` 开头的设计约束来自 [架构](../overview/architecture.md)「入会」与 [ADR 0005](../../adr/0005-contiguous-mid-layout.md)。`www/webrtc_sfu/js/client.js:4`
 
 ## 文件各管一块
 
