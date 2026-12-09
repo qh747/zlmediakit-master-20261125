@@ -70,7 +70,7 @@ def post_sdp(url, sdp, timeout=20):
 def build_offer(pc, seat_count):
     """1 组上行（audio+video sendonly）+ seat_count 组下行（audio+video recvonly）。
 
-    与 design.md 的 m-line 布局一致：mid 0/1 是上行，之后每两个 mid 一个座位。
+    与 docs/webrtc_sfu/overview/architecture.md「入会」及 ADR 0005 的 m-line 布局一致：mid 0/1 是上行，之后每两个 mid 一个座位。
     """
     pc.addTransceiver('audio', direction='sendonly')
     pc.addTransceiver('video', direction='sendonly')

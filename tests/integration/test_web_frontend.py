@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Browser seam test for the SFU conference front end (design.md section 9).
+"""Browser seam test for the SFU conference front end (docs/webrtc_sfu/guides/testing.md).
 
 Drives www/webrtc_sfu/index.html in a real Chromium with fake camera and
 microphone, against a real MediaServer and a real Signaling Service. This is the
@@ -2597,7 +2597,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     # 满员下聊天仍可用，且不串台。
                     #
                     # 真实的隔离由服务端的中继做，而它走 datachannel；沙箱里 datachannel 停在
-                    # connecting（ICE 建不起来，见 design.md §9 末尾），广播这条路走不通。
+                    # connecting（ICE 建不起来，见 docs/webrtc_sfu/guides/testing.md 浏览器套件），广播这条路走不通。
                     # 所以这里给每个浏览器注入**不同**的一条，验的是「各自只看到自己那条、
                     # 署名取自信封、没有别人的内容漏进来」。串台的表现正是某人的窗格里出现
                     # 了别人的文本。
@@ -2606,7 +2606,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     #
                     # The real isolation is the server relay's job, and it runs over the data
                     # channel; in the sandbox the channel sits at connecting (ICE cannot complete,
-                    # see the end of design.md §9), so a broadcast cannot be exercised. Each
+                    # see docs/webrtc_sfu/guides/testing.md browser suite), so a broadcast cannot be exercised. Each
                     # browser is therefore injected a **different** message, which verifies "each
                     # sees only its own, the sender comes from the envelope, and nobody else's text
                     # leaks in". A crossed wire is precisely another person's text appearing in

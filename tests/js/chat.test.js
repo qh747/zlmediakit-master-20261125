@@ -235,8 +235,8 @@ test('outgoing keeps internal whitespace and newlines intact', () => {
 /* ---------------- 状态自报 ---------------- */
 
 test('outgoing state carries the two booleans and no from', () => {
-  // 与聊天共用一条通道（design.md §7.6.1）。字段名与服务端读的一致，不带 from。
-  // Shares the channel with chat (design.md §7.6.1). Field names match what the server reads,
+  // 与聊天共用一条通道（docs/webrtc_sfu/internals/media-plane.md「DataChannel 中继」）。字段名与服务端读的一致，不带 from。
+  // Shares the channel with chat (docs/webrtc_sfu/internals/media-plane.md "DataChannel 中继"). Field names match what the server reads,
   // with no from.
   assert.deepStrictEqual(chat.outgoingState(true, false),
     { kind: 'state', audio_muted: true, video_muted: false });

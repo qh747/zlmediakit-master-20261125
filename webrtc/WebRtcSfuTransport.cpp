@@ -553,13 +553,13 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 strong_self->onSendRtp(out, flush, false, track, nullptr, &rtp_id, &mid);
             });
         });
-        // 会议 datachannel 中继只装在该座位一个活着的 reader 上（design.md §7.6.1）。
+        // 会议 datachannel 中继只装在该座位一个活着的 reader 上（docs/webrtc_sfu/internals/media-plane.md「DataChannel 中继」）。
         // sendMessage 会调用每一个 reader 的 onMessage，视频和音频都装就会把同一条
         // 聊天或状态自报 sendDatachannel 两次。先挂上的 reader 拿走中继；后补上的
         // 另一条轨不再装，它的 onMessage 保持 RingReader 的默认空函数。RTP 的
         // setReadCB 仍是两条各管各的。
         // The conference datachannel relay lives on one live reader of this seat
-        // (design.md §7.6.1). sendMessage invokes every reader's onMessage, so
+        // (docs/webrtc_sfu/internals/media-plane.md "DataChannel 中继"). sendMessage invokes every reader's onMessage, so
         // installing it on both video and audio would sendDatachannel the same chat
         // or state frame twice. The reader that attaches first takes the relay; a
         // track attached later does not, and its onMessage stays the RingReader

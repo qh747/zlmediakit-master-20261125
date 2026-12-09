@@ -2292,12 +2292,12 @@ void installWebApi() {
         return result.isObject() && result.isMember("code");
     };
 
-    // 整表声明座位绑定（design.md §6.4）。未出现在 seats 里的已绑定座位视为空置。
+    // 整表声明座位绑定（docs/webrtc_sfu/overview/architecture.md「入会」、ADR 0003）。未出现在 seats 里的已绑定座位视为空置。
     // 绑定必须在 transport 线程执行（ring->attach 有线程亲和要求），故用异步接口回调。
     // 入会已由 on_sfu_join 把关，这里换成 secret（CHECK_SECRET）。
     // 回显里 bound 表示声明生效、resolved 表示声明已解析到实际存在的源，二者正交，
     // 取源失败不会让整次调用报错（ADR 0003）。
-    // Bind the seat table declared wholesale (design.md §6.4); bound seats absent from
+    // Bind the seat table declared wholesale (docs/webrtc_sfu/overview/architecture.md "入会", ADR 0003); bound seats absent from
     // seats become vacant. Binding must run on the transport thread (ring->attach requires
     // thread affinity), hence the async callback. Joining is already gated by on_sfu_join;
     // this endpoint uses CHECK_SECRET instead of a hook.
@@ -2336,7 +2336,7 @@ void installWebApi() {
         });
     });
 
-    // 回显当前座位绑定与发送统计（design.md §6.4）。只认该 transport 的 deleteRandStr()。
+    // 回显当前座位绑定与发送统计（docs/webrtc_sfu/overview/architecture.md「入会」、ADR 0003）。只认该 transport 的 deleteRandStr()。
     // 先按 id 查找：找不到时错误形状与 bind 相同（销毁后轮询仍是 JSON code != 0，而不是 401）。
     // 找到后再比对 token；不匹配回 HTTP 401。全局 api secret 不是替代凭据。
     // Echo the current seat bindings and send stats. Only this transport's
