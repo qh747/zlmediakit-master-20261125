@@ -49,7 +49,7 @@ python3 tests/integration/test_config_body_limit.py
 
 `test_webrtc_sfu.py` 不建 DTLS。它检查 answer 镜像、bind 和 info 的声明语义、`resolved=false` 在发布前是成功、坏 offer 不会留下无法再入会的流，以及 `on_sfu_join` 拒绝时不创建 `MediaSource`。
 
-`test_webrtc_sfu_dtls.py` 需要 `aiortc` 和 `av`。它检查 DTLS 之后座位上的包在增加、`close_stream` 清空座位且进程还在、迟到发布者跨线程挂上、换源时出现一句 `reconcile source_switch`。可选参数有 `--rtsp-direct-proxy`、`--dtls-timeout` 和 `--wait-seconds`。
+`test_webrtc_sfu_dtls.py` 需要 `aiortc` 和 `av`。它检查 DTLS 之后座位上的包在增加、绑定完成后 ≤2 秒客户端真的收到首个下行 RTP（服务端 info 的 packets 计数先于 flush 决策、分辨不了发送时延，断言锚在 aiortc 入站统计上）、`close_stream` 清空座位且进程还在、迟到发布者跨线程挂上、换源时出现一句 `reconcile source_switch`。可选参数有 `--rtsp-direct-proxy`、`--dtls-timeout` 和 `--wait-seconds`。
 
 `test_config_body_limit.py` 不启动服务器。它只读样本 `conf/config.ini`，确认 `maxReqSize` 是 `131072`，并且三条 hook URL 非空、指向 `:8080/hook/`。
 

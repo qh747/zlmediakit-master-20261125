@@ -26,6 +26,14 @@
 
 `[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。
 
+## 下行发送与 flush
+
+每个座位两条 reader（video/audio）挂同一颗源环，各按 `rtp->type` 过滤后走 `onSendRtp`。flush 标记在过滤**之前**计数：批内末包落在哪个 reader，哪个 reader 就随批恰好发出一次 flush，语义与 Talk/Player 的批次末包 flush 同源。`webrtc/WebRtcSfuTransport.cpp` 的 `attachReadersLocked`。
+
+flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被关掉（`setSendFlushFlag(false)`，`webrtc/WebRtcTransport.cpp` 的 `onIceTransportSelectedTuple`），写入只进发送缓冲，真正出网靠 `flushAll`，而整个 webrtc 目录里它唯一随媒体包的触发点就是这条批末 flush。批末 flush 失效时，兜底只剩 `onSendRtp` 里每 5 秒一次的周期 SR。
+
+批次由源的 `PacketCache` 刷新策略决定：按类型记最后时间戳，时间戳一变就整批交出、触发包自己进下一批，所以常态批次是单类型连续段；另一类型的包插进同戳分片帧的中段时才出现混排批，且必然与纯批交替。因此批末 flush 失效的可观测影响有界：混排批的包多等一个批次间隔（约一帧），只有源恰好停在混排批尾时才会拖到周期 SR（≤5s）。
+
 ## DataChannel 中继
 
 `ENABLE_SCTP` 下，SFU 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=sfu` 无效。`conf/config.ini:641`

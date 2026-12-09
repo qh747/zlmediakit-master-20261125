@@ -492,8 +492,23 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 // claim it here so onSendRtp records this stream for the seat.
                 track->rtp_id = rtp_id;
             }
+            // flush 标记的计数必须在按轨道类型过滤**之前**：批内末包落在哪个 reader，
+            // 哪个 reader 就恰好随批发出一次 flush。若在过滤之后才计数，混排批次
+            // （含另一轨的包）里本 reader 的计数永远追不上 pkt->size()，flush 恒为
+            // false，已入队的数据只能等下一次 flushAll 或周期 SR。语义与 Talk/Player
+            // 的"批次末包 flush"对齐（WebRtcTalk.cpp / WebRtcPlayer.cpp 的
+            // ++i == pkt->size() 计数与批次长度同源，无类型过滤）。
+            // The flush flag must be counted BEFORE the per-track-type filter:
+            // whichever reader owns the batch's last packet emits exactly one flush
+            // with it. Counting after the filter would leave this reader's count
+            // always short of pkt->size() on a mixed batch (one that also carries
+            // the other track's packets), so flush would never fire and the queued
+            // data would wait for the next flushAll or the periodic SR. This aligns
+            // with Talk/Player's end-of-batch flush semantics (their
+            // ++i == pkt->size() counts against the full batch, with no type filter).
             size_t i = 0;
             pkt->for_each([&](const RtpPacket::Ptr &rtp) {
+                bool flush = ++i == pkt->size();
                 if (rtp->type != type) {
                     // 一个座位的 video/audio reader 共用同一颗源，按轨道类型过滤
                     // A seat's video/audio readers share one source, so filter by track type
@@ -504,7 +519,7 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 RtpPacket::Ptr out = stripUpstreamRtpExt(rtp);
                 // 显式传 track 与 mid，绕过 onSendRtp 按类型自动挑 track 的逻辑
                 // Pass track and mid explicitly to bypass onSendRtp's automatic track selection by type
-                strong_self->onSendRtp(out, ++i == pkt->size(), false, track, nullptr, &rtp_id, &mid);
+                strong_self->onSendRtp(out, flush, false, track, nullptr, &rtp_id, &mid);
             });
         });
         // 会议 datachannel 中继只装在该座位一个活着的 reader 上（design.md §7.6.1）。

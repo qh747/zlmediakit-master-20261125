@@ -6,8 +6,16 @@ findSendTrackByMid() 恒为 nullptr，ring->attach() 从未被执行过。
 那套用例验证的只是内存里的座位表结构，媒体通路完全未被覆盖。
 
 本脚本用 aiortc 建真实 PeerConnection：DTLS 握手完成后 onStartWebRTC()
-才会填充 track 表，绑定才能挂上 reader。判据只有一条：
-绑定之后，被绑定座位的 packets 必须从 0 增长。
+才会填充 track 表，绑定才能挂上 reader。run 场景判据有两条：绑定之后，
+被绑定座位的 packets 必须从 0 增长；且客户端必须在绑定完成后 ≤2.0s 内
+实际收到首个下行 RTP。前者只证明 bind->attach->onSendRtp 链路活着——
+服务端 info 的 packets 计数在 onSendRtp 里即时递增、先于 flush 决策，
+分辨不了任何 flush 缺陷；后者锚在客户端真实收包时刻上，把绑定到首包的
+时延钉在 2 秒内。注意：这不是 flush 缺陷（H-2）的判别门禁——连续源下
+ring 批次以单类型连续段为主，纯批各自 flush，缺陷态同样能 0.5s 收到
+首包；缺陷的真实影响是混排批次上多等一个批次间隔（最坏到周期 SR ~5s，
+仅在源恰好停在混排批尾时出现）。此断言守住的是绑定链路的时延回归：
+任何让首包慢于 2 秒的回归（挂读延迟、批末 flush 被整体破坏等）都会红灯。
 """
 import argparse
 import asyncio
@@ -146,22 +154,58 @@ async def run(seed, http_port, secret, wait_seconds):
                          ]})
         assert bind.get('code') == 0, 'bind failed: %s' % bind
 
+        # 时延零点：绑定完成的时刻。绑定链路健康时，客户端收到首包必须紧贴它。
+        # Latency zero point: the moment binding completes. With a healthy
+        # bind path the client's first received packet must sit right at it.
+        t_bind = time.monotonic()
+        # 服务端 info 的 packets 计数在 onSendRtp 里即时递增、先于 flush 决策，
+        # flush 缺陷下同样很快非零：它只证明 bind->attach->onSendRtp 链路活着。
+        # 真实的收包时延只能在客户端观测（aiortc 入站统计每包更新），所以 ≤2.0s
+        # 断言锚在客户端接收上，成功返回也以它为必要条件。
+        # The server-side info `packets` counter increments inside onSendRtp,
+        # before any flush decision, so it goes non-zero quickly even under a
+        # flush defect: it only proves the bind->attach->onSendRtp path is
+        # alive. Real delivery latency is observable only at the client (aiortc
+        # inbound stats update per packet), so the <=2.0s assertion anchors on
+        # client reception, and the success return requires it too.
+        video_rx = next(t.receiver for t in pc.getTransceivers() if t.mid == '2')
+
+        async def client_video_packets():
+            stats = await video_rx.getStats()
+            return max((s.packetsReceived for s in stats.values()
+                        if s.type == 'inbound-rtp'), default=0)
+
         # 判据：packets 必须增长。这是唯一能证明 ring->attach 真的执行了的信号。
         first = None
+        client_first_at = None
         for _ in range(wait_seconds * 2):
             await asyncio.sleep(0.5)
+            # token 字段：04 落地前是服务端忽略的冗余字段，落地后即本 transport 凭据。
+            # The token field: redundant and ignored by the server until ticket 04
+            # lands; afterwards it is this transport's credential.
             info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
-                             {'id': answer['id']})
+                             {'id': answer['id'], 'token': answer['token']})
             seat = next(s for s in info['seats'] if s['seat_id'] == '1')
             packets = seat['video'].get('packets')
-            if packets:
-                if first is None:
-                    first = packets
-                    print('video packets=%s (first non-zero)' % packets)
-                elif packets > first:
-                    print('video packets grew %s -> %s' % (first, packets))
-                    print('REAL MEDIA PATH OK')
-                    return
+            received = await client_video_packets()
+            if packets and first is None:
+                first = packets
+                print('video packets=%s (first non-zero %.1fs after bind)'
+                      % (packets, time.monotonic() - t_bind))
+            if received and client_first_at is None:
+                client_first_at = time.monotonic()
+                elapsed = client_first_at - t_bind
+                print('client received first video packets %.1fs after bind' % elapsed)
+                assert elapsed <= 2.0, (
+                    'first downlink RTP reached the client %.1fs after bind, expected '
+                    '<=2.0s: the bind->attach->first-media path is too slow' % elapsed)
+            if first is not None and packets and packets > first and client_first_at is not None:
+                print('video packets grew %s -> %s' % (first, packets))
+                print('REAL MEDIA PATH OK')
+                return
+        if first is not None:
+            raise AssertionError('the server counted downlink packets but the client '
+                                 'never received any: the socket send buffer was never flushed')
         raise AssertionError('no downlink RTP was sent: bound seat never produced packets')
 
     finally:
