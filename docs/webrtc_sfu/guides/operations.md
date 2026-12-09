@@ -63,6 +63,6 @@ Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`
 
 `[rtc]` 里的 `maxRtpCacheMS`、`nackMaxMS` 等是通用 WebRTC 队列，不是会议人数上限。
 
-头文件 `webrtc/WebRtcSfuTransport.h:77` 写着取源失败则整次 bind 不生效。运行时的路由注释和 ADR 0003 都是取源失败不失败这次调用。排障时以 [媒体面接口](../reference/media-plane-api.md) 为准。
+头文件 `webrtc/WebRtcSfuTransport.h` 与 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md) 一致：取源失败不失败这次 bind。参数不合法仍在改表之前失败，整次不生效。排障时见 [媒体面接口](../reference/media-plane-api.md)。
 
 若干注释仍指向已删除的 `docs/webrtc_sfu/design.md`。那些章节号不再对应一份还在仓库里的文档。
