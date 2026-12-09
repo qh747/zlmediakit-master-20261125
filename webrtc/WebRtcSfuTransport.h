@@ -30,6 +30,7 @@ public:
     // One video m-line and one audio m-line bound to the same stream to watch.
     struct SeatBinding {
         // 上游 userId。
+        // Upstream userId.
         std::string rtp_id;
         std::string video_mid, audio_mid;
         // 要看的流的名字。流还没注册时也留着，重找和回显都认它。
@@ -81,6 +82,7 @@ protected:
     std::string getOriginUrl(MediaSource &sender) const override;
     std::shared_ptr<toolkit::SockInfo> getOriginSock(MediaSource &sender) const override;
     // 断连续推会换 OwnerPoller。
+    // Continue-push after a disconnect replaces the OwnerPoller.
     toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
     float getLossRate(MediaSource &sender, TrackType type) override;
 
@@ -90,16 +92,21 @@ private:
 
 protected:
     // 只在 transport poller 上读写，转发回调同线程无锁读 rtp_id。
+    // Read and write only on the transport poller. The forward callback reads rtp_id on that same thread, with no lock.
     std::map<std::string /*seat_id*/, SeatBinding> _seats;
 
 private:
     // 仅 transport poller 线程。
+    // Transport poller thread only.
     MediaTrack *findSendTrackByMid(const std::string &mid);
     // 换源须同时重置两条 track，调用方须在 transport poller 线程。
+    // A source change must reset both tracks. The caller must be on the transport poller thread.
     void switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id);
     // 调用方须在 transport poller 线程。
+    // The caller must be on the transport poller thread.
     void detachSeatLocked(SeatBinding &binding);
     // 源未解析或无 ring 时跳过；调用方须在 transport poller 线程。
+    // Skip when the source is not resolved or has no ring. The caller must be on the transport poller thread.
     void attachReadersLocked(SeatBinding &binding);
     // 只处理 RTSP。同一条流还会按别的协议再注册一份，名字相同；那些份注销时不能拆掉正在读 RTSP 的人。绑定座位时自己找源，不走这里。
     // Handle RTSP only. The same stream is also registered under other protocols with the same name; tearing readers down when those copies unregister stops the picture while RTSP is still there. Seat binding looks the source up itself and does not come through here.
@@ -107,6 +114,7 @@ private:
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
     Json::Value getSeatInfoListOnTransportThread();
     // 注销只断读并清缓存、保留声明；seat_id 只用于 reconcile 日志；调用方须在 transport poller 线程。
+    // Unregister only detaches the reader and clears the cache, and it keeps the declaration. seat_id is only for the reconcile log. The caller must be on the transport poller thread.
     void reconcileSeatLocked(const std::string &seat_id, SeatBinding &binding, bool regist);
 
 private:
@@ -114,6 +122,7 @@ private:
     MediaInfo _media_info;
     RtspMediaSource::Ptr _uplink_src;
     // 释放后重连方才能拿走这颗源。
+    // After the source is released, a reconnect can take it.
     std::shared_ptr<void> _uplink_src_ownership;
     // close() 把真正的关闭排到调用栈返回之后。这个标志让 onShutdown 只跑一遍。
     // close() defers the real shutdown until the call stack returns. This flag makes onShutdown run once.

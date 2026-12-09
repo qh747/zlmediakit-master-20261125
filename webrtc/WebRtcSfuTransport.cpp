@@ -24,11 +24,13 @@ static RtspMediaSource::Ptr resolveSeatSource(const MediaTuple &self, const std:
         return nullptr;
     }
     // find 与 vhostMatches 必须同一套 enableVhost 归一化，否则事件能匹配上、解析却查到别的 vhost。
+    // find and vhostMatches must use the same enableVhost normalization. Otherwise the event can match while lookup finds another vhost.
     return dynamic_pointer_cast<RtspMediaSource>(
         MediaSource::find(RTSP_SCHEMA, self.vhost, self.app, target_stream));
 }
 
 // enableVhost=0 时各 vhost 并进 DEFAULT_VHOST，归一化须与 MediaSource 构造处一致（src/Common/MediaSource.cpp:80-82）。
+// When enableVhost is 0, every vhost is folded into DEFAULT_VHOST. Normalization must match the MediaSource constructor at src/Common/MediaSource.cpp lines 80-82.
 static bool vhostMatches(const std::string &lhs, const std::string &rhs) {
     auto normalize = [](const std::string &vhost) -> std::string {
         GET_CONFIG(bool, enableVhost, General::kEnableVhost);
@@ -38,6 +40,7 @@ static bool vhostMatches(const std::string &lhs, const std::string &rhs) {
 }
 
 // 上下游 extmap 编号无关，原样转发会把扩展错读进负载；directProxy=0 无从重映射，故克隆后按 RFC 8285 清零扩展区且不搬负载，mid 已由收包侧剥离。
+// Upstream and downstream extmap numbers are unrelated. Forwarding the extension unchanged makes the receiver read it as payload. directProxy=0 cannot remap it, so the clone clears the extension area per RFC 8285 and does not move the payload. The receive path already removed mid.
 static RtpPacket::Ptr stripUpstreamRtpExt(const RtpPacket::Ptr &rtp) {
     auto header = rtp->getHeader();
     if (!header->ext) {
@@ -83,13 +86,16 @@ WebRtcSfuTransport::WebRtcSfuTransport(const EventPoller::Ptr &poller,
 }
 
 // 声明侧同一宏；关掉时没有 SctpAssociation 类型，定义不藏起来则无 libusrsctp 的环境编不过。
+// The declaration uses the same macro. When the macro is off there is no SctpAssociation type, and a visible definition fails the build without libusrsctp.
 #ifdef ENABLE_SCTP
 void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation,
                                                           uint16_t streamId, uint32_t ppid,
                                                           const uint8_t *msg, size_t len) {
     // 不调基类：datachannel_echo 会把会议帧回给发送者，对方会当成别人的消息。
+    // Do not call the base. datachannel_echo sends the conference frame back to the sender, and the other side reads it as someone else's message.
 
     // 发送人只认服务端的 _media_info.stream，客户端自带的 from 不读。
+    // The sender is only the server _media_info.stream. A from field from the client is not read.
     Json::Value root;
     Json::Reader reader;
     if (!reader.parse(reinterpret_cast<const char *>(msg), reinterpret_cast<const char *>(msg) + len, root) ||
@@ -130,6 +136,7 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *
 
     auto wire = Json::writeString(Json::StreamWriterBuilder(), out);
     // 必须先看 ring：broadcastMessage 的 assert 在 release 也会抛，只发文字时 ring 尚未创建，直接调会 exit 134。
+    // Check the ring first. The assert in broadcastMessage throws in a release build too. A text-only send happens before the ring exists, and calling it then exits with code 134.
     if (_uplink_src && _uplink_src->getRing()) {
         Buffer::Ptr buffer = std::make_shared<BufferLikeString>(wire);
         Any any;
@@ -137,6 +144,7 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *
         _uplink_src->broadcastMessage(any);
     } else {
         // 无上行 ring 时无人能收到，记一行即可，不要当成崩溃。
+        // Nobody can receive the message when the uplink ring is missing. One log line is enough. Do not treat it as a crash.
         WarnL << "datachannel from " << _media_info.shortUrl()
               << " dropped: no uplink ring yet (publish media first)";
     }
@@ -153,6 +161,7 @@ void WebRtcSfuTransport::onCreate() {
     WebRtcTransportImp::onCreate();
 
     // 整条 transport 只挂一个监听（tag==this），多座位共用 tag 会互相覆盖；必须在 onCreate 注册，构造期 shared_from_this() 还不可用。
+    // The whole transport registers one listener, with tag equal to this. Seats that share the tag overwrite each other. Register it in onCreate. shared_from_this() is not usable in the constructor.
     weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
     NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastMediaChanged,
         [weak_self](BroadcastMediaChangedArgs) {
@@ -167,9 +176,11 @@ void WebRtcSfuTransport::onCreate() {
             auto tuple = sender.getMediaTuple();
             auto schema = sender.getSchema();
             // bRegist 是宏展开的引用形参，按值拷贝以免异步任务里悬垂。
+            // bRegist is a reference parameter expanded from a macro. Copy it by value so the async task does not keep a dangling reference.
             bool regist = bRegist;
 
             // 本回调在推流线程，ring->attach 与 reader 析构要求 poller 亲和，跨线程抛出会穿过 NOTICE_EMIT。
+            // This callback runs on the publish thread. ring->attach and reader destruction must run on the poller. A throw across threads would pass through NOTICE_EMIT.
             strong_self->getPoller()->async([weak_self, tuple, schema, regist]() {
                 if (auto self = weak_self.lock()) {
                     self->onRoomSourceChanged(tuple, schema, regist);
@@ -215,6 +226,7 @@ toolkit::EventPoller::Ptr WebRtcSfuTransport::getOwnerPoller(MediaSource &sender
 
 void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const string &rid, RtpPacket::Ptr rtp) {
     // 下行 m-line 是 sendonly，不会有收包。
+    // A downlink m-line is sendonly and receives no packets.
     if (_uplink_src) {
         _uplink_src->onWrite(rtp, false);
     }
@@ -223,6 +235,7 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const string &rid, RtpPack
 void WebRtcSfuTransport::onStartWebRTC() {
     WebRtcTransportImp::onStartWebRTC();
     // 只 CHECK 只会关掉当前套接字，传输仍留在管理器里，下次 STUN 会重新绑上并继续把多层写进同一颗源。
+    // CHECK only closes the current socket. The transport stays in the manager. The next STUN binds it again and keeps writing several layers into the same source.
     bool is_simulcast = _answer_sdp->supportSimulcast();
     if (is_simulcast) {
         onShutdown(SockException(Err_shutdown, "simulcast is not supported"));
@@ -235,6 +248,7 @@ void WebRtcSfuTransport::onStartWebRTC() {
     }
 
     // MediaTrack 要等上面的基类调用在 DTLS 完成后才建好，此前绑定的座位当时挂不上 reader。
+    // MediaTrack is created only after the base call above finishes DTLS. A seat bound before that cannot attach a reader yet.
     for (auto &pr : _seats) {
         attachReadersLocked(pr.second);
     }
@@ -254,6 +268,7 @@ void WebRtcSfuTransport::onDestory() {
 
     if (_uplink_src && _continue_push_ms) {
         // 先放所有权再延时注销，重连方才能在宽限内认领这颗源。
+        // Release ownership before the delayed unregister, so a reconnect can claim this source during the grace period.
         _uplink_src_ownership = nullptr;
         auto uplink_src = std::move(_uplink_src);
         getPoller()->doDelayTask(_continue_push_ms, [uplink_src]() { return 0; });
@@ -268,6 +283,7 @@ float WebRtcSfuTransport::getLossRate(MediaSource &sender, TrackType type) {
 
 void WebRtcSfuTransport::OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) {
     // 主动关闭不等待重推。
+    // An active close does not wait for continue-push.
     _uplink_src = nullptr;
     WebRtcTransportImp::OnDtlsTransportClosed(dtlsTransport);
 }
@@ -309,6 +325,7 @@ MediaTrack *WebRtcSfuTransport::findSendTrackByMid(const std::string &mid) {
 
 void WebRtcSfuTransport::switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id) {
     // video/audio 是一条通路，换源须同时重置两条 track 的归属与校正基准。
+    // Video and audio are one path. A source change must reset both tracks' owner and correction base together.
     for (auto &mid : {binding.video_mid, binding.audio_mid}) {
         if (auto track = findSendTrackByMid(mid)) {
             track->rtp_id = rtp_id;
@@ -323,10 +340,12 @@ static void dropSeatReaders(WebRtcSfuTransport::SeatBinding &binding) {
 
 void WebRtcSfuTransport::detachSeatLocked(SeatBinding &binding) {
     // 先断读再通知校正器，下一次绑定源的首包才会被当成源切换。
+    // Detach the reader before telling the corrector. Then the first packet of the next bound source counts as a source switch.
     dropSeatReaders(binding);
     binding.source.reset();
 
     // 声明一并清掉：这是座位空出去，与源注销只清缓存不同（见 reconcileSeatLocked）。
+    // Clear the declaration as well. This vacates the seat. Unregistering a source only clears the cache. See reconcileSeatLocked.
     binding.rtp_id.clear();
     binding.stream.clear();
     switchSeatTracksLocked(binding, "");
@@ -340,6 +359,7 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
     auto ring = src->getRing();
     if (!ring) {
         // ring 在首个 RTP 才创建，setSdp 也只在 ring 已存在时 regist，等 onRoomSourceChanged 再补挂。
+        // The ring is created on the first RTP packet. setSdp registers only when the ring already exists. onRoomSourceChanged attaches later.
         return;
     }
 
@@ -424,6 +444,7 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
 
 void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist) {
     // 房间 ID 是 app，vhost 不匹配时同名流的注册注销会动到本房间座位。
+    // The room id is the app. When the vhost does not match, another stream with the same name registering or unregistering changes seats in this room.
     if (tuple.app != _media_info.app || !vhostMatches(tuple.vhost, _media_info.vhost)) {
         return;
     }
@@ -447,21 +468,25 @@ void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, const std:
 
 void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBinding &binding, bool regist) {
     // 判据必须是 rtp_id：绑定入口对空 rtp_id 仍会写入 stream，stream 非空不代表有占用者。
+    // The check has to be rtp_id. Bind still writes stream when rtp_id is empty, so a non-empty stream does not mean the seat is occupied.
     if (binding.rtp_id.empty()) {
         return;
     }
     if (!regist) {
         // 注销只断读并清缓存、保留声明：不能挂在不会再被写的源上，也不能强引用，且不能走 detachSeatLocked 以免清掉 rtp_id。
+        // Unregister only detaches the reader and clears the cache, and it keeps the declaration. Do not stay attached to a source that will not be written again. Do not hold a strong reference. Do not call detachSeatLocked, because that clears rtp_id.
         dropSeatReaders(binding);
         binding.source.reset();
         return;
     }
 
     // 同一实例且 ring 就绪则不重挂，重挂会把 GOP 缓存再灌一遍。
+    // When it is the same instance and the ring is ready, do not attach again. Attaching again replays the GOP cache.
     auto current = binding.source.lock();
     auto src = resolveSeatSource(_media_info, binding.stream);
     if (!src) {
         // 解析不到就保持现状，事件的 vhost/app/stream 可能与本 transport 不完全一致。
+        // When lookup fails, leave the seat as it is. The event vhost, app, and stream may not match this transport exactly.
         return;
     }
     if (src.get() == current.get() && current->getRing() && binding.reader) {
@@ -469,6 +494,7 @@ void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBin
     }
     if (src.get() != current.get()) {
         // 重连新建的源 seq/ts 重新编号，不按换源处理会被 jitter buffer 当成丢包；日志留痕且避开测试按子串计数的 "[seat=N] source_switch" 前缀。
+        // A reconnected source starts seq and timestamp numbers over. If that is not handled as a source switch, the jitter buffer treats it as packet loss. The log records it and avoids the "[seat=N] source_switch" prefix, because tests count that substring.
         WarnL << "[seat=" << seat_id << "] reconcile source_switch rtp_id=" << binding.rtp_id;
         switchSeatTracksLocked(binding, binding.rtp_id);
         dropSeatReaders(binding);
@@ -478,6 +504,7 @@ void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBin
 }
 
 // 不能回空数组：那是合法成功；-500 对齐 API::NotFound，webrtc 层不依赖 server 头文件。
+// Do not return an empty array. That is a legal success. -500 matches API::NotFound. The webrtc layer does not include the server header.
 static Json::Value makeTransportGoneError() {
     Json::Value err;
     err["code"] = -500;
@@ -487,6 +514,7 @@ static Json::Value makeTransportGoneError() {
 
 void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::function<void(Json::Value)> &cb) {
     // ring->attach 断言在源所属 poller，HTTP 线程必须切过来，cb 也在这条线程。
+    // ring->attach asserts that it runs on the source poller. The HTTP thread must switch to that poller, and cb runs on that thread too.
     weak_ptr<WebRtcSfuTransport> weak_self = static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
     getPoller()->async([weak_self, seats, cb]() {
         auto strong_self = weak_self.lock();
@@ -499,6 +527,7 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
             result = strong_self->bindSeatsOnTransportThread(seats);
         } catch (std::exception &ex) {
             // CHECK 抛 toolkit::AssertFailedException；-400 对齐 API::Exception，且不依赖 server 头文件。
+            // CHECK throws toolkit::AssertFailedException. -400 matches API::Exception, and this file does not include the server header.
             Json::Value err;
             err["code"] = -400;
             err["msg"] = ex.what();
@@ -521,6 +550,7 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
 }
 
 // 两个回显接口口径必须一致，否则无法用一个的结果校验另一个。
+// The two echo endpoints must use the same rules. Otherwise one result cannot check the other.
 static void fillSeatState(Json::Value &item, const std::string &seat_id, const std::string &rtp_id,
                           const std::string &stream, bool resolved) {
     item["seat_id"] = seat_id;
@@ -536,6 +566,7 @@ static void fillSeatState(Json::Value &item, const std::string &seat_id, const s
 
 Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &seats) {
     // 按 SDP 校验而非 MediaTrack：轨道要等 DTLS 后才建好，绑定可能在那之前到达。
+    // Check the SDP, not MediaTrack. Tracks are created only after DTLS, and bind may arrive before that.
     struct Desired {
         std::string seat_id, video_mid, audio_mid, rtp_id, stream;
     };
@@ -563,6 +594,7 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         CHECK(audio->type == TrackAudio, "audio_mid is not an audio m-line: " + d.audio_mid);
 
         // 上行 m-line 是 recvonly，放过会回显 bound=true，调用方会把失败当成功。
+        // The uplink m-line is recvonly. Letting it through echoes bound=true, and the caller treats the failure as success.
         CHECK(canSendRtp(*video), "video_mid is not a sendable m-line: " + d.video_mid);
         CHECK(canSendRtp(*audio), "audio_mid is not a sendable m-line: " + d.audio_mid);
 
@@ -570,6 +602,7 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
     }
 
     // 两个座位声明同一 mid 时后者会静默覆盖前者。
+    // When two seats declare the same mid, the later seat silently overwrites the earlier one.
     {
         std::set<std::string> used_mids;
         for (auto &d : desired) {
@@ -583,6 +616,7 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
     for (auto &d : desired) {
         if (d.rtp_id.empty()) {
             // 空 rtp_id 无声明，stream 必须丢掉，否则会出现 bound=false 且 resolved=true。
+            // An empty rtp_id means there is no declaration. Drop stream, or the echo shows bound=false and resolved=true.
             d.stream.clear();
             continue;
         }
@@ -596,6 +630,7 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         wanted.insert(d.seat_id);
         auto it = _seats.find(d.seat_id);
         // 差量只比声明：把源算进去的话，一次注销会让每个座位都重打 source_switch。
+        // The diff compares declarations only. If the source is included, one unregister logs source_switch for every seat.
         bool unchanged = it != _seats.end()
                          && it->second.rtp_id == d.rtp_id
                          && it->second.video_mid == d.video_mid
@@ -618,10 +653,12 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         binding.audio_mid = d.audio_mid;
         binding.stream = d.stream;
         // 源切换在 bind 时生效而不是等首包；解绑也要重置基准，下一次首包才会被当成新的切换。
+        // The source switch takes effect at bind time, not when the first packet arrives. Unbind also resets the base, so the next first packet counts as a new switch.
         WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
         switchSeatTracksLocked(binding, binding.rtp_id);
         binding.source = resolveSeatSource(_media_info, binding.stream);
         // 先入表再挂读：onRoomSourceChanged 只查表，顺序反了就补挂不到这个刚绑定的座位。
+        // Put the seat in the table before attaching the reader. onRoomSourceChanged only searches the table. The reverse order cannot attach this seat that was just bound.
         auto &stored = _seats[d.seat_id] = std::move(binding);
         attachReadersLocked(stored);
     }
