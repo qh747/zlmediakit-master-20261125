@@ -120,6 +120,15 @@ WebRtcSfuTransport::WebRtcSfuTransport(const EventPoller::Ptr &poller,
     CHECK(_uplink_src);
 }
 
+// 声明侧已被同一宏 guard（WebRtcSfuTransport.h）。宏关闭时 RTC::SctpAssociation
+// 类型整个不存在，定义也必须一并隐藏，否则没有 libusrsctp 的环境整个 webrtc
+// 目标编不过；此时 datachannel 不存在，中继自然不参与编译。
+// The declaration side is guarded by the same macro (WebRtcSfuTransport.h).
+// With the macro off the RTC::SctpAssociation type does not exist at all, so
+// the definition must be hidden as well, or environments without libusrsctp
+// cannot build the webrtc target; with no datachannel there is nothing for the
+// relay to do, so it simply does not participate in the build.
+#ifdef ENABLE_SCTP
 void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation,
                                                           uint16_t streamId, uint32_t ppid,
                                                           const uint8_t *msg, size_t len) {
@@ -216,6 +225,7 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(RTC::SctpAssociation *
         WarnL << "Exception occurred: " << ex.what();
     }
 }
+#endif // ENABLE_SCTP
 
 void WebRtcSfuTransport::onCreate() {
     WebRtcTransportImp::onCreate();
