@@ -579,7 +579,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
         record_args = 'type=0&vhost=%s&app=%s&stream=sibl&secret=%s' % (
             sibl['vhost'], sibl['app'], secret)
 
-        def wait_schema(schema, present, timeout):
+        async def wait_schema(schema, present, timeout):
             deadline = time.time() + timeout
             while True:
                 media = json.loads(urllib.request.urlopen(
@@ -592,7 +592,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
                 if time.time() > deadline:
                     raise AssertionError('the %s sibling of sibl did not become %s in time'
                                          % (schema, 'registered' if present else 'deregistered'))
-                time.sleep(0.5)
+                await asyncio.sleep(0.5)
 
         # startRecord 建 muxer 内的 HLS 兄弟源；首个切片写出时它 regist。
         # startRecord creates the HLS sibling inside the muxer; it registers
@@ -601,7 +601,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
             'http://127.0.0.1:%d/index/api/startRecord?%s' % (http_port, record_args),
             timeout=5).read())
         assert started.get('code') == 0, 'startRecord(hls) failed: %s' % started
-        wait_schema('hls', True, 30)
+        await wait_schema('hls', True, 30)
 
         # stopRecord 只拆 _hls：HLS 兄弟源注销而 RTSP 源仍注册——
         # “兄弟先死、RTSP 仍活”的确定路径。
@@ -612,7 +612,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
             'http://127.0.0.1:%d/index/api/stopRecord?%s' % (http_port, record_args),
             timeout=5).read())
         assert stopped.get('code') == 0, 'stopRecord(hls) failed: %s' % stopped
-        wait_schema('hls', False, 30)
+        await wait_schema('hls', False, 30)
 
         # 让排队的注销事件落到 transport poller 上（与换源日志场景相同的
         # settle），然后守线：RTSP 源没死，座位必须保持 resolved。
