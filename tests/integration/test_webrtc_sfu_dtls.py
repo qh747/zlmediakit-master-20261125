@@ -334,13 +334,25 @@ async def run_late_publisher(http_port, secret, wait_seconds):
 async def run_close_stream(seed, http_port, secret, server_proc, wait_seconds):
     """Bound seats + /index/api/close_stream after the uplink MediaSource regist()'s.
 
-    Needs real RTP so getMediaList can see alice and close_stream can find her.
-    Asserts the transport disappears and MediaServer stays alive.
+    Publishes real audio (ToneTrack) so getMediaList can see alice and
+    close_stream can find her. Asserts the transport disappears and
+    MediaServer stays alive.
     """
     pc = RTCPeerConnection()
+    tone = ToneTrack()
     try:
         seat_count = 2
         build_offer(pc, seat_count)
+        # 照 late_publisher 的做法补挂真实音频并立即开闸：RtspMediaSource 的 ring
+        # 只在首个 RTP 到达时创建，setSdp 只在 ring 存在时才 regist()——不发一包，
+        # getMediaList 永远看不到 alice，close_stream 无从找起。
+        # Attach a real audio track and open the gate right away (the
+        # late_publisher recipe): the RtspMediaSource ring is created only when
+        # the first RTP arrives and setSdp regist()s only once the ring exists,
+        # so without a single packet getMediaList never sees alice and
+        # close_stream has nothing to find.
+        pc.addTrack(tone)
+        tone.gate.set()
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
