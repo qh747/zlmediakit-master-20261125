@@ -74,7 +74,7 @@ public:
 
     /**
      * 整表声明座位绑定，按差量应用（design.md §7.4）。
-     * 未出现在 seats 里的已绑定座位视为空置。任一座位取源失败则整次调用不生效。
+     * 未出现在 seats 里的已绑定座位视为空置。
      *
      * 注意：本方法会切到 transport 自己的 poller 线程执行后回调 cb。
      * 原因是 ring->attach 只能在源所属的 poller 线程调用（见 ZLToolKit RingBuffer.h 的断言），
@@ -84,8 +84,7 @@ public:
      */
     /*
      * Declare the whole seat table; apply it as a diff (design.md §7.4).
-     * Any bound seat absent from `seats` is treated as vacant. If resolving the
-     * source of any seat fails, the entire call takes no effect.
+     * Any bound seat absent from `seats` is treated as vacant.
      *
      * Note: this method hops to the transport's own poller thread before invoking
      * cb, because ring->attach may only be called on the source's poller thread
