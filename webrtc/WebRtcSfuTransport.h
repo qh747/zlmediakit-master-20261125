@@ -29,8 +29,7 @@ public:
     // 一对视频和音频 m-line 绑同一路要看的流。
     // One video m-line and one audio m-line bound to the same stream to watch.
     struct SeatBinding {
-        // 正在看的那个人的 userId。空表示这个座位没有人。
-        // userId of the person on this seat. Empty means the seat is vacant.
+        // 上游 userId。
         std::string rtp_id;
         std::string video_mid, audio_mid;
         // 要看的流的名字。流还没注册时也留着，重找和回显都认它。

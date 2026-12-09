@@ -2232,7 +2232,7 @@
      浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上。
      这里走的是 onmessage 会走的那条函数，只是绕开了传输层。
      Feeds one message to the receive path in the shape the server sends. It exists because a
-     real datachannel between two browsers needs ICE to complete, which the sandbox cannot do
+     real datachannel between two browsers needs ICE to complete, which the sandbox cannot do.
      This calls the same function onmessage would, skipping only
      the transport. */
   window.__sfuTestReceiveChat = function (framed) {
@@ -4650,11 +4650,11 @@
   });
 
   /* 松手与中断分手：松手持久化拖到的宽度；中断既不持久化，
-     也把界面退回拖前那格——半途打断不留半截宽度，注释、票面与行为三者一致。 */
+     也把界面退回拖前那格。半途打断不留半截宽度。 */
   /* The pointerup and the cancel part ways: pointerup
      persists the dragged width; a cancel neither persists nor leaves the screen on the
-     half-dragged width — it restores what the drag started from. No half width survives an
-     aborted gesture; the comment, the ticket and the behaviour agree. */
+     half-dragged width. It restores what the drag started from. An aborted gesture does not
+     leave a half width. */
   function endSidebarDrag(event, canceled) {
     if (!sidebarDrag || (event && event.pointerId !== sidebarDrag.pointer)) return;
     var moved = sidebarDrag.moved;

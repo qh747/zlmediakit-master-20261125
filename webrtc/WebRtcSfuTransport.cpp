@@ -362,17 +362,24 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
         if (!strong_self) {
             return;
         }
-        // flush 按整批计数，最后一包必 flush，跟这一包是视频还是音频无关。缺哪条发送轨就跳过哪类包。
-        // Flush counts the whole batch, so the last packet always flushes, whether it is video or audio. A missing send track skips that kind of packet.
+        // flush 按整批计数，跟包是视频还是音频无关。缺发送轨或对不上人的包跳过。
+        // 这一批能发出去的最后一包带 flush；最后一包被跳过时，flush 落在这一批里前一个发出去的包上。
+        // Flush counts the whole batch, whether the packet is video or audio. A packet with no send track, or one that does not match the person, is skipped.
+        // The last packet of the batch that can actually be sent carries flush. When the last packet is skipped, flush moves to the previous packet sent in this batch.
         size_t i = 0;
+        const size_t batch_size = pkt->size();
+        RtpPacket::Ptr held;
+        MediaTrack *held_track = nullptr;
+        std::string held_mid;
         pkt->for_each([&](const RtpPacket::Ptr &rtp) {
-            bool flush = ++i == pkt->size();
+            bool last = ++i == batch_size;
             const std::string &mid = (rtp->type == TrackVideo) ? video_mid : audio_mid;
             auto track = strong_self->findSendTrackByMid(mid);
-            if (!track) {
-                return;
-            }
-            if (!track->rtp_id.empty() && track->rtp_id != rtp_id) {
+            if (!track || (!track->rtp_id.empty() && track->rtp_id != rtp_id)) {
+                if (last && held) {
+                    strong_self->onSendRtp(held, true, false, held_track, nullptr, &rtp_id, &held_mid);
+                    held = nullptr;
+                }
                 return;
             }
             if (track->rtp_id.empty()) {
@@ -381,8 +388,19 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 track->rtp_id = rtp_id;
             }
             RtpPacket::Ptr out = stripUpstreamRtpExt(rtp);
-            // 显式传 track 与 mid，避免 onSendRtp 按类型自动挑 track。
-            strong_self->onSendRtp(out, flush, false, track, nullptr, &rtp_id, &mid);
+            if (held) {
+                strong_self->onSendRtp(held, false, false, held_track, nullptr, &rtp_id, &held_mid);
+            }
+            if (last) {
+                // 显式传 track 与 mid，避免 onSendRtp 按类型自动挑 track。
+                // Pass track and mid explicitly, so onSendRtp does not pick a track by packet type.
+                strong_self->onSendRtp(out, true, false, track, nullptr, &rtp_id, &mid);
+                held = nullptr;
+                return;
+            }
+            held = std::move(out);
+            held_track = track;
+            held_mid = mid;
         });
     });
     // 环上每来一条聊天，每个 reader 都会收到一次。一个座位只挂这一个 reader，所以每条聊天只转发一次。
