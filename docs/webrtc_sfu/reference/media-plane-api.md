@@ -34,6 +34,8 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 失败仍是 HTTP 200，`code` 为 `-400`，`msg` 是异常文本。这包括 hook 拒绝、`already publishing`，以及不认识的 `type`。
 
+`type=sfu` 的 simulcast offer 不在这一步失败。answer 会照基线把 `rtp_rids` / `rtp_ssrc_sim` 镜像回去，`POST /index/api/webrtc` 仍返回 `code` 0。DTLS 完成后，`WebRtcSfuTransport::onStartWebRTC` 在基类调用之后、把 answer 写成上行 SDP 之前执行 `CHECK(!_answer_sdp->supportSimulcast())`，与 `WebRtcTalk`、`WebRtcPlayerClient` 相同。任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空即算 simulcast。断言失败沿收包路径 `shutdown` 这条会话，上行 SDP 不会写入。
+
 `/index/api/whip` 和 `/index/api/whep` 走 `push` 和 `play`，不是 `sfu`。
 
 ## DELETE /index/api/delete_webrtc

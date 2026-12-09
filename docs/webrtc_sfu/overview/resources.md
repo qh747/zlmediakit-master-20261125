@@ -4,7 +4,7 @@
 
 ## ADR
 
-- [ADR 0001](../../adr/0001-single-transport-sfu-meeting.md)。每个参会者一条 `RTCPeerConnection`，入会时协商一次。
+- [ADR 0001](../../adr/0001-single-transport-sfu-meeting.md)。每个参会者一条 `RTCPeerConnection`，入会时协商一次。上行拒绝 simulcast。
 - [ADR 0002](../../adr/0002-sfu-auth-boundary.md)。人数上限仍归信令服务。入会和 bind 的鉴权方式以 ADR 0010 为准。
 - [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。座位按 `(vhost, app, stream)` 查全局 `MediaSource`，不自建注册表。
 - [ADR 0004](../../adr/0004-room-state-owned-by-signaling-service.md)。房间状态只在信令服务里。

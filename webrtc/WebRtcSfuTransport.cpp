@@ -323,6 +323,9 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const string &rid, RtpPack
 
 void WebRtcSfuTransport::onStartWebRTC() {
     WebRtcTransportImp::onStartWebRTC();
+    // 不支持simulcast
+    // Simulcast is not supported
+    CHECK(!_answer_sdp->supportSimulcast());
     if (canRecvRtp() && _uplink_src) {
         _uplink_src->setSdp(_answer_sdp->toRtspSdp());
     }
