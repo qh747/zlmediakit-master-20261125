@@ -22,6 +22,7 @@ import asyncio
 import configparser
 import fractions
 import json
+import re
 import secrets
 import socket
 import subprocess
@@ -77,6 +78,33 @@ def build_offer(pc, seat_count):
     for _ in range(seat_count):
         pc.addTransceiver('video', direction='recvonly')
         pc.addTransceiver('audio', direction='recvonly')
+
+
+# 注入到上行 video m-line（mid 1），与 webrtc/offer-simulcast.sdp 同形。
+# answer 会镜像 rtp_rids，触发 WebRtcSfuTransport::onStartWebRTC 的 simulcast 拒绝。
+# Injected onto the uplink video m-line (mid 1), same shape as
+# webrtc/offer-simulcast.sdp. The answer mirrors rtp_rids and trips the
+# simulcast rejection in WebRtcSfuTransport::onStartWebRTC.
+SIMULCAST_UPLINK_ATTRS = (
+    'a=rid:q send',
+    'a=rid:h send',
+    'a=rid:f send',
+    'a=simulcast:send q;h;f',
+)
+
+
+def munge_simulcast_uplink_video(sdp):
+    """Append rid+simulcast attrs to the SFU uplink video section (a=mid:1)."""
+    normalized = sdp.replace('\r\n', '\n').rstrip('\n') + '\n'
+    sections = re.split(r'(?=^m=)', normalized, flags=re.M)
+    session, media = sections[0], sections[1:]
+    for idx, section in enumerate(media):
+        if section.startswith('m=video') and 'a=mid:1\n' in section:
+            media[idx] = section.rstrip('\n') + '\n' + '\n'.join(SIMULCAST_UPLINK_ATTRS) + '\n'
+            break
+    else:
+        raise AssertionError('uplink video mid:1 not found for simulcast munge')
+    return ''.join([session] + media).replace('\n', '\r\n')
 
 
 def count_log(log_file, needle):
@@ -657,6 +685,67 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
         stop_pusher(pusher)
 
 
+async def run_simulcast_rejected(http_port, secret, proc, dtls_timeout):
+    """simulcast offer：negotiate 仍成功，DTLS 完成后传输被拆且进程存活。
+
+    覆盖 WebRtcSfuTransport::onStartWebRTC 的 is_simulcast → onShutdown → CHECK
+    路径。HTTP 步必须仍返回 code 0（answer 镜像 rid）；拒绝发生在 DTLS 之后。
+
+    aiortc 的 setLocalDescription 会剥掉 a=rid / a=simulcast，所以本地描述用原
+    offer，POST 体用 munge 后的 SDP（ICE/fingerprint 与 createOffer 一致）。
+    aiortc's setLocalDescription strips a=rid / a=simulcast, so the local
+    description stays the raw offer while the POST body is the munged SDP
+    (ICE/fingerprint still match createOffer).
+    """
+    pc = RTCPeerConnection()
+    try:
+        build_offer(pc, seat_count=1)
+        offer = await pc.createOffer()
+        munged = munge_simulcast_uplink_video(offer.sdp)
+        assert 'a=simulcast:send q;h;f' in munged.replace('\r\n', '\n'), \
+            'munge must inject simulcast onto the uplink video m-line'
+        await pc.setLocalDescription(offer)
+
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=sim&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, munged)
+        assert answer.get('code') == 0, \
+            'simulcast offer must still negotiate (rejection is post-DTLS): %s' % answer
+        assert answer.get('id') and answer.get('token'), \
+            'negotiate must return id+token: %s' % answer
+        answer_sdp = answer.get('sdp', '').replace('\r\n', '\n')
+        assert 'a=simulcast:' in answer_sdp and 'a=rid:' in answer_sdp, \
+            'answer must mirror simulcast/rid so onStartWebRTC will reject: %s' % answer_sdp
+
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+
+        # 等 DTLS 走到服务端 onStartWebRTC：可能先 briefly connected，再被 onShutdown 拆掉。
+        # 判据锚在管理器：transport 从 webrtc_sfu_info 消失（与 bind 同形的 code != 0）。
+        deadline = time.time() + dtls_timeout
+        saw_connected = False
+        while time.time() < deadline:
+            if pc.connectionState in ('connected', 'completed'):
+                saw_connected = True
+            info = post_json(
+                'http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                {'id': answer['id'], 'token': answer['token']})
+            if info.get('code', 0) != 0:
+                assert proc.poll() is None, \
+                    'MediaServer exited after rejecting simulcast (rc=%s)' % proc.poll()
+                print('simulcast rejected after DTLS: info code=%s msg=%s saw_connected=%s'
+                      % (info.get('code'), info.get('msg'), saw_connected))
+                print('SIMULCAST REJECTION OK')
+                return
+            await asyncio.sleep(0.2)
+
+        raise AssertionError(
+            'simulcast transport still queryable after %.1fs (connectionState=%s); '
+            'expected onShutdown to remove it from the manager'
+            % (dtls_timeout, pc.connectionState))
+    finally:
+        await pc.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=Path, required=True)
@@ -776,6 +865,8 @@ def main():
             asyncio.run(run_reconcile_source_switch(http_port, secret, rtsp_port, work, args.wait_seconds))
             print('--- sibling record stop scenario ---')
             asyncio.run(run_sibling_record_stop(http_port, secret, rtsp_port, work, args.wait_seconds))
+            print('--- simulcast rejection scenario ---')
+            asyncio.run(run_simulcast_rejected(http_port, secret, proc, args.dtls_timeout))
         finally:
             if pusher:
                 pusher.terminate()

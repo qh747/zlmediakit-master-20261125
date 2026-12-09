@@ -14,7 +14,7 @@
 |---|---|---|---|
 | `webrtc/WebRtcSfuTransport.h` / `.cpp` | SFU 会议 transport：整表座位绑定、源解析、单 reader 分发（一个座位一个 ring reader，回调按包类型分到视频和音频；批末 flush 对整批计数；按 tuple+schema 认源，同名的其它协议那份注销不拆 reader；DTLS 完成后先 onShutdown 再 CHECK 拒绝 simulcast answer；关流把 onShutdown 排到调用栈返回之后，muxer 才能清掉各协议源指针） | 单 transport SFU 会议 | ADR-0001、ADR-0003、ADR-0011 |
 | `tests/test_webrtc_sfu.cpp` | 媒体面 SFU 单元测 | 锁座位绑定与解析行为 | ADR-0003 |
-| `tests/integration/test_webrtc_sfu.py` 等 | SFU / DTLS / 前端 / body limit 集成测。DTLS `close_stream` 等待媒体注册时让出事件循环，demux 下纯音频上行才能喂满 `wait_track_ready_ms` 并注册 | 闸门与浏览器套件；demux 套件不再被阻塞轮询卡死 | ADR-0001 |
+| `tests/integration/test_webrtc_sfu.py` 等 | SFU / DTLS / 前端 / body limit 集成测。DTLS `close_stream` 等待媒体注册时让出事件循环，demux 下纯音频上行才能喂满 `wait_track_ready_ms` 并注册；DTLS 套件覆盖 simulcast offer 在握手后被拒绝且进程存活 | 闸门与浏览器套件；demux 套件不再被阻塞轮询卡死；锁住上行多层 rid 拒收 | ADR-0001 |
 | `tests/integration/requirements.txt` | 集成测依赖 | 同上 | — |
 
 ### 修改（基线文件上的叠加）
