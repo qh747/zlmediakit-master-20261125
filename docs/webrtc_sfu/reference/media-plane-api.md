@@ -111,6 +111,6 @@ SFU 不另注册录制路由。信令服务对一路上行调用既有的 MP4 �
 
 `[hook] enable=0` 或 `on_sfu_join` 为空时，媒体面不发这条 HTTP，入会直接放行。`server/WebHook.cpp` 里 `hook.enable` 为假或 URL 为空就调用允许。座位表的进程内 `kBroadcastMediaChanged` 不受 `hook.enable` 影响。信令服务要收到 `on_stream_changed`，仍然需要 `[hook] enable=1` 且 URL 非空。
 
-样本配置把这三条指到 `http://127.0.0.1:8080/hook/...`，并且 `enable=0`。`conf/config.ini:302`，`conf/config.ini:343`，`conf/config.ini:362`，`conf/config.ini:377`。部署时要打开 enable，见 [部署](../guides/deployment.md)。
+样本 `conf/config.ini` 里这三条留空，并且 `[hook] enable=0`。非会议部署打开 hook 开关时不会向本机 8080 发请求。会议要自己打开 enable 并填上三条 URL，见 [部署](../guides/deployment.md)。
 
 `on_publish` 不参与 SFU 入会。`on_server_keepalive` 信令服务不再消费。

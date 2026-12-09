@@ -24,7 +24,8 @@
 | `webrtc/WebRtcTransport.cpp` / `.h` | 注册 `sfu`→`sfu_plugin`；`_ssrc_to_track_send` 在 protected；BYE 与上游一致 | 入会专用鉴权；子类 mid 查找；回基线 BYE | ADR-0001、ADR-0010 |
 | `server/WebApi.cpp` | `type=sfu` 回 token；`/webrtc_sfu_bind`（`CHECK_SECRET`）、`/webrtc_sfu_info`（`id` + per-transport token，不认 secret） | 入会可删、座位声明；info 面向持 token 的成员自查与测试 | ADR-0010、ADR-0003 |
 | `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastSfuJoinAuth` / `on_sfu_join` | 入会闸门 | ADR-0010 |
-| `conf/config.ini` | `on_sfu_join` 指向本机；`on_publish`/`on_server_keepalive` 空；`maxReqSize=131072` | 开箱对接信令；满员 offer | ADR-0010 |
+| `conf/config.ini` | `maxReqSize=131072` | 满员 offer | ADR-0010 |
+| `conf/config.ini` | `on_stream_changed`、`on_server_started`、`on_sfu_join` 的注释指向会议部署文档（值留空） | 与基线一样不指向本机 8080；会议照文档必配 | ADR-0010 |
 | `tests/CMakeLists.txt` | 挂入 `test_webrtc_sfu` | 编译 SFU 单测 | ADR-0003 |
 
 ### 不属于 SFU 会议主线、单独成节

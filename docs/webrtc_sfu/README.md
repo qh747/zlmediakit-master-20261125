@@ -42,7 +42,7 @@ cmake --build build -j"$(nproc)"
 golang/webrtc_sfu/scripts/build.sh Release
 ```
 
-启动前确认三件事。`conf/config.ini` 里 `[http] maxReqSize` 是 `131072`。`[hook] enable=1`，并且 `on_sfu_join`、`on_stream_changed`、`on_server_started` 指向信令服务。`release/linux/Release/sigConf.ini` 里的 `media.url` 和 `media.secret` 对得上媒体面。字段说明在 [部署](guides/deployment.md)。
+启动前确认三件事。`conf/config.ini` 里 `[http] maxReqSize` 是 `131072`。`[hook] enable=1`，并且 `on_sfu_join`、`on_stream_changed`、`on_server_started` 指向信令服务（样本里这三条是空的，要按部署文档填上）。`release/linux/Release/sigConf.ini` 里的 `media.url` 和 `media.secret` 对得上媒体面。字段说明在 [部署](guides/deployment.md)。
 
 然后先起 `release/linux/Release/MediaServer`，再起信令服务。
 
