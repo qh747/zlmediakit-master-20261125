@@ -323,8 +323,16 @@ void WebRtcSfuTransport::onRecvRtp(MediaTrack &track, const string &rid, RtpPack
 
 void WebRtcSfuTransport::onStartWebRTC() {
     WebRtcTransportImp::onStartWebRTC();
-    // 不支持simulcast
-    // Simulcast is not supported
+    // 不支持simulcast。只 CHECK 的话异常只关掉当前套接字，传输仍留在管理器里，
+    // 下一次 STUN 会重新绑上，onRecvRtp 继续把多层包写进同一颗源。
+    // 先 onShutdown：清上行源、置 _ex、从管理器摘掉，随后的包进不来。
+    // Simulcast is not supported. A bare CHECK only shuts down the current socket.
+    // The transport stays in the manager, the next STUN binding reattaches it, and
+    // onRecvRtp keeps writing every layer into one source. onShutdown first: drop
+    // the uplink, set _ex, and leave the manager, so later packets cannot enter.
+    if (_answer_sdp->supportSimulcast()) {
+        onShutdown(SockException(Err_shutdown, "simulcast is not supported"));
+    }
     CHECK(!_answer_sdp->supportSimulcast());
     if (canRecvRtp() && _uplink_src) {
         _uplink_src->setSdp(_answer_sdp->toRtspSdp());

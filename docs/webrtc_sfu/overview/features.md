@@ -26,4 +26,4 @@
 - 舞台不自动跟着正在说话的人移动。
 - WebSocket 错误码是字符串，没有数字码。
 - 信令服务不限制 WebSocket 帧的字节数，也不限制房间个数。offer 的字节上限在媒体面的 `[http] maxReqSize`。
-- 不支持 simulcast。offer 让 answer 带上 `rtp_rids` 或 `rtp_ssrc_sim` 时，DTLS 完成后、写上行 SDP 之前用 `CHECK` 关掉这条会话。会议页自己的 offer 不带 simulcast。
+- 不支持 simulcast。offer 让 answer 带上 `rtp_rids` 或 `rtp_ssrc_sim` 时，DTLS 完成后、写上行 SDP 之前先关掉传输（清上行源并从管理器摘掉），再用 `CHECK` 关掉当前套接字。会议页自己的 offer 不带 simulcast。

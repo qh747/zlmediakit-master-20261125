@@ -4,7 +4,7 @@
 
 插件名是 `sfu`，工厂在 `webrtc/WebRtcTransport.cpp` 的 `sfu_plugin`。它用参数里的 `app` 和 `stream` 找 RTSP 源。源已存在且所有权已经被拿走时，回调得到 `already publishing`。否则新建 `RtspMediaSourceImp` 并拿走所有权。入会鉴权在造传输之前，走 `kBroadcastSfuJoinAuth`。没有监听者就放行。
 
-传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`。answer 带 simulcast（任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空）时，随即 `CHECK` 拒绝，不写上行 SDP，也不挂读环，收包路径关掉这条会话。否则写上行 SDP，再给每个已经声明的座位挂上读环。`close` 走 `onShutdown`，并把上行源指针清空。
+传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`。answer 带 simulcast（任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空）时，随即 `onShutdown`（清上行源、置 `_ex`、从管理器摘掉），再 `CHECK` 关掉当前套接字；不写上行 SDP，也不挂读环。否则写上行 SDP，再给每个已经声明的座位挂上读环。`close` 走 `onShutdown`，并把上行源指针清空。
 
 ## 座位绑定
 
