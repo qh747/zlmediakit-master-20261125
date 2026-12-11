@@ -291,20 +291,31 @@
       var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
       return { stream: stream, reason: '' };
     } catch (err) {
-      /* 分别再试一次：只有麦克风、只有摄像头。会议里只听仍然有用。 */
-      /* Retry each alone: a voice-only or camera-only participant is still useful. */
+      /* 整取失败后逐级降试：先只取麦克风，再只取摄像头，最后去掉档位约束整取一次。
+         哪一路设备还能取到，就带着哪一路入会。 */
+      /* The combined attempt failed, so fall back one level at a time: mic only, then
+         camera only, then both without the tier constraint. Whichever side still
+         captures is the side the user joins with. */
       try {
         var audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
         return { stream: audioOnly, reason: '摄像头不可用，已关闭视频' };
       } catch (e2) {
-        /* 音频失败后再试「无约束视频」：某些环境里约束本身会导致整体拒绝，但基础流可用。
-           After audio fails, retry with unconstrained video: in some environments the
-           constraints themselves cause the rejection while the plain stream works. */
+        /* 麦克风单取失败不代表摄像头也取不到：麦克风常只是被别的程序占用，画面还能上会。 */
+        /* A failed mic does not mean the camera fails too: the mic is often merely held
+           by another program while the camera still works. */
         try {
-          var videoOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-          return { stream: videoOnly, reason: '分辨率约束不被支持，已使用默认清晰度' };
+          var cameraOnly = await navigator.mediaDevices.getUserMedia({ video: true });
+          return { stream: cameraOnly, reason: '麦克风不可用，已关闭麦克风' };
         } catch (e3) {
-          return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+          /* 最后去掉档位约束再整取一次：某些环境里约束本身会导致拒绝，基础流却可用。 */
+          /* Last, retry both without the tier constraint: in some environments the
+             constraints themselves cause the rejection while the plain stream works. */
+          try {
+            var plain = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            return { stream: plain, reason: '分辨率约束不被支持，已使用默认清晰度' };
+          } catch (e4) {
+            return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+          }
         }
       }
     }
