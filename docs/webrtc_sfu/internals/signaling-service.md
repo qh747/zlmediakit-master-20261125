@@ -90,7 +90,7 @@ WS 读空闲（默认 75 秒）只管 `ReadMessage` 里等下一帧的连接，�
 - 第一位 Member 成为 Host。转让只有 Host 能发，目标必须是房间里的另一位。成功是一次 `seat_update`，没有单独的应答帧。
 - `host_mute` 和 `host_unmute` 要求调用者是 Host，目标是另一位还连着的 Member，并且 `audio` 或 `video` 至少一个为 true。服务器不保存禁止状态，只把一帧转给目标。房间里其他人要等目标自己的 `publish_state` 才看见开关。
 - `publish_state` 的两个布尔都必须在。存在 Member 上。没有应答，也不发 `seat_update`。还没上报过不等于未静音。
-- `record_start` 要求 Host、当前没有录制、目标是 Member、Seat 已 `resolved`、并且最近一次自报里麦和摄像头都开着。然后 `startRecord`，`type=1`。媒体调用失败会把槽清掉。媒体面明确拒绝时是 `RECORDING_DISABLED`。
+- `record_start` 要求 Host、当前没有录制、目标是 Member、Seat 已 `resolved`、并且最近一次自报里麦和摄像头都开着。然后 `startRecord`，`type=1`。媒体调用失败会把槽清掉。媒体面明确拒绝时是 `RECORDING_DISABLED`。`startRecord` 落地后锁内复核槽位仍归目标——目标在调用飞行期间离开会清掉槽位甚至带走整个 Room，失配就把刚开的录立即停掉、回 `ZLM_ERROR`，不广播一场房间里查无此人的录制。
 - `record_stop` 先停录制再清槽。停止失败不清槽。预览 URL 是 `/record/` 加上 16 字节随机数的十六进制，URL 里是 32 个字符。`internal/sfu/record_tx.go:154`secret 和磁盘路径留在服务器上。`GET` 和 `HEAD` 才提供文件，token 里不能有 `/`。
 
 关进程时，`SIGINT` 或 `SIGTERM` 让 `Serve` 返回。每个已经协商的传输会被删除。还没入会的连接只关掉，不删传输。某一次删除卡住时，等待上限是 5 秒，然后放弃剩余会话。

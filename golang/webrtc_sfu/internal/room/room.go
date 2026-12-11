@@ -381,6 +381,31 @@ func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
 	return r.snapshotLocked()
 }
 
+// RecordingStillTarget 报告录制槽此刻是否仍然记在 targetID 名下；Room 已经
+// 不在也算失配。record_start 的媒体调用在两把房间锁之外飞行，期间目标可能
+// 已经离开：离开会清掉槽位、甚至带走整个 Room，而媒体面那边录制却真的开了
+// 起来。调用方在 startRecord 落地后用这个复核，失配就立即停掉刚开的录。这
+// 里只读不改：槽位此刻若已归另一场录制，那是别人的，不能动。
+// RecordingStillTarget reports whether the recording slot still names targetID
+// right now; a Room that is already gone counts as a mismatch too. The
+// record_start media call flies outside both room locks, and the target can
+// leave while it is in flight: the leave clears the slot or even takes the
+// whole Room with it while the media plane has genuinely begun recording. The
+// caller re-checks with this once startRecord lands and stops the recording it
+// just started on a mismatch. Read-only on purpose: if the slot already belongs
+// to another recording by then, that one is not ours to touch.
+func (reg *Registry) RecordingStillTarget(roomID, targetID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.recordingUserID == targetID
+}
+
 // RecordingBlocksLeave reports whether an explicit leave from userID must be
 // refused. That is only the current Host, and only while a recording is active.
 // A dropped socket does not consult this. The Member is already gone, so leave

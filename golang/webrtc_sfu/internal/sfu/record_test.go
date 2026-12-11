@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -439,6 +440,101 @@ func TestTargetLeaveStopsRecording(t *testing.T) {
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
 	// Host leave is refused only while the recording is active.
 	leaveAndSync(t, alice)
+}
+
+// TestRecordStartRacingTargetLeave：Host 的 startRecord 还停在媒体面里时目标
+// 离开了房间。离开会清掉录制槽，fan-out 的 stopRecord 先落地，随后被放行的
+// startRecord 真的把录制开起来——此刻房间说没有录制、媒体面却在录。落地后
+// 复核槽位发现已不归目标，就必须立即对媒体面停掉这场录制、给 Host 回
+// ZLM_ERROR，而不是广播一场房间里查无此人的录制。
+//
+// TestRecordStartRacingTargetLeave: the Host's startRecord is still sitting
+// inside the media plane when the target leaves the Room. The leave clears the
+// recording slot, the leave fan-out's stopRecord lands first, and the released
+// startRecord then genuinely begins the recording — the Room says there is no
+// recording while the media plane is recording. The re-check once the call
+// lands must find the slot no longer names the target, stop that recording on
+// the media plane at once, and answer the Host with ZLM_ERROR instead of
+// broadcasting a recording the Room no longer declares.
+func TestRecordStartRacingTargetLeave(t *testing.T) {
+	fake, _, alice, bob := readyToRecord(t)
+
+	// 把 Host 的 startRecord 按在媒体面里：请求已记入日志，先不回答。
+	// The Host's startRecord is held inside the media plane: the request is
+	// already logged and not answered yet.
+	hold := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(hold) }) })
+	fake.SetHoldStartRecord(hold)
+
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	waitForRequest(t, fake, "the held startRecord for bob", func(r fakeplane.Request) bool {
+		return r.Method == "POST" && r.Path == recordPathStart && r.Query.Get("stream") == "bob"
+	})
+
+	// 目标在起录飞行期间离开：槽位被清，fan-out 的 stopRecord 先落地。
+	// The target leaves while the start is still in flight: the slot is
+	// cleared and the fan-out's stop lands first.
+	leaveAndSync(t, bob)
+	raw := nextFrame(t, alice)
+	requireHost(t, raw, "alice")
+	if got := recordingID(t, raw); got != "" {
+		t.Fatalf("recording_user_id = %q after the target left mid-start, want the slot cleared", got)
+	}
+
+	// 放行：startRecord 成功落地到一份已经失配的房间状态上。
+	// Released: the startRecord lands successfully onto a Room state that no
+	// longer matches it.
+	release.Do(func() { close(hold) })
+	fake.SetHoldStartRecord(nil)
+
+	// 失配必须以 ZLM_ERROR 回到 Host，而不是一条 record_start 广播。
+	// The mismatch must reach the Host as ZLM_ERROR, not a record_start
+	// broadcast.
+	em := readError(t, alice)
+	if em.Code != protocol.ErrCodeZLMError {
+		t.Fatalf("mid-start target leave got %+v, want %s", em, protocol.ErrCodeZLMError)
+	}
+	if em.TransactionID != "tx-start" {
+		t.Errorf("transaction_id = %q, want tx-start", em.TransactionID)
+	}
+	if msgs := collectUntilPong(t, alice, "after-mismatch"); len(msgs) != 0 {
+		t.Fatalf("mismatched start still broadcast %s", msgs)
+	}
+
+	// 刚开起来的录制被立即停掉：leave 那一次之外还有一次 stopRecord(bob)，
+	// 且它是媒体面最后见到的一路录制调用。
+	// The recording just started is stopped at once: one stopRecord(bob)
+	// beyond the leave's own, and it is the last record call the media plane
+	// sees.
+	stops := recordCalls(fake, recordPathStop)
+	if len(stops) != 2 {
+		t.Fatalf("stopRecord calls = %d, want 2 (the leave's and the revert's): %+v", len(stops), fake.Requests())
+	}
+	for _, stop := range stops {
+		assertMediaTuple(t, stop, recordPathStop, "bob")
+	}
+	if n := len(recordCalls(fake, recordPathStart)); n != 1 {
+		t.Fatalf("startRecord calls = %d, want exactly the original one", n)
+	}
+	reqs := fake.Requests()
+	last := reqs[len(reqs)-1]
+	if last.Method != "POST" || last.Path != recordPathStop {
+		t.Fatalf("last media call = %s %s, want the revert stopRecord", last.Method, last.Path)
+	}
+	// 房间里不再有幽灵录制：Host 现在能正常再起一路录制并停掉它。
+	// No ghost recording is left in the Room: the Host can start another
+	// recording normally and stop it.
+	writeRecord(t, alice, methodRecordStart, "tx-again", "alice")
+	expectRecording(t, alice, "alice", "alice")
+	fake.ResetRequests()
+	writeRecord(t, alice, methodRecordStop, "tx-again-stop", "alice")
+	expectRecording(t, alice, "alice", "")
+	stops = recordCalls(fake, recordPathStop)
+	if len(stops) != 1 {
+		t.Fatalf("second recording stopRecord calls = %d, want 1", len(stops))
+	}
+	assertMediaTuple(t, stops[0], recordPathStop, "alice")
 }
 
 // After the Host stops, their seat_update names the recorded Member and a

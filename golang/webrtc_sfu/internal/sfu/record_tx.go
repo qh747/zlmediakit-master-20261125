@@ -67,6 +67,25 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, err.Error())
 		return
 	}
+	// 起录调用在两把房间锁之外飞行，期间目标可能已经离开：离开会清掉槽
+	// 位、甚至带走整个 Room，而媒体面那边录制却真的开了起来。落地后锁内
+	// 复核槽位，失配就把刚开的录立即停掉、回错误，不广播一场房间里查无
+	// 此人的录制；停录失败也照回错误——房间与媒体面不能再各说各话。
+	// The start call flew outside both room locks, and the target may have
+	// left while it was in flight: the leave clears the slot or even takes the
+	// whole Room while the media plane has genuinely begun recording. Re-check
+	// the slot under the locks once the call lands; on a mismatch, stop the
+	// recording just started and answer an error instead of broadcasting a
+	// recording the Room no longer declares. A failed stop still answers the
+	// error — the Room and the media plane must not be left disagreeing.
+	if !s.srv.rooms.RecordingStillTarget(s.roomID, msg.UserID) {
+		if err := s.srv.media.StopRecord(s.roomID, msg.UserID); err != nil {
+			logger.Errorf("record start %s/%s target %s: revert stop failed: %v", s.roomID, s.userID, msg.UserID, err)
+		}
+		logger.Infof("record start %s/%s target %s: target left during start, recording stopped", s.roomID, s.userID, msg.UserID)
+		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, "the recording target left while the recording was starting")
+		return
+	}
 	logger.Infof("record start %s/%s target %s", s.roomID, s.userID, msg.UserID)
 	// Re-read after the media call. The snapshot from BeginRecording can miss
 	// a join that landed while startRecord was in flight.

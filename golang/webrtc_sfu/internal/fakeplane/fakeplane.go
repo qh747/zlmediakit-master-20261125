@@ -97,6 +97,20 @@ type Plane struct {
 	RecordCode     int
 	RecordMsg      string
 
+	// HoldStartRecord 不为 nil 时，startRecord 处理器记完请求就停在该通道上，
+	// 直到通道关闭；stopRecord 不受影响。起录交错测试用它把 Host 的
+	// startRecord 按在媒体面里，等目标的离开在信令侧清掉录制槽后再放行，
+	// 让这次起录的成功落在失配状态之后。测试返回前必须关闭通道，让处理器
+	// 退出。
+	// HoldStartRecord, when non-nil, blocks the startRecord handler after the
+	// request is recorded, until the channel is closed; stopRecord is not
+	// affected. Record-start interleave tests use it to hold the Host's
+	// startRecord inside the media plane while the target's leave clears the
+	// recording slot on the signaling side, so the start's success lands onto a
+	// state that no longer matches. Close it before the test returns so the
+	// handler exits.
+	HoldStartRecord <-chan struct{}
+
 	// Hook-firing knobs. When HookBaseURL is set, negotiate consults the
 	// Signaling Service's on_sfu_join gate mid-request the way the real media
 	// plane does inside sfu_plugin, before the transport exists, and refuses
@@ -187,6 +201,15 @@ func (f *Plane) SetHoldAll(hold <-chan struct{}) {
 	f.HoldAll = hold
 }
 
+// SetHoldStartRecord 在 fake 自己的锁下装上或撤掉 startRecord 的闸门。
+// SetHoldStartRecord arms or clears the startRecord hold under the fake's
+// lock.
+func (f *Plane) SetHoldStartRecord(hold <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.HoldStartRecord = hold
+}
+
 // holdAll 把当前请求停在全局闸门上直到通道关闭；闸门未装时立即返回。
 // holdAll blocks the current request on the global gate until the channel
 // closes; unarmed it returns at once.
@@ -252,6 +275,12 @@ func (f *Plane) handler() http.Handler {
 func (f *Plane) handleRecord(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
 	f.holdAll()
+	f.mu.Lock()
+	hold := f.HoldStartRecord
+	f.mu.Unlock()
+	if hold != nil && r.URL.Path == "/index/api/startRecord" {
+		<-hold
+	}
 	if f.RecordDisabled {
 		f.writeJSON(w, map[string]any{
 			"code":   -1,
