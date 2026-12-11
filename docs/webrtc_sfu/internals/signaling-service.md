@@ -8,7 +8,7 @@
 | `internal/layout` | 入会时发出的那份 m-line 清单 |
 | `internal/sdp` | 解析 m-line，并在调用媒体面之前 lint |
 | `internal/room` | Room、Member、Seat、口令、Host、录制槽。不做 I/O |
-| `internal/media` | 对媒体面的 HTTP 客户端 |
+| `internal/media` | 对媒体面的 HTTP 客户端。控制面 10 秒、下载 300 秒预算，超时按失败返回 |
 | `internal/sfu` | WebSocket、事务、hook、静态文件、`/record/` |
 | `internal/config` | 只从 `-c` 指向的 ini 读配置 |
 | `internal/logger` | 标准错误和 `log/sfu` 下的按日切片 |
@@ -68,6 +68,14 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
 
 hook 自己不调用媒体面，也不直接写 WebSocket。三条 hook 路由都套了本机来源闸门：来源不是 `127.0.0.1` 或 `::1` 一律 403，状态不动；正文限长 131072 字节，超限按无效正文处理。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，不关套接字，也不发 `seat_update`。清空之后，连接上的 `joined` 仍可能是 true，而注册表已经是空的。
+
+## 媒体面调用预算
+
+`internal/media` 的每个 HTTP 请求都带自己的 context 预算：控制面调用（negotiate、bind、delete_webrtc、start/stopRecord、getMP4RecordFile、getServerConfig）10 秒；downloadFile 300 秒，且覆盖从发请求到读完整个文件的全程。预算耗尽时错误写明操作与等待时长，如 `negotiate: media plane did not answer within 10s`。
+
+客户端可见形态：offer 回一帧 `ZLM_ERROR`，reason 就是上面那句；`record_start` / `record_stop` 同理，且 start 失败会清掉录制槽；getServerConfig 超时只让 `join_accept` 的 `ice_servers` 为空，入会不失败；`/record/` 下载 300 秒后对浏览器回 502。离开与回滚里的 delete、rebind 失败只打日志，照常继续。
+
+WS 读空闲（默认 75 秒）只管 `ReadMessage` 里等下一帧的连接，管不住阻塞在 HTTP 调用里的 goroutine，预算才是那道界。主动退出的等待仍是 5 秒：控制面预算比它长，到点放弃剩余会话。
 
 ## outbox
 

@@ -138,8 +138,13 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	sess.run()
 }
 
-// shutdownTimeout bounds an intentional stop. The media-plane HTTP client has
-// no timeout of its own, so a stuck delete_webrtc must not keep the process up.
+// shutdownTimeout 限制主动退出的等待。媒体面的每次 HTTP 调用现在都带自己的
+// 预算（控制面 10s、下载 300s），预算可以比这段等待长，所以退出仍要在这条
+// 线上截止：到点放弃剩余会话，进程照常结束。
+// shutdownTimeout bounds an intentional stop. Every media-plane HTTP call
+// carries its own budget now (10s control, 300s download), and those budgets
+// can outlast this wait, so shutdown still cuts here: at the deadline the
+// remaining sessions are abandoned and the process exits.
 const shutdownTimeout = 5 * time.Second
 
 // Serve 启动服务并阻塞，直到监听失败，或收到 SIGINT / SIGTERM 后完成退出。

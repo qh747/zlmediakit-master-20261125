@@ -11,6 +11,7 @@
 - `hook on_sfu_join ... allow` 或 `deny`。畸形正文仍回 `code` 0，避免媒体面重试把入会拖死。
 - `join rejected` 后面是 WebSocket 的 `reason`。
 - `delete_webrtc failed`、`rebind ... failed`。离开和回滚会继续，座位仍会放开。
+- `did not answer within` 表示媒体面在这次调用的预算内没有回包（控制面 10 秒、下载 300 秒），调用已按失败处理。
 - `seat_update` 行里带有 reason、host 和 recording。
 - `recording disabled` 表示媒体面没开录制。
 - `shutdown: deadline exceeded` 表示 5 秒内还有会话没删完，进程放弃剩余会话并退出等待。
@@ -39,6 +40,8 @@ bind 回 `-100`。`media.secret` 和媒体面 `[api] secret` 不一致。
 
 bind 回 `-500`。`id` 不是 SFU 传输，或传输已经销毁。媒体面若刚重启，信令服务应已收到 `on_server_started` 并清空房间。没配这个 hook 时，旧 transport id 会一直失败。
 
+媒体面进程假死——端口还在、请求收下、不回包。控制面调用 10 秒超时：offer 回一帧 `ZLM_ERROR`，reason 形如 `negotiate: media plane did not answer within 10s`；`record_start` / `record_stop` 同理，start 失败会清掉录制槽。入会本身不失败，`join_accept` 的 `ice_servers` 是空数组。录制文件下载 300 秒后对浏览器回 502。日志里同一句 reason 出现在 `join failed`、`record start`、`record file` 这些行里。
+
 Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`，不是静默成功。「对方座位未就绪，或麦克风和摄像头没有都打开」是 `RECORDING_GATE`。
 
 聊天发不出去，但能收。入会时音频轨和视频轨都没有。这是「从未上行」，不是会中把麦关掉。
@@ -54,6 +57,7 @@ Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`
 | 口令 | 创建时 4 到 32 位字母或数字 | `internal/room/room.go` |
 | 读空闲 | `read_timeout_sec`，默认 75，最小 1。服务器不发 ping | `sigConf.ini` |
 | 写超时 | 5 秒，写死 | `internal/sfu/signaling.go` |
+| 媒体面调用 | 控制面 10 秒，下载 300 秒 | `internal/media/media.go` |
 | Takeover 重试 | 只针对 `already publishing`。间隔 100 毫秒，预算 2 秒 | `internal/sfu/takeover_tx.go` |
 | 关闭等待 | 5 秒 | `internal/sfu/server.go` |
 | 同时录制 | 每间房 1 路 | `internal/room` |

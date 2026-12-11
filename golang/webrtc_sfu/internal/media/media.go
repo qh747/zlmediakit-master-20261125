@@ -5,7 +5,9 @@
 package media
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +34,14 @@ type Client struct {
 	secret string
 	client *http.Client
 
+	// controlTimeout 与 downloadTimeout 是每次请求的超时预算，随 context
+	// 挂在请求上。下载预算覆盖从发请求到读完整个文件的全程。
+	// controlTimeout and downloadTimeout are the per-request budgets, carried
+	// on the request's context. The download budget covers the whole span
+	// from sending the request to reading the file to its end.
+	controlTimeout  time.Duration
+	downloadTimeout time.Duration
+
 	mu       sync.Mutex
 	iceCache []protocol.ICEServer
 	iceAt    time.Time
@@ -40,12 +50,125 @@ type Client struct {
 // NewClient builds a client for the media plane at baseURL (an absolute
 // http(s) URL with an IP or localhost host; config.Validate enforces that).
 func NewClient(baseURL, secret string) *Client {
+	return NewClientWithTimeouts(baseURL, secret, defaultControlTimeout, defaultDownloadTimeout)
+}
+
+// NewClientWithTimeouts 按显式预算构造客户端。生产路径走 NewClient 的
+// 10 秒控制面 / 300 秒下载；测试注入毫秒级预算，免得为一个超时等上十秒。
+// NewClientWithTimeouts builds a client with explicit budgets. Production
+// paths take NewClient's 10s control / 300s download; tests inject
+// millisecond budgets so nobody waits ten seconds to see one expire.
+func NewClientWithTimeouts(baseURL, secret string, control, download time.Duration) *Client {
 	base, err := url.Parse(baseURL)
 	if err != nil {
 		// Unreachable: config.Validate rejects unparseable URLs at startup.
 		base = &url.URL{Scheme: "http", Host: "127.0.0.1"}
 	}
-	return &Client{base: base, secret: secret, client: &http.Client{}}
+	return &Client{base: base, secret: secret, client: &http.Client{},
+		controlTimeout: control, downloadTimeout: download}
+}
+
+// Timeouts 返回两个预算，供需要核对等待上限的一方读取。
+// Timeouts returns the two budgets for anyone checking the wait ceilings.
+func (c *Client) Timeouts() (control, download time.Duration) {
+	return c.controlTimeout, c.downloadTimeout
+}
+
+const (
+	// defaultControlTimeout 是控制面调用（negotiate、bind、delete_webrtc、
+	// start/stopRecord、列录制目录、读服务器配置）的默认预算。媒体面卡死
+	// ——接受连接、不回包——时，调用在这个预算内失败并给客户端一个写明
+	// 操作与等待时长的可读错误，而不是把发调用的 goroutine 永久按住。
+	// defaultControlTimeout is the default budget for every control-plane
+	// call (negotiate, bind, delete_webrtc, start/stopRecord, the recording
+	// list, the server-config read). When the media plane is wedged —
+	// connections accepted, never an answer — the call fails inside this
+	// budget with a readable error naming the operation and the wait,
+	// instead of pinning the calling goroutine forever.
+	defaultControlTimeout = 10 * time.Second
+
+	// defaultDownloadTimeout 是录制文件下载的默认预算，覆盖从发请求到
+	// 读完整个文件的全程：大文件慢网络也要有界，且远比控制面宽。
+	// defaultDownloadTimeout is the default budget for one recording
+	// download, covering the whole span from the request to the last byte:
+	// a big file on a slow link must stay bounded too, far wider than the
+	// control plane.
+	defaultDownloadTimeout = 300 * time.Second
+)
+
+// do 在预算内执行请求并把响应体一次读完，交回状态码与字节。响应体若留
+// 给调用方慢慢读，会跟预算的取消赛跑：真媒体面的 negotiate 应答有 5KB 上
+// 下，读完之前预算一取消，读就断在半截。所以控制面调用的收尾——读完、
+// 关掉、取消——全部在预算内这里完成，调用方只见字节，没有可漏管的生命
+// 周期。预算耗尽时返回写明操作与等待时长的可读错误；其余传输错误经
+// transportErr 脱敏后返回。
+// do runs the request inside the budget and drains the whole response body
+// before returning, handing back the status and the bytes. A body left for
+// the caller to read at its own pace races the budget's cancel: a real
+// negotiate answer runs about 5KB, and the read breaks halfway once the
+// budget cancels. Control calls therefore finish here — drain, close,
+// cancel — all inside the budget, and callers see bytes only, with no
+// lifetime left to drop. When the budget ends the error names the operation
+// and the wait; other transport failures go through transportErr redacted.
+func (c *Client) do(op string, budget time.Duration, req *http.Request) (*http.Response, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	resp, err := c.client.Do(req.WithContext(ctx))
+	if err != nil {
+		return nil, nil, c.callErr(op, budget, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, c.callErr(op, budget, err)
+	}
+	return resp, body, nil
+}
+
+// doStream 执行请求并原样交出响应，预算随响应交给调用方：Body 读完关闭
+// 时取消才发生，下载的全程都在预算内。只有流式消费的下载走这条路，控制
+// 面响应由 do() 在预算内读完。
+// doStream runs the request and hands the response out as is, with the
+// budget attached: the cancel fires when Body is drained and closed, so
+// the caller's whole download stays inside the budget. Only streaming
+// downloads take this path; do() drains control-plane responses inside
+// the budget.
+func (c *Client) doStream(op string, budget time.Duration, req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	resp, err := c.client.Do(req.WithContext(ctx))
+	if err != nil {
+		defer cancel()
+		return nil, c.callErr(op, budget, err)
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+// callErr 把一次调用的失败归成两样：预算耗尽写成带操作名与等待时长的
+// 可读错误，其余传输错误经 transportErr 脱敏。
+// callErr sorts one call's failure into two shapes: a spent budget becomes
+// a readable error naming the operation and the wait, everything else goes
+// through transportErr redacted.
+func (c *Client) callErr(op string, budget time.Duration, err error) *Error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &Error{Msg: fmt.Sprintf("%s: media plane did not answer within %s", op, budget)}
+	}
+	return c.transportErr(op, err)
+}
+
+// cancelOnClose 在 Close 时同时取消挂着的预算，流式下载的取消由此跟着
+// 响应的生命周期走。
+// cancelOnClose also cancels the attached budget on Close, so a streaming
+// download's cancel follows the response's own lifetime.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
 }
 
 // Error is a media-plane failure. Its message is what ErrCodeZLMError carries
@@ -101,17 +224,21 @@ func (c *Client) Negotiate(app, stream, offerSDP string) (*NegotiateResult, erro
 	query.Set("stream", stream)
 	query.Set("secret", c.secret)
 
-	resp, err := c.client.Post(c.endpoint("/index/api/webrtc", query), "application/sdp", strings.NewReader(offerSDP))
+	req, err := http.NewRequest(http.MethodPost, c.endpoint("/index/api/webrtc", query), strings.NewReader(offerSDP))
 	if err != nil {
-		return nil, c.transportErr("negotiate", err)
+		return nil, &Error{Msg: fmt.Sprintf("negotiate: %v", err)}
 	}
-	defer resp.Body.Close()
+	req.Header.Set("Content-Type", "application/sdp")
+	resp, bodyBytes, err := c.do("negotiate", c.controlTimeout, req)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &Error{Msg: fmt.Sprintf("negotiate: media plane answered HTTP %d", resp.StatusCode)}
 	}
 
 	var body webrtcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
 		return nil, &Error{Msg: fmt.Sprintf("negotiate: response is not valid JSON: %v", err)}
 	}
 	if body.Code != 0 {
@@ -193,17 +320,21 @@ func (c *Client) Bind(transportID string, seats []BindSeat) error {
 	}
 	query := url.Values{}
 	query.Set("secret", c.secret)
-	resp, err := c.client.Post(c.endpoint("/index/api/webrtc_sfu_bind", query), "application/json", strings.NewReader(string(payload)))
+	req, err := http.NewRequest(http.MethodPost, c.endpoint("/index/api/webrtc_sfu_bind", query), strings.NewReader(string(payload)))
 	if err != nil {
-		return c.transportErr("bind", err)
+		return &Error{Msg: fmt.Sprintf("bind: %v", err)}
 	}
-	defer resp.Body.Close()
+	req.Header.Set("Content-Type", "application/json")
+	resp, bodyBytes, err := c.do("bind", c.controlTimeout, req)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode != http.StatusOK {
 		return &Error{Msg: fmt.Sprintf("bind: media plane answered HTTP %d", resp.StatusCode)}
 	}
 
 	var body bindResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
 		return &Error{Msg: fmt.Sprintf("bind: response is not valid JSON: %v", err)}
 	}
 	if body.Code != 0 {
@@ -244,14 +375,12 @@ func (c *Client) DeleteTransport(id, token string) error {
 	if err != nil {
 		return &Error{Msg: fmt.Sprintf("delete: %v", err)}
 	}
-	resp, err := c.client.Do(req)
+	resp, bodyBytes, err := c.do("delete", c.controlTimeout, req)
 	if err != nil {
-		return c.transportErr("delete", err)
+		return err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return &Error{Msg: fmt.Sprintf("delete: media plane answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+		return &Error{Msg: fmt.Sprintf("delete: media plane answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))}
 	}
 	return nil
 }
@@ -284,16 +413,19 @@ func (c *Client) ICEServers() []protocol.ICEServer {
 
 	query := url.Values{}
 	query.Set("secret", c.secret)
-	resp, err := c.client.Get(c.endpoint("/index/api/getServerConfig", query))
+	req, err := http.NewRequest(http.MethodGet, c.endpoint("/index/api/getServerConfig", query), nil)
 	if err != nil {
 		return []protocol.ICEServer{}
 	}
-	defer resp.Body.Close()
+	resp, bodyBytes, err := c.do("getServerConfig", c.controlTimeout, req)
+	if err != nil {
+		return []protocol.ICEServer{}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return []protocol.ICEServer{}
 	}
 	var body serverConfigResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Code != 0 {
+	if err := json.Unmarshal(bodyBytes, &body); err != nil || body.Code != 0 {
 		return []protocol.ICEServer{}
 	}
 	cfg := map[string]string{}
@@ -372,12 +504,10 @@ func (c *Client) postRecord(op, app, stream string) error {
 	if err != nil {
 		return &Error{Msg: fmt.Sprintf("%s: %v", op, err)}
 	}
-	resp, err := c.client.Do(req)
+	resp, bodyBytes, err := c.do(op, c.controlTimeout, req)
 	if err != nil {
-		return c.transportErr(op, err)
+		return err
 	}
-	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(string(bodyBytes))
 		if recordingDisabled(msg) {
@@ -479,12 +609,14 @@ func (c *Client) getMP4(app, stream, period string) ([]string, string, error) {
 	if period != "" {
 		query.Set("period", period)
 	}
-	resp, err := c.client.Get(c.endpoint("/index/api/getMP4RecordFile", query))
+	req, err := http.NewRequest(http.MethodGet, c.endpoint("/index/api/getMP4RecordFile", query), nil)
 	if err != nil {
-		return nil, "", c.transportErr("listRecord", err)
+		return nil, "", &Error{Msg: fmt.Sprintf("listRecord: %v", err)}
 	}
-	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp, bodyBytes, err := c.do("listRecord", c.controlTimeout, req)
+	if err != nil {
+		return nil, "", err
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", &Error{Msg: fmt.Sprintf("listRecord: media plane answered HTTP %d", resp.StatusCode)}
 	}
@@ -517,6 +649,10 @@ func (c *Client) DownloadFile(filePath string) (io.ReadCloser, error) {
 // asked for a byte range. The caller streams resp.Body and closes it. A 206
 // is success: the media plane already sliced the file, so this process does
 // not buffer it to do that itself.
+// 下载预算覆盖调用方读完 resp.Body 的全程：预算耗尽时流上的读取同样
+// 以超时错误中断。
+// The download budget covers the caller's whole read of resp.Body: when it
+// ends, reads on the stream stop with the timeout error too.
 func (c *Client) Download(filePath, rangeHeader string) (*http.Response, error) {
 	if filePath == "" || strings.Contains(filePath, "..") {
 		return nil, &Error{Msg: "download: file path is not allowed"}
@@ -531,9 +667,9 @@ func (c *Client) Download(filePath, rangeHeader string) (*http.Response, error) 
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	resp, err := c.client.Do(req)
+	resp, err := c.doStream("download", c.downloadTimeout, req)
 	if err != nil {
-		return nil, c.transportErr("download", err)
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		body, _ := io.ReadAll(resp.Body)

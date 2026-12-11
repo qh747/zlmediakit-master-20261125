@@ -74,6 +74,17 @@ type Plane struct {
 	// handler exits.
 	HoldNegotiate <-chan struct{}
 
+	// HoldAll 不为 nil 时，所有端点记完请求就停在该通道上，直到通道关闭：
+	// 模拟「接受连接、收下请求、不回包」的卡死媒体面。超时测试用它断言
+	// 调用在预算内失败，而不是把调用方挂死。测试返回前必须关闭通道，
+	// 让处理器退出。
+	// HoldAll, when non-nil, makes every handler stop on the channel after
+	// the request is recorded, until the channel closes: a wedged media plane
+	// that accepts connections and never answers. Timeout tests use it to
+	// assert a call fails within its budget instead of hanging the caller.
+	// Close it before the test returns so the handlers exit.
+	HoldAll <-chan struct{}
+
 	// getServerConfig knobs, all string values like the media plane's.
 	IcePort    string // default "0" (ICE disabled)
 	ExternIP   string
@@ -165,6 +176,29 @@ func (f *Plane) SetHoldNegotiate(hold <-chan struct{}) {
 	f.HoldNegotiate = hold
 }
 
+// SetHoldAll 在 fake 自己的锁下装上或撤掉全局卡死闸门。连接中途装上即可：
+// 已在闸门上的请求仍要等通道关闭。
+// SetHoldAll arms or clears the global wedge under the fake's lock. Arming
+// mid-test is fine: requests already stopped on the gate still wait for the
+// channel to close.
+func (f *Plane) SetHoldAll(hold <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.HoldAll = hold
+}
+
+// holdAll 把当前请求停在全局闸门上直到通道关闭；闸门未装时立即返回。
+// holdAll blocks the current request on the global gate until the channel
+// closes; unarmed it returns at once.
+func (f *Plane) holdAll() {
+	f.mu.Lock()
+	hold := f.HoldAll
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+}
+
 // HookState returns a copy of the recorded join-hook consultation.
 func (f *Plane) HookState() JoinHookCall {
 	f.mu.Lock()
@@ -217,6 +251,7 @@ func (f *Plane) handler() http.Handler {
 // is still visible to the test.
 func (f *Plane) handleRecord(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	f.holdAll()
 	if f.RecordDisabled {
 		f.writeJSON(w, map[string]any{
 			"code":   -1,
@@ -241,6 +276,7 @@ func (f *Plane) handleRecord(w http.ResponseWriter, r *http.Request) {
 // recorded and is not written back into the JSON.
 func (f *Plane) handleListMP4(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	f.holdAll()
 	q := r.URL.Query()
 	period := q.Get("period")
 	root := "/data/mp4/" + q.Get("app") + "/" + q.Get("stream") + "/"
@@ -264,6 +300,7 @@ func (f *Plane) handleListMP4(w http.ResponseWriter, r *http.Request) {
 // and recomputes Content-Range cannot accidentally match.
 func (f *Plane) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	f.holdAll()
 	const payload = "fake-mp4"
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -331,6 +368,7 @@ func (f *Plane) fireJoinHook(app, stream string) (allow bool, reason string) {
 
 func (f *Plane) handleNegotiate(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
+	f.holdAll()
 	f.mu.Lock()
 	hold := f.HoldNegotiate
 	f.mu.Unlock()
@@ -421,6 +459,7 @@ type bindEcho struct {
 
 func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
+	f.holdAll()
 	if f.RequireBindSecret != "" && req.Query.Get("secret") != f.RequireBindSecret {
 		// CHECK_SECRET → AuthException → API::AuthFailed (-100)
 		f.writeJSON(w, map[string]any{"code": -100, "msg": "Incorrect secret"})
@@ -489,6 +528,7 @@ func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 
 func (f *Plane) handleDelete(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	f.holdAll()
 	f.mu.Lock()
 	hold := f.HoldDelete
 	f.mu.Unlock()
@@ -505,6 +545,7 @@ func (f *Plane) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 func (f *Plane) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 	f.record(r)
+	f.holdAll()
 	f.writeJSON(w, map[string]any{
 		"code": 0,
 		"data": []map[string]string{{
