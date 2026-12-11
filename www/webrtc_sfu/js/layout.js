@@ -52,6 +52,35 @@
   var TILE_ASPECT = 16 / 9;
   var TILE_GAP = 12;
 
+  /*
+   * 画中画小窗的像素尺寸。**定义在这里**，渲染层把记住的比例位置摆回舞台时，按它们
+   * 钳住边界，小窗不会被摆出舞台。
+   *
+   * CSS 的 .stage > .tile.pip-float 里另有一份（width: 300px; height: 169px），窗格
+   * 真正显示成多大由那份说了算。之所以不放心：两份拷贝迟早对不上，而对不上的表现是
+   * 钳位留出的边界与窗格实际尺寸差一截，小窗贴角时要么留一道缝、要么探出舞台，
+   * 极难排查。所以单测直接读那份 CSS，把两份拷贝钉在一起。
+   *
+   * 拖动路径不走这两个常量：它量窗格的实际尺寸（offsetWidth / offsetHeight），
+   * 没有第二份拷贝。
+   *
+   * The floating pip's pixel size. **It is defined here**; when the renderer puts a
+   * remembered proportional position back onto the stage, it clamps against these so
+   * the pip cannot land outside.
+   *
+   * The CSS's .stage > .tile.pip-float carries a second copy (width: 300px;
+   * height: 169px), and that copy decides how big the tile actually renders. Why that
+   * cannot be trusted: two copies drift apart eventually, and drift leaves the clamp a
+   * few pixels off the tile's real size, so a pip docked to the corner either leaves a
+   * gap or pokes past the stage — very hard to track down. So a unit test reads that
+   * CSS and pins the two copies together.
+   *
+   * The drag path does not read these constants: it measures the tile
+   * (offsetWidth / offsetHeight), so it has no second copy.
+   */
+  var PIP_W = 300;
+  var PIP_H = 169;
+
   /* 行数由人数与列数推出，向上取整：5 人排 3 列得 2 行，末行两个窗格留一个空位。
      Rows follow from count and columns, rounded up: 5 people in 3 columns is 2 rows with
      one empty slot on the last row. */
@@ -264,6 +293,8 @@
   return {
     TILE_ASPECT: TILE_ASPECT,
     TILE_GAP: TILE_GAP,
+    PIP_W: PIP_W,
+    PIP_H: PIP_H,
     rowsFor: rowsFor,
     gridFor: gridFor,
     nextPinned: nextPinned,

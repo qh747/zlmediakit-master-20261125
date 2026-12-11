@@ -2633,6 +2633,12 @@
     }
     releaseHostMuteMedia();
     dismissHostMuteTip();
+    /* 菜单浮层也随会话一起关：它挂在会议屏里，退会只是把整块屏藏住，浮层里的旧菜单项
+       和三个设备按钮的展开态都还留着，重入会时原样重现。
+       The menu popover closes with the session too: it lives inside the meeting screen,
+       so leaving only hides the whole screen while the popover's old items and the three
+       device buttons' expanded state survive — and rejoin reproduced them as they were. */
+    closeMenu();
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
@@ -3974,8 +3980,15 @@
       stage.appendChild(pip);
       if (session.pip) {
         var bounds = stage.getBoundingClientRect();
-        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - 300 - 8)));
-        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - 169 - 8)));
+        /* 钳位的边界用 layout 模块里的小窗尺寸常量算，不用在这里再写死一遍数字：
+           舞台可能比上次记位置时小，记下的比例位置要保证小窗整个落在舞台内。
+           拖动路径不走常量——它量窗格的实际尺寸。
+           The clamp goes through the layout module's pip size constants instead of
+           restating the numbers here: the stage may be smaller than when the position
+           was remembered, and the proportional position must keep the whole pip inside.
+           The drag path skips the constants — it measures the tile as laid out. */
+        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - SfuLayout.PIP_W - 8)));
+        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - SfuLayout.PIP_H - 8)));
         pip.style.left = px + 'px';
         pip.style.top = py + 'px';
         pip.style.right = 'auto';
