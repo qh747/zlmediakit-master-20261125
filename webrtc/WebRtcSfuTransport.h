@@ -11,21 +11,21 @@
 #ifndef ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
 #define ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
 
-#include <map>
-#include "WebRtcTransport.h"
 #include "Rtsp/RtspMediaSource.h"
+#include "WebRtcTransport.h"
+#include <map>
 
 namespace mediakit {
 
-// 一条传输撑起一场会议：上行沿用推流那条生命周期，换人时不重新协商。
-// One transport carries a conference: the uplink keeps the publish lifetime, and swapping who is on a seat does not renegotiate.
 class WebRtcSfuTransport : public WebRtcTransportImp, public MediaSourceEvent {
 public:
     using Ptr = std::shared_ptr<WebRtcSfuTransport>;
-    static Ptr create(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
-                      const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
-                      WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
-    ~WebRtcSfuTransport() override;
+
+    static Ptr create(
+        const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src, const std::shared_ptr<void> &ownership, const MediaInfo &info,
+        const ProtocolOption &option, WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
+
+    ~WebRtcSfuTransport() override = default;
 
     // 按整张表声明座位。表里没出现的已绑定座位视为空出来。
     // 改表和回调都在本传输的 poller 上，因为 ring->attach 只能在源所属的 poller 上调用。
@@ -54,57 +54,70 @@ protected:
 #ifdef ENABLE_SCTP
     // 不调用基类。基类会按 datachannel_echo 把会议帧回给发送者。
     // Do not call the base. The base echoes conference frames back to the sender when datachannel_echo is on.
-    void OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation, uint16_t streamId,
-                                          uint32_t ppid, const uint8_t *msg, size_t len) override;
+    void OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation, uint16_t streamId, uint32_t ppid, const uint8_t *msg, size_t len) override;
 #endif
 
 protected:
     ///////MediaSourceEvent override///////
+    // 关闭
+    // Close
     bool close(MediaSource &sender) override;
+    // 播放总人数
+    // Total number of players
     int totalReaderCount(MediaSource &sender) override;
+    // 获取媒体源类型
+    // Get media source type
     MediaOriginType getOriginType(MediaSource &sender) const override;
+    // 获取媒体源url或者文件路径
+    // Get media source url or file path
     std::string getOriginUrl(MediaSource &sender) const override;
+    // 获取媒体源客户端相关信息
+    // Get media source client related information
     std::shared_ptr<toolkit::SockInfo> getOriginSock(MediaSource &sender) const override;
-    // 断连续推会换 OwnerPoller。
-    // Continue-push after a disconnect replaces the OwnerPoller.
+    // 获取媒体源所属poller
+    // Get media source所属poller
     toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
+    // 获取丢包率
+    // Get loss rate
     float getLossRate(MediaSource &sender, TrackType type) override;
 
 private:
-    WebRtcSfuTransport(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
-                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option);
+    WebRtcSfuTransport(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src, const std::shared_ptr<void> &ownership, 
+        const MediaInfo &info, const ProtocolOption &option);
 
 private:
-    // 一对视频和音频 m-line 绑同一路要看的流。类型在 cpp 里定义，传输类不碰它的成员。
-    // One video m-line and one audio m-line bound to the same stream to watch. The type is defined in the cpp; the transport does not touch its members.
-    class SeatBinding;
-
-    // 只在 transport poller 上读写，转发回调同线程无锁读 rtp_id。
-    // 类型在本头文件里不完整，map 不能按值存，所以每个座位一个指针。
-    // Read and write only on the transport poller. The forward callback reads rtp_id on that same thread, with no lock.
-    // The type is incomplete in this header, so the map cannot store it by value. Each seat is a pointer.
-    std::map<std::string /*seat_id*/, std::unique_ptr<SeatBinding>> _seats;
-
     // 仅 transport poller 线程。
     // Transport poller thread only.
     MediaTrack *findSendTrackByMid(const std::string &mid);
     // 只处理 RTSP。同一条流还会按别的协议再注册一份，名字相同；那些份注销时不能拆掉正在读 RTSP 的人。绑定座位时自己找源，不走这里。
-    // Handle RTSP only. The same stream is also registered under other protocols with the same name; tearing readers down when those copies unregister stops the picture while RTSP is still there. Seat binding looks the source up itself and does not come through here.
+    // Handle RTSP only. The same stream is also registered under other protocols with the same name; tearing readers down when those copies unregister stops
+    // the picture while RTSP is still there. Seat binding looks the source up itself and does not come through here.
     void onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist);
+    // 绑定座位
+    // Bind seats
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
+    // 获取座位信息
+    // Get seat information
     Json::Value getSeatInfoListOnTransportThread();
 
 private:
+    // 座位绑定列表
+    // Seat binding list
+    class SeatBinding;
+    std::map<std::string /*seat_id*/, std::unique_ptr<SeatBinding>> _seats;
+    // 断连续推延时
+    // Discontinuous pushing delay
     uint32_t _continue_push_ms = 0;
+    // 媒体相关元数据
+    // Media related metadata
     MediaInfo _media_info;
+    // 推流的rtsp源
+    // Rtsp source of the stream
     RtspMediaSource::Ptr _uplink_src;
-    // 释放后重连方才能拿走这颗源。
-    // After the source is released, a reconnect can take it.
+    // 推流所有权
+    // Stream ownership
     std::shared_ptr<void> _uplink_src_ownership;
-    // close() 把真正的关闭排到调用栈返回之后。这个标志让 onShutdown 只跑一遍。
-    // close() defers the real shutdown until the call stack returns. This flag makes onShutdown run once.
-    bool _shutdown_done = false;
 };
 
-}// namespace mediakit
-#endif //ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
+} // namespace mediakit
+#endif // ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
