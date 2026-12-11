@@ -78,7 +78,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 本地预览是 `.tile.mirrored`，`data-mid="local"`，`<video>` 始终 `muted`。名字后缀是「（本地预览）」。
 
-信号格来自 `quality.js`。远端按 `mid` 对 `inbound-rtp`，不按 m-line 下标。本地格读 `RTCRtpSender.getStats()`。不足 20 个包保持「连接未知」，不标成差。
+信号格来自 `quality.js`。远端按 `mid` 对 `inbound-rtp`，不按 m-line 下标。本地格读 `RTCRtpSender.getStats()`。不足 20 个包保持「连接未知」，不标成差；`packetsLost` 缺失退 `fractionLost` 比例，比例也缺就「连接未知」，不把字段缺失当零丢包画良好。
 
 说话只给远端 Tile 加 `is-speaking`。你自己不采样。已报告 `audio_muted` 的人不画环。舞台不会跟着说话的人移动。`speech.js` 里的 `highlight` 只挂在 `window.__sfuTestSpeech` 上。
 
