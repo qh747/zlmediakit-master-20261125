@@ -6,6 +6,8 @@
 
 信令服务的级别是 0 Trace 到 4 Error。一行的形状是 `YYYY-MM-DD HH:MM:SS.mmm L file:line msg`。文件在 `log/sfu/YYYY-MM-DD_NN.log`，不要和 MediaServer 的 `log/` 混放。
 
+写文件不逐行 fsync，与媒体面 ZLToolKit FileChannel 的实际行为一致——它唯一的 flush 在 60 秒节流一次的文件检查里。代价是进程异常退出后文件末尾可能缺最后几行，还在页缓存里的内容不保证落盘。写文件失败会在 stderr 报一句 `webrtc_sfu: log file: ...`（带底层错误与文件路径），同一串失败只报第一句防错误风暴，写成功后再失败会重新报。
+
 排障时先看这些句：
 
 - `hook on_sfu_join ... allow` 或 `deny`。畸形正文仍回 `code` 0，避免媒体面重试把入会拖死。

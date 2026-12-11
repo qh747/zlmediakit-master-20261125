@@ -1,13 +1,23 @@
+// Package logger 把信令服务的日志同时写到 stderr 和 log/sfu 下按天轮转的
+// 切片文件。切片名、天界与保留策略与 ZLToolKit FileChannel 一致：
+// YYYY-MM-DD_NN.log，本地新的一天序号归零，先删超过 MaxDay 的切片，再删
+// 最旧的直到剩 FileMaxCount 个。写文件不逐行 fsync，这一点也与其一致——
+// FileChannel 的 flush 只在 60 秒节流一次的文件检查里出现。大小在每次写入时
+// 检查，是唯一的刻意偏离：测试不用等 60 秒就能转出一个新切片。
+//
 // Package logger writes the Signaling Service log to stderr and to daily
 // slices under log/sfu. Slice names, the day boundary, and retention follow
 // ZLToolKit's FileChannel: YYYY-MM-DD_NN.log, reset the index on a new local
 // day, drop slices older than MaxDay, then drop the oldest until FileMaxCount
-// remains. Size is checked on every write so a test can rotate a slice
-// without waiting for ZLToolKit's 60 second throttle.
+// remains. File writes are not fsynced per line, matching FileChannel, whose
+// only flush sits behind its 60 second throttled size check. Size is checked
+// on every write, the one deliberate deviation: a test can rotate a slice
+// without waiting for the 60 second throttle.
 package logger
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,6 +94,13 @@ var (
 	clock               = time.Now
 )
 
+// errSink 接收「日志文件出错」的上报句，生产写 os.Stderr；测试换成内存缓冲
+// 来断言整句内容，日志行本身不走这个接缝。
+// errSink receives the "log file trouble" report lines: production writes to
+// os.Stderr, a test swaps in a buffer to assert the sentence. Log lines
+// themselves do not go through it.
+var errSink io.Writer = os.Stderr
+
 // Init switches on the file channel. Until it is called, lines go to stderr
 // only, so unit tests do not create a log directory.
 func Init(opt Options) error {
@@ -155,6 +172,12 @@ type channel struct {
 	lastDay  int
 	path     string
 	f        *os.File
+	// writeErrReported 表示本串写失败已报过一次；写成功即复位，下一串失败
+	// 会再报，磁盘异常不会从此静默。
+	// writeErrReported marks this streak of write failures as already
+	// reported; a successful write clears it, so the next streak reports
+	// again and disk trouble never goes permanently silent.
+	writeErrReported bool
 }
 
 func openChannel(opt Options) (*channel, error) {
@@ -228,7 +251,7 @@ func (c *channel) write(line string) {
 		}
 		c.lastDay = day
 		if err := c.changeFile(now); err != nil {
-			fmt.Fprintf(os.Stderr, "webrtc_sfu: log file: %v\n", err)
+			fmt.Fprintf(errSink, "webrtc_sfu: log file: %v\n", err)
 			return
 		}
 	}
@@ -237,15 +260,25 @@ func (c *channel) write(line string) {
 	// an oversized file.
 	if c.size() > c.maxSize {
 		if err := c.changeFile(now); err != nil {
-			fmt.Fprintf(os.Stderr, "webrtc_sfu: log file: %v\n", err)
+			fmt.Fprintf(errSink, "webrtc_sfu: log file: %v\n", err)
 			return
 		}
 	}
 	if c.f == nil {
 		return
 	}
-	c.f.WriteString(line)
-	c.f.Sync()
+	if _, err := c.f.WriteString(line); err != nil {
+		// 磁盘坏掉时每行日志的写都会失败，逐行上报会把 stderr 刷成错误
+		// 风暴：同一串失败只报第一句，写成功后重新武装。
+		// A dead disk fails every line; reporting each one would storm stderr.
+		// One report per streak of failures, re-armed by a successful write.
+		if !c.writeErrReported {
+			c.writeErrReported = true
+			fmt.Fprintf(errSink, "webrtc_sfu: log file: %v\n", err)
+		}
+	} else {
+		c.writeErrReported = false
+	}
 }
 
 func (c *channel) changeFile(now time.Time) error {
