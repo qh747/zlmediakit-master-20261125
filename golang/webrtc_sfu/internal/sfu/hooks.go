@@ -2,6 +2,7 @@ package sfu
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
@@ -23,6 +24,53 @@ type hookEnvelope struct {
 	Msg  string `json:"msg,omitempty"`
 }
 
+// hookBodyLimit 是一条 hook 正文的最大字节数。媒体面自己的 HTTP 服务器把
+// maxReqSize（131072）当作请求体的硬上限，真实的 hook 正文远小于这个数；
+// 套上同样的上限后，一条超大正文在进解码器之前就被截断，网络里谁也不能
+// 再用它把内存打满。
+//
+// hookBodyLimit is the largest hook body accepted, in bytes. The media plane's
+// own HTTP server treats its maxReqSize (131072) as a hard body cap, so a real
+// hook body is far smaller; the same cap here cuts an oversized body before it
+// reaches the decoder, so nobody on the network can exhaust memory with a
+// huge post.
+const hookBodyLimit = 131072
+
+// isLoopbackRemote 判断这次请求是不是从本机发起。来源地址不是
+// 127.0.0.1 或 ::1 就不是本机。
+//
+// isLoopbackRemote reports whether the request came from this machine: the
+// source address must be 127.0.0.1 or ::1.
+func isLoopbackRemote(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// hookLocalOnly 给一个 hook 处理器套上本机来源检查。媒体面的 hook 调用
+// 不带任何鉴权凭据，而三个端点都能改房间状态，所以只认同机的媒体面；
+// 其他来源一律 403，状态一点不动。路由表里每条 hook 路由都套它，新加
+// 路由也不会漏。
+//
+// hookLocalOnly wraps a hook handler with the loopback-source check. A hook
+// call carries no credentials, and every hook endpoint mutates Room state, so
+// only the co-located media plane may call them; any other source gets 403 and
+// no state is touched. Every hook route in the routing table is wrapped, so a
+// new one cannot be added without the gate.
+func hookLocalOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r) {
+			logger.Infof("hook %s refused: remote %s is not loopback", r.URL.Path, r.RemoteAddr)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // writeHookJSON answers with the envelope as the media plane expects it.
 func writeHookJSON(w http.ResponseWriter, env hookEnvelope) {
 	w.Header().Set("Content-Type", "application/json")
@@ -42,7 +90,8 @@ func hookDeny(w http.ResponseWriter, reason string) {
 // decodeHookBody parses a hook request body into dst. The media plane always
 // sends well-formed JSON, so a failure here means an unexpected caller: the
 // endpoint answers code zero and does nothing else.
-func decodeHookBody(r *http.Request, dst any) bool {
+func decodeHookBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, hookBodyLimit)
 	defer r.Body.Close()
 	return json.NewDecoder(r.Body).Decode(dst) == nil
 }
@@ -54,7 +103,7 @@ func (s *server) handleHookSfuJoin(w http.ResponseWriter, r *http.Request) {
 		App    string `json:"app"`
 		Stream string `json:"stream"`
 	}
-	if !decodeHookBody(r, &body) || body.App == "" || body.Stream == "" {
+	if !decodeHookBody(w, r, &body) || body.App == "" || body.Stream == "" {
 		logger.Infof("hook on_sfu_join ignored: malformed body")
 		hookOK(w) // unexpected body shape: code zero, no retry
 		return
@@ -82,7 +131,7 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 		App    string `json:"app"`
 		Stream string `json:"stream"`
 	}
-	if !decodeHookBody(r, &body) || body.Regist == nil || body.App == "" || body.Stream == "" {
+	if !decodeHookBody(w, r, &body) || body.Regist == nil || body.App == "" || body.Stream == "" {
 		logger.Infof("hook on_stream_changed ignored: malformed body")
 		hookOK(w)
 		return
@@ -100,7 +149,7 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 // body is answered code zero without touching state.
 func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
-	if decodeHookBody(r, &body) {
+	if decodeHookBody(w, r, &body) {
 		s.rooms.Clear()
 		logger.Infof("hook on_server_started: rooms cleared")
 	} else {

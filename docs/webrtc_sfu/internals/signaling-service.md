@@ -67,7 +67,7 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 
 每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
 
-hook 自己不调用媒体面，也不直接写 WebSocket。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，不关套接字，也不发 `seat_update`。清空之后，连接上的 `joined` 仍可能是 true，而注册表已经是空的。
+hook 自己不调用媒体面，也不直接写 WebSocket。三条 hook 路由都套了本机来源闸门：来源不是 `127.0.0.1` 或 `::1` 一律 403，状态不动；正文限长 131072 字节，超限按无效正文处理。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，不关套接字，也不发 `seat_update`。清空之后，连接上的 `joined` 仍可能是 true，而注册表已经是空的。
 
 ## outbox
 

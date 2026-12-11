@@ -393,3 +393,89 @@ func TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies(t *testing.T) {
 		}
 	}
 }
+
+// TestHookEndpointsRefuseNonLoopbackCallers：三个 hook 端点只接受本机来源。
+// 远端来源一律 403，并且什么也不发生：入会闸门不被咨询、resolved 不翻转、
+// 房间不清空；::1 与 127.0.0.1 同为本机，照常服务。
+//
+// TestHookEndpointsRefuseNonLoopbackCallers: the three hook endpoints accept
+// loopback callers only. A remote source gets 403 and nothing happens: the
+// join gate is not consulted, resolved is not flipped, no room is cleared.
+// ::1 is loopback just like 127.0.0.1 and is served as usual.
+func TestHookEndpointsRefuseNonLoopbackCallers(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	joinOne(t, ts, "room-a", "alice")
+	h := s.handler()
+
+	// postFrom posts one hook body with a forged remote address through the
+	// real routing table and returns the HTTP status. The on_sfu_join body is
+	// a declared Member's publish, which the gate would allow if it ran — so
+	// anything but 403 proves the request was actually served.
+	postFrom := func(remote, path, body string) int {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.RemoteAddr = remote
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	for _, path := range hookPaths {
+		if code := postFrom("192.0.2.9:55555", path, `{"app":"room-a","stream":"alice"}`); code != http.StatusForbidden {
+			t.Fatalf("POST %s from a non-loopback source = HTTP %d, want 403", path, code)
+		}
+	}
+	// 三次拒绝之后房间与座位原样：没有清房，也没有翻转 resolved。
+	if remaining := roomCount(s); remaining != 1 {
+		t.Fatalf("refused hooks left %d rooms, want the untouched 1", remaining)
+	}
+	assertResolved(t, s, "room-a", "alice", false)
+
+	// ::1 也是本机来源，这条重启事件照常生效。
+	if code := postFrom("[::1]:55555", "/hook/on_server_started", `{}`); code != http.StatusOK {
+		t.Fatalf("POST on_server_started from [::1] = HTTP %d, want 200", code)
+	}
+	if remaining := roomCount(s); remaining != 0 {
+		t.Fatalf("%d rooms survived a ::1 on_server_started, want 0", remaining)
+	}
+}
+
+// TestHookBodiesOverTheLimitChangeNothing：超过 131072 字节的正文按无效
+// 请求处理：三个端点都回 code 0，状态一点不动——未知房间的入会闸门没被
+// 咨询、resolved 没翻转、房间没清空。
+//
+// TestHookBodiesOverTheLimitChangeNothing: a body over 131072 bytes is
+// treated as an invalid request: every endpoint answers code zero and no
+// state changes — the unknown-room join gate is never consulted, resolved
+// stays put, no room is cleared.
+func TestHookBodiesOverTheLimitChangeNothing(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+	joinOne(t, ts, "room-a", "alice")
+
+	// 上限钉在 131072：与媒体面 maxReqSize 同值，改小改大都会偏离媒体面的请求体硬上限。
+	if hookBodyLimit != 131072 {
+		t.Fatalf("hookBodyLimit = %d, want 131072", hookBodyLimit)
+	}
+
+	// over 拼出一条合法 JSON，比 131072 字节的上限再长一截。
+	over := func(prefix string) string {
+		return prefix + strings.Repeat("x", 131072) + `"}`
+	}
+
+	// 未知房间的入会查询：正文若被解码，闸门会拒绝（code != 0）；超限则 code 0。
+	fields := postHook(t, ts, "/hook/on_sfu_join", over(`{"app":"ghost","stream":"alice","pad":"`))
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("over-limit on_sfu_join code = %d, want 0 with the gate never consulted", code)
+	}
+	fields = postHook(t, ts, "/hook/on_stream_changed", over(`{"regist":true,"app":"room-a","stream":"alice","pad":"`))
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("over-limit on_stream_changed code = %d, want 0", code)
+	}
+	assertResolved(t, s, "room-a", "alice", false)
+	fields = postHook(t, ts, "/hook/on_server_started", over(`{"mediaServerId":"id-1","pad":"`))
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("over-limit on_server_started code = %d, want 0", code)
+	}
+	if remaining := roomCount(s); remaining != 1 {
+		t.Fatalf("%d rooms after an over-limit on_server_started, want the untouched 1", remaining)
+	}
+}
