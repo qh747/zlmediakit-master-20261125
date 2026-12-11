@@ -2262,6 +2262,19 @@
       transferTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
         function (button) { return button.dataset.userId || ''; }),
+      /* 转让按钮的禁用态跟录制走：有一路进行时禁、停录恢复。断言读这里，不数 DOM。 */
+      /* The transfer buttons' disabled state follows the recording: disabled
+         while one is active, restored on stop. Assertions read this instead of
+         counting the DOM. */
+      transferControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            label: button.textContent || '',
+          };
+        }),
       /* 录制按钮同样只算看得见的轨。非 Host 的轨是 hidden，这里就是空的。 */
       /* Record buttons count only on a visible rail. A non-Host's rail is
          hidden, so this list is empty. */
@@ -3135,9 +3148,14 @@
     return button;
   }
 
-  /* 胶囊写谁正在被录。别的录制按钮在有一路进行时禁用。非 Host 的轨保持隐藏。 */
-  /* The capsule names who is being recorded. Other record buttons disable
-     while one is active. A non-Host's rail stays hidden. */
+  /* 胶囊写谁正在被录。有一路进行时，别的录制按钮和转让按钮都禁用，停录后一起
+     恢复。转让在服务端也有同一道互斥，这里先禁掉只是让 Host 不必点一次被拒才
+     知道。非 Host 的轨保持隐藏。 */
+  /* The capsule names who is being recorded. While one is active, the other
+     record buttons and the transfer buttons all disable, and stopping restores
+     them together. The server refuses a transfer under the same mutex —
+     disabling here just spares the Host a click that would be rejected. A
+     non-Host's rail stays hidden. */
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
@@ -3149,6 +3167,9 @@
     if (target) closeRecordTray();
     var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
     if (localRail) localRail.hidden = !isHost;
+    document.querySelectorAll('.tile-transfer').forEach(function (button) {
+      button.disabled = !isHost || !!target;
+    });
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
       var stopping = !!target && id === target;
@@ -3836,6 +3857,10 @@
     railMuteButton('audio');
     railMuteButton('video');
     var transferButton = railButton('tile-transfer', function (button) {
+      /* 录制进行中这枚是禁的（见 syncRecordingChrome），禁着就不能再发帧。 */
+      /* While a recording is active this one is disabled (see
+         syncRecordingChrome), and a disabled button must not send. */
+      if (button.disabled) return;
       var target = railTarget(button);
       if (!target) return;
       sendFrame({ method: 'transfer_host', user_id: target });
@@ -4624,6 +4649,8 @@
         return '媒体面未开启录制';
       case 'LEAVE_BLOCKED':
         return '正在录制，请先停止再离开';
+      case 'TRANSFER_BLOCKED':
+        return '结束录制后才允许转主持';
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':

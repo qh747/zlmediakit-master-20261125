@@ -32,6 +32,7 @@ const (
 	codeRecordingGate     = "RECORDING_GATE"
 	codeRecordingDisabled = "RECORDING_DISABLED"
 	codeLeaveBlocked      = "LEAVE_BLOCKED"
+	codeTransferBlocked   = "TRANSFER_BLOCKED"
 
 	recordPathStart = "/index/api/startRecord"
 	recordPathStop  = "/index/api/stopRecord"
@@ -422,6 +423,57 @@ func TestHostLeaveRefusedWhileRecording(t *testing.T) {
 		if derefStr(entry.UserID) == "alice" {
 			t.Fatal("alice still seated after the recording stopped and she left")
 		}
+	}
+}
+
+func TestTransferHostRefusedWhileRecording(t *testing.T) {
+	// 录制进行中转主持被拒。一场录制只有 Host 能停：转出去之后原 Host 只是
+	// 普通 Member，可以径直离开，这场录制就没人管了。拒绝要带录制互斥的错误码
+	// 和提到录制的文案；谁也看不到房间变化，媒体面不被触碰。停录之后同一笔
+	// 转让必须成功。
+	// A transfer is refused while a recording runs. Only the Host can stop one:
+	// a former Host is an ordinary Member free to leave, which would strand the
+	// recording with nobody in control. The refusal carries the recording-mutex
+	// error code and a reason that names the recording; nobody's view changes
+	// and the media plane is not touched. After the stop, the same transfer
+	// must go through.
+	fake, _, alice, bob := readyToRecord(t)
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	expectRecording(t, alice, "alice", "bob")
+	expectRecording(t, bob, "alice", "bob")
+
+	fake.ResetRequests()
+	em := readTransferError(t, alice, "tx-transfer", "bob")
+	if em.Code != codeTransferBlocked {
+		t.Fatalf("transfer while recording got %+v, want %s", em, codeTransferBlocked)
+	}
+	if !strings.Contains(em.Reason, "recording") {
+		t.Fatalf("transfer refusal reason %q does not name the recording", em.Reason)
+	}
+	if msgs := collectUntilPong(t, alice, "alice-refused"); len(msgs) != 0 {
+		t.Fatalf("refused transfer changed the refusing Host's view: %s", msgs)
+	}
+	if msgs := collectUntilPong(t, bob, "bob-refused"); len(msgs) != 0 {
+		t.Fatalf("refused transfer changed the target's view: %s", msgs)
+	}
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("refused transfer touched the media plane: %+v", reqs)
+	}
+
+	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
+	expectRecording(t, alice, "alice", "")
+	expectRecording(t, bob, "alice", "")
+
+	fake.ResetRequests()
+	writeMsg(t, alice, map[string]any{
+		"method":         methodTransferHost,
+		"transaction_id": "tx-ok",
+		"user_id":        "bob",
+	})
+	requireHost(t, nextFrame(t, alice), "bob")
+	requireHost(t, nextFrame(t, bob), "bob")
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("transfer touched the media plane: %+v", reqs)
 	}
 }
 

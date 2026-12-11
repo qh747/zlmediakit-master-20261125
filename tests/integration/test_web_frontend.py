@@ -842,6 +842,74 @@ async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, cont
         await other_ctx.close()
 
 
+async def test_transfer_entry_disabled_while_recording(page, stack, context, browser):
+    """录制进行中 Host 的转让入口禁用，停录后恢复。
+
+    拒绝本身由 Go 测试钉在服务端；只有浏览器能展示的是 Host 这一侧：房间有录制
+    时转让按钮变灰，停录的帧一到就恢复。录制状态经页面钩子按服务端真实帧形状
+    注入，一条状态断言不必真写一份 MP4。独立房间名保证本用例的第一人是 Host，
+    不依赖共享房间在上一用例后的清理时序。
+
+    The refusal itself is pinned server-side by the Go suite; what only the
+    browser can show is the Host's side of it: the transfer entry goes dark
+    while the room has a recording and comes back with the stop frame. The
+    recording state is fed through the page hook in the server's own frame
+    shape, so a state assertion does not have to write a real MP4. A private
+    room name makes this test's first joiner the Host, independent of how fast
+    the shared room was cleaned up after the previous test.
+    """
+    room = "e2e-xfer"
+    host = USER_ID + "-xfer1"
+    member = USER_ID + "-xfer2"
+    await join_as(page, stack, host, room)
+
+    other_ctx = await browser.new_context()
+    try:
+        other = await other_ctx.new_page()
+        await join_as(other, stack, member, room)
+
+        await page.wait_for_function(
+            "() => window.__sfuTestView() && window.__sfuTestView().transferTargets.length === 1",
+            timeout=20000)
+        before = await layout_view(page)
+        assert before["transferTargets"] == [member], \
+            "the Host's only transfer target is the member: %r" % (before,)
+        assert before["transferControls"][0]["disabled"] is False, \
+            "with no recording the transfer entry must be usable: %r" % (before,)
+
+        # 录 member 的整帧快照按服务端形状注入；胶囊同时亮起，证明状态真的生效。
+        # The whole snapshot naming the member as recorded is injected in the
+        # server's shape; the capsule lighting up proves the state took hold.
+        await page.evaluate("""(m) => {
+          const seatID = window.__sfuTestFirstDownlinkSeat();
+          window.__sfuTestSeatUpdate({
+            seats: [{seat_id: seatID, user_id: m, stream: m, resolved: true}],
+            recording_user_id: m,
+          });
+        }""", member)
+        during = await layout_view(page)
+        assert during["recordingUserID"] == member, during
+        assert during["recordingCapsule"] == "正在录制 " + member, during
+        assert during["transferControls"][0]["disabled"] is True, \
+            "while a recording is active the transfer entry must disable: %r" % (during,)
+
+        # 停录的帧省略 recording_user_id；转让入口恢复。
+        # The stop frame omits recording_user_id; the transfer entry restores.
+        await page.evaluate("""(m) => {
+          const seatID = window.__sfuTestFirstDownlinkSeat();
+          window.__sfuTestSeatUpdate({
+            seats: [{seat_id: seatID, user_id: m, stream: m, resolved: true}],
+          });
+        }""", member)
+        after = await layout_view(page)
+        assert after["recordingUserID"] == "", after
+        assert after["transferControls"][0]["disabled"] is False, \
+            "after the stop the transfer entry must come back: %r" % (after,)
+        print("ok transfer entry disables while recording and restores after stop", flush=True)
+    finally:
+        await other_ctx.close()
+
+
 async def test_repeated_seat_update_is_idempotent(page, stack):
     """Assertion: the same seat_update twice must not duplicate tiles.
 
@@ -3011,6 +3079,10 @@ async def full_room_case(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=total) as stack:
+            # 等媒体面启动钩子的那轮重试落进空房间表（原因见 run() 里的同款注释）。
+            # Wait out the media plane's startup-hook retry on an empty registry
+            # (same reason as the settle in run()).
+            time.sleep(4)
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -3219,6 +3291,18 @@ async def run(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work) as stack:
+            # 媒体面比信令服务先起，它的 on_server_started 钩子在信令 HTTP 还没
+            # 监听时投递失败，约三秒后重试。重试落在用例中途会清掉全部房间、断开
+            # 所有连接（基线提交同样复现）；落在房间表为空时无害。开测前等过这
+            # 一轮重试，把它留给一张空表。
+            # The media plane boots before the Signaling Service, so its
+            # on_server_started hook is refused while the signaling HTTP listener
+            # is not up yet and retries about three seconds later. A retry that
+            # lands mid-case wipes every Room and drops every connection (the
+            # base commit reproduces it too); landing on an empty registry it is
+            # harmless. Wait past that retry before the first case, leaving it
+            # an empty table to clear.
+            time.sleep(4)
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -3239,6 +3323,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
                         test_error_frame_after_negotiation_keeps_the_meeting,
+                        test_transfer_entry_disabled_while_recording,
                         test_repeated_seat_update_is_idempotent,
                         test_resolution_flip_toggles_placeholder,
                         test_resolved_without_video_keeps_placeholder,
@@ -3343,6 +3428,10 @@ async def host_mute_isolation_case(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            # 等媒体面启动钩子的那轮重试落进空房间表（原因见 run() 里的同款注释）。
+            # Wait out the media plane's startup-hook retry on an empty registry
+            # (same reason as the settle in run()).
+            time.sleep(4)
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,

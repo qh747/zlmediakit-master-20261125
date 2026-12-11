@@ -268,6 +268,16 @@ func (reg *Registry) TransferHost(roomID, callerID, targetID string) (*Snapshot,
 	if err := r.requireHostLocked(callerID, "only the Host can transfer Host"); err != nil {
 		return nil, err
 	}
+	// 录制进行中不允许转主持。一场录制只有 Host 能停：转出去之后原 Host 只是
+	// 普通 Member，可以径直离开，这场录制就没人管了。停录即解锁转让。
+	//
+	// No Host hand-off while a recording is active. Only the Host can stop
+	// one: a former Host is an ordinary Member free to leave, which would
+	// strand the recording with nobody in control. Stopping the recording
+	// unlocks the transfer.
+	if r.recordingUserID != "" {
+		return nil, &JoinError{Code: protocol.ErrCodeTransferBlocked, Reason: "stop recording before transferring Host"}
+	}
 	if targetID == "" || targetID == callerID || r.members[targetID] == nil {
 		return nil, &JoinError{
 			Code:   protocol.ErrCodeInvalidArgument,
