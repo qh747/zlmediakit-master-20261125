@@ -365,8 +365,8 @@ void WebRtcSfuTransport::SeatBinding::detach(WebRtcSfuTransport &self) {
 }
 
 void WebRtcSfuTransport::SeatBinding::switchSource(WebRtcSfuTransport &self, const std::string &seat_id) {
-    // 源切换在 bind 时生效而不是等首包；解绑也要重置基准，下一次首包才会被当成新的切换。
-    // The source switch takes effect at bind time, not when the first packet arrives. Unbind also resets the base, so the next first packet counts as a new switch.
+    // 源切换在 bind 时生效而不是等首包。
+    // The source switch takes effect at bind time, not when the first packet arrives.
     WarnL << "[seat=" << seat_id << "] source_switch rtp_id=" << rtp_id;
     switchTracks(self, rtp_id);
     // 不缓存源对象。directProxy=0 和 1 拿着的不是同一种对象，只有查全局表两种都能找到。
