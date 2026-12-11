@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
 // The three media-plane hook endpoints. The media plane's response parser
@@ -143,17 +144,76 @@ func (s *server) handleHookStreamChanged(w http.ResponseWriter, r *http.Request)
 	hookOK(w)
 }
 
-// handleHookServerStarted learns that the media plane restarted: every Room
-// it knew about is gone with its transports. The body is the media plane's
-// whole config table — any JSON object is the expected shape; a malformed
-// body is answered code zero without touching state.
+// handleHookServerStarted 得知媒体面重启：它知道的每个房间连同房间里的传输
+// 都没了。正文是媒体面的整张配置表——任何 JSON 对象都是合法形状；不合法的
+// 正文回 code 0，状态一点不动。清房之后，每条还入着会的连接收到一帧
+// SERVER_RESTARTED 的 error 并被断开，不再留在一条对着空房间表、再 offer
+// 再 join 都会被拒的死连接里。
+//
+// handleHookServerStarted learns the media plane restarted: every Room it
+// knew about is gone with the transports in them. The body is the media
+// plane's whole config table — any JSON object is the expected shape; a
+// malformed body is answered code zero without touching state. After the
+// rooms are cleared, every still-joined connection receives one
+// SERVER_RESTARTED error frame and is disconnected, so nobody is left on a
+// connection whose offers and joins are all refused against an empty room
+// table.
 func (s *server) handleHookServerStarted(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
 	if decodeHookBody(w, r, &body) {
 		s.rooms.Clear()
+		s.notifyServerRestart()
 		logger.Infof("hook on_server_started: rooms cleared")
 	} else {
 		logger.Infof("hook on_server_started: ignored")
 	}
 	hookOK(w)
+}
+
+// serverRestartedReason 是 SERVER_RESTARTED 帧带给客户端的原因文案。客户端
+// 会把它显示给参会者，写清楚下一步：回到入会屏重新入会。
+//
+// serverRestartedReason is the reason text the SERVER_RESTARTED frame carries
+// to the client. The client shows it to the attendee, so it states the next
+// step plainly: go back to the join screen and rejoin.
+const serverRestartedReason = "媒体面已重启，请重新入会"
+
+// notifyServerRestart 在清房之后告知每条还入着会的连接：媒体面已重启，它们
+// 入会的房间和传输都没了。每条目标连接先收到一帧 SERVER_RESTARTED 的
+// error，随后被服务端关闭——关闭是为了让它的读循环退出、走正常清理，把
+// joined 清零、摘掉注册，而不是留在注册表里当僵尸。发帧与关闭放在各会话
+// 自己的 goroutine 里：hook 的应答不等任何 WebSocket 对端，一个不再读的
+// 客户端最多拖住它自己那一次写，拖不住其他会话。快照只在 sessionsMu 里
+// 取指针、不碰会话锁：leave 和 takeover 都是先拿会话锁再进注册表，反着拿
+// 会死锁。快照之后自己离开的会话由 joinedNow 过滤，不再收这帧。
+//
+// notifyServerRestart tells every still-joined connection, after the rooms
+// were cleared, that the media plane restarted and the Rooms they joined are
+// gone with their transports. Each target first receives one SERVER_RESTARTED
+// error frame and is then closed by the server — the close is what makes its
+// read loop exit and run the normal cleanup, which clears joined and drops
+// the registration, instead of leaving a zombie behind in the registry. The
+// frame and the close run on each session's own goroutine: the hook answer
+// never waits on a WebSocket peer, and a client that stopped reading stalls
+// only its own single write, never the other sessions. The snapshot copies
+// pointers under sessionsMu and takes no session lock: leave and takeover
+// take the session lock before entering the registry, so the reverse order
+// would deadlock. A session that leaves on its own after the snapshot is
+// filtered out by joinedNow and receives no frame.
+func (s *server) notifyServerRestart() {
+	s.sessionsMu.Lock()
+	targets := make([]*session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		targets = append(targets, sess)
+	}
+	s.sessionsMu.Unlock()
+	for _, sess := range targets {
+		if !sess.joinedNow() {
+			continue
+		}
+		go func(sess *session) {
+			sess.sendError("", protocol.ErrCodeServerRestarted, serverRestartedReason)
+			sess.conn.Close()
+		}(sess)
+	}
 }

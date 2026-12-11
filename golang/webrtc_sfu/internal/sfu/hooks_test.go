@@ -4,8 +4,10 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"encoding/json"
+	"github.com/gorilla/websocket"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
@@ -298,6 +300,81 @@ func TestServerStartedClearsEveryRoom(t *testing.T) {
 // roomCount reports how many Rooms the registry holds.
 func roomCount(s *server) int {
 	return s.rooms.Len()
+}
+
+// TestServerStartedNotifiesJoinedSessionsAndCloses：媒体面重启清房后，每条
+// 已入会的连接先收到一帧 SERVER_RESTARTED 的 error，随后连接被服务端关闭。
+// 关闭让读循环退出、走正常清理：会话从注册表摘除，不留下对着空房间表还
+// joined=true 的僵尸；没入会的连接不受影响，照常 ping/pong。
+//
+// TestServerStartedNotifiesJoinedSessionsAndCloses: after a media-plane
+// restart clears the rooms, every joined connection first receives one
+// SERVER_RESTARTED error frame and is then closed by the server. The close
+// makes the read loop exit and run the normal cleanup: the session is
+// dropped from the registry, so no joined=true zombie is left staring at an
+// empty room table; a connection that never joined is untouched and keeps
+// answering pings.
+func TestServerStartedNotifiesJoinedSessionsAndCloses(t *testing.T) {
+	s, ts := newTestServerWith(t, nil)
+
+	// 两条已入会的连接是受影响会话。
+	alice := dialWS(t, ts)
+	writeMsg(t, alice, joinMsg("tx-alice", "room-a", "alice"))
+	var acc protocol.JoinAccept
+	readMsg(t, alice, &acc)
+	bob := dialWS(t, ts)
+	writeMsg(t, bob, joinMsg("tx-bob", "room-a", "bob"))
+	readMsg(t, bob, &acc)
+
+	// 只连接、未入会：重启对它没有任何影响。
+	plain := dialWS(t, ts)
+
+	fields := postHook(t, ts, "/hook/on_server_started", `{"mediaServerId":"id-1","general.mediaServerId":"id-1"}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_server_started code = %d, want 0", code)
+	}
+	if remaining := roomCount(s); remaining != 0 {
+		t.Fatalf("%d rooms survived a media-plane restart, want 0", remaining)
+	}
+
+	// 受影响会话先收帧、后连接被关：帧是 SERVER_RESTARTED 与固定原因文案，
+	// 帧之后再读一次必须读到服务端关闭。
+	for _, conn := range []*websocket.Conn{alice, bob} {
+		var msg protocol.ErrorMessage
+		readMsg(t, conn, &msg)
+		if msg.Method != protocol.MethodError || msg.Code != protocol.ErrCodeServerRestarted {
+			t.Fatalf("got %+v, want error %s", msg, protocol.ErrCodeServerRestarted)
+		}
+		if msg.Reason != serverRestartedReason {
+			t.Fatalf("SERVER_RESTARTED reason = %q, want %q", msg.Reason, serverRestartedReason)
+		}
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := conn.ReadMessage(); err == nil {
+			t.Fatalf("a joined connection stayed open after SERVER_RESTARTED, want the server to close it")
+		}
+	}
+
+	// 未入会的连接照常工作。
+	writeMsg(t, plain, map[string]any{"method": protocol.MethodPing, "transaction_id": "plain"})
+	var pong protocol.Pong
+	readMsg(t, plain, &pong)
+	if pong.Method != protocol.MethodPong || pong.TransactionID != "plain" {
+		t.Fatalf("a never-joined connection got %+v, want pong echoing plain", pong)
+	}
+
+	// 断开走的是正常清理：两条会话都从注册表摘除，没有 joined=true 的僵尸。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.sessionFor("room-a", "alice") == nil && s.sessionFor("room-a", "bob") == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, user := range []string{"alice", "bob"} {
+		if s.sessionFor("room-a", user) != nil {
+			t.Fatalf("%s still registered after the restart disconnect, want the normal cleanup to have run", user)
+		}
+	}
 }
 
 // TestStreamChangedRegistrationMarksSeatResolved: a source registration for a

@@ -85,6 +85,18 @@ const (
 	// ErrCodeLeaveBlocked rejects an explicit leave from the Host while a
 	// recording is active. Disconnect still leaves.
 	ErrCodeLeaveBlocked = "LEAVE_BLOCKED"
+	// ErrCodeServerRestarted 由服务端主动发出，不回应任何客户端请求：媒体面
+	// 重启清掉了所有房间，这条连接入会的房间连同传输一起没了。这帧 error
+	// 之后服务端随即关闭连接，客户端应回入会屏重新入会，而不是留在这条再
+	// offer 再 join 都被拒的死连接里。
+	//
+	// ErrCodeServerRestarted is sent by the server on its own, never in
+	// answer to a client request: a media-plane restart wiped every Room, so
+	// the Room this connection joined is gone with its transports. The
+	// service closes the connection right after this error frame; the client
+	// is expected back on the join screen, not stranded on a connection
+	// whose offers and joins are all refused.
+	ErrCodeServerRestarted = "SERVER_RESTARTED"
 )
 
 // ClientMessage is the inbound envelope: method-specific fields are read from
