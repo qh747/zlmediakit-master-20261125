@@ -55,7 +55,7 @@ flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被�
 
 SCTP 关联在 DTLS 之后建立。单消息上限是 262144 字节。PPID 50 在 SCTP 层就被丢掉，到不了上面的 JSON 判断。
 
-RTP 往外送之前会丢掉和当前绑定 `rtp_id` 不一致的包。轨上的 `rtp_id` 还空着时，这一包会占上它。扩展头会被清零，但不改扩展 id。
+RTP 往外送之前会丢掉和当前绑定 `rtp_id` 不一致的包。轨上的 `rtp_id` 还空着时，这一包会占上它。扩展区在加密前的私有缓冲上清成填充，不为此克隆环上的包，也不改扩展 id。`webrtc/WebRtcSfuTransport.cpp` 的 `onBeforeEncryptRtp`。
 
 ## RtpSwitchCorrector
 

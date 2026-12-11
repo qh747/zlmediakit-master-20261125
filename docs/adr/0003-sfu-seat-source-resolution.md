@@ -98,7 +98,7 @@ muxer 内那颗普通 `RtspMediaSource`），于是返回 `already publishing`�
 `_hls`，HLS 兄弟源注销而 RTSP 源仍注册，事件却与"座位那颗源之死"无法区分，仍然
 有效的 reader 被误拆、远端画面定格。现在对账入口 `onRoomSourceChanged` 对非 RTSP
 schema 的事件早退，注册与注销两分支同被入口守卫覆盖；绑定直连路径不经过该入口，
-其解析（`resolveSeatSource`）本就只查 RTSP 表，不加判据。事件回调改为按值拷出
+绑定路径直接查 RTSP 表，不加判据。事件回调改为按值拷出
 tuple、schema 与事件类型：schema 构造时赋值，注销事件发自 `~MediaSource` 内的
 `unregist()`，成员仍存活，与 tuple 一样两种时机都可安全读；sender 引用照旧不能
 带进异步任务。回归钉子：`tests/integration/test_webrtc_sfu_dtls.py` 的 sibling

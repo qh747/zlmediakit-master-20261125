@@ -2,8 +2,8 @@
  * 谁在说话：从每个远端音频流的 RMS 到一个「当前说话人」。纯函数，不碰 DOM、不碰
  * WebAudio、不碰 WebRTC。
  *
- * 为什么不能只用 RTP 扩展：`audio-level` 扩展在下行转发时被剥掉
- * （`webrtc/WebRtcSfuTransport.cpp:57-90`），`getSynchronizationSources().audioLevel`
+ * 为什么不能只用 RTP 扩展：`audio-level` 扩展在下行 `onBeforeEncryptRtp` 里被清成填充
+ * （`webrtc/WebRtcSfuTransport.cpp`），`getSynchronizationSources().audioLevel`
  * 因此拿不到真实值——它恒为 undefined 或 0。所以每个远端音频流挂一个 `AnalyserNode`
  * 自己算 RMS。
  *
@@ -14,8 +14,8 @@
  * Who is talking: from each remote audio stream's RMS to a "current speaker". Pure: no
  * DOM, no WebAudio, no WebRTC.
  *
- * The RTP extension cannot be used: the audio-level extension is stripped on downlink
- * forwarding (webrtc/WebRtcSfuTransport.cpp:57-90), so getSynchronizationSources().audioLevel
+ * The RTP extension cannot be used: the audio-level extension is cleared to padding in
+ * downlink onBeforeEncryptRtp (webrtc/WebRtcSfuTransport.cpp), so getSynchronizationSources().audioLevel
  * carries no real value — it is always undefined or 0. Each remote audio stream therefore gets
  * an AnalyserNode of its own and computes RMS.
  *

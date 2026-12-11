@@ -65,6 +65,7 @@ protected:
     void onDestory() override;
     void onRecvRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp) override;
     void onShutdown(const toolkit::SockException &ex) override;
+    void onBeforeEncryptRtp(const char *buf, int &len, void *ctx) override;
     void OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) override;
 
 #ifdef ENABLE_SCTP

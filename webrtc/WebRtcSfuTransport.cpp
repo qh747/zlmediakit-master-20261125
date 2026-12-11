@@ -10,47 +10,13 @@
 
 #include "WebRtcSfuTransport.h"
 #include "Common/config.h"
+#include <cstring>
 #include <set>
 
 using namespace std;
 using namespace toolkit;
 
 namespace mediakit {
-
-// 不缓存源对象。directProxy=0 和 1 拿着的不是同一种对象，只有查全局表两种都能找到。
-// Do not cache the source object. directProxy=0 and 1 hold different objects; only a global-table lookup finds both.
-static RtspMediaSource::Ptr resolveSeatSource(const MediaTuple &self, const std::string &target_stream) {
-    if (self.app.empty() || target_stream.empty()) {
-        return nullptr;
-    }
-    // find 与 vhostMatches 必须同一套 enableVhost 归一化，否则事件能匹配上、解析却查到别的 vhost。
-    // find and vhostMatches must use the same enableVhost normalization. Otherwise the event can match while lookup finds another vhost.
-    return dynamic_pointer_cast<RtspMediaSource>(
-        MediaSource::find(RTSP_SCHEMA, self.vhost, self.app, target_stream));
-}
-
-// enableVhost=0 时各 vhost 并进 DEFAULT_VHOST，归一化须与 MediaSource 构造处一致（src/Common/MediaSource.cpp:80-82）。
-// When enableVhost is 0, every vhost is folded into DEFAULT_VHOST. Normalization must match the MediaSource constructor at src/Common/MediaSource.cpp lines 80-82.
-static bool vhostMatches(const std::string &lhs, const std::string &rhs) {
-    auto normalize = [](const std::string &vhost) -> std::string {
-        GET_CONFIG(bool, enableVhost, General::kEnableVhost);
-        return (!enableVhost || vhost.empty()) ? std::string(DEFAULT_VHOST) : vhost;
-    };
-    return normalize(lhs) == normalize(rhs);
-}
-
-// 上下游 extmap 编号无关，原样转发会把扩展错读进负载；directProxy=0 无从重映射，故克隆后按 RFC 8285 清零扩展区且不搬负载，mid 已由收包侧剥离。
-// Upstream and downstream extmap numbers are unrelated. Forwarding the extension unchanged makes the receiver read it as payload. directProxy=0 cannot remap it, so the clone clears the extension area per RFC 8285 and does not move the payload. The receive path already removed mid.
-static RtpPacket::Ptr stripUpstreamRtpExt(const RtpPacket::Ptr &rtp) {
-    auto header = rtp->getHeader();
-    if (!header->ext) {
-        return rtp;
-    }
-    auto copy = RtpPacket::create();
-    copy->clone(*rtp);
-    memset(copy->getHeader()->getExtData(), 0, copy->getHeader()->getExtSize());
-    return copy;
-}
 
 WebRtcSfuTransport::Ptr WebRtcSfuTransport::create(const EventPoller::Ptr &poller,
                                                    const RtspMediaSource::Ptr &src,
@@ -384,22 +350,16 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
         }
         // flush 按整批计数，跟包是视频还是音频无关。缺发送轨或对不上人的包跳过。
         // 这一批能发出去的最后一包带 flush；最后一包被跳过时，flush 落在这一批里前一个发出去的包上。
+        // 显式传 track，避免 onSendRtp 按类型自动挑 track。轨指针已经在手，mid 不再传。
         // Flush counts the whole batch, whether the packet is video or audio. A packet with no send track, or one that does not match the person, is skipped.
         // The last packet of the batch that can actually be sent carries flush. When the last packet is skipped, flush moves to the previous packet sent in this batch.
-        size_t i = 0;
-        const size_t batch_size = pkt->size();
-        RtpPacket::Ptr held;
-        MediaTrack *held_track = nullptr;
-        std::string held_mid;
+        // Pass track explicitly, so onSendRtp does not pick a track by packet type. The track pointer is already in hand, so mid is not passed.
+        RtpPacket::Ptr pending;
+        MediaTrack *pending_track = nullptr;
         pkt->for_each([&](const RtpPacket::Ptr &rtp) {
-            bool last = ++i == batch_size;
             const std::string &mid = (rtp->type == TrackVideo) ? video_mid : audio_mid;
             auto track = strong_self->findSendTrackByMid(mid);
             if (!track || (!track->rtp_id.empty() && track->rtp_id != rtp_id)) {
-                if (last && held) {
-                    strong_self->onSendRtp(held, true, false, held_track, nullptr, &rtp_id, &held_mid);
-                    held = nullptr;
-                }
                 return;
             }
             if (track->rtp_id.empty()) {
@@ -407,21 +367,15 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
                 // When the seat is bound before the stream starts, the MediaTrack does not exist yet and the preset rtp_id is lost. Fill it here so onSendRtp counts the packet for this seat.
                 track->rtp_id = rtp_id;
             }
-            RtpPacket::Ptr out = stripUpstreamRtpExt(rtp);
-            if (held) {
-                strong_self->onSendRtp(held, false, false, held_track, nullptr, &rtp_id, &held_mid);
+            if (pending) {
+                strong_self->onSendRtp(pending, false, false, pending_track, nullptr, nullptr, nullptr);
             }
-            if (last) {
-                // 显式传 track 与 mid，避免 onSendRtp 按类型自动挑 track。
-                // Pass track and mid explicitly, so onSendRtp does not pick a track by packet type.
-                strong_self->onSendRtp(out, true, false, track, nullptr, &rtp_id, &mid);
-                held = nullptr;
-                return;
-            }
-            held = std::move(out);
-            held_track = track;
-            held_mid = mid;
+            pending = rtp;
+            pending_track = track;
         });
+        if (pending) {
+            strong_self->onSendRtp(pending, true, false, pending_track, nullptr, nullptr, nullptr);
+        }
     });
     // 环上每来一条聊天，每个 reader 都会收到一次。一个座位只挂这一个 reader，所以每条聊天只转发一次。
     // Every reader on the ring receives each chat message. A seat attaches only this one reader, so each chat message is forwarded once.
@@ -443,9 +397,13 @@ void WebRtcSfuTransport::attachReadersLocked(SeatBinding &binding) {
 }
 
 void WebRtcSfuTransport::onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist) {
-    // 房间 ID 是 app，vhost 不匹配时同名流的注册注销会动到本房间座位。
-    // The room id is the app. When the vhost does not match, another stream with the same name registering or unregistering changes seats in this room.
-    if (tuple.app != _media_info.app || !vhostMatches(tuple.vhost, _media_info.vhost)) {
+    // 房间 ID 是 app。enableVhost=0 时各 vhost 并进 DEFAULT_VHOST，比较必须和 MediaSource::find 同一套归一化，否则事件能匹配上、查找却落到别的 vhost。
+    // The room id is the app. When enableVhost is 0, every vhost is folded into DEFAULT_VHOST. The comparison must use the same normalization as MediaSource::find, or the event can match while lookup lands on another vhost.
+    GET_CONFIG(bool, enableVhost, General::kEnableVhost);
+    auto foldVhost = [&](const std::string &vhost) -> std::string {
+        return (!enableVhost || vhost.empty()) ? std::string(DEFAULT_VHOST) : vhost;
+    };
+    if (tuple.app != _media_info.app || foldVhost(tuple.vhost) != foldVhost(_media_info.vhost)) {
         return;
     }
 
@@ -483,7 +441,12 @@ void WebRtcSfuTransport::reconcileSeatLocked(const std::string &seat_id, SeatBin
     // 同一实例且 ring 就绪则不重挂，重挂会把 GOP 缓存再灌一遍。
     // When it is the same instance and the ring is ready, do not attach again. Attaching again replays the GOP cache.
     auto current = binding.source.lock();
-    auto src = resolveSeatSource(_media_info, binding.stream);
+    // 不缓存源对象。directProxy=0 和 1 拿着的不是同一种对象，只有查全局表两种都能找到。
+    // find 自带 enableVhost 归一化，和 onRoomSourceChanged 里的比较必须同一套，否则事件能匹配上、这里却查到别的 vhost。
+    // Do not cache the source object. directProxy=0 and 1 hold different objects; only a global-table lookup finds both.
+    // find normalizes vhost with enableVhost. The comparison in onRoomSourceChanged must use the same rule, or the event can match while this lookup finds another vhost.
+    auto src = dynamic_pointer_cast<RtspMediaSource>(
+        MediaSource::find(RTSP_SCHEMA, _media_info.vhost, _media_info.app, binding.stream));
     if (!src) {
         // 解析不到就保持现状，事件的 vhost/app/stream 可能与本 transport 不完全一致。
         // When lookup fails, leave the seat as it is. The event vhost, app, and stream may not match this transport exactly.
@@ -656,7 +619,12 @@ Json::Value WebRtcSfuTransport::bindSeatsOnTransportThread(const Json::Value &se
         // The source switch takes effect at bind time, not when the first packet arrives. Unbind also resets the base, so the next first packet counts as a new switch.
         WarnL << "[seat=" << d.seat_id << "] source_switch rtp_id=" << binding.rtp_id;
         switchSeatTracksLocked(binding, binding.rtp_id);
-        binding.source = resolveSeatSource(_media_info, binding.stream);
+        // 不缓存源对象。directProxy=0 和 1 拿着的不是同一种对象，只有查全局表两种都能找到。
+        // find 自带 enableVhost 归一化，和 onRoomSourceChanged 里的比较必须同一套，否则事件能匹配上、这里却查到别的 vhost。
+        // Do not cache the source object. directProxy=0 and 1 hold different objects; only a global-table lookup finds both.
+        // find normalizes vhost with enableVhost. The comparison in onRoomSourceChanged must use the same rule, or the event can match while this lookup finds another vhost.
+        binding.source = dynamic_pointer_cast<RtspMediaSource>(
+            MediaSource::find(RTSP_SCHEMA, _media_info.vhost, _media_info.app, binding.stream));
         // 先入表再挂读：onRoomSourceChanged 只查表，顺序反了就补挂不到这个刚绑定的座位。
         // Put the seat in the table before attaching the reader. onRoomSourceChanged only searches the table. The reverse order cannot attach this seat that was just bound.
         auto &stored = _seats[d.seat_id] = std::move(binding);
@@ -716,5 +684,15 @@ Json::Value WebRtcSfuTransport::getSeatInfoListOnTransportThread() {
     return result;
 }
 
+void WebRtcSfuTransport::onBeforeEncryptRtp(const char *buf, int &len, void *ctx) {
+    WebRtcTransportImp::onBeforeEncryptRtp(buf, len, ctx);
+    // 上下游 extmap 编号无关，原样发出去会把扩展错读进负载。这里没有上游 extmap，无从重编号，故按 RFC 8285 把扩展区写成 0，负载不动。mid 已由收包侧剥离。这块缓冲是发送前的私有拷贝，环上的包不动。
+    // Upstream and downstream extmap numbers are unrelated. Sent unchanged, the extension is read as payload. This transport has no upstream extmap, so it cannot renumber. The extension area is written to 0 per RFC 8285, and the payload stays put. The receive path already removed mid. This buffer is the private copy made before send; the ring packet is left alone.
+    auto header = (RtpHeader *)buf;
+    if (!header->ext) {
+        return;
+    }
+    memset(header->getExtData(), 0, header->getExtSize());
+}
 
 }// namespace mediakit
