@@ -591,13 +591,14 @@
     return TIERS[1];
   }
 
-  /* 默认 720p，设备不支持时回落到它支持的最高档（480p 档是最后的兜底）。
-     票面要求「默认落在 720p，不支持时回落到 480p」，而中间档位（只有 480p 与 1080p）
-     取最高可用的那一档更符合直觉。
-     Defaults to 720p and falls back to the highest supported tier when absent; the
-     480p tier is the last resort. The ticket says "720p by default, 480p when absent";
-     for the in-between case (480p and 1080p only) the highest available is the sensible
-     choice. */
+  /* 初始档位怎么选：默认档在，取默认档；只剩一档，取那一档；恰好剩两档且其中一档
+     是 480（比如只剩 480 与 1080）时，取 480——报不出 720 的设备先落在稳的一档，
+     要不要往上走由用户自己选；其余没有默认档的情形取最高一档。
+     How the initial tier is picked: the default when present; the only tier when
+     there is just one; 480 when exactly two tiers remain and one of them is 480
+     (480 and 1080 only, say) — a device that cannot report 720 starts on the
+     safe tier and climbing is the user's choice; every other case without the
+     default takes the highest. */
   function pickInitialTier(tiers) {
     if (!tiers || !tiers.length) return null;
     for (var i = 0; i < tiers.length; i++) {

@@ -1571,6 +1571,58 @@ async def test_tier_options_are_pruned_by_capability(page, stack):
     print("ok tier options are pruned to the device capability", flush=True)
 
 
+async def test_tier_stack_without_720_starts_at_480(page, stack):
+    """断言：能力栈是 {480,1080}（恰好缺 720）时，初始档落在 480p，不是栈顶。
+
+    真实页面里这样的栈造不出来：裁剪只读 height.max 一个数、按档位升序各比一次，
+    单调的比法永远留不住「有 1080 却没有 720」。所以这是给初始档位函数喂一个
+    合同输入——两档、含 480 兜底、默认档不在——断言它落 480。造栈的办法是让
+    max 每次比较读到不同的值（见下），裁剪与初始选择都走真实代码。
+
+    An assertion that a {480,1080} capability stack — 720 exactly missing —
+    starts at 480p instead of the top. The real page can never prune to this
+    stack: pruning reads one height.max and compares it once per tier in
+    ascending order, a monotonic comparison that cannot keep 1080 while
+    dropping 720. So this feeds the initial-tier pick a contract input — two
+    tiers, the 480 fallback present, the default absent — and asserts 480
+    wins. The stack is built by making max read a different value per
+    comparison (below); pruning and the initial pick both run the real code.
+    """
+    await page.add_init_script("""
+      (() => {
+        /* height.max 必须是带 valueOf 的对象，不能是真数：真数对三档单调，裁不出
+           「留 1080、去 720」的栈。三次比较依次读到 1100（480 过）、500（720 不过）、
+           1100（1080 过）；filter 按升序逐档比，读值次序是确定的。取流不受影响。
+           height.max has to be an object with valueOf, never a plain number:
+           a plain number compares monotonically and cannot keep 1080 while
+           dropping 720. The three comparisons read 1100 (480 passes), 500
+           (720 fails), 1100 (1080 passes); filter visits the tiers in
+           ascending order, so the sequence is deterministic. Acquisition is
+           untouched. */
+        const original = MediaStreamTrack.prototype.getCapabilities;
+        Object.defineProperty(MediaStreamTrack.prototype, 'getCapabilities', {
+          configurable: true, writable: true,
+          value: function () {
+            const caps = original.call(this);
+            if (this.kind === 'video' && caps && caps.height) {
+              const probes = [1100, 500, 1100];
+              caps.height = { max: { valueOf() { return probes.length ? probes.shift() : 0; } } };
+            }
+            return caps;
+          }
+        });
+      })();
+    """)
+    await join_as(page, stack, USER_ID + "-pair")
+    state = await media_state(page)
+
+    assert state["tiers"] == ["480", "1080"], \
+        "the {480,1080} capability stack must offer exactly those two tiers: %r" % (state,)
+    assert state["tier"] == "480", \
+        "two tiers with 720 missing must start at 480p, not at the top: %r" % (state,)
+    print("ok a {480,1080} stack starts at 480p", flush=True)
+
+
 async def test_listen_only_hides_media_controls(page, stack):
     """Assertion: with no video track there are no tiers and no camera button.
 
@@ -3055,6 +3107,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_tier_switch_delivers_the_tier,
                         test_failed_tier_switch_keeps_the_old_tier,
                         test_tier_options_are_pruned_by_capability,
+                        test_tier_stack_without_720_starts_at_480,
                         test_listen_only_hides_media_controls,
                         test_grid_columns_follow_the_container,
                         test_solo_hides_name_and_letterboxes,
