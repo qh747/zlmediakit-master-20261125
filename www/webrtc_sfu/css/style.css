@@ -282,15 +282,6 @@ h1, p { margin: 0; }
 
 .host-mute-tip-close:hover { background: var(--btn-hover); color: var(--text); }
 
-.meeting-brand { font-weight: 600; letter-spacing: .3px; }
-
-.meeting-room { display: flex; flex-direction: column; line-height: 1.25; }
-.meeting-room small { color: #7d8aa3; font-size: 11.5px; }
-
-.meeting-spacer { flex: 1; }
-
-.meeting-actions { display: flex; align-items: center; gap: 8px; }
-
 .meeting-fallback {
   font-size: 11.5px;
   padding: 3px 9px;
@@ -377,7 +368,6 @@ html[data-labels="on"] .icon-eye-off { display: none; }
    Off is the user turning the mic or camera off: the icon itself is red. On, the icon
    itself is green. The plate stays neutral. No device uses :disabled below and stays
    uncoloured. */
-.meeting-btn.on .icon { color: var(--off); }
 
 /* 没有对应设备时禁用，但不要变成看不出文字的一团灰：用户需要知道「这里有一个控件，
    只是我没有麦克风」。
@@ -396,13 +386,22 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   color: #93a2b9;
 }
 
-.meeting-field-label { white-space: nowrap; }
-
+/* 设备与档位下拉不直接显示，藏在 1px 里：旁边的按钮把选项渲染成可点菜单，select
+   存选项与当前值。这里的样式声明都在生效。
+   The device and tier selects are never shown directly; they are tucked into 1px:
+   the button beside each renders the options as a clickable menu, while the select
+   keeps the options and the current value. The styling declarations here are all
+   in effect. */
 .meeting-select {
-  height: 34px;
-  padding: 0 9px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, .1);
   background: rgba(255, 255, 255, .06);
   color: #dde5f2;
   font: inherit;
@@ -629,16 +628,6 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 .meeting-field { position: relative; }
-.meeting-select {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  border: 0;
-}
 
 .menu-pop {
   position: fixed;
@@ -684,10 +673,15 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .strip > .tile .tile-hint { display: none; }
 .strip > .tile .tile-meta { bottom: 5px; left: 6px; right: 6px; font-size: 11px; }
 
+/* 胶片条里图钉挪到左上：右上角是质量点的位置，26px 的图钉会盖住 8px 的质量点，
+   连接质量就看不见了。 */
+/* In the strip the pin moves to the top-left: the top-right corner belongs to the
+   quality dot, and a 26px pin would cover the 8px dot entirely, hiding the
+   connection quality. */
+.strip .tile-pin { left: 8px; right: auto; }
+
 /* 网格/主舞台里的窗格可点：pin 的入口。给一个可点的视觉提示，否则用户不知道能点。
    Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
-   or nobody discovers it. */
-/* Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
    or nobody discovers it. */
 .grid > .tile,
 .stage > .tile,
@@ -1164,17 +1158,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 
 /* ---------------- 设备选择 ---------------- */
 
-/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CS S 里顶栏已经是 flex，
-   这里只保证 select 不会被压成 0 宽。 */
-/* The top bar shrinks by priority when space runs out: resolution and devices on the right, the
-   room name on the left. The top bar is already flex; this only keeps a select from collapsing
-   to zero width. */
+/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CS S 里顶栏已经是 flex。 */
+/* The top bar shrinks by priority when space runs out: resolution and devices on the
+   right, the room name on the left. The top bar is already flex. */
 .meeting-field[hidden] { display: none; }
-
-.meeting-select {
-  min-width: 0;
-  max-width: none;
-}
 
 /* ---------------- 窗格 ---------------- */
 
