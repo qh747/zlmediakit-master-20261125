@@ -2392,6 +2392,13 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
     """
     await join_as(page, stack, USER_ID + "-hasmedia")
     await page.click("#btn-chat")
+
+    # 生产里通道一两秒内就开；沙箱连不上 ICE，用钩子把通道摆到已开，这条用例测的才是
+    # 「有媒体的普通成员入口可用」而不是「通道没开」。
+    # In production the channel opens within a second or two; the sandbox cannot complete
+    # ICE, so the hook places it open, and this case tests "an ordinary member with media
+    # can chat" rather than "the channel is not open".
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
     state = await chat_state(page)
 
     assert state["inputDisabled"] is False, \
@@ -2408,6 +2415,13 @@ async def test_blank_message_is_not_sent(page, stack):
     await join_as(page, stack, USER_ID + "-blank")
     await page.click("#btn-chat")
 
+    # 沙箱里 ICE 连不完，通道停在 connecting，入口按门控是禁用的；先把通道摆到已开，
+    # 这条用例测的才是「空白不发送」而不是「禁用」。
+    # ICE cannot complete in the sandbox, so the channel stays connecting and the gated
+    # entry is disabled; put the channel into open first, so this case tests "blank sends
+    # nothing" rather than "disabled".
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+
     for text in ("", "   ", "\n\t"):
         await page.fill("#chat-input", text)
         await page.click("#btn-chat-send")
@@ -2417,14 +2431,76 @@ async def test_blank_message_is_not_sent(page, stack):
     print("ok a blank message is not sent", flush=True)
 
 
-async def test_the_send_button_explains_an_unready_channel(page, stack):
-    """Assertion: with the data channel not open, sending says so instead of dropping silently.
+async def test_the_chat_entry_follows_the_data_channel_state(page, stack):
+    """Assertion: the composer is disabled while the channel is not open, recovers when it
+    opens, and disables again when it closes or errors.
 
-    The channel is still 'connecting' here because ICE cannot complete in the sandbox (see
-    section 9 of the design doc) — which makes this the natural environment for the check.
+    The sandbox cannot complete ICE, so the channel never opens on its own; the test hook
+    drives the same function the onopen/onclose/onerror handlers call to place the state
+    machine on either side. The send-time toast stays as the race fallback and is pinned by
+    test_the_send_button_explains_an_unready_channel.
+    """
+    await join_as(page, stack, USER_ID + "-gated")
+    await page.click("#btn-chat")
+
+    before = await chat_state(page)
+    # 前置：沙箱里通道确实停在握手阶段，从未到过 open。
+    # Precondition: in the sandbox the channel stays handshaking and never reaches open.
+    assert before["channelState"] != "open", \
+        "precondition: the channel is not open yet, got %r" % (before,)
+    assert before["inputDisabled"] is True, \
+        "the composer must be disabled while the channel is not open: %r" % (before,)
+    assert before["sendDisabled"] is True, \
+        "the send button must be disabled too: %r" % (before,)
+    assert "通道" in before["blockedNote"], \
+        "the note must name the channel as the reason: %r" % (before,)
+    assert "禁用" in before["blockedNote"], \
+        "the note must say the entry is disabled, not turned off: %r" % (before,)
+
+    # 通道打开：入口恢复，提示清空。
+    # The channel opens: the entry recovers and the note clears.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    opened = await chat_state(page)
+    assert opened["inputDisabled"] is False, \
+        "an open channel must re-enable the composer: %r" % (opened,)
+    assert opened["sendDisabled"] is False, \
+        "an open channel must re-enable the send button: %r" % (opened,)
+    assert opened["blockedNote"] == "", \
+        "no warning may stay once the channel is open: %r" % (opened,)
+
+    # 通道关闭或出错：复禁，原因同样写明。onclose 与 onerror 共用同一条置关路径。
+    # The channel closes or errors: disabled again with the reason shown. onclose and
+    # onerror share the one path that marks it closed.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(false)")
+    closed = await chat_state(page)
+    assert closed["inputDisabled"] is True, \
+        "a closed channel must disable the composer again: %r" % (closed,)
+    assert closed["sendDisabled"] is True, \
+        "the send button disables with it: %r" % (closed,)
+    assert "通道" in closed["blockedNote"], \
+        "the note must name the channel again: %r" % (closed,)
+    print("ok the chat entry follows the data channel state", flush=True)
+
+
+async def test_the_send_button_explains_an_unready_channel(page, stack):
+    """Assertion: a send that slips past the entry state still says so instead of dropping
+    silently.
+
+    The composer gating covers the steady state; this pins the send-time fallback for the
+    race it cannot close — the entry read "channel open", and the channel died before the
+    click. The transport really stays 'connecting' here because ICE cannot complete in the
+    sandbox, so the hook opens the flag while the channel itself never opens: exactly that
+    race, on the real send path.
     """
     await join_as(page, stack, USER_ID + "-unready")
     await page.click("#btn-chat")
+
+    # 通道摆到「已开」让入口可用；真实通道仍停在 connecting，点发送的瞬间守卫必须自己
+    # 拦下并给 toast——这正是门控关不掉的那段空档。
+    # The channel is flipped "open" so the entry is usable; the real transport still sits
+    # in connecting, so the send-time guard must catch the click itself and toast — exactly
+    # the gap the gating cannot close.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
     await page.fill("#chat-input", "does this go anywhere")
 
     state = await chat_state(page)
@@ -2484,6 +2560,11 @@ async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
     """Assertion: Enter sends, Shift+Enter inserts a newline instead of sending."""
     await join_as(page, stack, USER_ID + "-enter")
     await page.click("#btn-chat")
+
+    # 同 test_blank_message_is_not_sent：通道摆到已开，输入框才是可编辑的。
+    # As in test_blank_message_is_not_sent: the channel goes open first, or the box is not
+    # editable at all.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
     await page.fill("#chat-input", "")
     await page.focus("#chat-input")
 
@@ -3130,6 +3211,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_blank_message_is_not_sent,
                         test_a_member_with_no_media_cannot_send_chat,
                         test_a_member_with_media_keeps_the_chat_box_enabled,
+                        test_the_chat_entry_follows_the_data_channel_state,
                         test_the_send_button_explains_an_unready_channel,
                         test_a_malformed_frame_is_dropped_without_breaking_the_ui,
                         test_enter_sends_and_shift_enter_breaks_the_line,

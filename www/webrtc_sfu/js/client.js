@@ -861,6 +861,13 @@
    * 所以标记记在 session.chatBlocked 上，入会时定一次，不在每次发送时重算：
    * 重算会把"关了摄像头"误判成"发不了聊天"。
    *
+   * 上面的闩定是第一个判据，通道状态是第二个：通道没开（还在握手，或开过又断）消息
+   * 同样发不出去，入口随之禁用并写明原因。开闭由 onopen/onclose/onerror 落进
+   * session.chatChannelOpen（见 setChatChannelOpen），这里只读不重算，刷新由通道事件做。
+   *
+   * 没有会话时按默认可发送回答：控件随退会复位回可用，真正拦住发送的是 sendChat 里
+   * !session 那一道门。
+   *
    * Whether chat can be delivered.
    *
    * The test is whether the member ever published, not whether a track exists right now. The
@@ -876,16 +883,45 @@
    *
    * The flag is therefore latched once at join (session.chatBlocked) rather than recomputed per
    * send: recomputing would mistake "camera off" for "cannot chat".
+   *
+   * The latch above is the first test; the channel state is the second: with the channel not
+   * open (still handshaking, or open and then dropped) chat cannot go out either, and the
+   * entry disables with the reason shown. onopen/onclose/onerror land that state in
+   * session.chatChannelOpen (see setChatChannelOpen); this only reads it, the channel events
+   * do the refreshing.
+   *
+   * Without a session the answer is the default, sendable: the controls reset to usable on
+   * departure, and the !session guard in sendChat is what actually stops a send.
    */
   function canSendChat() {
-    return !!session && !session.chatBlocked;
+    if (!session) return true;
+    return !session.chatBlocked && !!session.chatChannelOpen;
+  }
+
+  /*
+   * 通道开闭落进 session 并刷新聊天可用性。onopen、onclose、onerror 三个回调只差一个
+   * 布尔值，共用这一份逻辑；比对通道本身，是挡住上一场会话的通道在关掉时把新会话刚
+   * 恢复的入口又按下去。
+   *
+   * The channel's open or closed lands in the session and refreshes chat availability. The
+   * onopen, onclose and onerror callbacks differ only in the boolean, so they share this one
+   * path; comparing the channel itself keeps a closing channel from the previous meeting from
+   * pushing the new session's entry back down right after it recovered.
+   */
+  function setChatChannelOpen(channel, open) {
+    if (!session || session.chatChannel !== channel) return;
+    session.chatChannelOpen = open;
+    applyChatAvailability();
   }
 
   /* 把「发不出聊天」这件事变成看得见的状态：输入框与发送按钮禁用，composer 上方写明
-     原因。可发送时清掉提示并恢复控件。
+     原因。两种原因分开写，用户能分清是整局发不了（没有上行媒体）还是暂时发不了
+     （通道没开）；无上行媒体的说明优先，它是更长久的那种。可发送时清掉提示并恢复控件。
      Turn "cannot chat" into a visible state: the input and send button are disabled and the
-     reason sits above the composer. When sending is possible the note is cleared and the
-     controls return. */
+     reason sits above the composer. The two reasons are written apart so the user can tell
+     "cannot send the whole meeting" (no uplink media) from "cannot send right now" (the
+     channel is not open); the uplink note wins, being the longer-lived one. When sending
+     is possible the note is cleared and the controls return. */
   function applyChatAvailability() {
     var allowed = canSendChat();
     chatInput.disabled = !allowed;
@@ -895,20 +931,28 @@
       chatBlocked.hidden = true;
       return;
     }
-    chatBlocked.textContent = '未取得麦克风或摄像头（也没有任何媒体在上行），'
-      + '本局无法发送消息。对面的消息仍可正常接收。';
     chatBlocked.hidden = false;
+    /* 走到这里 session 必然还在：canSendChat 对空 session 放行，那种情况上面已提前返回。 */
+    /* session is necessarily alive here: canSendChat passes an empty session through, and
+       that case returned above. */
+    chatBlocked.textContent = session.chatBlocked
+      ? '未取得麦克风或摄像头（也没有任何媒体在上行），本局无法发送消息。对面的消息仍可正常接收。'
+      : '聊天通道尚未建立或已断开，输入与发送已禁用。';
   }
 
   function sendChat() {
     if (!session) return;
 
-    /* 无上行媒体时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的 keydown 也
-       可能在禁用状态下被合成事件触发。
-       With nothing on the uplink the message cannot be delivered. The box is already
-       disabled; this guards again because a synthetic keydown can still fire. */
+    /* 无上行媒体或通道未开时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的
+       keydown 也可能在禁用状态下被合成事件触发；toast 按真实原因给，两种失败用户能
+       做的事不一样。
+       With nothing on the uplink, or the channel not open, the message cannot be delivered.
+       The box is already disabled; this guards again because a synthetic keydown can still
+       fire. The toast names the real reason: the two failures leave the user different
+       things to do. */
     if (!canSendChat()) {
-      showToast('当前没有媒体在上行，消息发不出去');
+      showToast(session.chatBlocked ? '当前没有媒体在上行，消息发不出去'
+                                    : '聊天通道尚未就绪，消息未发送');
       return;
     }
 
@@ -2237,13 +2281,25 @@
           };
         }),
       channelState: session.chatChannel ? session.chatChannel.readyState : null,
-      /* 无上行媒体时输入被禁用。断言要能区分"发不出去"与"通道没开"这两种原因。
-         The composer is disabled when nothing is on the uplink. Assertions must be able to
-         tell "cannot send" apart from "the channel is not open". */
+      /* 无上行媒体或通道未开时输入被禁用。断言要能区分两种原因，说明文案就是凭据。
+         The composer is disabled when nothing is on the uplink or the channel is not open.
+         Assertions must be able to tell the two reasons apart, and the note text is the
+         evidence. */
       inputDisabled: chatInput.disabled,
       sendDisabled: btnChatSend.disabled,
       blockedNote: chatBlocked.hidden ? '' : chatBlocked.textContent,
     };
+  };
+
+  /* 测试钩子：把通道开闭拨到指定位。沙箱里 ICE 连不完，通道停在 connecting，
+     onopen/onclose 不会自己发生；这里调的是回调共用的同一个函数，让浏览器套件能把
+     聊天入口摆到「通道已开」或「通道已断」再断言。
+     Test hook: flip the channel to open or closed. ICE cannot complete in the sandbox, so
+     the channel stays in connecting and onopen/onclose never fire on their own; this calls
+     the same function the handlers share, letting the browser suite place the chat entry in
+     "channel open" or "channel dropped" before asserting. */
+  window.__sfuTestSetChatChannelOpen = function (open) {
+    if (session && session.chatChannel) setChatChannelOpen(session.chatChannel, open);
   };
 
   /* 测试钩子：已经发出的协议帧数（不含 ping）。 */
@@ -2722,7 +2778,18 @@
       if (kind === 'chat') receiveChat(event.data);
       else if (kind === 'state') receiveState(event.data);
     };
-    chatChannel.onopen = function () { sendSelfState(); };
+    /* 通道打开：聊天入口恢复可用，自报状态照常补一份。 */
+    /* The channel opens: the chat entry becomes usable again, and the self-state goes out
+       as before. */
+    chatChannel.onopen = function () {
+      setChatChannelOpen(chatChannel, true);
+      sendSelfState();
+    };
+    /* 关闭与出错都算「通道没了」：入口复禁，原因写在 composer 上方。 */
+    /* Close and error both mean "the channel is gone": the entry disables again, with the
+       reason above the composer. */
+    chatChannel.onclose = function () { setChatChannelOpen(chatChannel, false); };
+    chatChannel.onerror = function () { setChatChannelOpen(chatChannel, false); };
     session.chatChannel = chatChannel;
 
     var media = await captureLocalMedia();
@@ -4259,6 +4326,10 @@
                    The chat channel. There is exactly one for the whole meeting; see
                    startMeeting. */
                 chatChannel: null,
+                /* 通道开没开，由 onopen/onclose/onerror 翻转；没开时聊天入口禁用。
+                   Whether the channel is open, flipped by onopen/onclose/onerror; while it
+                   is not, the chat entry stays disabled. */
+                chatChannelOpen: false,
                 /* 远端音频分析节点，键是 seat_id。整场会议共用一个 AudioContext。
                    Remote audio analysis nodes keyed by seat_id. One AudioContext for the whole
                    meeting. */

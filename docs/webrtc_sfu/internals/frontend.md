@@ -136,7 +136,9 @@ Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 
 
 收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文用 `textContent` 写入，不用 `innerHTML`。
 
-入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webrtc_sfu/js/client.js:2748`
+入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webrtc_sfu/js/client.js:2843`
+
+通道状态是第二重门：`session.chatChannelOpen` 随 `onopen` 置开、`onclose` 与 `onerror` 置关，没开时输入与发送禁用，composer 上方写「聊天通道尚未建立或已断开」。与上面的闩同时满足才可发送；两个原因都在时，无上行媒体的说明优先。发送瞬间的通道 toast 兜底保留，防的是可用性刷新与点击之间的空档。`www/webrtc_sfu/js/client.js:2784`
 
 Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
