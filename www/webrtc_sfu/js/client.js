@@ -2546,6 +2546,20 @@
     }
   };
 
+  /* 测试钩子：把一帧信令喂给真实的分发函数。存在的理由：还没入会时收到 error 帧
+     这件事在真实服务上造不出来——入会前的失败回的是 join_reject，不是 error——
+     而这条处置不能悄悄变。喂进来的帧必须保持服务端写出 error 帧的原样形状。
+     A test hook that feeds one frame to the real dispatcher. It exists because
+     "an error frame arrives before admission" cannot be produced against the
+     real service — a pre-admission failure answers join_reject, never error —
+     yet that disposition must not silently change. What is fed in must keep
+     the exact frame shape the server writes for an error. */
+  window.__sfuTestSignal = function (msg) {
+    if (!session) return false;
+    handleSignal(msg, null);
+    return true;
+  };
+
   /* 测试钩子：直接把一条流当成某个 mid 的下行流。存在的理由是「resolved 由真变假时
      必须清掉画面」这条断言要先有画面才能观察，而在 ICE 建不起来的环境里真实下行流永远
      不会出现。断言的对象是占位的取舍，不是包从哪来。
@@ -4356,11 +4370,29 @@
         break;
 
       case 'error':
-        /* 已经在会里的失败（转让被拒）不要写进入会屏。入会屏是藏着的。 */
-        /* A failure once the meeting has started (a rejected transfer) must not write
-           onto the join screen. That screen is hidden. */
-        if (session.joined) showToast(rejectText(msg.code, msg.reason));
-        else setStatus(rejectText(msg.code, msg.reason), false);
+        /* 三种处境三种处置。已入会但协商未完成时，这帧意味着服务端已经拒了这次入会
+           ——协商报文被拒或媒体面入会失败都只回这一帧、连接还开着——停在「正在进入
+           会议…」遮罩后面就是把人困住，直接回入会屏，原因写进状态行，按钮随之
+           复位，改完就能再试。协商完成后还在会里，error 是会中的普通失败（比如
+           转让被拒），toast 就够：入会屏是藏着的，不能把人踢出会议。还没入会时
+           用户本来就看着入会屏，写状态行即可。
+           Three situations, three dispositions. Admitted but not yet negotiated, the
+           frame means the server has already refused this join — a rejected offer and
+           a failed media-plane join both answer with this one frame while the socket
+           stays open — and waiting behind the "entering the meeting…" overlay just
+           traps the user: return to the join screen, put the reason on the status
+           line, and the button resets so the input can be fixed and the join
+           retried. Once negotiation is done, an error is an ordinary in-meeting
+           failure (a rejected transfer, say) and a toast is enough: the join screen
+           is hidden, and nobody gets evicted over it. Before admission the user is
+           looking at the join screen anyway, so the status line is the place. */
+        if (!session.joined) {
+          setStatus(rejectText(msg.code, msg.reason), false);
+        } else if (!session.negotiated) {
+          leaveMeeting(rejectText(msg.code, msg.reason));
+        } else {
+          showToast(rejectText(msg.code, msg.reason));
+        }
         break;
 
       case 'pong':

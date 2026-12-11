@@ -456,7 +456,149 @@ async def test_no_media_permission_still_joins(page, stack):
     print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
 
 
-async def join_as(page, stack, user_id):
+async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack):
+    """协商被拒（error 帧）必须把人带回入会屏，并写出原因。
+
+    触发走真实链路：把发出去的 offer 换成没有 m 行的 SDP，信令服务的 lint 会回一帧
+    BAD_LAYOUT 的 error 且连接保持打开——这正是生产里「已入会但未协商完成」收到
+    error 的形状（offer 被拒、媒体面入会失败都只回这一帧）。唯一伪造的是 SDP 本身，
+    它代表「服务端不收这次协商」。
+
+    An error frame answering the offer must return the user to the join screen
+    with the reason. The trigger is real end to end: the outgoing offer is
+    replaced with an SDP that has no m-lines, and the signaling service's lint
+    answers one BAD_LAYOUT error frame while the socket stays open — exactly
+    the production shape of "admitted but not yet negotiated, an error
+    arrives" (a rejected offer and a failed media-plane join both answer with
+    this one frame). The only fabrication is the SDP itself, standing in for
+    "the server refuses this negotiation".
+    """
+    room = "e2e-err-esc"
+    user = USER_ID + "-esc"
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+
+    # 补丁只改 offer 这一帧；join、ping、leave 原样发出。原始 send 留下来以便复原，
+    # 复原后的那次重新入会必须真的成功——「按钮复位、可以再试」要钉到底。
+    # The patch rewrites only the offer frame; join, ping and leave pass through
+    # untouched. The original send is kept so the corruption can be undone, and
+    # the rejoin after undoing it must succeed for real — "the button resets
+    # and a retry works" gets pinned end to end.
+    await page.evaluate("""() => {
+      const original = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'offer') {
+            frame.sdp = 'v=0\\r\\n';
+            data = JSON.stringify(frame);
+          }
+        } catch (err) { /* 不是 JSON 就原样发 */
+          /* Not JSON: it goes out unchanged. */ }
+        return original.call(this, data);
+      };
+      window.__sfuRestoreSend = () => { WebSocket.prototype.send = original; };
+    }""")
+    await fill_join_form(page, room, user, ROOM_PASSWORD)
+    await page.click("#join-submit")
+
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # error 帧回来后必须回入会屏，而不是停在「正在进入会议…」遮罩后面只剩一条 6 秒的
+    # toast。等待从会议屏可见之后才开始，否则「入会屏本来就可见」会让等待立即通过。
+    # After the error frame the page must come back to the join screen, not stay
+    # behind the "entering…" overlay with only a 6-second toast. The wait starts
+    # only after the meeting screen is up, or "the join screen is already
+    # visible" would satisfy it immediately.
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=20000)
+
+    status = await page.text_content("#join-status")
+    assert "协商报文不合规" in status, \
+        "expected the lint rejection on the status line, got %r" % status
+    assert await page.is_hidden("#meeting-screen"), \
+        "an offer-rejected join must not keep the meeting screen up"
+    assert await page.is_visible("#join-screen"), \
+        "an offer-rejected join must land back on the join screen"
+
+    # 复位指按钮重新听表单的，而不是停在提交时的忙碌态。离开路径清掉口令（与手动
+    # 点顶栏离开一致），所以此刻按钮因口令为空而禁用；补上口令它必须立刻可点，
+    # 这就是「改完就能再试」。
+    # "Reset" means the button listens to the form again rather than staying in
+    # the submit-busy state. The departure path clears the token (same as the
+    # top-bar leave button), so at this moment the button is disabled because
+    # the token is empty; refilling it must make the button clickable at once —
+    # that is "fix the input and retry".
+    state = await page.evaluate("""() => ({
+      room: document.querySelector('#join-room').value,
+      token: document.querySelector('#join-token').value,
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert state["room"] == room and state["token"] == "", \
+        "the departure path keeps the room name and clears the token: %r" % state
+    assert state["submit"] is True, \
+        "with the token empty the button sits at its revalidate state: %r" % state
+    await page.fill("#join-token", ROOM_PASSWORD)
+    enabled = await page.evaluate(
+        "() => !document.querySelector('#join-submit').disabled")
+    assert enabled, "refilling the token must re-enable the join button"
+
+    await page.evaluate("() => window.__sfuRestoreSend()")
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # 计数是整页累计的：被拒的那次 offer 也加过一，所以重试成功后停在 2。恰好多一
+    # 次也顺带证明重试没有偷偷多协商。
+    # The counter is per page: the rejected offer already added one, so a
+    # successful retry lands on 2. Exactly one more also proves the retry did
+    # not quietly renegotiate twice.
+    await page.wait_for_function("() => window.__sfuNegotiationCount === 2", timeout=30000)
+    print("ok an offer-rejected error frame returns to the join screen and a retry joins",
+          flush=True)
+
+
+async def test_error_frame_before_admission_writes_status(page, stack):
+    """还没入会时收到 error 只写状态行：不退会、不弹 toast、按钮不复位。
+
+    这个处境在真实服务上造不出来——入会前的失败回的是 join_reject，不是 error。
+    所以把 getUserMedia 换成永不 settle 的承诺，让 startMeeting 停在翻转
+    joined 之前，再按服务端写出 error 帧的原样形状经页面测试钩子喂一帧。
+
+    An error before admission only writes the join screen's status line: no
+    eviction, no toast, no button reset. This state cannot be produced against
+    the real service — a pre-admission failure answers join_reject, never
+    error — so getUserMedia is swapped for a promise that never settles,
+    startMeeting parks before it flips joined, and one frame in the exact
+    shape the server writes is fed through the page's test hook.
+    """
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => new Promise(() => {});")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-err-stuck", USER_ID + "-stuck", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+
+    await page.wait_for_function("() => !!window.__sfuTestSignal", timeout=10000)
+    await page.evaluate(
+        "() => window.__sfuTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
+
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      toast: (() => { const t = document.querySelector('#meeting-toast');
+                     return t && !t.hidden ? t.textContent : ''; })(),
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert state["status"] == "房间口令不正确", \
+        "a pre-admission error belongs on the status line: %r" % state
+    assert state["meeting"] is True and state["join"] is False, \
+        "a pre-admission error must not move any screen: %r" % state
+    assert state["toast"] == "", "no toast on this path: %r" % state
+    assert state["submit"] is True, \
+        "nothing re-enables the submit button on this path: %r" % state
+    print("ok a pre-admission error writes the status line only", flush=True)
+
+
+async def join_as(page, stack, user_id, room_id=ROOM_ID):
     """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
 
     The meeting screen unhides as soon as join_accept arrives, before startMeeting has
@@ -467,7 +609,7 @@ async def join_as(page, stack, user_id):
     """
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
-    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await fill_join_form(page, room_id, user_id, ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     # The offer is the last thing startMeeting does before waiting for the answer, so
@@ -491,7 +633,7 @@ async def await_first_layout(page):
         timeout=10000)
 
 
-async def join_without_media(page, stack, user_id):
+async def join_without_media(page, stack, user_id, room_id=ROOM_ID):
     """Join with no camera and no microphone, so nothing is on the uplink.
 
     The page must be told before it loads: captureLocalMedia runs during startMeeting, so
@@ -515,7 +657,7 @@ async def join_without_media(page, stack, user_id):
     """)
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
-    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await fill_join_form(page, room_id, user_id, ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
@@ -629,6 +771,75 @@ async def test_departure_removes_tile(page, stack, context, browser):
     tiles = await seat_tiles(page)
     assert tiles == {}, "expected no remote tiles after departure, got %r" % (tiles,)
     print("ok departure removes the tile", flush=True)
+
+
+async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, context, browser):
+    """协商完成后的 error 是会中失败：toast 提示，不退会。
+
+    走真实触发：Host 给只听成员点录制，信令服务回一帧 RECORDING_GATE 的 error。
+    断言 toast 有对应文案、会议屏还在、入会屏的状态行没被写、协商次数没涨。
+    独立房间名保证本用例的第一人是 Host，不依赖共享房间在上一用例后的清理时序。
+
+    An error once negotiation is done is an in-meeting failure: a toast, not an
+    eviction. Real trigger: the Host records a listen-only member and the
+    signaling service answers a RECORDING_GATE error frame. The toast must carry
+    the text, the meeting screen must stay, the join screen's status line must
+    stay untouched, and the negotiation count must not grow. A private room
+    name makes this test's first joiner the Host, independent of how fast the
+    shared room was cleaned up after the previous test.
+    """
+    room = "e2e-err-ng"
+    await join_as(page, stack, USER_ID + "-ng1", room)
+
+    other_ctx = await browser.new_context()
+    try:
+        other = await other_ctx.new_page()
+        await join_without_media(other, stack, USER_ID + "-ng2", room)
+
+        await page.wait_for_function(
+            "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
+            timeout=20000)
+
+        clicked = await page.evaluate("""(name) => {
+          const tile = [...document.querySelectorAll('.tile[data-seat-id]')].find(
+            el => (el.querySelector('.tile-name') || {}).textContent === name);
+          if (!tile) return { ok: false };
+          const rail = tile.querySelector('.tile-rail');
+          if (rail) rail.hidden = false;
+          const btn = tile.querySelector('.tile-record');
+          btn.click();
+          return { ok: true, userId: btn.dataset.userId };
+        }""", USER_ID + "-ng2")
+        assert clicked.get("ok"), "failed to click 录制 on the listen-only member"
+        assert clicked["userId"] == USER_ID + "-ng2", clicked
+
+        await page.wait_for_function(
+            "() => { const t = document.querySelector('#meeting-toast');"
+            "    return !!(t && !t.hidden && t.textContent.includes('对方座位未就绪')); }",
+            timeout=10000)
+
+        state = await page.evaluate("""() => ({
+          meeting: !document.querySelector('#meeting-screen').hidden,
+          join: !document.querySelector('#join-screen').hidden,
+          status: document.querySelector('#join-status').textContent,
+          negotiations: window.__sfuNegotiationCount,
+        })""")
+        assert state["meeting"] is True, \
+            "a negotiated error must not evict anyone: %r" % state
+        assert state["join"] is False, \
+            "the join screen must stay hidden: %r" % state
+        # 状态行可以留着入会时的旧文案，但会中的 error 文案绝不能写到那里：
+        # 入会屏是藏着的，写了没人看得见，还顶掉了真正的 toast。
+        # The status line may still carry the stale text from the join submit,
+        # but the in-meeting error text must never land there: the join screen
+        # is hidden, so writing there hides the reason instead of showing it.
+        assert "对方座位未就绪" not in state["status"], \
+            "an in-meeting error must not write the hidden join screen: %r" % state
+        assert state["negotiations"] == 1, \
+            "an in-meeting error must not renegotiate: %r" % state
+        print("ok a negotiated error stays a toast inside the meeting", flush=True)
+    finally:
+        await other_ctx.close()
 
 
 async def test_repeated_seat_update_is_idempotent(page, stack):
@@ -2754,8 +2965,11 @@ async def run(media_binary, signaling_binary, headless):
                         test_host_record_hooks,
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,
+                        test_error_frame_before_negotiation_returns_to_join_screen,
+                        test_error_frame_before_admission_writes_status,
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
+                        test_error_frame_after_negotiation_keeps_the_meeting,
                         test_repeated_seat_update_is_idempotent,
                         test_resolution_flip_toggles_placeholder,
                         test_resolved_without_video_keeps_placeholder,

@@ -24,7 +24,7 @@
 
 地址栏只读 `room` 和 `token`，用来预填表单。页面不会因此自动入会。
 
-连接地址是 `ws://<location.host>/ws`，HTTPS 页面用 `wss://`。路径上没有查询串。`www/webrtc_sfu/js/client.js:4164`
+连接地址是 `ws://<location.host>/ws`，HTTPS 页面用 `wss://`。路径上没有查询串。`www/webrtc_sfu/js/client.js:4178`
 
 套接字一打开就发送这一帧。
 
@@ -32,19 +32,21 @@
 {"method":"join","room_id":"<room>","user_id":"<user>","token":"<token>"}
 ```
 
-`www/webrtc_sfu/js/client.js:4263`
+`www/webrtc_sfu/js/client.js:4277`
 
 10 秒内没有 `join_accept`，页面提示超时并拆掉这次会话。`CONNECT_TIMEOUT_MS` 是 `10000`。`www/webrtc_sfu/js/client.js:48`
 
 协商完成后套接字再断开，页面回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会在会中自动重连。
 
-`join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webrtc_sfu/js/client.js:4414`
+`error` 帧按处境分三处去。已入会但协商未完成时（offer 被拒、媒体面入会失败都只回这一帧、连接不关），页面直接回入会屏，原因经 `rejectText` 写成状态行，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 提示，不退会。还没入会的 `error` 写状态行。`www/webrtc_sfu/js/client.js:4372`
+
+`join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webrtc_sfu/js/client.js:4446`
 
 邀请链接是当前页去掉原有查询串之后，只带 `room` 和 `token`。
 
 ## 一次协商定到散会
 
-`startMeeting` 只建一条 `RTCPeerConnection`，`iceServers` 来自 `join_accept.ice_servers`。此后换座、静音、关摄像头、换分辨率都不再产生 SDP。`www/webrtc_sfu/js/client.js:2662`
+`startMeeting` 只建一条 `RTCPeerConnection`，`iceServers` 来自 `join_accept.ice_servers`。此后换座、静音、关摄像头、换分辨率都不再产生 SDP。`www/webrtc_sfu/js/client.js:2676`
 
 顺序固定为下面五步。
 
@@ -60,7 +62,7 @@
 
 ## seat_update 画 Tile
 
-没有名为 `layout` 的信令帧。`join_accept.layout.mids` 只用来建 transceiver。画面由 `seat_update` 驱动。`www/webrtc_sfu/js/client.js:4342`
+没有名为 `layout` 的信令帧。`join_accept.layout.mids` 只用来建 transceiver。画面由 `seat_update` 驱动。`www/webrtc_sfu/js/client.js:4356`
 
 `seat_update` 是除你以外的整房快照，不是增量。处理时做三件事。
 
@@ -68,11 +70,11 @@
 - `recording_user_id` 缺省表示没在录。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
-Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webrtc_sfu/js/client.js:3330`
+Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webrtc_sfu/js/client.js:3344`
 
-`paintTile` 决定出画面还是占位。视频轨在、且该 Occupant 不在 `session.videoMuted` 里，才出画面。否则出首字母。`resolved` 为 false 且对方没有报告关摄像头时，提示「接入中」。已经 resolved 但还没有画面时，提示「等待画面」。`www/webrtc_sfu/js/client.js:3197`
+`paintTile` 决定出画面还是占位。视频轨在、且该 Occupant 不在 `session.videoMuted` 里，才出画面。否则出首字母。`resolved` 为 false 且对方没有报告关摄像头时，提示「接入中」。已经 resolved 但还没有画面时，提示「等待画面」。`www/webrtc_sfu/js/client.js:3211`
 
-`ontrack` 进 `bindRemoteTrack`。每个 `mid` 只保存 `new MediaStream([event.track])`。BUNDLE 下多次 `ontrack` 常常共用同一个 `event.streams[0]`。若把整袋存下来，多个 Tile 会播同一条轨，Host-muted 的黑画布会把旁边的窗一起涂黑。空座位也会 `ontrack`，但不会因此创建 Tile。`www/webrtc_sfu/js/client.js:3070`
+`ontrack` 进 `bindRemoteTrack`。每个 `mid` 只保存 `new MediaStream([event.track])`。BUNDLE 下多次 `ontrack` 常常共用同一个 `event.streams[0]`。若把整袋存下来，多个 Tile 会播同一条轨，Host-muted 的黑画布会把旁边的窗一起涂黑。空座位也会 `ontrack`，但不会因此创建 Tile。`www/webrtc_sfu/js/client.js:3084`
 
 本地预览是 `.tile.mirrored`，`data-mid="local"`，`<video>` 始终 `muted`。名字后缀是「（本地预览）」。
 
@@ -82,7 +84,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 ## 视图是本地 Pin
 
-`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webrtc_sfu/js/client.js:3836`
+`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webrtc_sfu/js/client.js:3850`
 
 可见 Tile 的数量决定视图。
 
@@ -115,7 +117,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 每次麦或摄像头变化，以及入会当时，`sendSelfState` 发两份相同的开关。DataChannel 帧是 `{ "kind": "state", "audio_muted", "video_muted" }`。WebSocket 帧是 `{ "method": "publish_state", "audio_muted", "video_muted" }`，且只在已经 `joined` 之后发。信令进程读不到 DataChannel，录制门闩读的是 WebSocket 这一份。`www/webrtc_sfu/js/client.js:1287`
 
-Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webrtc_sfu/js/client.js:3663` 收到的帧若 `user_id` 不是你，直接忽略。`www/webrtc_sfu/js/client.js:4370`
+Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webrtc_sfu/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webrtc_sfu/js/client.js:4402`
 
 `applyHostMute` 把上行换成静音或黑帧，并关掉对应的底栏状态。音频是增益为 0 的振荡器。视频是 160×90 的画布，每 200ms 重画，`captureStream(5)`。提示「Host 已禁止你的麦克风」或摄像头，5 秒后消失。关掉提示不会把设备打开。`www/webrtc_sfu/js/client.js:1951`
 
@@ -123,7 +125,7 @@ Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 
 
 你自己那条 Host 轨不发送 `host_mute`。它在本地调用 `applyHostMute`。Host-muted 期间切换设备，不得把真实麦克风或摄像头重新发出去。
 
-`captureLocalMedia` 还没返回时若已收到 `host_mute`，`startMeeting` 在装上轨之后再执行一次 `publishHostMuteTracks`，避免入会把禁止冲掉。`www/webrtc_sfu/js/client.js:2777`
+`captureLocalMedia` 还没返回时若已收到 `host_mute`，`startMeeting` 在装上轨之后再执行一次 `publishHostMuteTracks`，避免入会把禁止冲掉。`www/webrtc_sfu/js/client.js:2791`
 
 ## 聊天走这条 DataChannel
 
@@ -133,7 +135,7 @@ Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 
 
 收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文用 `textContent` 写入，不用 `innerHTML`。
 
-入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webrtc_sfu/js/client.js:2734`
+入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webrtc_sfu/js/client.js:2748`
 
 Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
@@ -143,13 +145,13 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 ## Host 录一路上行
 
-只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id`。已经有一路录制时，其他录制按钮禁用，点击不会改目标。非 Host 的轨保持 `hidden`。`www/webrtc_sfu/js/client.js:2946`
+只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id`。已经有一路录制时，其他录制按钮禁用，点击不会改目标。非 Host 的轨保持 `hidden`。`www/webrtc_sfu/js/client.js:2960`
 
 录制进行中，`#recording-capsule` 显示「正在录制 {userId}」。
 
-停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」。这个文件是该 Member 的上行，不是混好的会议室画面。界面只写归属者，这句话留在文档里。`www/webrtc_sfu/js/client.js:3018`
+停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」。这个文件是该 Member 的上行，不是混好的会议室画面。界面只写归属者，这句话留在文档里。`www/webrtc_sfu/js/client.js:3032`
 
-`safeRecordURL` 只接受以 `/record/` 开头的字符串。含有 `?`、`#`、`\`、`..`、`secret`、`file_path` 或 `downloadRoot` 的地址被丢掉，视频和下载链接都不会装上。下载文件名优先用 `file.name`。名字里有斜杠或 `secret` 时，下载名用 `uplink.mp4`。`www/webrtc_sfu/js/client.js:3003`
+`safeRecordURL` 只接受以 `/record/` 开头的字符串。含有 `?`、`#`、`\`、`..`、`secret`、`file_path` 或 `downloadRoot` 的地址被丢掉，视频和下载链接都不会装上。下载文件名优先用 `file.name`。名字里有斜杠或 `secret` 时，下载名用 `uplink.mp4`。`www/webrtc_sfu/js/client.js:3017`
 
 Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开」，并且不发 `leave`。`pagehide` 同样不发 `leave`，让套接字断开后下一位 Host 还能停止录制。服务器若回 `LEAVE_BLOCKED`，文案相同。
 
