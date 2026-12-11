@@ -14,12 +14,25 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
-// session is one WebSocket connection. It holds at most one membership; the
-// session's own read loop is the only writer, and leaving frees the Seat
-// eagerly.
+// session 是一条 WebSocket 连接，最多持有一个 Membership。读循环是身份字段的
+// 常驻写者，但不是唯一写者：takeover 会从另一条连接的 goroutine 切换旧连接的
+// 这些字段，所以每次读写都在 mu 之下进行。离开会立刻放掉 Seat。
+// session is one WebSocket connection holding at most one membership. The read
+// loop is the identity fields' resident writer, but not the only one: a
+// takeover switches the displaced connection's fields from another
+// connection's goroutine, so every access goes through mu. Leaving frees the
+// Seat eagerly.
 type session struct {
 	conn *websocket.Conn
 	srv  *server
+
+	// mu 保护身份字段（joined、negotiated、takeover、deposed、roomID、
+	// userID）。锁序是先拿这把锁、再进 sessions 注册表或房间注册表；没有
+	// 反向拿锁的路径。媒体面的 HTTP 调用永远不在这把锁里。
+	// mu guards the identity fields. Lock order is this lock first, then the
+	// sessions registry or the room registry; no path takes them in the
+	// reverse order. Media-plane HTTP calls never happen under it.
+	mu sync.Mutex
 
 	// writeMu serializes writes to the connection: the leave fan-out sends
 	// seat_update frames from the departing Member's goroutine while each
@@ -39,6 +52,29 @@ type session struct {
 	takeover bool
 	roomID   string
 	userID   string
+	// deposed 标记这条连接已被同一 user_id 的新连接顶掉：它随后的 leave 不再
+	// 放座位，在飞的 offer 回滚自己刚建的传输，而不是把凭据写回 Member。
+	// deposed marks a session displaced by a newer connection with the same
+	// user_id: a later leave must not free the Seat, and an in-flight offer
+	// rolls back its freshly negotiated transport instead of committing the
+	// credentials.
+	deposed bool
+}
+
+// joinedNow 报告这条连接当前是否持有 Membership，读取走锁。
+// joinedNow reports whether this connection currently holds a membership.
+func (s *session) joinedNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.joined
+}
+
+// takeoverNow 报告这条连接是否带着接管标记，读取走锁。
+// takeoverNow reports whether this connection carries the takeover mark.
+func (s *session) takeoverNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.takeover
 }
 
 func (s *session) run() {
@@ -64,9 +100,11 @@ func (s *session) cleanup() {
 	// connection set does not return while delete_webrtc is still in flight.
 	defer s.srv.untrack(s)
 	remote := s.conn.RemoteAddr().String()
+	s.mu.Lock()
 	roomID, userID := s.roomID, s.userID
+	s.mu.Unlock()
 	s.leave()
-	s.srv.unregisterSession(s.roomID, s.userID, s)
+	s.srv.unregisterSession(roomID, userID, s)
 	s.outbox.close()
 	s.conn.Close()
 	logger.Infof("ws closed %s room %s user %s", remote, roomID, userID)
@@ -106,7 +144,7 @@ func (s *session) handle(payload []byte) {
 }
 
 func (s *session) handleJoin(msg protocol.ClientMessage) {
-	if s.joined {
+	if s.joinedNow() {
 		logger.Infof("join rejected %s/%s: connection has already joined a room", s.roomID, s.userID)
 		s.writeJSON(protocol.JoinReject{Header: protocol.Header{Method: protocol.MethodJoinReject, TransactionID: msg.TransactionID},
 			Code:   protocol.ErrCodeInvalidArgument,
@@ -148,9 +186,11 @@ func (s *session) rejectJoin(msg protocol.ClientMessage, err error) {
 // join_accept. Both the fresh-join and takeover paths end here, so the two
 // cannot drift in what the client is told.
 func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout.Layout) {
+	s.mu.Lock()
 	s.joined = true
 	s.roomID = roomID
 	s.userID = msg.UserID
+	s.mu.Unlock()
 	s.srv.registerSession(roomID, msg.UserID, s)
 	logger.Infof("%s accepted %s/%s", s.eventKind(), roomID, msg.UserID)
 	s.writeJSON(protocol.JoinAccept{Header: protocol.Header{Method: protocol.MethodJoinAccept, TransactionID: msg.TransactionID},
@@ -166,7 +206,9 @@ func (s *session) handleLeave() {
 	// so the client can show a tip and stay. A dropped socket does not come
 	// through here: cleanup calls leave, the Seat is freed, and Host passes
 	// to the next Member, who can still stop a recording of someone else.
-	if s.joined && s.srv.rooms.RecordingBlocksLeave(s.roomID, s.userID) {
+	// A takeover displaces this connection without going through here, and
+	// leave() is what notices it.
+	if s.joinedNow() && s.srv.rooms.RecordingBlocksLeave(s.roomID, s.userID) {
 		s.sendError("", protocol.ErrCodeLeaveBlocked, "stop recording before leaving")
 		return
 	}

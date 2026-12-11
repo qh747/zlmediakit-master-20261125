@@ -64,6 +64,16 @@ type Plane struct {
 	// at the deadline. Close it before the test returns so the handler exits.
 	HoldDelete <-chan struct{}
 
+	// HoldNegotiate 不为 nil 时，negotiate 处理器记完请求就停在该通道上，直到
+	// 通道关闭。takeover 交错测试用它把一条 offer 按在媒体面里，等另一条连接
+	// 完成接管后再放行。测试返回前必须关闭通道，让处理器退出。
+	// HoldNegotiate, when non-nil, blocks the negotiate handler after the
+	// request is recorded, until the channel is closed. Takeover-interleave
+	// tests use it to hold one session's offer inside the media plane while
+	// another connection takes over. Close it before the test returns so the
+	// handler exits.
+	HoldNegotiate <-chan struct{}
+
 	// getServerConfig knobs, all string values like the media plane's.
 	IcePort    string // default "0" (ICE disabled)
 	ExternIP   string
@@ -98,6 +108,7 @@ type JoinHookCall struct {
 	Consulted bool
 	Allowed   bool
 }
+
 // Request is one recorded media-plane call. Query is the parsed query string,
 // which is what proves URL-escaped ids and tokens round-trip.
 type Request struct {
@@ -144,6 +155,14 @@ func (f *Plane) SetAlreadyPublishing(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.AlreadyPublishingTimes = n
+}
+
+// SetHoldNegotiate 在 fake 自己的锁下装上或撤掉 negotiate 的闸门。
+// SetHoldNegotiate arms or clears the negotiate hold under the fake's lock.
+func (f *Plane) SetHoldNegotiate(hold <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.HoldNegotiate = hold
 }
 
 // HookState returns a copy of the recorded join-hook consultation.
@@ -312,6 +331,12 @@ func (f *Plane) fireJoinHook(app, stream string) (allow bool, reason string) {
 
 func (f *Plane) handleNegotiate(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
+	f.mu.Lock()
+	hold := f.HoldNegotiate
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	if f.HookBaseURL != "" {
 		app, stream := req.Query.Get("app"), req.Query.Get("stream")
 		if f.HookStreamOverride != "" {

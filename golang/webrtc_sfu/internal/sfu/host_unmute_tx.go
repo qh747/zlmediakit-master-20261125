@@ -16,7 +16,7 @@ import (
 // called — the restore rides the same uplink the mute replaced, so the
 // target's own dock remains the other way to lift a mute.
 func (s *session) handleHostUnmute(msg protocol.ClientMessage) {
-	if !s.joined {
+	if !s.joinedNow() {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}

@@ -10,7 +10,7 @@ import (
 // about itself. Success is the room snapshot every Member then receives;
 // failure is an error on this connection and nobody else's view changes.
 func (s *session) handleTransferHost(msg protocol.ClientMessage) {
-	if !s.joined {
+	if !s.joinedNow() {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}

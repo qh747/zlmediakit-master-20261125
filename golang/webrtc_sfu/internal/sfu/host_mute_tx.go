@@ -14,7 +14,7 @@ import (
 // not told here. Clearing the mute is the target's own dock, so a frame that
 // names no track is a bad request, not an unmute.
 func (s *session) handleHostMute(msg protocol.ClientMessage) {
-	if !s.joined {
+	if !s.joinedNow() {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}

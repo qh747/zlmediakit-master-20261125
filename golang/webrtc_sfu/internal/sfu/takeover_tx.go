@@ -42,15 +42,59 @@ const (
 	takeoverRetryBudget = 2 * time.Second
 )
 
-// adoptTakeover runs the takeover transaction for a reconnecting Member.
-// Order is the contract: the Seat declaration is kept while the previous
-// transport's credentials are taken away (Registry.Depose), the displaced
-// session is disconnected, the transport is destroyed, and only then does the
-// Member negotiate again — on the Seat the Room never released. That ordering
-// is what keeps the media plane from seeing a destroy race a fresh negotiate
-// for the same stream.
+// adoptTakeover 跑重连 Member 的接管事务。顺序就是契约：座位声明保持不动，
+// 旧传输的凭据被没收（Registry.Depose），旧连接在同一临界区里被标记 deposed
+// 并断开，旧传输随后销毁，Member 才在自己的座位上重新协商——这个座位从未被放
+// 开。旧连接自己的读循环与这里并发时（在飞的 leave 或 offer），它要么在临界区
+// 之前整体完成（Depose 找不到 Member，接管退回全新入会），要么在落点见到
+// deposed 提前终止；媒体面也因此不会看到同一流上一场销毁和新协商的交错。
+//
+// adoptTakeover runs the takeover transaction for a reconnecting Member. Order
+// is the contract: the Seat declaration is kept, the previous transport's
+// credentials are taken away (Registry.Depose), the displaced session is marked
+// deposed and disconnected inside the same critical section, the transport is
+// destroyed, and only then does the Member negotiate again — on the Seat the
+// Room never released. When the old connection's own read loop runs
+// concurrently (a leave or an offer in flight), it either completes before the
+// critical section (Depose then finds no Member and the takeover falls back to
+// a fresh join) or sees deposed at its next step and stops; the media plane
+// likewise never sees a destroy race a fresh negotiate for the same stream.
 func (s *session) adoptTakeover(msg protocol.ClientMessage) {
-	transportID, token, ok := s.srv.rooms.Depose(msg.RoomID, msg.UserID)
+	prior := s.srv.sessionFor(msg.RoomID, msg.UserID)
+	var transportID, token string
+	var ok bool
+	if prior == nil {
+		// 旧连接已经不在（它自己走完了清理）：要没收的只剩注册表里的传输凭据。
+		// No prior connection is around (it finished its own cleanup): the
+		// only thing left to take is the transport credentials in the registry.
+		transportID, token, ok = s.srv.rooms.Depose(msg.RoomID, msg.UserID)
+	} else {
+		// Depose 与旧连接的字段切换在旧连接锁的同一临界区里完成：旧连接的
+		// leave / 在飞 offer 与这里互斥，插不进「凭据已没收、字段还没切换」
+		// 的中间态。切换之前完成的 leave 会让 Depose 找不到 Member、接管退回
+		// 全新入会；之后的 leave 与 offer 见到 deposed 各自提前终止。
+		// Depose and the displaced connection's field switch share one
+		// critical section on that connection's lock: its leave or in-flight
+		// offer cannot slip into the middle state of credentials taken but
+		// fields not yet switched. A leave completing before the switch makes
+		// Depose find no Member, turning the takeover into a fresh join; a
+		// leave or offer after it sees deposed and stops on its own.
+		prior.mu.Lock()
+		transportID, token, ok = s.srv.rooms.Depose(msg.RoomID, msg.UserID)
+		if ok {
+			prior.joined = false
+			prior.negotiated = false
+			prior.deposed = true
+			s.srv.unregisterSession(msg.RoomID, msg.UserID, prior)
+		}
+		prior.mu.Unlock()
+		// 关闭放在临界区外：旧连接的清理会先拿锁看到 deposed，先后无关紧要。
+		// The close sits outside the critical section: the prior's cleanup
+		// takes the lock first and sees deposed, so the order does not matter.
+		if ok {
+			prior.conn.Close()
+		}
+	}
 	if !ok {
 		// The Room forgot the Member (a restart hook, or the last other
 		// Member leaving): fall back to a fresh join rather than answering
@@ -62,16 +106,6 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 		}
 		s.acceptJoin(msg, roomID, l)
 		return
-	}
-
-	// The displaced session must stop being the delivery target and must not
-	// run a second delete: its transport credentials are already cleared in
-	// the registry, and its leave would free the Seat this takeover keeps.
-	if prior := s.srv.sessionFor(msg.RoomID, msg.UserID); prior != nil {
-		prior.joined = false
-		prior.negotiated = false
-		s.srv.unregisterSession(msg.RoomID, msg.UserID, prior)
-		prior.conn.Close()
 	}
 
 	if transportID != "" {
@@ -87,7 +121,9 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 			Reason: fmt.Sprintf("room %q is gone during takeover", msg.RoomID)})
 		return
 	}
+	s.mu.Lock()
 	s.takeover = true
+	s.mu.Unlock()
 	s.acceptJoin(msg, msg.RoomID, layout.Build(s.srv.rooms.MaxPeers(), seat))
 }
 

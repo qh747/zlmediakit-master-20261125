@@ -20,7 +20,7 @@
 
 ## join
 
-`handleJoin` 在 offer 之前就把 Member 放进房间。`internal/sfu/signaling.go:108`
+`handleJoin` 在 offer 之前就把 Member 放进房间。`internal/sfu/signaling.go:146`
 
 `handleOffer` 再做这些事。
 
@@ -36,7 +36,7 @@
 
 ## leave
 
-显式 `leave` 先问 `RecordingBlocksLeave`。只有「调用者是当前 Host 且 `recordingUserID` 非空」才拒绝，码是 `LEAVE_BLOCKED`。`signaling.go:164`
+显式 `leave` 先问 `RecordingBlocksLeave`。只有「调用者是当前 Host 且 `recordingUserID` 非空」才拒绝，码是 `LEAVE_BLOCKED`。`signaling.go:204`
 
 套接字读失败或对端关掉时不经过 `handleLeave`，直接 `leave`。所以 Host 的浏览器被关掉时，录制槽还在，Host 传给下一位，下一位还能 `record_stop`。
 
@@ -51,9 +51,9 @@
 
 ## takeover
 
-`Join` 在口令已经比对通过之后返回 `DUPLICATE_USER` 时，`handleJoin` 调用 `adoptTakeover`，不把这个码写成 `join_reject`。`signaling.go:123`
+`Join` 在口令已经比对通过之后返回 `DUPLICATE_USER` 时，`handleJoin` 调用 `adoptTakeover`，不把这个码写成 `join_reject`。`signaling.go:162`
 
-`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接被标成未入会并关掉。它随后的清理看到 `joined` 已是 false，不会再把座位放掉，也不会删第二次。
+`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接还在时，`Depose` 与旧连接的字段切换在旧连接自己的锁的同一临界区里完成：`joined`、`negotiated` 清零，标上 `deposed`，摘掉注册，然后断开连接。旧连接自己的读循环并发跑到一半时，leave 见到 `deposed` 提前终止，不再放座位；在飞 offer 在 negotiate 返回后回滚——删掉刚建的传输、回一帧 error、不 `CommitTransport`。先于临界区完成的 leave 会让 `Depose` 找不到 Member，接管退回全新入会。
 
 旧传输的 `delete_webrtc` 失败只打日志，Takeover 继续。然后这条新连接带着原 Seat 的 Layout 走和普通入会一样的 `join_accept`。
 
@@ -62,6 +62,8 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 ## 锁
 
 房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。
+
+每条连接的身份字段（`joined`、`negotiated`、`takeover`、`deposed`、`roomID`、`userID`）由该连接自己的 `session.mu` 保护：读循环是常驻写者，takeover 会从另一条连接的 goroutine 切换旧连接的这些字段。锁序统一为先 `session.mu`、再进 sessions 注册表或 `Registry`，没有反向路径，媒体面 HTTP 也不在 `session.mu` 里发。takeover 的「`Depose` + 字段切换」、leave 的「座位去留」、offer 的「凭据写回 + `negotiated` 置位」各构成一段临界区，两两互斥。会话对自己 Member 的移除（`Leave`、`RollbackJoin`）都在自己的临界区内完成，注册条目活到移除之后——takeover 才总能通过注册表找到旧会话，用它的锁与在飞的移除互斥，不会出现「Member 还在、旧连接已查无此人」的窗口。
 
 每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
 

@@ -17,21 +17,47 @@ import (
 // plane's ownership of the departed source stays alive and the Member's own
 // reconnect fails.
 
-// leave runs the eager-leave transaction for this session's Member. Both the
-// leave message and the disconnect path funnel through here, so a Member whose
+// leave 跑这条连接自己的 eager-leave 事务。显式 leave 和断线清理都汇到这里，
+// 所以没发 leave 就掉线的 Member 走的是同一条路。已经离开的 Member 是空操作：
+// 重复 leave 不会把座位放两次，也不会把传输删两次。座位的去留整段在锁内决定，
+// 与 takeover 的临界区互斥：要么这条连接先走完离开（接管方随后的 Depose 会找
+// 不到 Member，退回全新入会），要么接管方先标了 deposed，这里见到标志就提前终
+// 止，座位留给接管者——两者之间不存在「凭据已被没收、座位又被旧 leave 放掉」
+// 的窗口。
+//
+// leave runs this connection's own eager-leave transaction. Both the leave
+// message and the disconnect path funnel through here, so a Member whose
 // WebSocket dies without a leave message goes through the very same path. A
 // Member who is already gone is a no-op: a repeated leave can never free a
-// Seat twice or delete a transport twice.
+// Seat twice or delete a transport twice. Whether the Seat goes is decided as
+// a whole under the lock, mutually exclusive with a takeover's critical
+// section: either this connection leaves first (the takeover's Depose then
+// finds no Member and falls back to a fresh join), or the takeover marks
+// deposed first and this exits early, leaving the Seat to the taker — no
+// window exists in between where the credentials are already taken and the
+// old leave still frees the Seat.
 func (s *session) leave() {
-	if !s.joined {
+	s.mu.Lock()
+	if !s.joined || s.deposed {
+		s.mu.Unlock()
 		return
 	}
 	roomID, userID := s.roomID, s.userID
 	s.joined = false
 	s.negotiated = false
-	s.srv.unregisterSession(s.roomID, s.userID, s)
-	logger.Infof("leave %s/%s", roomID, userID)
+	// Member 先移除、注册后摘：注册条目活到移除之后，takeover 才总能通过注册表
+	// 找到这条连接、用它的锁与这里互斥；先摘注册会留出「Member 还在、旧连接已
+	// 查无此人」的窗口，接管方标不到 deposed，在飞的移除就管不住了。
+	// The Member goes first and the registration second: the entry outlives
+	// the membership, so a takeover can always find this connection through
+	// the registry and serialize against this lock. Unregistering first would
+	// leave a window where the Member is still declared but the connection is
+	// unfindable — the takeover cannot mark deposed and the in-flight removal
+	// runs past it.
 	ev := s.srv.rooms.Leave(roomID, userID)
+	s.srv.unregisterSession(roomID, userID, s)
+	s.mu.Unlock()
+	logger.Infof("leave %s/%s", roomID, userID)
 	if ev == nil {
 		return
 	}

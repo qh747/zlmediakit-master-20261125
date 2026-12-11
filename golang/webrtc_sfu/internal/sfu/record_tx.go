@@ -31,7 +31,7 @@ func (s *session) sendRoomError(txn string, err error) {
 // are required: a missing bool would otherwise look unmuted. Success has no
 // reply; the DataChannel broadcast is what other clients already render.
 func (s *session) handlePublishState(msg protocol.ClientMessage) {
-	if !s.joined {
+	if !s.joinedNow() {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
@@ -45,7 +45,7 @@ func (s *session) handlePublishState(msg protocol.ClientMessage) {
 }
 
 func (s *session) handleRecordStart(msg protocol.ClientMessage) {
-	if !s.joined {
+	if !s.joinedNow() {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
@@ -74,7 +74,7 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 }
 
 func (s *session) handleRecordStop(msg protocol.ClientMessage) {
-	if !s.joined {
+	if !s.joinedNow() {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}

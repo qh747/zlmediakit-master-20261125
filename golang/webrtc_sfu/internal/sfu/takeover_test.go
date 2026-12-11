@@ -1,6 +1,9 @@
 package sfu
 
 import (
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,4 +320,194 @@ func TestTakeoverLeavesOneMemberInTheSeat(t *testing.T) {
 	}
 	first.Close()
 	second.Close()
+}
+
+// 上面的用例把旧连接全部刻意留在 idle：接管发生时它的读循环没有在跑任何消息，
+// 所以「takeover 与旧连接读循环并发」这条路径在它们中间是零覆盖。下面两个用例
+// 专门补这条交错：旧连接的读循环一个在跑 leave、一个的 offer 还在媒体面的
+// negotiate 里时，新连接完成接管。
+//
+// The cases above deliberately keep the old connection idle: while the takeover
+// runs, its read loop is not processing anything, so the path "takeover races
+// the old connection's read loop" has no coverage there. The two cases below
+// are exactly that interleave: the old connection's read loop is running a
+// leave, or sitting on an offer still inside the media plane's negotiate, while
+// another connection completes the takeover.
+
+// waitForRequest 轮询假媒体面的请求日志直到 check 命中，到期限还没等到就失败，
+// 并把已经收到的请求一并打出来。
+// waitForRequest polls the fake media plane's request log until check matches,
+// failing the test at the deadline with everything received so far.
+func waitForRequest(t *testing.T, f *fakeplane.Plane, what string, check func(fakeplane.Request) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, r := range f.Requests() {
+			if check(r) {
+				return
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s; requests so far: %+v", what, f.Requests())
+}
+
+// TestTakeoverRacingConcurrentLeave：旧连接的读循环正在处理一条 leave 时，新连
+// 接的 join 同时进来接管同一个 user_id。谁先走完都合法：leave 先完成，重连就是
+// 一次全新入会，座位照旧是这个 user_id 的；接管先完成，旧 leave 必须提前终止，
+// 座位留给接管者。不合法的只有中间态——旧 leave 在凭据被没收之后放掉座位，重连
+// 用户被 "room is gone during takeover" 拒绝。多跑几轮让两种先后都出现；-race
+// 在两种先后下都必须安静。
+//
+// TestTakeoverRacingConcurrentLeave: the old connection's read loop is
+// processing a leave while a new connection's join takes the same user_id
+// over. Either order is legitimate: the leave finishing first makes the
+// reconnect a fresh join into the same Seat; the takeover finishing first must
+// end the old leave early and leave the Seat to the taker. The one illegitimate
+// state in between — the old leave freeing the Seat after the credentials were
+// taken, getting the reconnect rejected with "room is gone during takeover" —
+// is what this locks down. Several rounds let both orders occur; -race must
+// stay silent across all of them.
+func TestTakeoverRacingConcurrentLeave(t *testing.T) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	for round := 0; round < 12; round++ {
+		roomID := fmt.Sprintf("race-leave-%d", round)
+		bob, _ := joinAndNegotiate(t, ts, roomID, "bob")
+		again := dialWS(t, ts)
+
+		// 两条帧同时发：旧连接的 leave 与新连接的 join，让服务端两个读循环
+		// 真的并行处理。
+		// Both frames go out at once: the old connection's leave and the new
+		// connection's join, so the server's two read loops truly race.
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			writeJSON(bob, map[string]any{"method": protocol.MethodLeave})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			writeJSON(again, joinMsg("tx", roomID, "bob"))
+		}()
+		close(start)
+		wg.Wait()
+
+		// leave 先走完的轮次：旧 leave 的 fan-out 在另一条 goroutine 上广播，
+		// 可能在这条连接的 join_accept（读循环里同步写）之前先落一条整表帧——
+		// 注册键相同，旧广播会找到新会话。整表帧自带自愈，跳过它等 join_accept；
+		// join_reject 是唯一不可容忍的回答，见到即失败。
+		// In rounds the leave wins: the old leave's fan-out broadcasts on another
+		// goroutine and can land one whole-table frame before this connection's
+		// join_accept (written synchronously by its read loop) — the registration
+		// key is the same, so the old broadcast finds the new session. The
+		// whole-table frame heals itself; skip past it to the join_accept. A
+		// join_reject is the one intolerable answer and fails on sight.
+		var acc protocol.JoinAccept
+		for {
+			readMsgWithin(t, again, &acc, 5*time.Second)
+			if acc.Method == protocol.MethodJoinAccept {
+				break
+			}
+			if acc.Method != protocol.MethodSeatUpdate {
+				t.Fatalf("round %d: reconnect got %+v, want join_accept (the displaced connection's leave must never cost the reconnecting Member their Seat)", round, acc)
+			}
+		}
+		if got := testkit.SeatFromLayout(t, acc.Layout); got != 1 {
+			t.Errorf("round %d: reconnect seat = %d, want 1", round, got)
+		}
+		bob.Close()
+		again.Close()
+	}
+}
+
+// TestTakeoverRacingInFlightOffer：一条 offer 的 negotiate 还停在媒体面里时，
+// 同 user_id 的新连接完成了接管。negotiate 返回后这条旧连接已被顶掉：它刚建的
+// 传输必须删掉、凭据不能写回 Member。写回的后果是 Member 持有一条已无人认领的
+// 传输——接管失败时它永远没人删，接管成功时它还会覆盖接管者的新凭据。
+//
+// TestTakeoverRacingInFlightOffer: one session's offer is still sitting inside
+// the media plane's negotiate when a new connection with the same user_id
+// completes the takeover. When the negotiate returns, this session is already
+// displaced: the transport that offer just created must be deleted and its
+// credentials must not be written back. Written back, the Member holds a
+// transport nobody owns — never deleted if the takeover fails, and overwriting
+// the taker's fresh credentials if it succeeds.
+func TestTakeoverRacingInFlightOffer(t *testing.T) {
+	fake := fakeplane.New(t)
+	ts := newTestServer(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	joinAndNegotiate(t, ts, "room-a", "alice") // transport-1
+
+	// bob 只走到 join_accept，他的第一条 offer 还没发。
+	// bob stops at join_accept; his first offer has not been sent yet.
+	bob := dialWS(t, ts)
+	writeMsg(t, bob, joinMsg("tx-bob", "room-a", "bob"))
+	var bobAcc protocol.JoinAccept
+	readMsg(t, bob, &bobAcc)
+
+	// 在飞 offer：按在媒体面的 negotiate 里，直到测试放行。它返回的将是
+	// transport-2（alice 的协商占了 transport-1）。
+	// The in-flight offer: held inside the media plane's negotiate until the
+	// test releases it. It will return transport-2 (alice's negotiation took
+	// transport-1).
+	hold := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(hold) }) })
+	fake.SetHoldNegotiate(hold)
+	writeMsg(t, bob, offerMsg("tx-offer-bob", testkit.OfferFor(bobAcc.Layout)))
+	waitForRequest(t, fake, "bob's held negotiate", func(r fakeplane.Request) bool {
+		return r.Method == "POST" && r.Path == "/index/api/webrtc" && r.Query.Get("stream") == "bob"
+	})
+
+	// 接管在 offer 仍在飞时完成：旧会话被顶掉、连接被关、座位保留。
+	// The takeover completes while the offer is still in flight: the old
+	// session is displaced, its connection closed, its Seat kept.
+	again := dialWS(t, ts)
+	writeMsg(t, again, joinMsg("tx-again", "room-a", "bob"))
+	var acc protocol.JoinAccept
+	readMsgWithin(t, again, &acc, 5*time.Second)
+	if acc.Method != protocol.MethodJoinAccept {
+		t.Fatalf("reconnect got %+v, want join_accept", acc)
+	}
+	if got := testkit.SeatFromLayout(t, acc.Layout); got != 2 {
+		t.Errorf("reconnect seat = %d, want 2", got)
+	}
+
+	// 放行：negotiate 成功返回一条新传输，这条旧连接此刻才知道自己已被顶掉。
+	// Released: the negotiate returns a fresh transport, and the displaced
+	// connection learns only now that it no longer owns anything.
+	release.Do(func() { close(hold) })
+
+	// 回滚必须删掉刚建的传输；旧代码写回凭据、不删，这里等不到删除就失败。
+	// The rollback must delete the freshly created transport; the old code
+	// commits the credentials instead, so this wait never sees a delete.
+	waitForRequest(t, fake, "the rollback deleting bob's freshly negotiated transport", func(r fakeplane.Request) bool {
+		return r.Method == "DELETE" && r.Path == "/index/api/delete_webrtc" && r.Query.Get("id") == "transport-2"
+	})
+	fake.SetHoldNegotiate(nil)
+
+	// Member 不能持有幽灵传输：carol 入会协商时，bind 计划只会带上仍有凭据的
+	// Member（alice 的 transport-1 和 carol 自己的），transport-2 不该出现。
+	// The Member must not hold the phantom transport: when carol joins and
+	// negotiates, the bind plan carries only Members with credentials (alice's
+	// transport-1 and carol's own); transport-2 must not appear.
+	_, carolAcc := joinAndNegotiate(t, ts, "room-a", "carol")
+	if got := testkit.SeatFromLayout(t, carolAcc.Layout); got != 3 {
+		t.Errorf("carol seat = %d, want 3", got)
+	}
+	for _, r := range fake.Requests() {
+		if r.Path == "/index/api/webrtc_sfu_bind" && strings.Contains(r.Body, "transport-2") {
+			t.Errorf("bind %s carries the displaced connection's transport", r.Body)
+		}
+	}
+	again.Close()
 }
