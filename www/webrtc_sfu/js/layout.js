@@ -36,8 +36,8 @@
    *
    * CSS 里还留着一份兜底默认值（`var(--sfu-tile-aspect, 16 / 9)`），那是两份拷贝。
    * 之所以留着：第一次重排之前那一帧，窗格还没有比例。之所以不放心：两份拷贝迟早会对不上，
-   * 而对不上的表现是「算好的几何排下去多出半行」，极难排查。所以 `tests/js/layout.test.js`
-   * 里有一条断言直接读那份 CSS，把两份拷贝钉在一起。
+   * 而对不上的表现是「算好的几何排下去多出半行」，极难排查。所以有一条单测断言
+   * 直接读那份 CSS，把两份拷贝钉在一起。
    *
    * The tile aspect ratio and the gap. **They are defined here**; the renderer writes them
    * out as CSS custom properties and the tiles' aspect-ratio and the grid's gap read them
