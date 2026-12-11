@@ -1629,7 +1629,18 @@
       return;
     }
 
-    await session.audioSender.replaceTrack(track);
+    try {
+      await session.audioSender.replaceTrack(track);
+    } catch (err) {
+      /* 替换失败也要停掉新取的流：它是这次切换新开的设备，留着不停，
+         麦克风指示灯会一直亮着。 */
+      /* The freshly acquired stream is stopped even on a failed replace: it is
+         the device this switch just opened, and leaving it running keeps the
+         microphone indicator lit. */
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      showToast('切换麦克风失败：' + (err && err.message ? err.message : '替换轨道失败'));
+      return;
+    }
     if (session.audioTrack) session.audioTrack.stop();
     session.audioTrack = track;
     /* 静音状态跟着新设备走：切设备不该顺手把用户静音。
@@ -5066,7 +5077,16 @@
     if (audioDead) {
       showToast('麦克风已断开，已切换到系统默认设备');
       rememberDevice('audio', null);
-      await switchMic(null);
+      /* 麦克风回落失败不能连坐摄像头：两个设备互相独立，坏一半不挡另一半恢复，
+         也不能把拒绝丢给没接它的调用方。 */
+      /* A failed microphone fallback must not doom the camera: the devices are
+         independent, one broken half must not block the other's recovery, and the
+         rejection must not be dropped on a caller that never awaits it. */
+      try {
+        await switchMic(null);
+      } catch (err) {
+        showToast('麦克风恢复失败：' + (err && err.message ? err.message : '未知错误'));
+      }
     }
     if (videoDead && session) {
       /* 摄像头被拔掉时不自动重开：用户可能本来就关着它，而重新取流会点亮指示灯。
@@ -5076,7 +5096,14 @@
       if (session.camOn) {
         showToast('摄像头已断开，已切换到系统默认设备');
         rememberDevice('video', null);
-        await switchCam(null);
+        /* 同上：摄像头回落失败到这里收尾，不再往外抛拒绝。 */
+        /* Same as above: a failed camera fallback ends here instead of throwing
+           a rejection outward. */
+        try {
+          await switchCam(null);
+        } catch (err) {
+          showToast('摄像头恢复失败：' + (err && err.message ? err.message : '未知错误'));
+        }
       } else {
         session.videoTrack = null;
       }

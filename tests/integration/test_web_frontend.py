@@ -2683,6 +2683,81 @@ async def test_device_switching_does_not_renegotiate(page, stack):
     print("ok device switching does not renegotiate", flush=True)
 
 
+async def test_failed_mic_switch_stops_the_new_device_and_says_so(page, stack):
+    """Assertion: a failed mic switch stops the freshly acquired stream and toasts.
+
+    The audio sender's replaceTrack is made to reject with no message, so the toast
+    must fall back to the fixed text; the device this switch just opened must be
+    stopped or its indicator stays lit — the silent leak this pins. The failure
+    path must not renegotiate either.
+    """
+    await join_as(page, stack, USER_ID + "-micfail")
+    before = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert before == 1, "precondition: one negotiation: %r" % (before,)
+
+    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    # 与上一条用例同一个前提：至少两颗麦克风（默认 + 一颗真实设备）才谈得上切换。
+    # Same precondition as the case above: at least two microphones.
+    assert len(devices_state["micOptions"]) >= 2, \
+        "precondition: a microphone to switch to: %r" % (devices_state,)
+    target = None
+    for option in devices_state["micOptions"]:
+        if option["value"] and option["value"] != devices_state["micValue"]:
+            target = option["value"]
+            break
+    assert target, "precondition: another microphone exists: %r" % (devices_state,)
+
+    # 音频 sender 的 replaceTrack 拒绝且不带 message，toast 只能落到固定兜底文案上；
+    # getUserMedia 包一层只为抓住这次切换新开的那条流——它有没有被停掉正是要断言的
+    # 泄漏点，页面上没有别的入口能读到它。
+    # The audio sender's replaceTrack rejects with no message so the toast can only
+    # land on the fixed fallback text; getUserMedia is wrapped only to capture the
+    # stream this switch just opened — whether it gets stopped is exactly the leak
+    # to assert, and no other page hook exposes it.
+    await page.evaluate("""() => {
+      const pc = window.__sfuTestPc();
+      const audio = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
+      if (!audio) throw new Error('no audio sender on the pc');
+      audio.replaceTrack = function () {
+        return Promise.reject(new DOMException('', 'InvalidStateError'));
+      };
+      const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      window.__micFailStreams = [];
+      navigator.mediaDevices.getUserMedia = function (constraints) {
+        return orig(constraints).then(s => { window.__micFailStreams.push(s); return s; });
+      };
+    }""")
+
+    await page.select_option("#select-mic", target)
+
+    # 失败也必须有提示：兜底文案出现即视为切换已按失败路径走完。
+    # A failure must still say so: the fallback text means the switch has settled
+    # through the failure path.
+    await page.wait_for_function(
+        """() => {
+          const t = document.querySelector('#meeting-toast');
+          return t && !t.hidden && t.textContent.indexOf('切换麦克风失败：替换轨道失败') >= 0;
+        }""",
+        timeout=10000)
+
+    # 下拉必须解禁：一次失败不能把设备选择永久卡死。
+    # The dropdown must be re-enabled: one failure must not leave the control stuck.
+    await page.wait_for_function(
+        "() => { const s = document.querySelector('#select-mic'); return s && !s.disabled; }",
+        timeout=10000)
+
+    states = await page.evaluate(
+        "() => (window.__micFailStreams || []).map(s => s.getAudioTracks().map(t => t.readyState))")
+    assert states and states[0] and states[0][0] == "ended", \
+        "the freshly acquired microphone must be stopped after the failed switch, " \
+        "got %r" % (states,)
+
+    after = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert after == 1, \
+        "a failed switch must not renegotiate, got %r" % (after,)
+    print("ok a failed mic switch stops the new device and says so", flush=True)
+
+
 async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, stack):
     """Assertion: a remembered device that vanished falls back to the default and says so.
 
@@ -3009,6 +3084,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_the_quality_dot_is_unknown_before_the_stream,
                         test_each_tile_has_a_hidden_playable_audio_element,
                         test_device_switching_does_not_renegotiate,
+                        test_failed_mic_switch_stops_the_new_device_and_says_so,
                         test_the_device_fallback_is_visible_and_reaches_the_dropdown,
                     ):
                         context = await browser.new_context()
