@@ -815,6 +815,34 @@
     btnPeople.setAttribute('aria-expanded', onChat ? 'false' : 'true');
   }
 
+  /* 链接段画成的 <a>。点击不导航：把 URL 复制到剪贴板并提示去浏览器打开——在会议页里
+     点开跳走会把人带出会议，复制把「去不去、什么时候去」留给用户自己。复制走邀请链接
+     同一条 copyText 路径：备用复制必须在本次点击里同步做完，等剪贴板的 Promise 回来时
+     用户手势已结束，execCommand 会被拒绝。rel 让右键或中键打开时不把本页的地址与
+     window 交给目标站点。
+     The <a> a URL segment becomes. The click never navigates: it copies the URL and says
+     to open it in a browser — following it from the meeting page would walk the user out
+     of the meeting, while copying leaves "whether and when" to the user. The copy rides
+     the same copyText path as the invite link: the fallback must finish inside this
+     click, because by the time the clipboard Promise settles the user gesture is over and
+     execCommand gets refused. rel keeps a right-click or middle-click open from handing
+     this page's address and window to the target. */
+  function chatLink(url) {
+    var link = document.createElement('a');
+    link.href = url;
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    link.addEventListener('click', function (event) {
+      event.preventDefault();
+      copyText(url).then(function () {
+        showToast('链接已复制，请在浏览器打开');
+      }, function () {
+        showToast('复制失败');
+      });
+    });
+    return link;
+  }
+
   function appendMessage(from, text, isSelf) {
     var item = document.createElement('div');
     item.className = 'chat-msg' + (isSelf ? ' self' : '');
@@ -831,11 +859,27 @@
 
     var body = document.createElement('span');
     body.className = 'chat-msg-body';
-    /* textContent，不是 innerHTML：对端送来的文本绝不能当 HTML 解析。这是最直接的
-       XSS 面，而 textContent 顺带把换行也原样保留了。
-       textContent, never innerHTML: text from a peer must never be parsed as HTML. That is
-       the most direct XSS surface, and textContent also preserves newlines as-is. */
-    body.textContent = text;
+    /* 切段在 SfuChat.splitLinks（纯函数、有单测），这里只按段建节点：文本段是文本
+       节点，链接段交给 chatLink。两条路的字都经 textContent 落进 DOM，绝不
+       innerHTML——对端送来的文本不能当 HTML 解析，这是最直接的 XSS 面；切段保证
+       链接段以 http:// 或 https:// 开头，href 因此不会是 javascript: 这类伪协议。
+       段拼回来与原文逐字一致，界面上的字一个不多、一个不少，换行也照旧。
+       Splitting lives in SfuChat.splitLinks (pure, unit-tested); this only builds a node
+       per segment: a text node for text, chatLink for a URL. Both paths put the
+       characters into the DOM through textContent, never innerHTML — text from a peer
+       must not be parsed as HTML, the most direct XSS surface; and a URL segment is
+       guaranteed to start with http:// or https://, so href can never carry a javascript:
+       pseudo-protocol. The segments join back to the exact text, so not one character on
+       screen changes and newlines stay as they were. */
+    var segments = SfuChat.splitLinks(text);
+    for (var i = 0; i < segments.length; i += 1) {
+      var seg = segments[i];
+      if (seg.url) {
+        body.appendChild(chatLink(seg.text));
+      } else {
+        body.appendChild(document.createTextNode(seg.text));
+      }
+    }
     item.appendChild(body);
 
     chatMessages.appendChild(item);
@@ -2274,10 +2318,21 @@
       messages: Array.prototype.map.call(
         chatMessages.querySelectorAll('.chat-msg'),
         function (el) {
+          var body = el.querySelector('.chat-msg-body');
           return {
             who: (el.querySelector('.chat-msg-who') || {}).textContent || '',
-            text: (el.querySelector('.chat-msg-body') || {}).textContent || '',
+            text: (body || {}).textContent || '',
             self: el.classList.contains('self'),
+            /* 正文里画出来的链接段。href 用 getAttribute 读：DOM 的 .href 属性会把地址
+               补全成绝对地址，断言要的是写进去的原样。
+               The link segments painted in the body. href is read with getAttribute: the
+               DOM's .href property resolves the address to an absolute one, and the
+               assertion wants the raw text that went in. */
+            links: body ? Array.prototype.map.call(
+              body.querySelectorAll('a'),
+              function (a) {
+                return { text: a.textContent, href: a.getAttribute('href') };
+              }) : [],
           };
         }),
       channelState: session.chatChannel ? session.chatChannel.readyState : null,

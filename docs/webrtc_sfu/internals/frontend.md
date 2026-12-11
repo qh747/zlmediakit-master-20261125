@@ -134,11 +134,13 @@ Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 
 
 服务器不把你自己的聊天回显给你。发送端用 `session.userID` 立刻在本地追加一条，CSS 类是 `self`。
 
-收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文用 `textContent` 写入，不用 `innerHTML`。
+收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文按段写入，不用 `innerHTML`：`SfuChat.splitLinks`（纯函数，node 单测钉住切分规则）把文本切成文本段与 http/https 链接段，每段都经 `textContent` 建节点。链接段画成 `<a>`，点击不跳转——复制到剪贴板并 toast「链接已复制，请在浏览器打开」，把去不去、什么时候去留给用户。只有 http 与 https 被切段，`javascript:` 之类其他 scheme 一律按文本显示。自己发出去的消息走同一条渲染路径，链接同样可点。`www/webrtc_sfu/js/client.js:846`
 
-入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webrtc_sfu/js/client.js:2843`
+「超长即丢」是协议级约定，不是哪一端的实现偷懒：发送端与接收端都按 2000 字截住，超长的发送端 toast 且不发、接收端整帧丢弃不亮未读；服务端只校验 `text` 非空，然后原样转发，不加长度限制。两端一致的上限让超长消息在任何一端都到不了界面，也不会让不同端看到各截各的残文。
 
-通道状态是第二重门：`session.chatChannelOpen` 随 `onopen` 置开、`onclose` 与 `onerror` 置关，没开时输入与发送禁用，composer 上方写「聊天通道尚未建立或已断开」。与上面的闩同时满足才可发送；两个原因都在时，无上行媒体的说明优先。发送瞬间的通道 toast 兜底保留，防的是可用性刷新与点击之间的空档。`www/webrtc_sfu/js/client.js:2784`
+入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webrtc_sfu/js/client.js:2898`
+
+通道状态是第二重门：`session.chatChannelOpen` 随 `onopen` 置开、`onclose` 与 `onerror` 置关，没开时输入与发送禁用，composer 上方写「聊天通道尚未建立或已断开」。与上面的闩同时满足才可发送；两个原因都在时，无上行媒体的说明优先。发送瞬间的通道 toast 兜底保留，防的是可用性刷新与点击之间的空档。`www/webrtc_sfu/js/client.js:2839`
 
 Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 

@@ -2304,6 +2304,67 @@ async def test_message_text_and_sender_are_rendered(page, stack):
     print("ok the message text and sender are rendered verbatim", flush=True)
 
 
+async def test_a_chat_url_is_clickable_and_copies(page, stack):
+    """Assertion: a URL inside a message paints one link, and the click copies with a
+    toast instead of navigating.
+
+    The copy rides the same clipboard helpers the invite link uses, so the permission is
+    granted the way that case does; the toast text is the asserted outcome, matching the
+    invite case's reliability bar. javascript: must paint no link at all: click-to-copy
+    serves http and https only, and an element that looks like a link but leads nowhere is
+    exactly what the review flagged.
+    """
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    await join_as(page, stack, USER_ID + "-url")
+
+    # 中文紧贴链接两头：切段的边界规则在 DOM 上也钉一道，不能只在 node 单测里成立。
+    # Chinese glued to both ends of the URL: the split's boundary rules are pinned on the
+    # DOM too, not only in the node unit tests.
+    await page.evaluate("""() => window.__sfuTestReceiveChat({
+      kind: 'chat', from: 'bob',
+      text: '看这个 https://example.com/meet?a=1 好的'
+    })""")
+    # 其他 scheme 一律按文本：javascript: 不得画出链接元素。
+    # Any other scheme stays text: javascript: must paint no link element.
+    await page.evaluate("""() => window.__sfuTestReceiveChat({
+      kind: 'chat', from: 'bob', text: 'javascript:alert(1) 不是链接'
+    })""")
+    await page.click("#btn-chat")
+
+    state = await chat_state(page)
+    assert len(state["messages"]) == 2, "exactly the two injected messages: %r" % (state,)
+    message = state["messages"][0]
+    assert message["text"] == "看这个 https://example.com/meet?a=1 好的", \
+        "the visible text must stay verbatim: %r" % (message,)
+    assert message["links"] == [
+        {"text": "https://example.com/meet?a=1", "href": "https://example.com/meet?a=1"}], \
+        "one link segment whose href is the raw URL: %r" % (message,)
+    assert state["messages"][1]["links"] == [], \
+        "javascript: must not paint a link: %r" % (state["messages"][1],)
+
+    # 点击是复制不是导航。toast 在剪贴板的 Promise 落定之后才出现，等它而不是睡它；
+    # 文案用 evaluate 读回来断言——wait_for_function 在 async API 里回的是句柄不是值。
+    # The click copies rather than navigates. The toast appears after the clipboard
+    # Promise settles, so wait for it rather than sleeping; its text is read back with
+    # evaluate because wait_for_function in the async API returns a handle, not a value.
+    await page.click(".chat-msg-body a")
+    await page.wait_for_function(
+        """() => {
+      const t = document.querySelector('#meeting-toast');
+      return !!(t && !t.hidden);
+    }""", timeout=5000)
+    toast = await page.evaluate("""() => {
+      const t = document.querySelector('#meeting-toast');
+      return t ? t.textContent : '';
+    }""")
+    assert "链接已复制，请在浏览器打开" in toast, \
+        "the click must copy and say where to open it: %r" % (toast,)
+    still_meeting = await page.evaluate(
+        "() => document.getElementById('meeting-screen').hidden === false")
+    assert still_meeting is True, "clicking the link must not navigate away"
+    print("ok a chat URL is clickable and copies with a toast", flush=True)
+
+
 async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, stack):
     """Assertion: an open panel does not make a message read while the window is unfocused."""
     await join_as(page, stack, USER_ID + "-blur")
@@ -3207,6 +3268,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_message_while_closed_sets_dot_and_title_prefix,
                         test_opening_the_panel_clears_the_dot_and_prefix,
                         test_message_text_and_sender_are_rendered,
+                        test_a_chat_url_is_clickable_and_copies,
                         test_an_open_panel_on_a_blurred_window_still_counts_as_unread,
                         test_blank_message_is_not_sent,
                         test_a_member_with_no_media_cannot_send_chat,
