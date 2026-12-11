@@ -41,10 +41,16 @@ type server struct {
 	connsWG    sync.WaitGroup
 	draining   bool
 
-	// recordsMu guards records, the Host-only preview tokens. The value is
-	// the media-plane file path. The token is what the browser is given.
+	// recordsMu 守着 records——Host 专属的预览 token 表。值带媒体面文件
+	// 路径、发出预览的房间和惰性过期的截止时刻，读取路径凭后两者决定
+	// 这条 token 还活不活着。浏览器拿到的只有 token。
+	// recordsMu guards records, the Host-only preview tokens. The value
+	// carries the media-plane file path, the Room the preview was issued
+	// in, and the lazy-expiry deadline; the read path uses the latter two
+	// to decide whether the token still lives. The browser is given only
+	// the token.
 	recordsMu sync.Mutex
-	records   map[string]string
+	records   map[string]recordDownload
 }
 
 func newServer(cfg config.Config) *server {
@@ -54,7 +60,7 @@ func newServer(cfg config.Config) *server {
 		media:    media.NewClient(cfg.ZLMURL, cfg.Secret),
 		sessions: make(map[string]*session),
 		conns:    make(map[*session]struct{}),
-		records:  make(map[string]string),
+		records:  make(map[string]recordDownload),
 	}
 }
 

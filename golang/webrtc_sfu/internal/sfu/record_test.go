@@ -9,9 +9,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
@@ -36,8 +38,22 @@ const (
 )
 
 func readyToRecord(t *testing.T) (*fakeplane.Plane, *httptest.Server, *websocket.Conn, *websocket.Conn) {
+	fake, _, ts, alice, bob := readyToRecordServer(t)
+	return fake, ts, alice, bob
+}
+
+// readyToRecordServer 是 readyToRecord 加上 server 句柄：要直接看预览
+// token 表的用例用这副，其余用例仍只要 httptest 服务器。
+// readyToRecordServer is readyToRecord plus the server handle, for the
+// cases that look at the preview-token table itself; the rest keep taking
+// only the httptest server.
+func readyToRecordServer(t *testing.T) (*fakeplane.Plane, *server, *httptest.Server, *websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	fake, ts := newHostServer(t, 3)
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
 	alice, _, _ := joinHostMember(t, ts, "room-a", "alice")
 	bob, _, _ := joinHostMember(t, ts, "room-a", "bob")
 	drainPair(t, alice, bob, "joined")
@@ -46,7 +62,7 @@ func readyToRecord(t *testing.T) (*fakeplane.Plane, *httptest.Server, *websocket
 	reportState(t, alice, "alice-state", false, false)
 	reportState(t, bob, "bob-state", false, false)
 	fake.ResetRequests()
-	return fake, ts, alice, bob
+	return fake, srv, ts, alice, bob
 }
 
 func drainPair(t *testing.T, alice, bob *websocket.Conn, tag string) {
@@ -702,6 +718,167 @@ func TestHostSocketDropWhileRecordingLeavesNextHostAStop(t *testing.T) {
 		t.Fatalf("next Host stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
 	}
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
+}
+
+// recordPreviewURL 走一遍完整的起录停录，交回 Host 那帧里的预览 URL 和
+// 它的 token。bob 自己那帧不含预览，在这里一并排干，之后在他身上做的
+// 离开同步才不会被这帧挡住。
+// recordPreviewURL drives one full start-and-stop and returns the preview
+// URL from the Host's frame plus its token. Bob's own frame carries no
+// preview and is drained here, so a later leave sync on his connection is
+// not blocked by it.
+func recordPreviewURL(t *testing.T, alice, bob *websocket.Conn) (previewURL, token string) {
+	t.Helper()
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	expectRecording(t, alice, "alice", "bob")
+	expectRecording(t, bob, "alice", "bob")
+	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
+	aliceRaw := nextFrame(t, alice)
+	requireHost(t, aliceRaw, "alice")
+	if got := recordingID(t, aliceRaw); got != "" {
+		t.Fatalf("recording_user_id = %q after stop, want empty", got)
+	}
+	bobRaw := nextFrame(t, bob)
+	requireHost(t, bobRaw, "alice")
+	user, previewURL, _ := hostPreview(t, aliceRaw)
+	if user != "bob" {
+		t.Fatalf("preview user = %q, want bob", user)
+	}
+	return previewURL, strings.TrimPrefix(previewURL, "/record/")
+}
+
+// getRecord 对预览 URL 做一次 GET，随手登记关 body。
+// getRecord issues one GET against the preview URL and registers the body
+// close.
+func getRecord(t *testing.T, ts *httptest.Server, previewURL string) *http.Response {
+	t.Helper()
+	resp, err := http.Get(ts.URL + previewURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", previewURL, err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+// assertTokenGone 断言这条 token 已从表里删掉：404 之外还得真回收，不能
+// 只是这一次装作不在。
+// assertTokenGone asserts the token has been deleted from the table:
+// beyond the 404, the entry must really be reclaimed, not merely answered
+// as absent this once.
+func assertTokenGone(t *testing.T, srv *server, token string) {
+	t.Helper()
+	srv.recordsMu.Lock()
+	_, present := srv.records[token]
+	srv.recordsMu.Unlock()
+	if present {
+		t.Fatalf("token %s is still in the record table", token)
+	}
+}
+
+// TestRecordTokenReclaimedWhenRoomGone：录制下载 token 不再随进程长生。
+// 房间还活着时它照常下载；房间销毁——最后一人离开，或媒体面重启把整张
+// 房间表清掉——之后，同一条 token 的下一次下载要像不存在一样回 404，
+// 条目同时从表里删掉。
+// TestRecordTokenReclaimedWhenRoomGone: a recording download token no
+// longer lives as long as the process. While the Room is alive it
+// downloads as usual; once the Room is destroyed — the last Member
+// leaves, or a media-plane restart swaps the whole room table out — the
+// same token's next download answers 404 as if it never existed, and its
+// entry is deleted from the table.
+func TestRecordTokenReclaimedWhenRoomGone(t *testing.T) {
+	t.Run("last member leaves", func(t *testing.T) {
+		_, srv, ts, alice, bob := readyToRecordServer(t)
+		previewURL, token := recordPreviewURL(t, alice, bob)
+
+		resp := getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET while the room lives = %d, want 200", resp.StatusCode)
+		}
+
+		// alice 离开时 bob 会先收到一帧 seat_update，排干它再让 bob 走。
+		// Bob receives one seat_update when alice leaves; drain it before
+		// bob's own leave sync.
+		leaveAndSync(t, alice)
+		assertSeatUpdateMethod(t, nextFrame(t, bob))
+		leaveAndSync(t, bob)
+		if n := srv.rooms.Len(); n != 0 {
+			t.Fatalf("rooms left after the last leave = %d, want 0", n)
+		}
+
+		resp = getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET after the last Member left = %d, want 404", resp.StatusCode)
+		}
+		assertTokenGone(t, srv, token)
+	})
+
+	t.Run("media-plane restart clear", func(t *testing.T) {
+		_, srv, ts, alice, bob := readyToRecordServer(t)
+		previewURL, token := recordPreviewURL(t, alice, bob)
+
+		resp := getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET before the restart = %d, want 200", resp.StatusCode)
+		}
+
+		postHook(t, ts, "/hook/on_server_started", "{}")
+		if n := srv.rooms.Len(); n != 0 {
+			t.Fatalf("rooms left after the restart clear = %d, want 0", n)
+		}
+
+		resp = getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET after the restart clear = %d, want 404", resp.StatusCode)
+		}
+		assertTokenGone(t, srv, token)
+	})
+}
+
+// TestRecordTokenExpires：token 的存活期一到就作废。过期由读取路径惰性
+// 判定：发出时记下截止时刻，下载时已过就回 404 并把条目删掉。把截止时
+// 刻拨回过去模拟到点，不真等 24 小时；拨回之前同一条 token 照常下载，
+// 证它是死于过期，不是房间出了什么别的事。发出时刻的截止被钉在 24 小
+// 时上下，改这个量测试先红。
+// TestRecordTokenExpires: a token dies at the end of its lifetime. The
+// expiry is judged lazily on the read path: the deadline is written when
+// the preview is issued, and a download past it answers 404 with the
+// entry deleted. The deadline is dialed back to fake arriving at it
+// rather than really waiting 24 hours; before the dial-back the same
+// token downloads fine, proving it died of age and not of something else
+// happening to the Room. The issued deadline is pinned around 24 hours,
+// so changing that amount fails this test first.
+func TestRecordTokenExpires(t *testing.T) {
+	_, srv, ts, alice, bob := readyToRecordServer(t)
+	previewURL, token := recordPreviewURL(t, alice, bob)
+
+	srv.recordsMu.Lock()
+	rec, ok := srv.records[token]
+	srv.recordsMu.Unlock()
+	if !ok {
+		t.Fatalf("token %s is missing from the record table", token)
+	}
+	low := time.Now().Add(24*time.Hour - time.Minute)
+	high := time.Now().Add(24*time.Hour + time.Minute)
+	if rec.expiresAt.Before(low) || rec.expiresAt.After(high) {
+		t.Fatalf("issued deadline = %v, want ~24h from now", rec.expiresAt)
+	}
+
+	resp := getRecord(t, ts, previewURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET before the deadline = %d, want 200", resp.StatusCode)
+	}
+
+	srv.recordsMu.Lock()
+	rec = srv.records[token]
+	rec.expiresAt = time.Now().Add(-time.Minute)
+	srv.records[token] = rec
+	srv.recordsMu.Unlock()
+
+	resp = getRecord(t, ts, previewURL)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET past the deadline = %d, want 404", resp.StatusCode)
+	}
+	assertTokenGone(t, srv, token)
 }
 
 func hostPreview(t *testing.T, raw json.RawMessage) (user, previewURL, name string) {

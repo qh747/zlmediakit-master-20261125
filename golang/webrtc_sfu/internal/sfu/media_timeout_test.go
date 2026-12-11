@@ -136,7 +136,15 @@ func TestRecordStartAgainstStuckMediaPlaneAnswersZLMError(t *testing.T) {
 
 func TestRecordDownloadAgainstStuckMediaPlaneIs502(t *testing.T) {
 	_, s, ts := stuckServer(t)
-	s.keepRecord("stuck-token", "/data/mp4/room-a/alice/2020-02-01/12-00-00-0.mp4")
+	// token 随房间生死：先造一间活着的房，这条 token 才活得过读取路径的
+	// 回收检查，下载才会真的撞上卡死的媒体面。
+	// A token lives and dies with its Room: create a live Room first so the
+	// token survives the read path's reclaim check and the download really
+	// meets the wedged media plane.
+	if _, _, err := s.rooms.Join("room-a", "alice", "testpass1"); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	s.keepRecord("stuck-token", "room-a", "/data/mp4/room-a/alice/2020-02-01/12-00-00-0.mp4")
 
 	start := time.Now()
 	resp, err := http.Get(ts.URL + "/record/stuck-token")

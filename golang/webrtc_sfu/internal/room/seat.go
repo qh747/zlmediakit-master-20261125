@@ -135,6 +135,20 @@ func (reg *Registry) Len() int {
 	return len(reg.rooms)
 }
 
+// RoomExists 报告这个房间此刻是否还在。最后一人离开会销毁房间，媒体面
+// 重启清房会把整张表换掉；拿着房间所属之物的代码凭这个答案决定那件东
+// 西要不要跟着作废。
+// RoomExists reports whether this Room is still present right now. The
+// last Member leaving destroys the Room, and a media-plane restart swaps
+// the whole table out; code holding something that belongs to a Room uses
+// this answer to decide whether that thing should die with it.
+func (reg *Registry) RoomExists(roomID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	_, ok := reg.rooms[roomID]
+	return ok
+}
+
 // MemberResolved reports one Member's Seat Resolution flag, and false when the
 // Room or Member is gone. It exists so a caller can observe hook-driven state
 // without reaching into the registry's locks.

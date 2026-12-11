@@ -44,6 +44,8 @@ bind 回 `-500`。`id` 不是 SFU 传输，或传输已经销毁。媒体面若�
 
 Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`，不是静默成功。「对方座位未就绪，或麦克风和摄像头没有都打开」是 `RECORDING_GATE`。
 
+Host 之前拿到的录制下载链接打不开了，回 404。链接发出起 24 小时过期；房间销毁——最后一人离开，或媒体面重启清房——后也随之回收。条目在下一次请求时删除，日志没有对应一行。
+
 聊天发不出去，但能收。入会时音频轨和视频轨都没有。这是「从未上行」，不是会中把麦关掉。
 
 ## 容量与限制
@@ -61,6 +63,7 @@ Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`
 | Takeover 重试 | 只针对 `already publishing`。间隔 100 毫秒，预算 2 秒 | `internal/sfu/takeover_tx.go` |
 | 关闭等待 | 5 秒 | `internal/sfu/server.go` |
 | 同时录制 | 每间房 1 路 | `internal/room` |
+| 录制下载 token | 发出起 24 小时过期；房间销毁后回收，失效请求回 404 | `internal/sfu/record_tx.go` |
 | DataChannel | SCTP 单消息上限 262144 字节。聊天文本的 2000 字上限在页面里 | `webrtc/WebRtcTransport.cpp` 创建 SCTP 处 |
 | WebSocket 帧长 | 信令服务不设上限 | `internal/sfu/server.go` 的 Upgrader |
 | 房间个数 | 不设上限 | `Registry.rooms` |

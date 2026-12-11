@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
@@ -153,21 +154,70 @@ func (s *server) previewNote(roomID, target string) *recordFileNote {
 		logger.Errorf("record token %s target %s: %v", roomID, target, err)
 		return nil
 	}
-	s.keepRecord(token, file.Path)
+	s.keepRecord(token, roomID, file.Path)
 	return &recordFileNote{UserID: target, URL: "/record/" + token, Name: file.Name}
 }
 
-func (s *server) keepRecord(token, path string) {
+// recordTokenTTL 是一条录制下载 token 从发出起的存活期：24 小时，每次
+// 发出预览都按当下重新起算。泄漏到浏览器历史或截图里的下载 URL 就此
+// 不再在进程的整个生命周期里一直有效。
+// recordTokenTTL is how long one recording download token lives from the
+// moment it is issued: 24 hours, restarted at every preview. A download
+// URL that leaked into a browser history or a screenshot no longer stays
+// valid for the whole life of the process.
+const recordTokenTTL = 24 * time.Hour
+
+// recordDownload 是一条预览 token 背后的条目：媒体面文件路径、发出预览
+// 的房间、惰性过期的截止时刻。路径之外的两个字段不进浏览器，只供读取
+// 路径判断这条 token 是否还该活着。
+// recordDownload is the entry behind one preview token: the media-plane
+// file path, the Room the preview was issued in, and the lazy-expiry
+// deadline. The two fields besides the path never reach the browser; the
+// read path uses them to decide whether the token should still live.
+type recordDownload struct {
+	path      string
+	roomID    string
+	expiresAt time.Time
+}
+
+// keepRecord 把一条 token 记进表，每次调用都按当下给满一个存活期。
+// keepRecord enters one token into the table, always granting a full
+// lifetime counted from now.
+func (s *server) keepRecord(token, roomID, path string) {
 	s.recordsMu.Lock()
-	s.records[token] = path
+	s.records[token] = recordDownload{
+		path:      path,
+		roomID:    roomID,
+		expiresAt: time.Now().Add(recordTokenTTL),
+	}
 	s.recordsMu.Unlock()
 }
 
+// recordPath 按 token 找回下载路径，顺带惰性回收已作废的条目：过了截止
+// 时刻的，和房间已经不在的——最后一人离开会销毁房间，媒体面重启清房
+// 会把整张房间表换掉。作废的 token 像不存在一样回答，条目就地删除，
+// 不靠任何清扫周期。拿着 recordsMu 去问房间表不会反向死锁：房间包从不
+// 碰这张表。
+// recordPath resolves a token to its download path, lazily reclaiming
+// dead entries along the way: ones past their deadline, and ones whose
+// Room is gone — the last Member leaving destroys the Room, and a
+// media-plane restart swaps the whole room table out. A dead token
+// answers as if it never existed and its entry is deleted in place, with
+// no sweep cycle to rely on. Asking the room table while holding
+// recordsMu cannot deadlock in reverse: the room package never touches
+// this table.
 func (s *server) recordPath(token string) (string, bool) {
 	s.recordsMu.Lock()
 	defer s.recordsMu.Unlock()
-	path, ok := s.records[token]
-	return path, ok
+	rec, ok := s.records[token]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(rec.expiresAt) || !s.rooms.RoomExists(rec.roomID) {
+		delete(s.records, token)
+		return "", false
+	}
+	return rec.path, true
 }
 
 func newRecordToken() (string, error) {
