@@ -25,24 +25,7 @@ public:
     static Ptr create(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
                       const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option,
                       WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
-
-    // 一对视频和音频 m-line 绑同一路要看的流。
-    // One video m-line and one audio m-line bound to the same stream to watch.
-    struct SeatBinding {
-        // 上游 userId。
-        // Upstream userId.
-        std::string rtp_id;
-        std::string video_mid, audio_mid;
-        // 要看的流的名字。流还没注册时也留着，重找和回显都认它。
-        // Name of the stream to watch. Kept even before that stream is registered; lookup and the echo both use it.
-        std::string stream;
-        // 弱引用。握成强引用的话，解复用重连会撞上旧对象并报 already publishing。
-        // Weak reference. A strong reference makes a demux reconnect hit the old object and report already publishing.
-        std::weak_ptr<RtspMediaSource> source;
-        // 从这路流的环上取包的那一个 reader。视频包和音频包都从这里进来。
-        // The one reader that takes packets off this stream's ring. Video and audio both arrive here.
-        RtspMediaSource::RingType::RingReader::Ptr reader;
-    };
+    ~WebRtcSfuTransport() override;
 
     // 按整张表声明座位。表里没出现的已绑定座位视为空出来。
     // 改表和回调都在本传输的 poller 上，因为 ring->attach 只能在源所属的 poller 上调用。
@@ -91,32 +74,25 @@ private:
     WebRtcSfuTransport(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
                        const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option);
 
-protected:
-    // 只在 transport poller 上读写，转发回调同线程无锁读 rtp_id。
-    // Read and write only on the transport poller. The forward callback reads rtp_id on that same thread, with no lock.
-    std::map<std::string /*seat_id*/, SeatBinding> _seats;
-
 private:
+    // 一对视频和音频 m-line 绑同一路要看的流。类型在 cpp 里定义，传输类不碰它的成员。
+    // One video m-line and one audio m-line bound to the same stream to watch. The type is defined in the cpp; the transport does not touch its members.
+    class SeatBinding;
+
+    // 只在 transport poller 上读写，转发回调同线程无锁读 rtp_id。
+    // 类型在本头文件里不完整，map 不能按值存，所以每个座位一个指针。
+    // Read and write only on the transport poller. The forward callback reads rtp_id on that same thread, with no lock.
+    // The type is incomplete in this header, so the map cannot store it by value. Each seat is a pointer.
+    std::map<std::string /*seat_id*/, std::unique_ptr<SeatBinding>> _seats;
+
     // 仅 transport poller 线程。
     // Transport poller thread only.
     MediaTrack *findSendTrackByMid(const std::string &mid);
-    // 换源须同时重置两条 track，调用方须在 transport poller 线程。
-    // A source change must reset both tracks. The caller must be on the transport poller thread.
-    void switchSeatTracksLocked(const SeatBinding &binding, const std::string &rtp_id);
-    // 调用方须在 transport poller 线程。
-    // The caller must be on the transport poller thread.
-    void detachSeatLocked(SeatBinding &binding);
-    // 源未解析或无 ring 时跳过；调用方须在 transport poller 线程。
-    // Skip when the source is not resolved or has no ring. The caller must be on the transport poller thread.
-    void attachReadersLocked(SeatBinding &binding);
     // 只处理 RTSP。同一条流还会按别的协议再注册一份，名字相同；那些份注销时不能拆掉正在读 RTSP 的人。绑定座位时自己找源，不走这里。
     // Handle RTSP only. The same stream is also registered under other protocols with the same name; tearing readers down when those copies unregister stops the picture while RTSP is still there. Seat binding looks the source up itself and does not come through here.
     void onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist);
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
     Json::Value getSeatInfoListOnTransportThread();
-    // 注销只断读并清缓存、保留声明；seat_id 只用于 reconcile 日志；调用方须在 transport poller 线程。
-    // Unregister only detaches the reader and clears the cache, and it keeps the declaration. seat_id is only for the reconcile log. The caller must be on the transport poller thread.
-    void reconcileSeatLocked(const std::string &seat_id, SeatBinding &binding, bool regist);
 
 private:
     uint32_t _continue_push_ms = 0;

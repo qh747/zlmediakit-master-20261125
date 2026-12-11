@@ -8,7 +8,7 @@
 
 ## 座位绑定
 
-入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:46`
+入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:31`
 
 一次调用是整表声明，按差量应用。
 
@@ -28,7 +28,7 @@
 
 ## 下行发送与 flush
 
-每个座位挂一个 reader 到源环上。回调按包类型把视频和音频分到对应的发送轨，缺哪条轨就跳过哪类包。flush 对整批计数，与包类型无关。这一批能发出去的最后一包带 flush；最后一包的发送轨不在时，flush 落在这一批里前一个发出去的包上。语义与 Talk/Player 的批次末包 flush 同源。`webrtc/WebRtcSfuTransport.cpp` 的 `attachReadersLocked`。
+每个座位挂一个 reader 到源环上。回调按包类型把视频和音频分到对应的发送轨，缺哪条轨就跳过哪类包。flush 对整批计数，与包类型无关。这一批能发出去的最后一包带 flush；最后一包的发送轨不在时，flush 落在这一批里前一个发出去的包上。语义与 Talk/Player 的批次末包 flush 同源。`webrtc/WebRtcSfuTransport.cpp` 的 `SeatBinding::attachReaders`。
 
 flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被关掉（`setSendFlushFlag(false)`，`webrtc/WebRtcTransport.cpp` 的 `onIceTransportSelectedTuple`），写入只进发送缓冲，真正出网靠 `flushAll`。常态发送路径里随媒体包触发它的只有这条批末 flush；NACK 重传包也带 flush（`onSendRtp(rtp, true, true, …)`），但它以客户端已收到过包为前提，救不了滞留的混排批尾。批末 flush 失效时，兜底只剩 `onSendRtp` 里每 5 秒一次的周期 SR。
 
