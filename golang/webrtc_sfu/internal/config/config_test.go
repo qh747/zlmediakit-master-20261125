@@ -312,6 +312,34 @@ func TestParseConfigIgnoresLegacyRoomPassword(t *testing.T) {
 	}
 }
 
+// TestParseConfigTrimsValueWhitespace：手改 ini 常见的形状是值带尾随空格或
+// 两侧空白。「max_peers=9 」要能照常解析成 9，secret 两侧的空白也不能混进
+// 配置里去。
+// TestParseConfigTrimsValueWhitespace: the shape a hand-edited ini commonly
+// carries is a value with trailing or surrounding whitespace. A
+// "max_peers=9 " must still parse as 9, and spaces around the secret must
+// not end up in it.
+func TestParseConfigTrimsValueWhitespace(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := baseINI(www, "s3cret")
+	body = strings.Replace(body, "max_peers=3\n", "max_peers=3 \n", 1)
+	body = strings.Replace(body, "secret=s3cret\n", "secret= s3cret \n", 1)
+	cfg, err := load(t, exe, body, nil)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if cfg.MaxPeers != 3 {
+		t.Errorf("MaxPeers = %d, want 3 with the trailing space ignored", cfg.MaxPeers)
+	}
+	if cfg.Secret != "s3cret" {
+		t.Errorf("Secret = %q, want the surrounding spaces stripped", cfg.Secret)
+	}
+}
+
 func TestParseConfigAcceptsValidHosts(t *testing.T) {
 	exe := t.TempDir()
 	www := filepath.Join(exe, "www")

@@ -43,12 +43,16 @@ const (
 const (
 	// ErrCodeRoomFull rejects a join beyond max_peers.
 	ErrCodeRoomFull = "ROOM_FULL"
-	// ErrCodeDuplicateUser rejects a join whose user_id already exists in the
-	// Room. Takeover replaces this branch with a re-join into the same Seat.
-	//
-	// The join path checks IsMember first and takes over, so this code is never
-	// sent in practice: only room.joinLocked's defensive branch still returns it.
-	// Kept so the branch has a code to answer with if the ordering ever changes.
+	// ErrCodeDuplicateUser 由房间的 Join 返回：user_id 已是成员且口令匹配时，
+	// Join 不动座位、把这个码交给调用方；信令层看到它就把本次 join 转成接管，
+	// 新连接顶掉旧连接、坐回同一个座位。客户端永远不会收到这个码——它是转入
+	// 接管的内部信号，不是对外拒绝。
+	// ErrCodeDuplicateUser is what the Room's Join answers when the user_id is
+	// already a Member and the password matches: Join leaves the Seat alone and
+	// hands this code back, and the signaling layer turns the join into a
+	// takeover — the new connection displaces the old one and reclaims the same
+	// Seat. No client ever receives it: it is the internal cue to switch to
+	// takeover, not an on-the-wire refusal.
 	ErrCodeDuplicateUser = "DUPLICATE_USER"
 	// ErrCodeInvalidArgument rejects a malformed join (bad room_id/user_id).
 	// It extends the design doc's code table, which has no invalid-argument

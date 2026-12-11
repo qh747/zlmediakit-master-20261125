@@ -153,6 +153,26 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 // remaining sessions are abandoned and the process exits.
 const shutdownTimeout = 5 * time.Second
 
+// readHeaderTimeout 给两个监听兜底：连接建立后十秒内没把 HTTP 头读完就断开，
+// 慢速滴水的攻击占不住连接。WebSocket 升级只读一次头部，升级之后连接已被
+// 接管，不再受这个超时影响。
+// readHeaderTimeout bounds both listeners: a connection that has not finished
+// reading its HTTP headers within ten seconds is dropped, so a slow-drip
+// attacker cannot hold one open. The WebSocket upgrade reads exactly one
+// header set; after it the connection is hijacked and no longer subject to
+// this timeout.
+const readHeaderTimeout = 10 * time.Second
+
+// idleTimeout 是同一连接上两次请求之间的上限：75 秒没有下一个请求就断开，
+// keep-alive 不再无限期挂着。取值与 read_timeout_sec 的默认值同值（config 包
+// 的 defaultReadTimeout = 75），两处改一处时记得一起看。
+// idleTimeout bounds the gap between two requests on one connection: 75
+// seconds without the next one closes it, so a keep-alive no longer hangs
+// around forever. The value matches read_timeout_sec's default
+// (defaultReadTimeout = 75 in the config package); change one and re-check
+// the other.
+const idleTimeout = 75 * time.Second
+
 // Serve 启动服务并阻塞，直到监听失败，或收到 SIGINT / SIGTERM 后完成退出。
 // 退出会关掉仍活着的 WebSocket，让每条连接自己的 cleanup 走 eager leave。
 // Serve starts the service and blocks until a listener fails or SIGINT /
@@ -168,14 +188,24 @@ func serve(cfg config.Config, sigs <-chan os.Signal) error {
 	s := newServer(cfg)
 
 	h := s.handler()
-	httpSrv := &http.Server{Addr: cfg.Addr, Handler: h}
+	httpSrv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
 	var tlsSrv *http.Server
 	errCh := make(chan error, 2)
 	go func() {
 		errCh <- httpSrv.ListenAndServe()
 	}()
 	if cfg.SSLAddr != "" {
-		tlsSrv = &http.Server{Addr: cfg.SSLAddr, Handler: h}
+		tlsSrv = &http.Server{
+			Addr:              cfg.SSLAddr,
+			Handler:           h,
+			ReadHeaderTimeout: readHeaderTimeout,
+			IdleTimeout:       idleTimeout,
+		}
 		go func() {
 			errCh <- tlsSrv.ListenAndServeTLS(cfg.SSLPem, cfg.SSLPem)
 		}()

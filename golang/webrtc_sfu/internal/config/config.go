@@ -324,8 +324,13 @@ func validateZLMURL(raw string) error {
 	return nil
 }
 
+// parseINI 读取 ZLMediaKit 风格的 ini：[section]、key=value、# 或 ; 注释。
+// 值是第一个 '=' 之后的整段，行尾 CR 与两侧空白一并去掉：手改配置写下的
+// 「max_peers=9 」尾随空格既不让启动失败，也不会混进 secret 这类值里。
 // parseINI reads ZLMediaKit-style ini: [section], key=value, # or ; comments.
-// The value is everything after the first '='. A trailing CR is stripped.
+// The value is everything after the first '=', with the trailing CR and the
+// surrounding whitespace stripped: a hand-edited "max_peers=9 " neither fails
+// startup nor sneaks its padding into values like the secret.
 func parseINI(text string) (map[string]map[string]string, error) {
 	out := make(map[string]map[string]string)
 	section := ""
@@ -351,6 +356,7 @@ func parseINI(text string) (map[string]map[string]string, error) {
 			return nil, fmt.Errorf("invalid line %q", trim)
 		}
 		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
 		if section == "" {
 			return nil, fmt.Errorf("key %q is outside a section", key)
 		}

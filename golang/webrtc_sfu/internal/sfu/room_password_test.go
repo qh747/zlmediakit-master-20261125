@@ -14,6 +14,7 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
 // joinMsgWithToken is joinMsg plus the room password.
@@ -106,7 +107,16 @@ func TestCreateRoomRejectsEmptyOrInvalidPassword(t *testing.T) {
 			if code != protocol.ErrCodeInvalidArgument {
 				t.Errorf("token %q code = %q, want %s (%s)", token, code, protocol.ErrCodeInvalidArgument, reason)
 			}
-			if s.rooms.IsMember("room-a", user) {
+			// 同一个坏 token 再入一次 room-a，复核拒绝没有留下成员：房间还不
+			// 存在时 Join 答的是建会口令的 INVALID_ARGUMENT；DUPLICATE_USER 只
+			// 在 user 已是成员且口令匹配时出现，答出它就说明这次拒绝其实注册
+			// 了成员。
+			// Join room-a again with the same bad token to re-check the rejection
+			// left no Member: while the Room does not exist, Join answers the
+			// create-password INVALID_ARGUMENT; DUPLICATE_USER only appears when
+			// the user is already a Member with a matching password, so seeing it
+			// would mean the rejected create had registered one.
+			if _, _, err := s.rooms.Join("room-a", user, token); joinErrorCode(err) == protocol.ErrCodeDuplicateUser {
 				t.Errorf("token %q created a Member", token)
 			}
 		})
@@ -202,7 +212,15 @@ func TestRejectedJoinLeavesSeatAvailable(t *testing.T) {
 	if method != protocol.MethodJoinReject || code != protocol.ErrCodeInvalidArgument {
 		t.Fatalf("empty create got method=%s code=%s, want join_reject INVALID_ARGUMENT", method, code)
 	}
-	if s.rooms.IsMember("room-a", "alice") {
+	// 再拿同一个空 token 入一次 room-a：拒绝没留下成员时房间还不存在，Join
+	// 答的是建会口令的 INVALID_ARGUMENT；DUPLICATE_USER 只在 user 已是成员
+	// 且口令匹配时出现，答出它就说明那次拒绝其实注册了成员。
+	// Join room-a again with the same empty token: while the rejection left no
+	// Member, the Room does not exist and Join answers the create-password
+	// INVALID_ARGUMENT; DUPLICATE_USER only appears when the user is already a
+	// Member with a matching password, so seeing it would mean the rejected
+	// create had registered one.
+	if _, _, err := s.rooms.Join("room-a", "alice", ""); joinErrorCode(err) == protocol.ErrCodeDuplicateUser {
 		t.Error("a rejected create registered the Member")
 	}
 
@@ -317,6 +335,18 @@ func TestConcurrentCreateSerializesOnTheWinnerPassword(t *testing.T) {
 			t.Fatalf("round %d: loser password got method=%s code=%s reason=%s, want AUTH_FAILED", round, method, code, reason)
 		}
 	}
+}
+
+// joinErrorCode 读出 Join 拒绝携带的线上错误码；err 为空或不是 JoinError 时
+// 返回空串，调用方据此把「入会成功」和「别的码」都当成非 DUPLICATE_USER。
+// joinErrorCode reads the wire code a Join refusal carries; a nil error or a
+// non-JoinError yields the empty string, so callers read both "the join
+// succeeded" and "another code" as not-DUPLICATE_USER.
+func joinErrorCode(err error) string {
+	if je, ok := err.(*room.JoinError); ok {
+		return je.Code
+	}
+	return ""
 }
 
 // joinOneWithToken joins one Member carrying a token and returns their

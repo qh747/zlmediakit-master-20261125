@@ -58,7 +58,12 @@ out_dir() {
     printf '%s\n' "$REPO/release/$os/Release"
 }
 
-# 只取指定段里的 key。config.ini 是 CRLF，段名比较前先去掉行尾 \r。
+# 只取指定段里的 key。config.ini 是 CRLF，段名比较前先去掉行尾 \r；值两侧
+# 的空白也一并去掉，手改出的「secret=xxx 」不会把尾随空格带进 sigConf.ini。
+# Reads one key from one section. config.ini is CRLF, so the trailing \r is
+# stripped before the section name is compared; the value's surrounding
+# whitespace is stripped too, so a hand-edited "secret=xxx " does not carry
+# its trailing space into sigConf.ini.
 ini_get() {
     file=$1
     section=$2
@@ -71,7 +76,9 @@ ini_get() {
             next
         }
         in_section && index($0, key "=") == 1 {
-            print substr($0, length(key) + 2)
+            val = substr($0, length(key) + 2)
+            gsub(/^[ \t]+|[ \t]+$/, "", val)
+            print val
             exit
         }
     ' "$file"
@@ -109,7 +116,7 @@ install_conf() {
     fi
 
     SFU_WWW="$www" SFU_URL="$url" SFU_SECRET="$secret" awk '
-        { sub(/\r$/, "") }
+        { sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
         /^\[/ { section = $0; print; next }
         section == "[signaling]" && index($0, "www=") == 1 { print "www=" ENVIRON["SFU_WWW"]; next }
         section == "[media]" && index($0, "url=") == 1 { print "url=" ENVIRON["SFU_URL"]; next }

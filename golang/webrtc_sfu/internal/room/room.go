@@ -195,20 +195,6 @@ func (reg *Registry) Depose(roomID, userID string) (transportID, token string, o
 	return transportID, token, true
 }
 
-// IsMember reports whether the Room declares userID: the probe that decides
-// whether a join is a takeover or a first entry.
-func (reg *Registry) IsMember(roomID, userID string) bool {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	r := reg.rooms[roomID]
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.members[userID] != nil
-}
-
 // SeatOf reports the Seat userID currently holds in roomID.
 func (reg *Registry) SeatOf(roomID, userID string) (int, bool) {
 	reg.mu.Lock()
