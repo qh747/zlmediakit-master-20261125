@@ -72,6 +72,21 @@ def wait_http(url, deadline_seconds=30):
     return False
 
 
+def settle_startup_hook_retry():
+    # 媒体面比信令服务先起，它的 on_server_started 钩子在信令 HTTP 还没
+    # 监听时投递失败，约三秒后重试。重试落在用例中途会清掉全部房间、断开
+    # 所有连接（基线提交同样复现）；落在房间表为空时无害。开测前等过这
+    # 一轮重试，把它留给一张空表。
+    # The media plane boots before the Signaling Service, so its
+    # on_server_started hook is refused while the signaling HTTP listener
+    # is not up yet and retries about three seconds later. A retry that
+    # lands mid-case wipes every Room and drops every connection (the
+    # base commit reproduces it too); landing on an empty registry it is
+    # harmless. Wait past that retry before the first case, leaving it
+    # an empty table to clear.
+    time.sleep(4)
+
+
 MEDIA_CONFIG = """[api]
 apiDebug=1
 secret=e2e
@@ -3079,10 +3094,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=total) as stack:
-            # 等媒体面启动钩子的那轮重试落进空房间表（原因见 run() 里的同款注释）。
-            # Wait out the media plane's startup-hook retry on an empty registry
-            # (same reason as the settle in run()).
-            time.sleep(4)
+            settle_startup_hook_retry()
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -3291,18 +3303,7 @@ async def run(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work) as stack:
-            # 媒体面比信令服务先起，它的 on_server_started 钩子在信令 HTTP 还没
-            # 监听时投递失败，约三秒后重试。重试落在用例中途会清掉全部房间、断开
-            # 所有连接（基线提交同样复现）；落在房间表为空时无害。开测前等过这
-            # 一轮重试，把它留给一张空表。
-            # The media plane boots before the Signaling Service, so its
-            # on_server_started hook is refused while the signaling HTTP listener
-            # is not up yet and retries about three seconds later. A retry that
-            # lands mid-case wipes every Room and drops every connection (the
-            # base commit reproduces it too); landing on an empty registry it is
-            # harmless. Wait past that retry before the first case, leaving it
-            # an empty table to clear.
-            time.sleep(4)
+            settle_startup_hook_retry()
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -3428,10 +3429,7 @@ async def host_mute_isolation_case(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
-            # 等媒体面启动钩子的那轮重试落进空房间表（原因见 run() 里的同款注释）。
-            # Wait out the media plane's startup-hook retry on an empty registry
-            # (same reason as the settle in run()).
-            time.sleep(4)
+            settle_startup_hook_retry()
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
