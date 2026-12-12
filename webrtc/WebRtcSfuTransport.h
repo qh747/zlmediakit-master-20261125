@@ -89,16 +89,9 @@ private:
     // 仅 transport poller 线程。
     // Transport poller thread only.
     MediaTrack *findSendTrackByMid(const std::string &mid);
-    // 只处理 RTSP。同一条流还会按别的协议再注册一份，名字相同；那些份注销时不能拆掉正在读 RTSP 的人。绑定座位时自己找源，不走这里。
-    // Handle RTSP only. The same stream is also registered under other protocols with the same name; tearing readers down when those copies unregister stops
-    // the picture while RTSP is still there. Seat binding looks the source up itself and does not come through here.
-    void onRoomSourceChanged(const MediaTuple &tuple, const std::string &schema, bool regist);
     // 绑定座位
     // Bind seats
     Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
-    // 获取座位信息
-    // Get seat information
-    Json::Value getSeatInfoListOnTransportThread();
 
 private:
     // 座位绑定列表
