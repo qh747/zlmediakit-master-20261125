@@ -13,14 +13,19 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/testkit"
 )
 
-// The takeover contract (ticket 08). A Member who comes back with the same
-// user_id inside the same Room is not a second Member and not an error: their
-// previous session and transport go away, they keep their Seat, they
-// negotiate again through the same binding path, and the other Members are
-// told exactly once. A request that races the media plane's asynchronous
-// transport destruction is retried until it lands, bounded so a wedged media
-// plane cannot hang a client forever.
+// 接管契约：同一 Room 里带着同一 user_id 回来的 Member 不是第二个 Member，
+// 也不是错误：他先前的会话与传输消失，座位保住，走同一条绑定路径重新协商，
+// 其他 Member 恰好被告知一次。与媒体面异步销毁传输相竞争的请求重试到落地为
+// 止，且有上限——卡死的媒体面不能把客户端永远挂住。
+// The takeover contract. A Member who comes back with the same user_id inside
+// the same Room is not a second Member and not an error: their previous
+// session and transport go away, they keep their Seat, they negotiate again
+// through the same binding path, and the other Members are told exactly once.
+// A request that races the media plane's asynchronous transport destruction is
+// retried until it lands, bounded so a wedged media plane cannot hang a client
+// forever.
 
+// countRequests 统计已记录媒体面调用里给定方法与路径的次数。
 // countRequests counts the recorded media-plane calls with the given method and
 // path.
 func countRequests(f *fakeplane.Plane, method, path string) int {
@@ -33,6 +38,8 @@ func countRequests(f *fakeplane.Plane, method, path string) int {
 	return n
 }
 
+// TestReconnectTakesOverTheSameSeat：对既有 user_id 的入会被接纳，旧传输在新
+// 协商之前被删，Member 保住原来的座位——不拒绝、也不挪位。
 // TestReconnectTakesOverTheSameSeat: a join for an existing user_id is
 // admitted, the previous transport is deleted before the new negotiation, and
 // the Member keeps their original Seat instead of being rejected or moved.
@@ -48,6 +55,9 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 		t.Fatalf("bob seat = %d, want 2", got)
 	}
 
+	// 接管窗口指的是服务端还没察觉已死的那条连接：bob 的座位仍被声明，他的重
+	// 连是接管而不是全新入会。先排干 alice，她待处理的 seat_update 就不会混
+	// 进接管的请求日志。
 	// The takeover window is a connection the server has not yet noticed is
 	// dead: bob's seat is still declared, so his reconnect is a takeover, not
 	// a fresh entry. Draining alice first keeps her pending seat_update out
@@ -55,6 +65,7 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 	collectUntilPong(t, alice, "pre-takeover")
 	fake.ResetRequests()
 
+	// bob 带着同一 user_id 从一条新连接回来。
 	// bob comes back on a fresh connection with the same user_id.
 	again, againAcc := joinAndNegotiate(t, ts, "room-a", "bob")
 	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
@@ -64,6 +75,7 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 		t.Errorf("media plane got %d deletes, want exactly 1 for bob's previous transport",
 			countRequests(fake, "DELETE", "/index/api/delete_webrtc"))
 	}
+	// 旧传输在新协商之前被销毁。
 	// The previous transport is destroyed before the new negotiation.
 	reqs := fake.Requests()
 	firstDelete, firstNegotiate := -1, -1
@@ -79,9 +91,12 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 		t.Fatalf("order = %+v, want the previous transport deleted before the new negotiation", reqs)
 	}
 
+	// Room 里仍然只有一个 bob：座位是他的，新来的用户坐 Seat 3。
 	// The Room still holds exactly one bob: his Seat is his, and a new user
 	// takes Seat 3.
 	joinAndNegotiate(t, ts, "room-a", "carol")
+	// 连接还开着：服务端还没发现它死了，这正是接管窗口。
+	// still open: the server has not noticed it died, which is the window.
 	_ = bob
 	if again == nil {
 		t.Fatal("reconnected session is nil")
@@ -89,6 +104,8 @@ func TestReconnectTakesOverTheSameSeat(t *testing.T) {
 	again.Close()
 }
 
+// TestTakeoverSucceedsWithinRetryBudget：被「已在发布」拒绝的协商会重试，旧传
+// 输一销毁就成功。
 // TestTakeoverSucceedsWithinRetryBudget: a negotiate rejected as already
 // publishing is retried and succeeds once the previous transport is gone.
 func TestTakeoverSucceedsWithinRetryBudget(t *testing.T) {
@@ -101,7 +118,9 @@ func TestTakeoverSucceedsWithinRetryBudget(t *testing.T) {
 	conn, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 
 	fake.SetAlreadyPublishing(3)
-	_ = conn // still open: the server has not noticed it died, which is the window
+	// 连接还开着：服务端还没察觉它死了，这正是接管窗口。
+	// still open: the server has not noticed it died, which is the window.
+	_ = conn
 
 	start := time.Now()
 	again, againAcc := joinAndNegotiate(t, ts, "room-a", "bob")
@@ -109,6 +128,7 @@ func TestTakeoverSucceedsWithinRetryBudget(t *testing.T) {
 	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
 		t.Errorf("reconnected bob seat = %d, want 2", got)
 	}
+	// 预期等三次 100 毫秒的重试；预算是 2 秒。
 	// Three retries at 100ms are the expected wait; the budget is 2s.
 	if elapsed < 3*takeoverRetryInterval-20*time.Millisecond {
 		t.Errorf("takeover finished in %v, want at least three retry intervals", elapsed)
@@ -119,6 +139,8 @@ func TestTakeoverSucceedsWithinRetryBudget(t *testing.T) {
 	again.Close()
 }
 
+// TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom：永不释放源的媒体面不能
+// 把客户端永远挂住，且失败必须保住前任 Member 的座位与声明。
 // TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom: a media plane that never
 // releases the source must not hang the client forever, and the failure must
 // keep the previous Member's Seat and declaration intact.
@@ -131,8 +153,12 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 	joinAndNegotiate(t, ts, "room-a", "alice")
 	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 
-	fake.SetAlreadyPublishing(1000000) // never releases
-	_ = bob                            // still open: the Seat is declared, which is what makes this a takeover
+	// 永不释放。
+	// never releases.
+	fake.SetAlreadyPublishing(1000000)
+	// 连接还开着：座位仍被声明，这才成其为接管。
+	// still open: the Seat is declared, which is what makes this a takeover.
+	_ = bob
 
 	again := dialWS(t, ts)
 	writeMsg(t, again, joinMsg("tx", "room-a", "bob"))
@@ -140,6 +166,8 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 	readMsg(t, again, &acc)
 	writeMsg(t, again, offerMsg("tx-offer", testkit.OfferFor(acc.Layout)))
 	var em protocol.ErrorMessage
+	// 拒绝在 2 秒重试预算耗尽时才写出。readMsg 自己的 2 秒期限比预算先起算，
+	// 会把那帧丢掉，所以这里给更长的期限。
 	// The rejection is written when the 2s retry budget ends. readMsg's own
 	// 2s deadline starts before that budget, so it drops the frame.
 	readMsgWithin(t, again, &em, takeoverRetryBudget+time.Second)
@@ -147,10 +175,13 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 		t.Fatalf("got %+v, want error %s once the retry budget is spent", em, protocol.ErrCodeZLMError)
 	}
 
+	// 媒体面对其他人照常恢复：永不释放的旋钮只针对这一条流，不是媒体面。
 	// The media plane recovers for everyone else: the never-releasing knob was
 	// about this one stream, not the media plane.
 	fake.SetAlreadyPublishing(0)
 
+	// Room 仍在 Seat 2 声明着 bob：失败的接管还原了接管前状态，新用户落到
+	// Seat 3，而不是拿走失败接管本会释放的那个座位。
 	// The Room still declares bob in Seat 2: the failed takeover restored the
 	// pre-takeover state, so a new user lands in Seat 3 rather than taking
 	// the Seat the failed takeover would have freed.
@@ -161,6 +192,11 @@ func TestTakeoverExhaustingBudgetRejectsAndKeepsTheRoom(t *testing.T) {
 	again.Close()
 }
 
+// TestTakeoverAfterExhaustedBudgetRecovers：耗尽重试预算的接管留下的是「仍被
+// 声明、但没有传输」的 Member（Depose 不可逆：凭据已交给调用方，旧传输也已
+// 删掉）。媒体面释放源之后，该 Member 必须能再次接管回座位。做不到的话，一
+// 次缓慢释放就会把 Member 赶出房间余生——别人认领不了那个座位，他自己重试
+// 是唯一的回头路。
 // TestTakeoverAfterExhaustedBudgetRecovers: a takeover that spent its retry
 // budget left the Member still declared but with no transport (Depose is
 // irreversible: the credentials were handed to the caller and the old transport
@@ -179,6 +215,7 @@ func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
 
 	fake.SetAlreadyPublishing(1000000)
 
+	// 第一次尝试耗尽整个预算并失败。
 	// First attempt spends the whole budget and fails.
 	failed := dialWS(t, ts)
 	writeMsg(t, failed, joinMsg("tx-1", "room-a", "bob"))
@@ -186,6 +223,7 @@ func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
 	readMsg(t, failed, &firstAcc)
 	writeMsg(t, failed, offerMsg("tx-offer-1", testkit.OfferFor(firstAcc.Layout)))
 	var em protocol.ErrorMessage
+	// 与耗尽预算那个用例同理：错误在 2 秒预算耗尽时到达。
 	// Same as the exhausting-budget case: the error arrives as the 2s budget ends.
 	readMsgWithin(t, failed, &em, takeoverRetryBudget+time.Second)
 	if em.Code != protocol.ErrCodeZLMError {
@@ -193,6 +231,7 @@ func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
 	}
 	failed.Close()
 
+	// 媒体面释放源；Member 换一条新 socket 重试。
 	// The media plane releases the source; the Member retries on a new socket.
 	fake.SetAlreadyPublishing(0)
 
@@ -215,6 +254,8 @@ func TestTakeoverAfterExhaustedBudgetRecovers(t *testing.T) {
 	recovered.Close()
 }
 
+// TestTakeoverOfNeverPublishedMemberDoesNotWait：什么都没发布过的 Member 没有
+// 注销事件可等，接管就不能去等它。入会立刻完成。
 // TestTakeoverOfNeverPublishedMemberDoesNotWait: a Member who published
 // nothing has no deregistration event to wait for, so the takeover must not
 // wait on one. The join completes promptly.
@@ -235,6 +276,8 @@ func TestTakeoverOfNeverPublishedMemberDoesNotWait(t *testing.T) {
 	again.Close()
 }
 
+// TestRoomAtCapacityAcceptsReconnect：接管不改变成员计数，满房仍接纳自己
+// 的 Member 回来。
 // TestRoomAtCapacityAcceptsReconnect: the membership count is unchanged by a
 // takeover, so a full Room still accepts its own Member back.
 func TestRoomAtCapacityAcceptsReconnect(t *testing.T) {
@@ -249,8 +292,12 @@ func TestRoomAtCapacityAcceptsReconnect(t *testing.T) {
 		t.Fatalf("bob seat = %d, want 2", got)
 	}
 
-	_ = bob // still connected: the takeover replaces a live-but-dead session
+	// 连接仍在：接管替换的是一条活着但已死的会话。
+	// still connected: the takeover replaces a live-but-dead session.
+	_ = bob
 
+	// 房间已满（alice + bob 的声明）。bob 的重连被接纳，而不是按 ROOM_FULL
+	// 拒绝。
 	// The Room is full (alice + bob's declaration). Bob's reconnect is
 	// admitted, not rejected as ROOM_FULL.
 	again, againAcc := joinAndNegotiate(t, ts, "room-a", "bob")
@@ -263,6 +310,8 @@ func TestRoomAtCapacityAcceptsReconnect(t *testing.T) {
 	again.Close()
 }
 
+// TestTakeoverTellsTheOthersExactlyOnce：整个接管给每个留下的 Member 只产出一
+// 张更新表——不是离开一张、回来又一张——且新来者的流出现在原来的座位上。
 // TestTakeoverTellsTheOthersExactlyOnce: the whole takeover produces one
 // updated table per remaining Member — not one for the departure and another
 // for the return — and the newcomer's stream appears in the original Seat.
@@ -274,10 +323,13 @@ func TestTakeoverTellsTheOthersExactlyOnce(t *testing.T) {
 	})
 	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
 	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
-	_ = bob // still connected: the takeover replaces a session the server has not buried
+	// 连接仍在：接管替换的是服务端尚未埋葬的会话。
+	// still connected: the takeover replaces a session the server has not buried.
+	_ = bob
 
 	again, _ := joinAndNegotiate(t, ts, "room-a", "bob")
 
+	// alice 最近的一张表把 bob 点在 Seat 2——有人，不是空位。
 	// Alice's most recent table names bob in Seat 2 — occupied, not vacant.
 	msgs := collectUntilPong(t, alice, "sync")
 	if len(msgs) == 0 {
@@ -288,11 +340,16 @@ func TestTakeoverTellsTheOthersExactlyOnce(t *testing.T) {
 		t.Fatalf("alice's last table Seat 2 = %+v, want bob", row)
 	}
 
+	// 新来者自己的表已由 joinAndNegotiate 拿到（它消费掉了 answer 后的
+	// seat_update）；那张表必须不含他自己的座位、且保持完整。
 	// The newcomer got their own table from joinAndNegotiate (which consumes
 	// the post-answer seat_update); it must exclude their Seat and stay whole.
 	again.Close()
 }
 
+// TestTakeoverLeavesOneMemberInTheSeat：两个接管竞争同一 user_id，座位里恰好
+// 剩一个 Member——之后另一个用户的普通入会落到下一个空位，证明座位是单一
+// 的。
 // TestTakeoverLeavesOneMemberInTheSeat: two takeovers racing for the same
 // user_id leave exactly one Member in that Seat — a later ordinary join by a
 // different user lands in the next free Seat, proving the Seat is single.
@@ -313,6 +370,7 @@ func TestTakeoverLeavesOneMemberInTheSeat(t *testing.T) {
 		t.Errorf("second reconnect seat = %d, want 2", got)
 	}
 
+	// 只有一个 bob，不是两个：新用户坐 Seat 3，Seat 1 仍是 alice 的。
 	// One bob, not two: a new user takes Seat 3, and Seat 1 stays alice's.
 	_, carolAcc := joinAndNegotiate(t, ts, "room-a", "carol")
 	if got := testkit.SeatFromLayout(t, carolAcc.Layout); got != 3 {
@@ -445,7 +503,9 @@ func TestTakeoverRacingInFlightOffer(t *testing.T) {
 		c.MaxPeers = 3
 		c.ZLMURL = fake.URL()
 	})
-	joinAndNegotiate(t, ts, "room-a", "alice") // transport-1
+	// alice 的协商占了 transport-1。
+	// transport-1.
+	joinAndNegotiate(t, ts, "room-a", "alice")
 
 	// bob 只走到 join_accept，他的第一条 offer 还没发。
 	// bob stops at join_accept; his first offer has not been sent yet.

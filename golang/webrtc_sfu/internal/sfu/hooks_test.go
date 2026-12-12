@@ -16,12 +16,16 @@ import (
 	"net/http/httptest"
 )
 
+// 媒体面的三个 hook 端点。每个都按媒体面应答解析器要求的形状应答：HTTP
+// 200 加一个带整数 code 的 JSON 体，不拒绝任何东西时 code 为零。业务拒绝用
+// 非零整数 code（code != 0）；这个形状永远不会触发重试。
 // The three media-plane hook endpoints. Every one of them answers in the shape
 // the media plane's response parser demands: HTTP 200 with a JSON body carrying
 // an integer code, and code zero whenever nothing is being rejected. A business
 // rejection uses a non-zero integer code (code != 0); that shape is never a
 // retry-triggering envelope.
 
+// hookPaths 列出媒体面配置里那三个端点的路径。
 // hookPaths lists the three endpoints on the path the media plane is
 // configured with.
 var hookPaths = []string{
@@ -30,6 +34,8 @@ var hookPaths = []string{
 	"/hook/on_server_started",
 }
 
+// postHook 向一个 hook 端点 POST 一份 body 并返回解析后的 JSON 字段。状态
+// 必须是 200：其余任何形状都是会触发重试的信封。
 // postHook posts one body to a hook endpoint and returns the parsed JSON
 // fields. The status must be 200: anything else would be a retry-triggering
 // envelope.
@@ -51,6 +57,8 @@ func postHook(t *testing.T, ts *httptest.Server, path, body string) map[string]j
 	return fields
 }
 
+// hookCode 取出信封的 code。它必须是 JSON 整数（媒体面的解析器遇到别的就
+// 拒收并永远重试）。
 // hookCode extracts the envelope code. It must be a JSON integer (the media
 // plane's parser rejects anything else and retries forever).
 func hookCode(t *testing.T, fields map[string]json.RawMessage) int64 {
@@ -66,12 +74,7 @@ func hookCode(t *testing.T, fields map[string]json.RawMessage) int64 {
 	return code
 }
 
-// newTestServerWith is newTestServer plus the server handle, for hook tests
-// that assert Room state transitions.
-
-// joinOne joins one Member over WS and returns their join_accept, which is
-// what the hook tests need to set up Room state the honest way.
-
+// hookMsg 取出给人读的 msg 字段，缺失时为空。
 // hookMsg extracts the human-readable message field, empty when absent.
 func hookMsg(fields map[string]json.RawMessage) string {
 	raw, ok := fields["msg"]
@@ -83,6 +86,13 @@ func hookMsg(fields map[string]json.RawMessage) string {
 	return s
 }
 
+// mediaPlaneWouldCreateTransport 是媒体面对一份 on_sfu_join hook 应答的自
+// 家裁决，从 C++ 抄写而来：parse_http_response（server/WebHook.cpp）用信封
+// 构造调用方的 err，push_plugin 里的调用方（webrtc/WebRtcTransport.cpp）
+// 只在 err 为空时建传输。err 为空当且仅当 HTTP 200 加 JSON 体的 code 是整
+// 数 0；解析出非零 code 就构造 "[auth failed]" 的 err 并拦下建传输、且不触
+// 发重试。postHook 已经验过 HTTP 200 与 JSON 对象体，所以这里的 code 整数
+// 就是全部裁决。
 // mediaPlaneWouldCreateTransport is the media plane's own verdict for an
 // on_sfu_join hook response, transcribed from the C++: parse_http_response
 // (server/WebHook.cpp) builds the invoker's err from the envelope, and the
@@ -97,6 +107,9 @@ func mediaPlaneWouldCreateTransport(t *testing.T, fields map[string]json.RawMess
 	return hookCode(t, fields) == 0
 }
 
+// assertGateRejection 核对每次入会闸门拒绝共有的形状：媒体面拿到的是 HTTP
+// 200 加 JSON 整数 code（绝不是触发重试的信封）、非空 msg，以及——最要紧
+// 的——一个解析器会读成「不要建传输」的裁决。
 // assertGateRejection checks the shape every join-gate denial shares: the
 // media plane is answered HTTP 200 with a JSON integer code (never a
 // retry-triggering envelope), a non-empty msg, and — decisively — a verdict
@@ -111,6 +124,9 @@ func assertGateRejection(t *testing.T, fields map[string]json.RawMessage) {
 	}
 }
 
+// TestPublishGateRejectsUnknownRoomAndBlocksTransportCreation：Room 未知的发布
+// 在媒体面建传输之前就被拒，事后也就不需要删传输这一步。闸门只按 Room 状态
+// 回答，从不碰媒体面。
 // TestPublishGateRejectsUnknownRoomAndBlocksTransportCreation: a publish whose
 // Room is unknown is rejected before the media plane creates a transport, so
 // no transport-deletion step is needed afterwards. The gate answers from Room
@@ -126,6 +142,9 @@ func TestPublishGateRejectsUnknownRoomAndBlocksTransportCreation(t *testing.T) {
 	}
 }
 
+// TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation：发布
+// 者不是该流在 Room 里的已声明 Member，同样被拒——枚举出来的流名不能变成别
+// 人房间里的源。
 // TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation: a
 // publish whose user is not the Room's declared Member for that stream is
 // rejected the same way — an enumerated stream name cannot become a source in
@@ -134,7 +153,9 @@ func TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation(t *tes
 	fake := fakeplane.New(t)
 	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
 	joinOne(t, ts, "room-a", "alice")
-	fake.ResetRequests() // the join's getServerConfig is not the gate's doing
+	// 入会带来的 getServerConfig 不算闸门的动作，先清掉。
+	// the join's getServerConfig is not the gate's doing.
+	fake.ResetRequests()
 
 	fields := postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"mallory","id":"transport-9","ip":"192.0.2.1","port":40000}`)
 	assertGateRejection(t, fields)
@@ -143,6 +164,9 @@ func TestPublishGateRejectsUndeclaredUserStreamAndBlocksTransportCreation(t *tes
 	}
 }
 
+// TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation：发布者所在
+// 的 Room 已满即拒绝——任何 Seat 都塞不下这个发布者，而拒绝本身仍不消耗一次
+// 建传输。
 // TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation: a publish
 // whose Room is at capacity is rejected — no Seat could ever fit this
 // publisher, and the rejection still costs zero transport-creation work.
@@ -154,7 +178,9 @@ func TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation(t *testing.T
 	})
 	joinOne(t, ts, "room-a", "alice")
 	joinOne(t, ts, "room-a", "bob")
-	fake.ResetRequests() // the joins' getServerConfig is not the gate's doing
+	// 入会们带来的 getServerConfig 不算闸门的动作，先清掉。
+	// the joins' getServerConfig is not the gate's doing.
+	fake.ResetRequests()
 
 	fields := postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"carol","id":"transport-9","ip":"192.0.2.1","port":40000}`)
 	assertGateRejection(t, fields)
@@ -163,6 +189,9 @@ func TestPublishGateRejectsAtCapacityRoomAndBlocksTransportCreation(t *testing.T
 	}
 }
 
+// TestPublishGateAllowsDeclaredMemberEvenWhenRoomFull：正当的在飞发布——该流
+// 在 Room 里的已声明 Member——即使座位全满也放行，因为他本来就持有自己的
+// Seat。
 // TestPublishGateAllowsDeclaredMemberEvenWhenRoomFull: the legitimate
 // in-flight publish — the Room's declared Member for that stream — is allowed
 // even when every Seat is taken, because the Member already holds their Seat.
@@ -184,6 +213,8 @@ func TestPublishGateAllowsDeclaredMemberEvenWhenRoomFull(t *testing.T) {
 	}
 }
 
+// TestPublishGateRejectionReasonsAreDistinct：三种闸门裁决各带一句不同的理
+// 由，一行日志就能把三者区分开。
 // TestPublishGateRejectionReasonsAreDistinct: the three gate verdicts carry
 // three distinct reasons, so a log line tells them apart.
 func TestPublishGateRejectionReasonsAreDistinct(t *testing.T) {
@@ -210,6 +241,9 @@ func TestPublishGateRejectionReasonsAreDistinct(t *testing.T) {
 	}
 }
 
+// TestJoinNegotiatePublishGateBlocksTransportWithoutBindOrDelete：媒体面在协
+// 商中途去问闸门而闸门拒绝时，媒体面不建传输——入会以 ZLM_ERROR 失败，随后
+// 没有任何 bind 或 delete 调用，因为根本没有要撤销的东西。
 // TestJoinNegotiatePublishGateBlocksTransportWithoutBindOrDelete: when the
 // media plane consults the gate mid-negotiation and the gate rejects, the
 // media plane does not create the transport — the join fails with ZLM_ERROR
@@ -218,7 +252,9 @@ func TestJoinNegotiatePublishGateBlocksTransportWithoutBindOrDelete(t *testing.T
 	fake := fakeplane.New(t)
 	ts := newTestServer(t, func(c *config.Config) { c.ZLMURL = fake.URL() })
 	fake.HookBaseURL = ts.URL
-	fake.HookStreamOverride = "mallory" // the media plane is asked about a stream no Room declares
+	// 让媒体面被问及一条任何 Room 都没声明过的流。
+	// the media plane is asked about a stream no Room declares.
+	fake.HookStreamOverride = "mallory"
 
 	alice := dialWS(t, ts)
 	writeMsg(t, alice, joinMsg("tx-join", "room-a", "alice"))
@@ -241,6 +277,9 @@ func TestJoinNegotiatePublishGateBlocksTransportWithoutBindOrDelete(t *testing.T
 	}
 }
 
+// TestJoinNegotiatePublishGateAllowsInFlightPublish：入会事务飞行途中，媒体
+// 面拿正被发布的那条流去问闸门，已声明 Member 的发布放行——answer 正常递
+// 出。
 // TestJoinNegotiatePublishGateAllowsInFlightPublish: while a join transaction
 // is mid-flight the media plane asks the gate about the very stream being
 // published, and the declared Member's publish is allowed — the answer is
@@ -267,6 +306,9 @@ func TestJoinNegotiatePublishGateAllowsInFlightPublish(t *testing.T) {
 	}
 }
 
+// TestServerStartedClearsEveryRoom：媒体面重启事件清掉所有 Room，没有任何
+// Room 活下来声称自己还占有已不存在的传输。畸形 body 回 code 零、什么也不
+// 碰。
 // TestServerStartedClearsEveryRoom: a media-plane restart event clears every
 // Room, so no Room survives claiming transports that no longer exist. A
 // malformed body is answered code zero and touches nothing.
@@ -275,6 +317,7 @@ func TestServerStartedClearsEveryRoom(t *testing.T) {
 	joinOne(t, ts, "room-a", "alice")
 	joinOne(t, ts, "room-b", "bob")
 
+	// 畸形 body：回 code 零，任何状态都不被抹掉。
 	// A malformed body: code zero, and no state is wiped by it.
 	fields := postHook(t, ts, "/hook/on_server_started", `{not json`)
 	if code := hookCode(t, fields); code != 0 {
@@ -284,6 +327,7 @@ func TestServerStartedClearsEveryRoom(t *testing.T) {
 		t.Fatalf("a malformed on_server_started body left %d rooms, want the untouched 2", remaining)
 	}
 
+	// 真正的重启事件带的是媒体面的配置表。
 	// The real restart event carries the media plane's config table.
 	fields = postHook(t, ts, "/hook/on_server_started", `{"mediaServerId":"id-1","hook_index":3,"general.mediaServerId":"id-1"}`)
 	if code := hookCode(t, fields); code != 0 {
@@ -292,11 +336,14 @@ func TestServerStartedClearsEveryRoom(t *testing.T) {
 	if remaining := roomCount(s); remaining != 0 {
 		t.Fatalf("%d rooms survived a media-plane restart, want 0", remaining)
 	}
+	// 没有任何 Room 活下来声称占有传输：旧 Member 的发布又变成未知房间的
+	// 拒绝。
 	// No Room survives claiming a transport: the old Member's publish is an
 	// unknown-room rejection again.
 	assertGateRejection(t, postHook(t, ts, "/hook/on_sfu_join", `{"app":"room-a","stream":"alice"}`))
 }
 
+// roomCount 报告 registry 里的 Room 数。
 // roomCount reports how many Rooms the registry holds.
 func roomCount(s *server) int {
 	return s.rooms.Len()
@@ -377,9 +424,12 @@ func TestServerStartedNotifiesJoinedSessionsAndCloses(t *testing.T) {
 	}
 }
 
+// TestStreamChangedRegistrationMarksSeatResolved：源替 Room 的 Member 注册，
+// 把该 Member 的 Seat 标成已解析。处理器回 code 零——这里只动状态，seat_update
+// 的重推另有所测。
 // TestStreamChangedRegistrationMarksSeatResolved: a source registration for a
 // Room Member marks that Member's Seat resolved. The handler answers code
-// zero — this is state only; the seat_update re-push is ticket 06's seam.
+// zero — this is state only; the seat_update re-push is covered elsewhere.
 func TestStreamChangedRegistrationMarksSeatResolved(t *testing.T) {
 	s, ts := newTestServerWith(t, nil)
 	joinOne(t, ts, "room-a", "alice")
@@ -391,6 +441,8 @@ func TestStreamChangedRegistrationMarksSeatResolved(t *testing.T) {
 	assertResolved(t, s, "room-a", "alice", true)
 }
 
+// TestStreamChangedDeregistrationMarksSeatUnresolved：源注销把状态标回未解
+// 析——有据可查的迟到发布者状态，不是失败。
 // TestStreamChangedDeregistrationMarksSeatUnresolved: a source deregistration
 // marks it unresolved again — the documented late-publisher state, not a
 // failure.
@@ -406,6 +458,8 @@ func TestStreamChangedDeregistrationMarksSeatUnresolved(t *testing.T) {
 	assertResolved(t, s, "room-a", "alice", false)
 }
 
+// TestStreamChangedUnknownStreamIsIgnored：与任何 Room 的任何 Seat 都对不上号
+// 的流事件被无错忽略，未知 Room 的事件同样如此。既有状态原样不动。
 // TestStreamChangedUnknownStreamIsIgnored: source events for streams that
 // match no Seat in any Room are ignored without error, and events for an
 // unknown Room likewise. Existing state is untouched.
@@ -425,9 +479,12 @@ func TestStreamChangedUnknownStreamIsIgnored(t *testing.T) {
 			t.Errorf("POST body %q: code = %d, want 0", body, code)
 		}
 	}
-	assertResolved(t, s, "room-a", "alice", true) // untouched by the noise
+	// 乱流事件过后状态纹丝不动。
+	// untouched by the noise.
+	assertResolved(t, s, "room-a", "alice", true)
 }
 
+// assertResolved 核对一个 Member 的 Seat 解析状态。
 // assertResolved checks one Member's Seat Resolution state.
 func assertResolved(t *testing.T, s *server, roomID, userID string, want bool) {
 	t.Helper()
@@ -440,6 +497,11 @@ func assertResolved(t *testing.T, s *server, roomID, userID string, want bool) {
 	}
 }
 
+// TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies：意料之外的正文形状回
+// code 零而不是报错，媒体面因此不会重试。无论 body 是什么，每个端点的
+// code 都必须是 JSON 整数。同时带 app 与 stream 的 body 对 on_sfu_join 来说
+// 是一次入会查询——媒体面真实 body 里额外字段总是存在——所以
+// regist-必须是-布尔 这个形状只属于 on_stream_changed。
 // TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies: an unexpected body shape
 // is answered with code zero rather than an error, so the media plane does not
 // retry. The code must be a JSON integer on every endpoint, whatever the body.
@@ -456,10 +518,14 @@ func TestHookEndpointsAnswerCodeZeroOnUnexpectedBodies(t *testing.T) {
 		`123`,
 		`"str"`,
 		`{}`,
-		`{"app":"room-a"}`, // no stream: unexpected shape on on_sfu_join
+		// 没有 stream：对 on_sfu_join 是意料之外的形状。
+		// no stream: unexpected shape on on_sfu_join.
+		`{"app":"room-a"}`,
 	}
 	extras := map[string][]string{
-		"/hook/on_stream_changed": {`{"regist":"yes","app":"a","stream":"b"}`}, // regist must be a bool
+		// regist 必须是布尔。
+		// regist must be a bool.
+		"/hook/on_stream_changed": {`{"regist":"yes","app":"a","stream":"b"}`},
 	}
 	for _, path := range hookPaths {
 		for _, body := range append(append([]string{}, bodies...), extras[path]...) {
@@ -484,6 +550,9 @@ func TestHookEndpointsRefuseNonLoopbackCallers(t *testing.T) {
 	joinOne(t, ts, "room-a", "alice")
 	h := s.handler()
 
+	// postFrom 带伪造的来源地址、经真实路由表 POST 一份 hook body 并返回
+	// HTTP 状态。on_sfu_join 的 body 是已声明 Member 的发布，闸门若真被问到
+	// 会放行——所以只要不是 403，就证明请求真的被服务了。
 	// postFrom posts one hook body with a forged remote address through the
 	// real routing table and returns the HTTP status. The on_sfu_join body is
 	// a declared Member's publish, which the gate would allow if it ran — so

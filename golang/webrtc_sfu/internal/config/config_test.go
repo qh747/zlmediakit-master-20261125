@@ -55,6 +55,8 @@ func writeCert(t *testing.T, path string) {
 	writeFile(t, path, buf.String())
 }
 
+// baseINI 是一份合法配置。www 与 pem 写绝对路径，测试不依赖可执行文件住在
+// 哪里。HTTPS 默认关闭，要用时由具体用例打开。
 // baseINI is a legal file. www and pem are absolute so the test does not
 // depend on where the executable lives. HTTPS is off unless a case turns it on.
 func baseINI(www, secret string) string {
@@ -112,6 +114,7 @@ func TestParseConfigFile(t *testing.T) {
 	if cfg.WWW != www {
 		t.Errorf("WWW = %q, want %q", cfg.WWW, www)
 	}
+	// 相对的日志目录按可执行文件所在目录解析。
 	// A relative log dir is resolved against the executable directory.
 	if cfg.Log.Dir != filepath.Join(exe, "log", "sfu") {
 		t.Errorf("log dir = %q, want it under the executable directory", cfg.Log.Dir)
@@ -293,6 +296,8 @@ func TestParseConfigRejects(t *testing.T) {
 	}
 }
 
+// TestParseConfigIgnoresLegacyRoomPassword：room_password 过去用来拦入会、拒
+// 短于 4 的值。它现在不再被读取，遗留的短值或带标点的值都不得让启动失败。
 // TestParseConfigIgnoresLegacyRoomPassword: room_password used to gate joins
 // and reject values shorter than 4. It is no longer read, so a short or
 // punctuated leftover must not fail startup.

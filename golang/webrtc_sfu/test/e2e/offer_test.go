@@ -7,6 +7,13 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
 )
 
+// e2eOffer 按给定 Layout 构造一份真的 SDP offer：覆盖全部 mid 的 BUNDLE 组、
+// 每个 Layout mid 一条 m= 行，外加媒体面 SDP 解析器要求的会话级属性（ICE
+// 凭据、DTLS 指纹、rtcp-mux，以及随附配置偏好的编解码的 rtpmap）。
+//
+// 单测的 offerFor 刻意极简——只需过本服务的结构检查。真媒体面更严：它的
+// webrtc/Sdp.cpp 会校验 BUNDLE 组，并要求可用的 ICE/DTLS 候选才能应答，端
+// 到端套件因此不能复用那个极简构造器。
 // e2eOffer builds a real SDP offer for the given Layout: a BUNDLE group
 // covering every mid, one m= line per Layout mid, and the session-level
 // attributes the media plane's SDP parser demands (ICE credentials, DTLS
@@ -14,7 +21,7 @@ import (
 //
 // The unit tests' offerFor is deliberately minimal — it only has to survive
 // this service's structural lint. A real media plane is stricter: its
-// webrtc/Sdp.cpp checks the BUNDLE group (line 1377) and needs usable ICE/DTLS
+// webrtc/Sdp.cpp checks the BUNDLE group and needs usable ICE/DTLS
 // candidates to answer, so the end-to-end suite cannot reuse the minimal
 // builder.
 func e2eOffer(l layout.Layout) string {
@@ -30,6 +37,8 @@ func e2eOffer(l layout.Layout) string {
 	b.WriteString("t=0 0\r\n")
 	fmt.Fprintf(&b, "a=group:BUNDLE %s\r\n", strings.Join(mids, " "))
 	b.WriteString("a=msid-semantic: WMS\r\n")
+	// 浏览器的 offer 里 ICE 与 DTLS 是会话级属性，因为每条 m-line 都在同一个
+	// BUNDLE 组里。
 	// ICE and DTLS are session-level in a browser's offer because every
 	// m-line is in the same BUNDLE group.
 	b.WriteString("a=ice-ufrag:e2eUFrag\r\n")
@@ -65,6 +74,8 @@ func e2eOffer(l layout.Layout) string {
 	return b.String()
 }
 
+// e2eFingerprint 是一个语法合法的 sha-256 指纹。媒体面只解析它；DTLS 永远不会
+// 握手完成，因为套件不做握手——它断言的是信令与绑定契约，不是媒体流。
 // e2eFingerprint is a syntactically valid sha-256 fingerprint. The media plane
 // only parses it; DTLS never completes because the suite does not perform a
 // handshake — it asserts the signaling and binding contract, not media flow.

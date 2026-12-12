@@ -17,6 +17,7 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
+// joinMsgWithToken 是 joinMsg 再带上 Room 口令。
 // joinMsgWithToken is joinMsg plus the room password.
 func joinMsgWithToken(txn, roomID, userID, token string) map[string]any {
 	m := joinMsg(txn, roomID, userID)
@@ -24,14 +25,19 @@ func joinMsgWithToken(txn, roomID, userID, token string) map[string]any {
 	return m
 }
 
+// testRoomPassword 是建房 Member 的 token 写到 Room 上的口令。
 // testRoomPassword is the password the creating Member's token writes onto the Room.
 const testRoomPassword = "opensesame"
 
+// passwordMismatchReason 是 Room 存在后，错 token 与缺 token 共用的唯一线上
+// reason。测试把各种拒绝互相比较、也与这个字符串比较，两边就漂移不开。
 // passwordMismatchReason is the single wire reason a wrong token and a missing
 // token share once a Room exists. Tests compare rejections to each other and
 // to this string so the two cannot drift apart.
 const passwordMismatchReason = "room password is missing or incorrect"
 
+// TestJoinWithCorrectPasswordIsAccepted：建房 Member 的 token 成为 Room 口
+// 令，带同一 token 的后来者放行，带别的 token 的不放。
 // TestJoinWithCorrectPasswordIsAccepted: the creating Member's token becomes
 // the Room password, and a later Member with the same token is admitted.
 // A different token is not.
@@ -77,6 +83,8 @@ func TestJoinWithCorrectPasswordIsAccepted(t *testing.T) {
 	}
 }
 
+// TestCreateRoomRejectsEmptyOrInvalidPassword：空 token、超出 4–32 的 token、
+// 或超出 [A-Za-z0-9] 的 token 都不得创建 Room。之后的合法 token 仍拿第一座。
 // TestCreateRoomRejectsEmptyOrInvalidPassword: an empty token, a token outside
 // 4–32, or a token outside [A-Za-z0-9] must not create a Room. A later valid
 // token still takes the first Seat.
@@ -137,6 +145,7 @@ func TestCreateRoomRejectsEmptyOrInvalidPassword(t *testing.T) {
 	}
 }
 
+// TestPasswordLengthBounds 接受 4 与 32 这两个闭区间端点。
 // TestPasswordLengthBounds accepts the inclusive ends of 4 and 32.
 func TestPasswordLengthBounds(t *testing.T) {
 	ts := newTestServer(t, nil)
@@ -154,6 +163,9 @@ func TestPasswordLengthBounds(t *testing.T) {
 	}
 }
 
+// TestRejectedJoinCarriesOneIndistinguishableFailure：Room 存在之后，错
+// token、缺 token、带禁用字符的 token 是同一个 AUTH_FAILED。区分它们等于告
+// 诉客户端哪一步检查没过。
 // TestRejectedJoinCarriesOneIndistinguishableFailure: once a Room exists, a
 // wrong token, a missing token, and a token with a forbidden character are
 // the same AUTH_FAILED. Distinguishing them would tell a client which check
@@ -168,6 +180,7 @@ func TestRejectedJoinCarriesOneIndistinguishableFailure(t *testing.T) {
 		c.ZLMURL = fake.URL()
 	})
 	joinOneWithToken(t, ts, "room-a", "alice", testRoomPassword)
+	// 建房入会可能向媒体面要 ICE 服务器。之后的拒绝不得再添任何请求。
 	// The creating join may ask the media plane for ICE servers. Rejections
 	// after that must not add requests of their own.
 	before := len(fake.Requests())
@@ -198,6 +211,8 @@ func TestRejectedJoinCarriesOneIndistinguishableFailure(t *testing.T) {
 	}
 }
 
+// TestRejectedJoinLeavesSeatAvailable：拒绝不得消耗任何东西，第一个合法
+// token 仍拿 Seat 1。
 // TestRejectedJoinLeavesSeatAvailable: a refusal must consume nothing, so the
 // first valid token still takes Seat 1.
 func TestRejectedJoinLeavesSeatAvailable(t *testing.T) {
@@ -236,6 +251,7 @@ func TestRejectedJoinLeavesSeatAvailable(t *testing.T) {
 	}
 }
 
+// TestTakeoverRequiresPassword：光有一个活跃的 user_id 不足以收回座位。
 // TestTakeoverRequiresPassword: a live user_id is not enough to reclaim a Seat.
 func TestTakeoverRequiresPassword(t *testing.T) {
 	fake := fakeplane.New(t)
@@ -259,6 +275,8 @@ func TestTakeoverRequiresPassword(t *testing.T) {
 	}
 }
 
+// TestConcurrentCreateSerializesOnTheWinnerPassword：同一新 room_id 的两次
+// 建房带不同 token，不可能都赢。输家按赢家的口令被检查。
 // TestConcurrentCreateSerializesOnTheWinnerPassword: two creates of one new
 // room_id with different tokens cannot both win. The loser is checked against
 // the winner's password.
@@ -349,6 +367,7 @@ func joinErrorCode(err error) string {
 	return ""
 }
 
+// joinOneWithToken 让一个带 token 的 Member 入会，返回他的 join_accept。
 // joinOneWithToken joins one Member carrying a token and returns their
 // join_accept.
 func joinOneWithToken(t *testing.T, ts *httptest.Server, roomID, userID, token string) protocol.JoinAccept {

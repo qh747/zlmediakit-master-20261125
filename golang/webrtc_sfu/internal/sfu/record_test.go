@@ -18,8 +18,11 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
-// Uplink recording (ticket 05). The Host starts and stops one MP4 recording of
-// one Member's uplink, including their own. The media plane sees
+// 上行流（Uplink）录制：Host 开始并停止一个 Member 上行流的 MP4 录制，录制
+// 他自己也算。媒体面看到的是 type=1、vhost=__defaultVhost__、app=room_id、
+// stream=user_id。API 密钥只留在那一跳：浏览器帧绝不能带它。
+// Uplink recording: the Host starts and stops one MP4 recording of one
+// Member's uplink, including their own. The media plane sees
 // type=1, vhost=__defaultVhost__, app=room_id, stream=user_id. The API secret
 // stays on that hop: a browser frame must not carry it.
 
@@ -381,6 +384,7 @@ func TestRecordingDisabledSurfacesAnError(t *testing.T) {
 	if msgs := collectUntilPong(t, alice, "no-slot"); len(msgs) != 0 {
 		t.Fatalf("disabled start still published %s", msgs)
 	}
+	// 槽位不得被卡住：Host 离开只在录制进行中被拒。
 	// The slot must not stick: Host leave is only refused while a recording is active.
 	leaveAndSync(t, alice)
 }
@@ -506,6 +510,7 @@ func TestTargetLeaveStopsRecording(t *testing.T) {
 		t.Fatalf("target leave stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
 	}
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
+	// Host 离开只在录制进行中被拒。
 	// Host leave is refused only while the recording is active.
 	leaveAndSync(t, alice)
 }
@@ -605,6 +610,9 @@ func TestRecordStartRacingTargetLeave(t *testing.T) {
 	assertMediaTuple(t, stops[0], recordPathStop, "alice")
 }
 
+// Host 停录之后，他的 seat_update 点名被录制者并给出同源预览 URL。媒体面用
+// 服务端密钥被列表、被下载。那个密钥、downloadRoot 与文件系统路径都不得出
+// 现在浏览器 URL 里，也不得出现在其他任何 Member 的帧里。
 // After the Host stops, their seat_update names the recorded Member and a
 // same-origin preview URL. The media plane is listed and downloaded with the
 // server secret. That secret, downloadRoot, and the filesystem path stay off
@@ -731,6 +739,9 @@ func TestStopPreviewURLHasNoSecret(t *testing.T) {
 	}
 }
 
+// Host 正录着别人时 socket 断掉：座位释放、Host 移交下去，录制继续跑，下一
+// 位 Host 能停它。显式离开仍被拒；那条路走的是
+// TestHostLeaveRefusedWhileRecording。
 // Closing the Host's socket while they are recording someone else frees the
 // Seat and passes Host on. The recording keeps running, and the next Host can
 // stop it. An explicit leave is still refused; that path is

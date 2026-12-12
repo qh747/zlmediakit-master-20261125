@@ -20,6 +20,7 @@ func TestParse(t *testing.T) {
 		{Mid: "0", Kind: "audio", Direction: "sendonly"},
 		{Mid: "1", Kind: "video", Direction: "recvonly"},
 		{Mid: "6", Kind: "application", Direction: "inactive"},
+		// 无方向属性的 section 默认按 sendrecv 处理。
 		// A section with no direction attribute defaults to sendrecv.
 		{Mid: "7", Kind: "video", Direction: "sendrecv"},
 	}
@@ -33,6 +34,8 @@ func TestParse(t *testing.T) {
 	}
 }
 
+// sectionsOf 把 testkit.MakeSDP 产出的 SDP 还原回 section 列表，用例可以改完
+// 再交回去。
 // sectionsOf rebuilds the section list of an SDP built by testkit.MakeSDP, so
 // a case can mutate it before handing it back.
 func sectionsOf(text string) []testkit.Section {
@@ -40,10 +43,12 @@ func sectionsOf(text string) []testkit.Section {
 }
 
 func TestLint(t *testing.T) {
+	// 3 座房间坐 2 号座位的 Member：mids 0,1 之后是 2,3,6,7。
 	// A Member holding Seat 2 in a 3-Seat Room: mids 0,1 then 2,3,6,7.
 	l := layout.Build(3, 2)
 	base := testkit.OfferFor(l)
 
+	// 施加在合规 offer 上的各种变形。
 	// Mutations applied to the conforming offer.
 	dropLast := func(sections []testkit.Section) []testkit.Section { return testkit.DropLast(sections) }
 	addExtra := func(sections []testkit.Section) []testkit.Section {
@@ -77,9 +82,11 @@ func TestLint(t *testing.T) {
 	}
 
 	cases := []struct {
-		name     string
-		mutate   func([]testkit.Section) []testkit.Section
-		wantCode string // empty means the offer passes
+		name   string
+		mutate func([]testkit.Section) []testkit.Section
+		// 为空表示 offer 通过。
+		// empty means the offer passes.
+		wantCode string
 	}{
 		{name: "conforming offer passes", mutate: nil},
 		{name: "fewer m-lines than the layout", mutate: dropLast, wantCode: protocol.ErrCodeBadLayout},
@@ -114,6 +121,7 @@ func TestLint(t *testing.T) {
 }
 
 func TestLintRejectsWrongCountBeforeDirection(t *testing.T) {
+	// 结构错的 offer 即使方向也错了仍报结构错误：数量/mid 集合的裁决在前。
 	// A structurally wrong offer is a layout error even when its directions
 	// are also wrong: the count/mid-set verdict comes first.
 	l := layout.Build(3, 2)
@@ -126,18 +134,26 @@ func TestLintRejectsWrongCountBeforeDirection(t *testing.T) {
 	}
 }
 
+// TestLintToleratesOneApplication：页面打开 data channel 时浏览器自己加一条
+// application m-line，mid 和位置都由它自己挑。Lint 必须接受它，同时不许它撞
+// 上任何 Seat。
 // TestLintToleratesOneApplication: a browser adds an application m-line of its
 // own when the page opens a data channel, and it picks the mid and the position
 // itself. Lint must accept it without letting it collide with a Seat.
 func TestLintToleratesOneApplication(t *testing.T) {
-	l := layout.Build(3, 2) // mids 0..5, own Seat 2
-	const freeMid = "6"     // one past the Layout's last mid
+	// mids 0..5，自己的座位是 2。
+	// mids 0..5, own Seat 2.
+	l := layout.Build(3, 2)
+	// Layout 最后一个 mid 的下一个。
+	// one past the Layout's last mid.
+	const freeMid = "6"
 
 	appendSection := func(kind, mid, dir string) func([]testkit.Section) []testkit.Section {
 		return func(sections []testkit.Section) []testkit.Section {
 			return append(sections, testkit.Section{Kind: kind, Mid: mid, Direction: dir})
 		}
 	}
+	// 浏览器可能把它的 section 放在顺序里的任何位置，不只在最后。
 	// The browser may place its section anywhere in the order, not just last.
 	prependSection := func(kind, mid, dir string) func([]testkit.Section) []testkit.Section {
 		return func(sections []testkit.Section) []testkit.Section {

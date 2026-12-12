@@ -9,6 +9,13 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
+// 媒体面的三个 hook 端点。媒体面的应答解析器（WebHook.cpp 的
+// parse_http_response）只认 HTTP 200 加一个 code 为整数的 JSON 体；其余
+// 一律记为 hook 失败并重试。code 为零且体合法就是成功。业务拒绝在每个端点
+// 上都用非零整数 code（code != 0）——一条约定走到底。
+//
+// 意料之外的正文形状在所有端点上都回 code 零而不是报错，媒体面因此不会重
+// 试。hook 处理器应答都快：谁也不阻塞在媒体面或 WebSocket 对端上。
 // The three media-plane hook endpoints. The media plane's response parser
 // (WebHook.cpp parse_http_response) demands HTTP 200 with a JSON body whose
 // code is an integer; anything else is logged as a hook failure and retried.
@@ -19,6 +26,7 @@ import (
 // every endpoint, so the media plane does not retry. Hook handlers answer
 // fast: none of them blocks on the media plane or on a WebSocket peer.
 
+// hookEnvelope 是每个 hook 端点都用的应答体。
 // hookEnvelope is the response body every hook endpoint answers with.
 type hookEnvelope struct {
 	Code int    `json:"code"`
@@ -72,22 +80,27 @@ func hookLocalOnly(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// writeHookJSON 按媒体面期望的信封应答。
 // writeHookJSON answers with the envelope as the media plane expects it.
 func writeHookJSON(w http.ResponseWriter, env hookEnvelope) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(env)
 }
 
+// hookOK 应答一次普通成功：整数 code 为零。
 // hookOK answers a plain success: an integer code of zero.
 func hookOK(w http.ResponseWriter) {
 	writeHookJSON(w, hookEnvelope{Code: 0})
 }
 
+// hookDeny 以 code != 0 应答一次业务拒绝。
 // hookDeny answers a business rejection with code != 0.
 func hookDeny(w http.ResponseWriter, reason string) {
 	writeHookJSON(w, hookEnvelope{Code: -400, Msg: reason})
 }
 
+// decodeHookBody 把 hook 请求体解析进 dst。媒体面永远发合法 JSON，所以这里
+// 失败意味着来了个意料之外的调用方：端点回 code 零，其余什么都不做。
 // decodeHookBody parses a hook request body into dst. The media plane always
 // sends well-formed JSON, so a failure here means an unexpected caller: the
 // endpoint answers code zero and does nothing else.
@@ -97,6 +110,8 @@ func decodeHookBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return json.NewDecoder(r.Body).Decode(dst) == nil
 }
 
+// handleHookSfuJoin 是入会闸门：媒体面在建传输之前来问它，拒绝不需要回滚
+// 任何东西。
 // handleHookSfuJoin is the join gate: the media plane consults it before
 // creating a transport, so a rejection costs nothing to undo.
 func (s *server) handleHookSfuJoin(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +121,9 @@ func (s *server) handleHookSfuJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !decodeHookBody(w, r, &body) || body.App == "" || body.Stream == "" {
 		logger.Infof("hook on_sfu_join ignored: malformed body")
-		hookOK(w) // unexpected body shape: code zero, no retry
+		// 意料之外的正文形状：回 code 零，不触发重试。
+		// unexpected body shape: code zero, no retry.
+		hookOK(w)
 		return
 	}
 	if reason := s.rooms.PublishGate(body.App, body.Stream); reason != "" {
@@ -118,6 +135,11 @@ func (s *server) handleHookSfuJoin(w http.ResponseWriter, r *http.Request) {
 	hookOK(w)
 }
 
+// handleHookStreamChanged 接收源的注册/注销事件，驱动 Member 的 Seat 解析状
+// 态。状态确实翻转时，把更新后的表推给该 Room 的每个 Member：resolved 标志
+// 是客户端渲染占位图的依据，不能靠轮询去等。匹配不到 Seat 的事件、未知的
+// Room、或翻到 Seat 本来就有的状态，都不推任何东西。翻转与扇出快照在同一把
+// 锁里取，推出去的表恰好是这次翻转产生的状态。
 // handleHookStreamChanged receives source register/deregister events and
 // drives the Member's Seat Resolution state. A state that actually flipped
 // pushes the updated table to every Member of that Room: the resolved flag is

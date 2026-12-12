@@ -16,6 +16,7 @@ func TestFileSliceRetention(t *testing.T) {
 	if err := os.WriteFile(old, []byte("stale\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// 都在留存窗口内，只有切片数量上限会删它们。
 	// Inside the retention window, so only the slice count removes them.
 	for _, name := range []string{"2026-12-01_00.log", "2026-12-02_00.log", "2026-12-02_01.log"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("keep-candidate\n"), 0o644); err != nil {

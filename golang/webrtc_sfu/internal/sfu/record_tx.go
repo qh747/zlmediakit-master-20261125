@@ -16,6 +16,8 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
+// 上行流（Uplink）的录制是 Room 上的一个槽位，由 Host 开始与停止。媒体面
+// 密钥由 media.Client 负责附加，永远不会写到 WebSocket 帧上。
 // Uplink recording is one slot on the Room. The Host starts and stops it.
 // The media-plane secret is added by media.Client and is never written onto
 // a WebSocket frame.
@@ -28,6 +30,9 @@ func (s *session) sendRoomError(txn string, err error) {
 	s.sendError(txn, code, reason)
 }
 
+// handlePublishState 存调用方自己的麦克风与摄像头标志。两个字段都必须带：
+// 缺一个 bool 会被当成没静音。成功没有应答；DataChannel 的广播就是其他
+// 客户端渲染的依据。
 // handlePublishState stores the caller's own mic and camera flags. Both fields
 // are required: a missing bool would otherwise look unmuted. Success has no
 // reply; the DataChannel broadcast is what other clients already render.
@@ -36,10 +41,12 @@ func (s *session) handlePublishState(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
+
 	if msg.AudioMuted == nil || msg.VideoMuted == nil {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "audio_muted and video_muted are required")
 		return
 	}
+
 	if err := s.srv.rooms.ReportPublishState(s.roomID, s.userID, *msg.AudioMuted, *msg.VideoMuted); err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 	}
@@ -50,11 +57,15 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
+
 	if _, err := s.srv.rooms.BeginRecording(s.roomID, s.userID, msg.UserID); err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 		return
 	}
+
 	if err := s.srv.media.StartRecord(s.roomID, msg.UserID); err != nil {
+		// 槽位在调用之前已预留。这里把它放掉，一次拒绝不能让 Host 既不能
+		// 离开也不能重新起录。
 		// The slot was reserved before the call. Drop it so a refusal does
 		// not leave the Host unable to leave or start again.
 		s.srv.rooms.EndRecording(s.roomID, msg.UserID)
@@ -88,6 +99,8 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 		return
 	}
 	logger.Infof("record start %s/%s target %s", s.roomID, s.userID, msg.UserID)
+	// 媒体面调用之后再读一次状态。BeginRecording 给的快照可能漏掉
+	// startRecord 飞行期间恰好入会的人。
 	// Re-read after the media call. The snapshot from BeginRecording can miss
 	// a join that landed while startRecord was in flight.
 	s.broadcastRecording(protocol.MethodRecordStart)
@@ -98,25 +111,31 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
+
 	target, err := s.srv.rooms.RecordingTarget(s.roomID, s.userID)
 	if err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 		return
 	}
+
 	if msg.UserID != "" && msg.UserID != target {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "stop target does not match the active recording")
 		return
 	}
+
 	if err := s.srv.media.StopRecord(s.roomID, target); err != nil {
 		logger.Errorf("record stop %s/%s target %s: %v", s.roomID, s.userID, target, err)
 		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, err.Error())
 		return
 	}
+
 	s.srv.rooms.EndRecording(s.roomID, target)
 	logger.Infof("record stop %s/%s target %s", s.roomID, s.userID, target)
 	s.publishStoppedRecording(target)
 }
 
+// publishStoppedRecording 告诉房间槽位空出来了，并只告诉 Host 到哪里预览文
+// 件。预览路径是一个不透明的 /record token；媒体面路径与密钥都留在本进程。
 // publishStoppedRecording tells the room the slot is free, and tells only the
 // Host where to preview the file. The preview path is an opaque /record token.
 // The media-plane path and secret stay on this process.
@@ -128,6 +147,7 @@ func (s *session) publishStoppedRecording(target string) {
 	}
 	logSeatUpdate(s.roomID, protocol.MethodRecordStop, snap)
 	s.srv.broadcastSeatUpdateExcept(s.roomID, snap, s.userID)
+
 	me := memberOf(snap.Members, s.userID)
 	if me == nil {
 		return
@@ -137,6 +157,8 @@ func (s *session) publishStoppedRecording(target string) {
 	}
 }
 
+// previewNote 列出刚停录的那条上行流（Uplink），并给 Host 留一个同源的
+// token。列表失败不影响录制已停止的事实。
 // previewNote lists the uplink that just stopped and keeps a same-origin
 // token for the Host. A list failure still leaves the recording stopped.
 func (s *server) previewNote(roomID, target string) *recordFileNote {
@@ -148,6 +170,7 @@ func (s *server) previewNote(roomID, target string) *recordFileNote {
 	if len(files) == 0 {
 		return nil
 	}
+
 	file := files[len(files)-1]
 	token, err := newRecordToken()
 	if err != nil {
@@ -228,6 +251,8 @@ func newRecordToken() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
+// handleRecordFile 把一条录制递给浏览器。路径只是一个猜不出来的 token，媒体
+// 面密钥与文件路径从不在这里出现。
 // handleRecordFile serves one recording to the browser. The path is only an
 // unguessable token. The media-plane secret and file path never appear here.
 func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
@@ -236,16 +261,19 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
 	token := strings.TrimPrefix(r.URL.Path, "/record/")
 	if token == "" || strings.Contains(token, "/") {
 		http.NotFound(w, r)
 		return
 	}
+
 	path, ok := s.recordPath(token)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
+
 	upstream, err := s.media.Download(path, r.Header.Get("Range"))
 	if err != nil {
 		logger.Errorf("record file %s: %v", token, err)
@@ -253,6 +281,7 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstream.Body.Close()
+
 	copyDownloadHeaders(w, upstream)
 	status := http.StatusOK
 	if upstream.StatusCode == http.StatusPartialContent {
@@ -262,12 +291,15 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
+
 	w.WriteHeader(status)
 	if _, err := io.Copy(w, upstream.Body); err != nil {
 		logger.Errorf("record file %s: %v", token, err)
 	}
 }
 
+// copyDownloadHeaders 只把媒体面的长度与区间头搬到浏览器应答上。其余头一概
+// 留下：disposition 或路径不能到客户端手里。
 // copyDownloadHeaders copies the media-plane length and range onto the
 // browser response. Other headers stay behind: a disposition or a path must
 // not reach the client.
@@ -277,12 +309,15 @@ func copyDownloadHeaders(w http.ResponseWriter, upstream *http.Response) {
 	} else {
 		w.Header().Set("Content-Type", "video/mp4")
 	}
+
 	if upstream.ContentLength >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(upstream.ContentLength, 10))
 	}
+
 	if cr := upstream.Header.Get("Content-Range"); cr != "" {
 		w.Header().Set("Content-Range", cr)
 	}
+
 	if ar := upstream.Header.Get("Accept-Ranges"); ar != "" {
 		w.Header().Set("Accept-Ranges", ar)
 	} else {

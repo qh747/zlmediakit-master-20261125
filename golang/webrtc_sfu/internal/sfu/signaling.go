@@ -34,19 +34,28 @@ type session struct {
 	// reverse order. Media-plane HTTP calls never happen under it.
 	mu sync.Mutex
 
+	// writeMu 把对连接的写串行化：离开扇出在离开者的 goroutine 里发
+	// seat_update 帧，而每条会话自己的读循环还要应答 ping 与错误。websocket
+	// 包只允许一个并发写者。
 	// writeMu serializes writes to the connection: the leave fan-out sends
 	// seat_update frames from the departing Member's goroutine while each
 	// session's own read loop answers pings and errors. The websocket
 	// package allows only one concurrent writer.
 	writeMu sync.Mutex
 
+	// outbox 是 seat_update 扇出走的有界每 Member 队列。handleWS 在读循环
+	// 启动前创建它，cleanup 在每条退出路径上关掉它。
 	// outbox is the bounded per-Member queue seat_update fan-out goes
 	// through. It is created by handleWS before the read loop starts and shut
 	// by cleanup on every exit path.
 	outbox *outbox
 
-	joined     bool
-	negotiated bool // an answer has been delivered: a second offer would leak a transport
+	joined bool
+	// answer 已递出：再来一条 offer 会漏出一条传输。
+	// an answer has been delivered: a second offer would leak a transport.
+	negotiated bool
+	// takeover 标记收回了既有 Seat 的会话：协商失败不能把前任 Member 还坐着
+	// 的 Seat 释放掉。
 	// takeover marks a session that reclaimed an existing Seat: a failed
 	// negotiation must not free the Seat the previous Member still holds.
 	takeover bool
@@ -80,6 +89,8 @@ func (s *session) takeoverNow() bool {
 func (s *session) run() {
 	defer s.cleanup()
 	for {
+		// 保活由客户端驱动：服务端只丢弃不再发消息的客户端，从不主动发
+		// ping。
 		// Keepalive is client-driven: the server drops a client that stops
 		// sending, and never originates pings.
 		s.conn.SetReadDeadline(time.Now().Add(s.srv.cfg.ReadTimeout))
@@ -91,11 +102,16 @@ func (s *session) run() {
 	}
 }
 
+// cleanup 在连接因任何原因断掉时运行。这次离开走的就是显式 leave 同一条
+// 路径——WebSocket 断掉但没发 leave 的 Member 不会被人遗忘地挂到读超时——
+// 然后连接本身才被拆掉。
 // cleanup runs when the connection dies for any reason. The departure goes
 // through the very same leave path as an explicit leave message — a Member
 // whose WebSocket dies without a leave is not held until a read deadline
 // expires unnoticed — and then the connection itself is torn down.
 func (s *session) cleanup() {
+	// untrack 放在 leave 之后最后执行：等着连接集合清空的进程退出不会在
+	// delete_webrtc 还在飞着时就返回。
 	// untrack runs last, after leave, so a process drain waiting on the
 	// connection set does not return while delete_webrtc is still in flight.
 	defer s.srv.untrack(s)
@@ -116,6 +132,7 @@ func (s *session) handle(payload []byte) {
 		s.sendError("", protocol.ErrCodeInvalidArgument, "message is not valid JSON")
 		return
 	}
+
 	switch msg.Method {
 	case protocol.MethodJoin:
 		s.handleJoin(msg)
@@ -138,7 +155,6 @@ func (s *session) handle(payload []byte) {
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:
-		// Unknown method.
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, fmt.Sprintf("unknown method %q", msg.Method))
 	}
 }
@@ -152,12 +168,18 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 		})
 		return
 	}
+
+	// Join 的鉴权发生在 registry 锁内，同一 room_id 的并发建房不可能两个都写
+	// 进口令。既有 user_id 带上相符 token 会返回 DUPLICATE_USER：那就是接管，
+	// 也是活 Seat 被收回的唯一途径。口令不符在这条分支之前就是 AUTH_FAILED，
+	// user_id 已被占用时同样如此。
 	// Join authenticates under the registry lock, so a concurrent create of
 	// the same room_id cannot both write a password. A matching token for an
 	// existing user_id comes back as DUPLICATE_USER; that is takeover, and it
 	// is the only way a live Seat is reclaimed. A wrong token is AUTH_FAILED
 	// before that branch, including when the user_id is already taken.
 	roomID, l, err := s.srv.rooms.Join(msg.RoomID, msg.UserID, msg.Token)
+
 	if je, ok := err.(*room.JoinError); ok && je.Code == protocol.ErrCodeDuplicateUser {
 		s.adoptTakeover(msg)
 		return
@@ -166,9 +188,11 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 		s.rejectJoin(msg, err)
 		return
 	}
+
 	s.acceptJoin(msg, roomID, l)
 }
 
+// rejectJoin 应答被拒的入会，把 JoinError 映到它的线上错误码。
 // rejectJoin answers a rejected join, mapping a JoinError to its wire code.
 func (s *session) rejectJoin(msg protocol.ClientMessage, err error) {
 	code, reason := protocol.ErrCodeInvalidArgument, err.Error()
@@ -182,6 +206,8 @@ func (s *session) rejectJoin(msg protocol.ClientMessage, err error) {
 	})
 }
 
+// acceptJoin 在会话上记下成功入会并应答 join_accept。全新入会与接管两条路径
+// 都收尾在这里，客户端被告知的内容不会在两边漂移。
 // acceptJoin records a successful admission on the session and answers
 // join_accept. Both the fresh-join and takeover paths end here, so the two
 // cannot drift in what the client is told.
@@ -202,6 +228,10 @@ func (s *session) acceptJoin(msg protocol.ClientMessage, roomID string, l layout
 }
 
 func (s *session) handleLeave() {
+	// 录制进行中时拒绝 Host 的显式离开，客户端可以提示后留在会里。断掉的
+	// socket 不走这里：cleanup 会调 leave，Seat 照常释放，Host 移交给下一
+	// 位，他仍能停掉别人身上的录制。接管顶掉这条连接也不走这里，由
+	// leave() 自己察觉。
 	// An explicit leave from the Host is refused while a recording is active,
 	// so the client can show a tip and stay. A dropped socket does not come
 	// through here: cleanup calls leave, the Seat is freed, and Host passes
@@ -212,6 +242,8 @@ func (s *session) handleLeave() {
 		s.sendError("", protocol.ErrCodeLeaveBlocked, "stop recording before leaving")
 		return
 	}
+	// 急切离开：传输被删、Seat 立即释放、剩下的 Member 收到更新。重复的
+	// leave 被忽略而不是把 Seat 释放两次。leave 没有应答帧。
 	// Eager leave: the transport is deleted, the Seat is freed immediately,
 	// and the remaining Members are updated. Repeated leaves are ignored
 	// rather than freeing a Seat twice. There is no leave response.

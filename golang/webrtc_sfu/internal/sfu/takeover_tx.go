@@ -11,7 +11,19 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
-// The takeover path (ticket 08): a Member who drops and comes back with the
+// 接管路径：掉线后带着同一 user_id 回到同一 Room 的 Member，既不是第二个
+// Member 也不是错误。他先前的会话被断开、先前的传输被销毁，他重新协商、坐回
+// 同一个 Seat，其他 Member 只被告知一次——在接管自己的绑定过程收尾时。
+//
+// 别扭的地方在于一个无法根除的窗口：销毁传输才释放媒体面对该 Member 源的
+// 持有，而销毁是异步的，先一步发起的重新协商会被当作「已在发布」拒绝。持有
+// 随销毁落地而释放，重试必然收敛；设重试上限只是不让卡死的媒体面把客户端
+// 永远挂住。
+//
+// 改成观察 hook 事件来确认释放是错的：什么都没发布过的 Member 根本不会触发
+// 注销事件，等它恰恰会挂死最重要的那些重连——来自一个还没发布就死掉的客户
+// 端。
+// The takeover path: a Member who drops and comes back with the
 // same user_id inside the same Room is not a second Member and not an error.
 // Their previous session is disconnected, their previous transport is
 // destroyed, they negotiate again, they keep the same Seat, and the other
@@ -31,11 +43,15 @@ import (
 // from a client that died before publishing.
 
 const (
+	// takeoverRetryInterval 是两次被「已在发布」拒绝的协商之间等待的时长。
+	// 媒体面在自己的线程上销毁传输，释放预计几帧之内就到。
 	// takeoverRetryInterval is how long a takeover waits between negotiate
 	// attempts that were rejected as already publishing. The media plane
 	// destroys a transport on its own thread, so the release is expected
 	// within a few frames.
 	takeoverRetryInterval = 100 * time.Millisecond
+	// takeoverRetryBudget 界住整个重试循环。超限后拒绝入会并还原 Room：
+	// 卡死的媒体面不能把客户端永远挂住。
 	// takeoverRetryBudget bounds the whole retry loop. Past it the join is
 	// rejected and the Room is restored: a wedged media plane must not hang
 	// a client forever.
@@ -96,6 +112,8 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 		}
 	}
 	if !ok {
+		// Room 已经忘了这个 Member（重启 hook 清了房，或最后一个别的 Member
+		// 离开了）：退回全新入会，而不是拿一份已经不存在的 Layout 应答。
 		// The Room forgot the Member (a restart hook, or the last other
 		// Member leaving): fall back to a fresh join rather than answering
 		// with a Layout that is not there.
@@ -127,6 +145,9 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 	s.acceptJoin(msg, msg.RoomID, layout.Build(s.srv.rooms.MaxPeers(), seat))
 }
 
+// negotiateRetrying 协商重连 Member 的 offer，在媒体面仍报旧传输在发布的期间
+// 重试。预算耗尽后返回媒体面最后一次的错误，调用方据此以 ZLM_ERROR 拒绝
+// 入会。
 // negotiateRetrying negotiates the reconnecting Member's offer, retrying while
 // the media plane still reports the previous transport as publishing. It
 // returns the media plane's last error once the budget is spent, so the caller
@@ -140,7 +161,9 @@ func (s *session) negotiateRetrying(offerSDP string) (*media.NegotiateResult, er
 		}
 		ae, ok := err.(*media.Error)
 		if !ok || !ae.AlreadyPublishing {
-			return nil, err // a real failure: no amount of waiting helps
+			// 真失败：等多久都没用。
+			// a real failure: no amount of waiting helps.
+			return nil, err
 		}
 		if time.Now().Add(takeoverRetryInterval).After(deadline) {
 			return nil, err

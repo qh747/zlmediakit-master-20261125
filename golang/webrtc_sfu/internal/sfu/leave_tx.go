@@ -6,16 +6,20 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
-// The eager-leave transaction (spec: "Leave is eager"): a Member's departure —
-// an explicit leave message or the WebSocket dying — deletes the Member's
-// transport, frees the Seat, re-binds every remaining Member's whole table
-// with the freed Seat's declaration cleared, and delivers the updated table to
-// every remaining Member over WS. No grace period: a Seat held after departure
-// keeps the remaining Members rendering a tile that will never produce another
-// packet, and keeps the Seat unavailable to the next join. Deleting the
-// transport is the part that must not be skipped: left undone, the media
-// plane's ownership of the departed source stays alive and the Member's own
-// reconnect fails.
+// 急切离开事务：Member 的离开——显式 leave 或 WebSocket 断掉——删除他的传输、
+// 释放 Seat、按「被释放 Seat 声明清空」重绑每个留下的 Member 的整表，并把更新
+// 后的表经 WS 递给每个留下的人。没有宽限期：人走了 Seat 还占着，留下的人会盯
+// 着一块永远不再出包的画面，下一个入会者也进不来。删传输是不许省的一步：漏
+// 掉的话媒体面仍持有着离开者的源，该 Member 自己的重连会失败。
+// The eager-leave transaction: a Member's departure — an explicit leave
+// message or the WebSocket dying — deletes the Member's transport, frees the
+// Seat, re-binds every remaining Member's whole table with the freed Seat's
+// declaration cleared, and delivers the updated table to every remaining
+// Member over WS. No grace period: a Seat held after departure keeps the
+// remaining Members rendering a tile that will never produce another packet,
+// and keeps the Seat unavailable to the next join. Deleting the transport is
+// the part that must not be skipped: left undone, the media plane's ownership
+// of the departed source stays alive and the Member's own reconnect fails.
 
 // leave 跑这条连接自己的 eager-leave 事务。显式 leave 和断线清理都汇到这里，
 // 所以没发 leave 就掉线的 Member 走的是同一条路。已经离开的 Member 是空操作：
@@ -64,6 +68,10 @@ func (s *session) leave() {
 	s.srv.leaveFanOut(roomID, userID, ev)
 }
 
+// leaveFanOut 完成离开在媒体面那一半：先删离开 Member 的传输，再把每个留下
+// 的 Member 的整表推过去（被释放 Seat 的声明清空），媒体面就此不再读离开者
+// 的源。两步都是尽力而为：媒体面失败只记日志，离开照常完成——Seat 保持释放，
+// 留下的人照样收到更新。绑定是整表且幂等的，这次没推成的，下一次扇出会治好。
 // leaveFanOut performs the media-plane half of a departure: delete the
 // departed Member's transport, then push every remaining Member's whole Seat
 // table with the freed Seat's declaration cleared, so the media plane stops
@@ -72,6 +80,8 @@ func (s *session) leave() {
 // and the remaining Members are still updated. The binds are whole-table and
 // idempotent, so a later fan-out heals anything this one failed to push.
 func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
+	// 先停录再删除。stopRecord 要按 MediaSource 查找；先删传输会让媒体面报
+	// 流已不在，录制的文件就悬在那里合不上。
 	// Stop before delete. stopRecord looks the MediaSource up; deleting the
 	// transport first can make the media plane report the stream as gone
 	// and leave the file open.
@@ -89,7 +99,9 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	}
 	for _, m := range ev.Members {
 		if m.TransportID == "" {
-			continue // joined but never negotiated: no transport to bind
+			// 已入会但从未协商：没有可绑定的传输。
+			// joined but never negotiated: no transport to bind.
+			continue
 		}
 		seats := room.BuildSeatTable(layout.Build(ev.MaxPeers, m.Seat), room.OccupantsOf(ev.Seats))
 		err := s.media.Bind(m.TransportID, seats)
@@ -97,6 +109,8 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 			logger.Errorf("leave %s/%s: rebind for %s failed (continuing): %v", roomID, userID, m.UserID, err)
 		}
 	}
+	// 只有在媒体面更新完之后：留下的人经 WS 拿到同一张更新后的表，释放的
+	// Seat 空置且未解析。
 	// Only after the media plane has been updated: the remaining Members
 	// get the same updated table over WS, freed Seat vacant and unresolved.
 	snap := &ev.Snapshot

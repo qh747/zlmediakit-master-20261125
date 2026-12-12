@@ -10,14 +10,20 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/sdp"
 )
 
-// The join transaction (spec 入场事务): a Member's offer is structurally
-// linted against their Layout before anything else happens, negotiated into
-// an answer, every Member's whole Seat table is bound (the newcomer included),
-// and only then is the answer delivered. Failure semantics are narrow: a real
+// 入会事务：Member 的 offer 先按他的 Layout 做结构检查，过了才协商成
+// answer；每个 Member 的整张 Seat 表都绑定（含新来者），最后才递出 answer。
+// 失败语义收得很窄：真正的媒体面失败把 Room 回滚到入会前快照；而未解析的
+// Seat——声明了 Occupant 但他的源还没注册——不算失败。
+// The join transaction: a Member's offer is structurally linted against
+// their Layout before anything else happens, negotiated into an answer,
+// every Member's whole Seat table is bound (the newcomer included), and only
+// then is the answer delivered. Failure semantics are narrow: a real
 // media-plane failure rolls the Room back to its pre-join snapshot, while an
 // unresolved Seat — a declared Occupant whose source has not registered — is
 // not a failure.
 
+// handleOffer 为已入会的 Member 跑入会事务。结构不对的 offer 在任何媒体面
+// 调用之前被拒；之后的媒体面失败触发窄回滚与 ZLM_ERROR。
 // handleOffer runs the join transaction for a joined Member. A structurally
 // wrong offer is rejected before any media-plane call; a media-plane failure
 // after that triggers the narrow rollback and ZLM_ERROR.
@@ -34,12 +40,15 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has already negotiated")
 		return
 	}
+
 	plan, err := s.srv.rooms.PlanJoin(roomID, userID)
 	if err != nil {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, err.Error())
 		return
 	}
 
+	// 结构检查最先做：m-line 数或 mid 集合错（BAD_LAYOUT）、方向错
+	// （BAD_DIRECTION）时媒体面一次都不会被调，不会有建了一半的传输。
 	// Structural lint first: a wrong m-line count or mid set (BAD_LAYOUT) or
 	// a wrong direction (BAD_DIRECTION) means the media plane is never
 	// called and no transport can be half-built.
@@ -54,6 +63,8 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 		return
 	}
 
+	// 协商后的结构复核：编解码不匹配会让媒体面悄悄丢掉一条 m-line，answer 的
+	// m-line 比 offer 少就是失败，不能递给客户端。
 	// Post-negotiation structural check: a codec mismatch makes the media
 	// plane silently drop an m-line, so an answer with fewer m-lines than the
 	// offer is a failure, not something to hand to the client.
@@ -74,6 +85,8 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 		return
 	}
 
+	// 整表绑定覆盖新来者与每个既有 Member，各带该 Member 的完整 Seat 表。
+	// 每个被触碰的 Member 在调用之前就记下：媒体面可能只应用了半张表。
 	// Whole-table binding for the newcomer and every existing Member, each
 	// carrying that Member's full Seat table. A touched Member is recorded
 	// before its call: the media plane may have partially applied a table.
@@ -114,6 +127,9 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 		Token:       neg.Token,
 	})
 
+	// 最后才是客户端用来渲染的表：除自己座位之外的整个 Room，一次发齐，客户
+	// 端不必再讨要。每个 Seat 无论有没有人都包含，占位图也出自这同一条消息。
+	// 其他 Member 收到的是各自去掉自己座位的那份，新来者立刻上他们的屏幕。
 	// Then the table the client renders from: the whole Room except their own
 	// Seat, sent once, so the client never has to ask for it. Every Seat is
 	// included whether occupied or not, so placeholders come from one message.
@@ -145,6 +161,10 @@ func (s *session) failDeposedOffer(neg *media.NegotiateResult, txn string) {
 	s.sendError(txn, protocol.ErrCodeZLMError, "connection was displaced by a reconnect")
 }
 
+// negotiateForOffer 协商 Member 的 offer。只有接管会重试：「已在发布」的
+// 拒绝正是接管窗口的签名（媒体面还没销毁完上一条传输），全新入会没有自己的
+// 旧传输可竞争。让每次入会都重试的话，一条卡死的流能把无关客户端拖满整个
+// 重试预算。
 // negotiateForOffer negotiates the Member's offer. Only a takeover retries: the
 // already-publishing rejection is the takeover window's signature (a previous
 // transport the media plane has not finished destroying), and a fresh entry
@@ -157,6 +177,8 @@ func (s *session) negotiateForOffer(offerSDP string) (*media.NegotiateResult, er
 	return s.srv.media.Negotiate(s.roomID, s.userID, offerSDP)
 }
 
+// memberOf 在快照里找某个 Member 的扇出坐标；Member 已经不在时返回 nil
+// （一次离开与入会撞了个正着）。
 // memberOf finds one Member's fan-out coordinates in a snapshot, or nil when
 // the Member is gone (a departure raced the join).
 func memberOf(members []room.MemberState, userID string) *room.MemberState {
@@ -168,13 +190,9 @@ func memberOf(members []room.MemberState, userID string) *room.MemberState {
 	return nil
 }
 
-// failJoin runs the narrow rollback and reports ZLM_ERROR. The trigger is a
-// real failure only — never an unresolved Seat. Every step is idempotent and
-// tolerates a media plane that is still failing: the newcomer's transport is
-// deleted (best effort, already-gone is fine), the pre-join snapshot is
-// restored in memory (no Seat stays allocated), and the touched Members get
-// their pre-join tables re-pushed as whole-table declarations, which simply
-// overwrite anything partially applied.
+// eventKind 报告这次入会是接管还是全新入会，供日志与扇出区分。
+// eventKind reports whether this entry is a takeover or a fresh join, for the
+// log lines and fan-outs to name.
 func (s *session) eventKind() string {
 	if s.takeoverNow() {
 		return "takeover"
@@ -182,6 +200,17 @@ func (s *session) eventKind() string {
 	return "join"
 }
 
+// failJoin 跑窄回滚并以 ZLM_ERROR 上报。触发它的只会是真正的失败——绝不是
+// 未解析的 Seat。每一步都幂等、都容忍仍在失败的媒体面：新来者的传输被删
+// （尽力而为，本来就没有也行），入会前快照在内存里还原（没有 Seat 被留
+// 占），被触碰的 Member 重新收到入会前的整表声明，半张表直接被覆盖。
+// failJoin runs the narrow rollback and reports ZLM_ERROR. The trigger is a
+// real failure only — never an unresolved Seat. Every step is idempotent and
+// tolerates a media plane that is still failing: the newcomer's transport is
+// deleted (best effort, already-gone is fine), the pre-join snapshot is
+// restored in memory (no Seat stays allocated), and the touched Members get
+// their pre-join tables re-pushed as whole-table declarations, which simply
+// overwrite anything partially applied.
 func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn string, cause error) {
 	kind := s.eventKind()
 	logger.Errorf("%s failed %s/%s: %v", kind, s.roomID, s.userID, cause)
@@ -192,6 +221,9 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 	}
 	s.mu.Lock()
 	if s.takeover {
+		// 座位从未被放开，普通回滚（会释放新来者的 Seat）会把前任 Member 的
+		// 位子拆掉。Room 本来就停在接管前的状态——接管没改过任何成员——所以
+		// 回滚是空操作，要收尾的只剩这条被顶掉的会话，交给它自己的 cleanup。
 		// The Seat was never released, so the ordinary rollback (which frees
 		// the newcomer's Seat) would destroy the previous Member's place. The
 		// Room is already at its pre-takeover state — the takeover changed no
@@ -237,11 +269,13 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 			logger.Errorf("%s rollback %s/%s: rebind for %s failed: %v", kind, roomID, userID, restore.UserID, err)
 		}
 	}
+	// 回到入会前状态：入会被拒，客户端可以在同一条连接上重新入会。新来者
+	// 不再是投递目标；还在房间里的人都会听到还原后的表，包括因这次移除而
+	// 移交出去的 Host。
 	// Back to the pre-join state: the join is rejected and the client may
-	// join again on this connection.
-	// The newcomer is no longer a delivery target. Everyone still in the Room
-	// hears the restored table, including a Host that passed because this
-	// Member was removed.
+	// join again on this connection. The newcomer is no longer a delivery
+	// target: everyone still in the Room hears the restored table, including
+	// a Host that passed because this Member was removed.
 	if snap := s.srv.rooms.RoomState(roomID); snap != nil {
 		s.srv.broadcastSeatUpdate(roomID, snap, "rollback")
 	}
