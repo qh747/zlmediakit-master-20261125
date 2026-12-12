@@ -177,7 +177,7 @@ public:
                 pending = rtp;
                 pending_track = track;
             });
-            
+
             if (pending) {
                 strong_self->onSendRtp(pending, true, false, pending_track, nullptr, nullptr, nullptr);
             }
@@ -363,31 +363,25 @@ void WebRtcSfuTransport::onCreate() {
 
     std::weak_ptr<WebRtcSfuTransport> weak_self = std::static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
     NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastMediaChanged, [weak_self](BroadcastMediaChangedArgs) {
-        auto strong_self = weak_self.lock();
-        if (!strong_self) {
+        auto self = weak_self.lock();
+        if (!self) {
             return;
         }
         
         auto tuple = sender.getMediaTuple();
         auto schema = sender.getSchema();
 
-        strong_self->getPoller()->async([weak_self, tuple, schema, bRegist]() {
+        self->getPoller()->async([weak_self, tuple, schema, bRegist]() {
             auto self = weak_self.lock();
             if (!self) {
                 return;
             }
 
             GET_CONFIG(bool, enableVhost, General::kEnableVhost);
-            if (!enableVhost) {
-                auto sender_vhost = tuple.vhost.empty() ? std::string(DEFAULT_VHOST) : tuple.vhost;
-                auto self_vhost = self->_media_info.vhost.empty() ? std::string(DEFAULT_VHOST) : self->_media_info.vhost;
+            auto sender_vhost = enableVhost || tuple.vhost.empty() ? std::string(DEFAULT_VHOST) : tuple.vhost;
+            auto self_vhost = enableVhost || self->_media_info.vhost.empty() ? std::string(DEFAULT_VHOST) : self->_media_info.vhost;
 
-                if (sender_vhost != self_vhost) {
-                    return;
-                }
-            }
-
-            if (tuple.app != self->_media_info.app || schema != RTSP_SCHEMA) {
+            if (sender_vhost != self_vhost || tuple.app != self->_media_info.app || schema != RTSP_SCHEMA) {
                 return;
             }
         
