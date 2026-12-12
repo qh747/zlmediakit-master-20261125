@@ -76,6 +76,14 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 
 接口字段见 [媒体面接口](../reference/media-plane-api.md)。
 
+## 同机部署是安全前提
+
+三个 hook 端点只接受来自本机的请求，其余来源一律 403，且什么都不发生：房间不清空、`resolved` 不翻转、入会闸门不被咨询。hook 正文的上限是 131072 字节，与媒体面 `[http] maxReqSize` 同值，超限的请求同样不改变任何状态。取舍见 [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。
+
+媒体面的 hook 调用不带任何鉴权凭据，同机的 loopback 地址是唯一能把媒体面和网络内其他调用者区分开的判据。因此媒体面与信令服务必须部署在同一台机器上，上表三条 hook URL 写 `127.0.0.1` 不只是模板写法，而是这套鉴权的前提。把其中一边挪到另一台机器的部署不会被支持：hook 一断，入会鉴权、`resolved` 翻转与重启清房同时失效。
+
+`http.ssl_addr` 打开 HTTPS 时，公网部署必须换上真实的证书与私钥。仓库根目录的 `default.pem` 是公开的演示密钥，直接拿来对外服务等于没有加密。
+
 ## 启动顺序
 
 1. 在运行目录的 `config.ini` 里完成上表的 hook 必配：`[hook] enable=1`，以及 `on_sfu_join`、`on_stream_changed`、`on_server_started` 三条 URL。样本留空，不会代填。同时改好 `sigConf.ini`。

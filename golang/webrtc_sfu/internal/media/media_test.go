@@ -10,6 +10,8 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 )
 
+// 媒体面客户端契约：negotiate 是带着 SFU 查询参数对原始 offer SDP 的 POST，
+// API 错误以 HTTP 200 加非零 code 到达，其 msg 原样带给客户端。
 // The media-plane client contract: negotiate is a POST of the raw offer SDP
 // with the SFU query parameters, and API errors arrive as HTTP 200 with a
 // non-zero code whose msg is carried to the client.
@@ -82,9 +84,13 @@ func TestNegotiateNon200AndTransportFailure(t *testing.T) {
 	})
 }
 
+// strPtr 与空座位哨兵相反：声明一个 Occupant。
 // strPtr is the vacant-seat sentinel's opposite: a declared occupant.
 func strPtr(s string) *string { return &s }
 
+// 绑定契约：每个传输一条整表声明式请求，JSON 体；空座位按空声明携带
+// （rtp_id/stream 为 null）而不是整行省略。体里出现未知或重复的 Seat 属于
+// 结构失败。
 // The bind contract: one whole-table declarative request per transport, JSON
 // body, vacant Seats carried as empty declarations (rtp_id/stream null) rather
 // than omitted. A body naming an unknown or duplicated Seat is a structural
@@ -164,8 +170,10 @@ func TestBindNon200AndTransportFailure(t *testing.T) {
 }
 
 func TestBindUnresolvedEchoSucceeds(t *testing.T) {
-	// resolved=false is the documented late-publisher state (ADR-0003),
-	// not a failure: all-declared-but-unresolved binds must succeed.
+	// resolved=false 是有据可查的迟到发布者状态，不是失败：全部声明但全部未
+	// 解析的绑定必须成功。
+	// resolved=false is the documented late-publisher state, not a failure:
+	// all-declared-but-unresolved binds must succeed.
 	fake := fakeplane.New(t)
 	client := media.NewClient(fake.URL(), "test-secret")
 	if err := client.Bind("transport-1", []media.BindSeat{
@@ -175,6 +183,8 @@ func TestBindUnresolvedEchoSucceeds(t *testing.T) {
 	}
 }
 
+// 删除契约：只用 DELETE，id 与 token 放查询串——base64 里有 '+' 与 '/'，必须
+// 经得起 URL 保留字符——应答用裸状态码而不是 JSON 信封。
 // The delete contract: DELETE-only, id and token in the query string where
 // they must survive URL-reserved characters (base64 includes '+' and '/'),
 // and bare status codes rather than the JSON envelope.
@@ -191,6 +201,7 @@ func TestDeleteEncodesReservedCharacters(t *testing.T) {
 		t.Fatalf("media plane got %d requests, want 1", len(reqs))
 	}
 	fakeplane.AssertRequest(t, reqs[0], "DELETE", "/index/api/delete_webrtc")
+	// 假媒体面看到的是解析后的查询串：'+' 与 '/' 必须原样往返。
 	// The fake sees the parsed query: '+' and '/' must round-trip.
 	if got := reqs[0].Query.Get("id"); got != "id+with/slash" {
 		t.Errorf("id = %q, want id+with/slash (URL escaping lost characters)", got)
@@ -228,6 +239,9 @@ func TestDeleteBareStatusShape(t *testing.T) {
 	}
 }
 
+// ice_servers 契约：从媒体面自己的 rtc.* 配置拼装；rtc.icePort 为 0 时给空数
+// 组（绝无坏条目）；rtc.externIP 为空时用媒体面 URL 的主机——不是信令服务
+// 自己的地址。
 // The ice_servers contract: assembled from the media plane's own rtc.* config,
 // empty when rtc.icePort is 0 (never a broken entry), and when rtc.externIP is
 // empty the media-plane URL's host is used — not the Signaling Service's own
@@ -267,6 +281,7 @@ func TestIceServersAssembledFromMediaPlaneConfig(t *testing.T) {
 				}
 			}
 
+			// getServerConfig 要求带密钥，且别的东西不漏进去。
 			// getServerConfig requires the secret and nothing else leaks in.
 			reqs := fake.Requests()
 			if len(reqs) != 1 {
@@ -305,6 +320,8 @@ func TestNegotiateErrorOmitsSecret(t *testing.T) {
 }
 
 func TestIceServersEmptyWhenConfigUnreachable(t *testing.T) {
+	// 死掉的媒体面不得弄坏入会：ice_servers 返回空数组，而不是让入会应答报
+	// 错。
 	// A dead media plane must not break the join: ice_servers comes back
 	// empty rather than erroring the join acceptance.
 	client := media.NewClient("http://127.0.0.1:1", "test-secret")
@@ -313,6 +330,9 @@ func TestIceServersEmptyWhenConfigUnreachable(t *testing.T) {
 	}
 }
 
+// MP4 录制调用已有的 startRecord/stopRecord API。type=1 就是
+// Recorder::type_mp4，vhost 是 DEFAULT_VHOST。密钥只作为这一跳的查询参数，
+// 不得在错误文本里存活。
 // MP4 record calls the existing startRecord/stopRecord API. type=1 is
 // Recorder::type_mp4. vhost is DEFAULT_VHOST. The secret is a query parameter
 // on this hop and must not survive into an error string.
@@ -411,6 +431,8 @@ func assertRecordTuple(t *testing.T, req fakeplane.Request, path, app, stream st
 	}
 }
 
+// 列表与下载走 getMP4RecordFile 和 downloadFile。API 密钥只作为那一跳的查询
+// 参数；交回信令侧的值——文件名、服务端路径、body、错误——都不含它。
 // List and download talk to getMP4RecordFile and downloadFile. The API secret
 // is a query parameter on that hop. The values handed back to Signaling — file
 // names, the server-side path, the body, and errors — do not contain it.

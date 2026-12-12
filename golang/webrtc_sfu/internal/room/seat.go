@@ -8,6 +8,8 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 )
 
+// SeatState 是一个 Seat 的广播状态：Occupant 的 user id 加 Seat 解析标志。
+// 空座位报告空串与 false。
 // SeatState is one Seat's broadcast state: its Occupant's user id and the Seat
 // Resolution flag. A vacant Seat reports empty and false.
 type SeatState struct {
@@ -15,34 +17,53 @@ type SeatState struct {
 	Resolved bool
 }
 
+// MemberState 是留下的一个 Member 的扇出坐标。
 // MemberState is one remaining Member's fan-out coordinates.
 type MemberState struct {
-	UserID      string
-	Seat        int
-	TransportID string // empty when the Member has not negotiated: nothing to bind
+	UserID string
+	Seat   int
+	// Member 还没协商时为空：没有可绑定的东西。
+	// empty when the Member has not negotiated: nothing to bind.
+	TransportID string
 }
 
+// LeaveEvent 是一次离开的扇出计划，由 registry 在锁内产出：被删传输的凭据，
+// 加上所有 seat_update 据此构建的离开后 Snapshot。
 // LeaveEvent is one departure's fan-out plan, produced by the registry under
 // its locks: the deleted transport's credentials plus the post-leave Snapshot
 // every seat_update is built from.
 type LeaveEvent struct {
+	// TransportID 与 Token 是入会时留下的凭据，供 DELETE
+	// /index/api/delete_webrtc 使用。Member 从未协商过则两者皆空：没有传输
+	// 可删。
 	// TransportID and Token are the credentials retained at join for
 	// DELETE /index/api/delete_webrtc. Both are empty when the Member never
 	// negotiated: there is no transport to delete.
 	TransportID string
 	Token       string
 
-	RoomGone bool // the departing Member was the Room's last
+	// 离开的是 Room 里最后一人。
+	// the departing Member was the Room's last.
+	RoomGone bool
+	// StopRecordUserID 在离开者正是录制目标时记他的 user id，调用方据此对
+	// 那条上行流（Uplink）发 stopRecord。为空表示这次离开不停止录制。
 	// StopRecordUserID is the departed Member when they were the recording
 	// target. The caller issues stopRecord for that uplink. Empty means this
 	// departure does not stop a recording.
 	StopRecordUserID string
+	// Snapshot 是离开后的 Room。Room 没了 HostUserID 为空：空房没有 Host。
+	// RecordingUserID 是仍在录的那条上行流（Uplink），本次离开停掉录制时
+	// 为空。
 	// Snapshot is the Room after this departure. HostUserID is empty when
 	// the Room is gone: an empty Room has no Host. RecordingUserID is the
 	// uplink still being recorded, empty when this departure stopped it.
 	Snapshot
 }
 
+// BuildSeatTable 把 Member 的 Layout 加 Room 的占用表变成整表绑定声明：
+// Layout 的每个下行 Seat（除 Member 自己的座位）一行，Occupant 的 user id
+// 同时作 rtp_id 与 stream，空座位给一条空声明。本服务没有途径写出错误的
+// 流名：stream 永远是 user id。
 // BuildSeatTable turns a Member's Layout plus the Room's occupancy into the
 // whole-table bind declaration: one row per downlink Seat of the Layout (every
 // Seat but the Member's own), with the Occupant's user id as both rtp_id and
@@ -57,7 +78,9 @@ func BuildSeatTable(l layout.Layout, occupants map[int]string) []media.BindSeat 
 		}
 		seat, err := strconv.Atoi(*m.SeatID)
 		if err != nil {
-			continue // layouts only carry decimal seat ids
+			// Layout 里的 seat id 只可能是十进制数。
+			// layouts only carry decimal seat ids.
+			continue
 		}
 		row := rows[seat]
 		if row == nil {
@@ -83,6 +106,8 @@ func BuildSeatTable(l layout.Layout, occupants map[int]string) []media.BindSeat 
 	return out
 }
 
+// OccupantsOf 把 Seat 状态摊平成 BuildSeatTable 要的占用表。释放的 Seat
+// 直接缺席，BuildSeatTable 把缺席表达成清空声明而不是删掉那一行。
 // OccupantsOf flattens Seat states into the occupancy map BuildSeatTable
 // consumes. A freed Seat is absent, which BuildSeatTable carries as a cleared
 // declaration rather than dropping the row.
@@ -94,6 +119,11 @@ func OccupantsOf(seats map[int]SeatState) map[int]string {
 	return out
 }
 
+// PublishGate 给一对 (app, stream) 出 on_sfu_join 的裁决：空串放行发布，非空
+// 即拒绝理由。流名就是 user id——本服务从不产生别的流名。发布当且仅当其
+// stream 是该 Room 已声明 Member 的 user id；其余一律拒绝：Room 不存在、
+// Room 从未声明过的用户，或——Room 连一个可能容纳发布者的 Seat 都没有时——
+// 已满的 Room。裁决只按 Room 状态计算，回答快，不碰媒体面。
 // PublishGate is the on_sfu_join verdict for one (app, stream) pair: an empty
 // verdict allows the publish, a non-empty one is the rejection reason. The
 // stream name is the user id — the service never produces another. A publish
@@ -112,7 +142,9 @@ func (reg *Registry) PublishGate(app, stream string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.members[stream] != nil {
-		return "" // the Room's declared Member publishing their own stream
+		// Room 声明过的 Member 在发自己的流，放行。
+		// the Room's declared Member publishing their own stream.
+		return ""
 	}
 	if len(r.members) >= r.maxPeers {
 		return fmt.Sprintf("room %q is at capacity", app)
@@ -120,6 +152,7 @@ func (reg *Registry) PublishGate(app, stream string) string {
 	return fmt.Sprintf("user %q is not a declared member of room %q", stream, app)
 }
 
+// Clear 丢弃所有 Room：媒体面重启销毁了 Room 们占用的全部传输。
 // Clear drops every Room: a media-plane restart destroyed every transport the
 // Rooms were claiming.
 func (reg *Registry) Clear() {
@@ -128,6 +161,7 @@ func (reg *Registry) Clear() {
 	reg.rooms = make(map[string]*Room)
 }
 
+// Len 报告 registry 里的 Room 数（测试断言用）。
 // Len reports how many Rooms the registry holds (tests assert it).
 func (reg *Registry) Len() int {
 	reg.mu.Lock()
@@ -135,6 +169,23 @@ func (reg *Registry) Len() int {
 	return len(reg.rooms)
 }
 
+// RoomExists 报告这个房间此刻是否还在。最后一人离开会销毁房间，媒体面
+// 重启清房会把整张表换掉；拿着房间所属之物的代码凭这个答案决定那件东
+// 西要不要跟着作废。
+// RoomExists reports whether this Room is still present right now. The
+// last Member leaving destroys the Room, and a media-plane restart swaps
+// the whole table out; code holding something that belongs to a Room uses
+// this answer to decide whether that thing should die with it.
+func (reg *Registry) RoomExists(roomID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	_, ok := reg.rooms[roomID]
+	return ok
+}
+
+// MemberResolved 报告一个 Member 的 Seat 解析标志；Room 或 Member 不在时
+// 返回 false。它的存在让调用方不必伸手进 registry 的锁就能看到 hook 驱动
+// 的状态。
 // MemberResolved reports one Member's Seat Resolution flag, and false when the
 // Room or Member is gone. It exists so a caller can observe hook-driven state
 // without reaching into the registry's locks.

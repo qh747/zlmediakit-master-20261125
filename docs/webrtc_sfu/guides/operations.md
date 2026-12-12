@@ -6,11 +6,14 @@
 
 信令服务的级别是 0 Trace 到 4 Error。一行的形状是 `YYYY-MM-DD HH:MM:SS.mmm L file:line msg`。文件在 `log/sfu/YYYY-MM-DD_NN.log`，不要和 MediaServer 的 `log/` 混放。
 
+写文件不逐行 fsync，与媒体面 ZLToolKit FileChannel 的实际行为一致——它唯一的 flush 在 60 秒节流一次的文件检查里。代价是进程异常退出后文件末尾可能缺最后几行，还在页缓存里的内容不保证落盘。写文件失败会在 stderr 报一句 `webrtc_sfu: log file: ...`（带底层错误与文件路径），同一串失败只报第一句防错误风暴，写成功后再失败会重新报。
+
 排障时先看这些句：
 
 - `hook on_sfu_join ... allow` 或 `deny`。畸形正文仍回 `code` 0，避免媒体面重试把入会拖死。
 - `join rejected` 后面是 WebSocket 的 `reason`。
 - `delete_webrtc failed`、`rebind ... failed`。离开和回滚会继续，座位仍会放开。
+- `did not answer within` 表示媒体面在这次调用的预算内没有回包（控制面 10 秒、下载 300 秒），调用已按失败处理。
 - `seat_update` 行里带有 reason、host 和 recording。
 - `recording disabled` 表示媒体面没开录制。
 - `shutdown: deadline exceeded` 表示 5 秒内还有会话没删完，进程放弃剩余会话并退出等待。
@@ -39,7 +42,11 @@ bind 回 `-100`。`media.secret` 和媒体面 `[api] secret` 不一致。
 
 bind 回 `-500`。`id` 不是 SFU 传输，或传输已经销毁。媒体面若刚重启，信令服务应已收到 `on_server_started` 并清空房间。没配这个 hook 时，旧 transport id 会一直失败。
 
+媒体面进程假死——端口还在、请求收下、不回包。控制面调用 10 秒超时：offer 回一帧 `ZLM_ERROR`，reason 形如 `negotiate: media plane did not answer within 10s`；`record_start` / `record_stop` 同理，start 失败会清掉录制槽。入会本身不失败，`join_accept` 的 `ice_servers` 是空数组。录制文件下载 300 秒后对浏览器回 502。日志里同一句 reason 出现在 `join failed`、`record start`、`record file` 这些行里。
+
 Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`，不是静默成功。「对方座位未就绪，或麦克风和摄像头没有都打开」是 `RECORDING_GATE`。
+
+Host 之前拿到的录制下载链接打不开了，回 404。链接发出起 24 小时过期；房间销毁——最后一人离开，或媒体面重启清房——后也随之回收。条目在下一次请求时删除，日志没有对应一行。
 
 聊天发不出去，但能收。入会时音频轨和视频轨都没有。这是「从未上行」，不是会中把麦关掉。
 
@@ -54,9 +61,11 @@ Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`
 | 口令 | 创建时 4 到 32 位字母或数字 | `internal/room/room.go` |
 | 读空闲 | `read_timeout_sec`，默认 75，最小 1。服务器不发 ping | `sigConf.ini` |
 | 写超时 | 5 秒，写死 | `internal/sfu/signaling.go` |
+| 媒体面调用 | 控制面 10 秒，下载 300 秒 | `internal/media/media.go` |
 | Takeover 重试 | 只针对 `already publishing`。间隔 100 毫秒，预算 2 秒 | `internal/sfu/takeover_tx.go` |
 | 关闭等待 | 5 秒 | `internal/sfu/server.go` |
 | 同时录制 | 每间房 1 路 | `internal/room` |
+| 录制下载 token | 发出起 24 小时过期；房间销毁后回收，失效请求回 404 | `internal/sfu/record_tx.go` |
 | DataChannel | SCTP 单消息上限 262144 字节。聊天文本的 2000 字上限在页面里 | `webrtc/WebRtcTransport.cpp` 创建 SCTP 处 |
 | WebSocket 帧长 | 信令服务不设上限 | `internal/sfu/server.go` 的 Upgrader |
 | 房间个数 | 不设上限 | `Registry.rooms` |

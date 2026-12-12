@@ -93,10 +93,18 @@
     var lost = num(report.packetsLost);
     if (received === null) return levelFromFraction(num(report.fractionLost));
 
-    /* packetsLost 可以为负（重复包导致的统计修正），按 0 处理而不是让比率变负。
-       packetsLost can go negative from duplicate-packet corrections; clamp to 0 rather than
-       letting the ratio go negative. */
-    if (lost === null || lost < 0) lost = 0;
+    /* 收包计数与丢包计数要成对才算得出丢包率。缺 packetsLost 时把丢包当 0 处理，
+       「字段缺失」会被画成「连接良好」——先退到 fractionLost 比例判档，比例也缺
+       就由 levelFromFraction 回「未知」；真正按 0 处理的只有负值（重复包导致的
+       统计修正），免得比率变负。
+
+       The received and lost counters form a pair; a loss ratio needs both. Treating a
+       missing packetsLost as zero would paint "field absent" as "good" — fall back to
+       the fractionLost ratio first, and a missing ratio is answered "unknown" by
+       levelFromFraction; the only case really clamped to 0 is a negative (a
+       duplicate-packet correction), so the ratio never goes negative. */
+    if (lost === null) return levelFromFraction(num(report.fractionLost));
+    if (lost < 0) lost = 0;
 
     return levelFromLoss(received, lost);
   }

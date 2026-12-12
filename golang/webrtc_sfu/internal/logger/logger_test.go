@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ func TestFileSliceRetention(t *testing.T) {
 	if err := os.WriteFile(old, []byte("stale\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// 都在留存窗口内，只有切片数量上限会删它们。
 	// Inside the retention window, so only the slice count removes them.
 	for _, name := range []string{"2026-12-01_00.log", "2026-12-02_00.log", "2026-12-02_01.log"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("keep-candidate\n"), 0o644); err != nil {
@@ -186,5 +188,106 @@ func TestFileRotatesOnSizeAndDay(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "new-day") {
 		t.Errorf("new day did not reset the slice index, body %q", body)
+	}
+}
+
+// killSlice 关掉当前正被写入的切片文件句柄，此后每次写文件都像磁盘坏掉
+// 一样失败。
+// killSlice closes the slice file currently being written, so every following
+// file write fails the way a dead disk does.
+func killSlice(t *testing.T) {
+	t.Helper()
+	mu.Lock()
+	ch, ok := sink.(*channel)
+	if !ok {
+		mu.Unlock()
+		t.Fatal("file channel is not active")
+	}
+	f := ch.f
+	mu.Unlock()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 写文件失败必须在 stderr 上报，同一串失败只报第一句，磁盘坏掉不会把 stderr
+// 刷成错误风暴。
+// A file write failure must surface on stderr, and one streak of failures
+// reports only its first line, so a dead disk does not storm stderr.
+func TestFileWriteFailureReportedOncePerStreak(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.Local)
+	err := Init(Options{
+		Level:         Info,
+		Dir:           dir,
+		MaxDay:        7,
+		FileMaxCount:  10,
+		FileMaxSizeMB: 1,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(Close)
+
+	var report bytes.Buffer
+	prev := errSink
+	errSink = &report
+	t.Cleanup(func() { errSink = prev })
+
+	Infof("before-failure")
+	killSlice(t)
+
+	Infof("fails-a")
+	Infof("fails-b")
+
+	out := report.String()
+	if n := strings.Count(out, "webrtc_sfu: log file:"); n != 1 {
+		t.Fatalf("write-failure reports = %d, want exactly one per streak, stderr: %q", n, out)
+	}
+	if !strings.Contains(out, "file already closed") {
+		t.Errorf("report should carry the underlying write error, got %q", out)
+	}
+}
+
+// 写成功后去重重新武装：下一串失败再报一句，磁盘异常不会从此静默。
+// A successful write re-arms the dedup: the next streak of failures reports
+// again, so disk trouble never goes permanently silent.
+func TestFileWriteFailureRearmsAfterSuccess(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.Local)
+	cur := now
+	err := Init(Options{
+		Level:         Info,
+		Dir:           dir,
+		MaxDay:        7,
+		FileMaxCount:  10,
+		FileMaxSizeMB: 1,
+		Now:           func() time.Time { return cur },
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(Close)
+
+	var report bytes.Buffer
+	prev := errSink
+	errSink = &report
+	t.Cleanup(func() { errSink = prev })
+
+	Infof("before-failure")
+	killSlice(t)
+	Infof("fails-a")
+
+	// 跨天轮转开出一个能写的新切片，一次成功写把去重武装回来。
+	// A day rollover opens a writable slice; one successful write re-arms.
+	cur = now.Add(24 * time.Hour)
+	Infof("recovered")
+	killSlice(t)
+	Infof("fails-b")
+
+	out := report.String()
+	if n := strings.Count(out, "webrtc_sfu: log file:"); n != 2 {
+		t.Fatalf("write-failure reports = %d, want one per streak of failures, stderr: %q", n, out)
 	}
 }

@@ -61,4 +61,4 @@ Takeover 是同一 `user_id` 带着正确口令再入会。旧传输被删，Sea
 
 媒体面的座位表只在该传输自己的 poller 上读写。`bind` 和 `info` 都切到这条线程再回调。`close` 从调用方线程进来只把 shutdown 交回这条 poller，自己不写上行源指针；置空发生在 poller 上的 `onShutdown`。收包和 DataChannel 使用前允许它为空。
 
-信令进程收到 `on_server_started` 会清空全部房间，不主动关已经连上的套接字。媒体面重启后，旧的 transport id 不再可用，客户端需要重新入会。
+信令进程收到 `on_server_started` 会清空全部房间，并给每条还入着会的连接先发一帧 `SERVER_RESTARTED` 错误再关掉它，客户端由此回到入会屏。媒体面重启后，旧的 transport id 不再可用，需要重新入会。

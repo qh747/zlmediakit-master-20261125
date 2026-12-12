@@ -107,6 +107,8 @@ SFU 不另注册录制路由。信令服务对一路上行调用既有的 MP4 �
 | `hook.on_stream_changed` | `POST /hook/on_stream_changed` | 流注册或注销。信令服务据此翻转 `resolved` 并广播 `seat_update` |
 | `hook.on_server_started` | `POST /hook/on_server_started` | 媒体面起来了。信令服务清空全部房间 |
 
+三条 hook 都只接受来自本机的请求（`127.0.0.1`、`::1`），其他来源 403 且状态不动。正文上限 131072 字节，与 `[http] maxReqSize` 同值，超限按无效请求处理（code 0，媒体面不会重试）。取舍见 [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。
+
 `on_sfu_join` 的应答是 JSON，整数 `code`。`0` 放行。非 0 拒绝，`getAnswerSdp` 失败。网络错误、非 200、`code` 不是整数时，按 `hook.retry` 重试，然后拒绝入会。
 
 `[hook] enable=0` 或 `on_sfu_join` 为空时，媒体面不发这条 HTTP，入会直接放行。`server/WebHook.cpp` 里 `hook.enable` 为假或 URL 为空就调用允许。座位表的进程内 `kBroadcastMediaChanged` 不受 `hook.enable` 影响。信令服务要收到 `on_stream_changed`，仍然需要 `[hook] enable=1` 且 URL 非空。

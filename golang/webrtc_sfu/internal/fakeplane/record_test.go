@@ -8,6 +8,8 @@ import (
 	"testing"
 )
 
+// getMP4RecordFile 与 downloadFile 的请求连同 API 密钥一起入记录，但交回去的
+// 字节与 JSON 不再含该密钥。
 // getMP4RecordFile and downloadFile are recorded, including the API secret.
 // The bytes and JSON handed back do not repeat that secret.
 func TestListAndDownloadRecordSecret(t *testing.T) {

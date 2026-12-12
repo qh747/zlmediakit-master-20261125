@@ -191,3 +191,23 @@ test('cumulative counters keep precedence over the fraction', () => {
     quality.fromInbound({ packetsReceived: 1000, packetsLost: 5, fractionLost: 0.08 }),
     'good');
 });
+
+test('a missing packetsLost grades by the fraction or stays unknown', () => {
+  // 只有收包计数而丢包计数缺失时，缺失本身不能当零丢包算——那会把「字段缺失」
+  // 画成「连接良好」。退到 fractionLost 比例判档；比例也缺就「未知」。
+  // With the received counter but no packetsLost, absence must not count as zero
+  // loss — that would paint "field absent" as "good". Grade by the fractionLost
+  // ratio; no usable ratio stays "unknown".
+  assert.strictEqual(quality.fromRemoteInbound({ packetsReceived: 1000 }), 'unknown');
+  assert.strictEqual(quality.fromRemoteInbound({ packetsReceived: 1000, fractionLost: 0.03 }), 'fair');
+  assert.strictEqual(quality.fromRemoteInbound({ packetsReceived: 1000, fractionLost: 0.08 }), 'poor');
+});
+
+test('a negative packetsLost keeps clamping to zero beside a fraction', () => {
+  // 负值是真实观测（重复包导致的统计修正），维持按 0 处理；累计字段在就不退比例。
+  // A negative is a real observation (a duplicate-packet correction), still clamped
+  // to 0; cumulative counters present mean no fallback to the ratio.
+  assert.strictEqual(
+    quality.fromRemoteInbound({ packetsReceived: 1000, packetsLost: -50, fractionLost: 0.08 }),
+    'good');
+});

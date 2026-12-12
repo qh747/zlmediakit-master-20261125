@@ -267,6 +267,90 @@
     return null;
   }
 
+  /*
+   * 把一段聊天文本按 http/https URL 切成段。
+   *
+   * 为什么放在这里：切段的每条规则（什么算链接、从哪开始到哪结束）都要能单测钉住，
+   * 而渲染层只该管「一段怎么画成节点」。返回 [{ url: true|false, text }]，url 为真的
+   * 段是链接；把所有 text 拼回来与原文逐字一致，渲染才不会改写用户看到的字。
+   *
+   * 规则：只认 http 与 https，大小写都认（URL 语法本就如此）。scheme 必须在词头——
+   * 前一个字符是字母或数字就不切，xhttps:// 里那截不是链接的开头。链接段只收 ASCII
+   * 可见字符，碰到空白或非 ASCII（中文、表情）就停：中文紧贴链接收尾是聊天里的常态，
+   * 整段吞进去，复制出来就是一条混着汉字的坏链接。scheme 后面至少要跟一个字符，
+   * 光杆 https:// 不算链接。javascript: 之类其他 scheme 一律不切：点击是复制不是导航，
+   * 把它们画成可点元素等于向用户宣称「这是个链接」。
+   *
+   * Splits a chat text into segments around http/https URLs.
+   *
+   * Why here: every rule of the split (what is a link, where it starts and ends) must be
+   * unit-testable, while the renderer only decides how a segment becomes a node. Returns
+   * [{ url: true|false, text }]; joining every text reproduces the input verbatim, so
+   * rendering never rewrites what the user sees.
+   *
+   * Rules: only http and https, either case (URL syntax is case-insensitive already). The
+   * scheme must start at a word head — no split when the previous character is a letter or
+   * digit; the "http://" inside "xhttps://" is not where a link begins. A link segment
+   * takes printable ASCII and stops at whitespace or the first non-ASCII character
+   * (Chinese, an emoji): text glued right after a link is normal in chat, and swallowing
+   * it would copy a broken URL. At least one character must follow the scheme; a bare
+   * "https://" is not a link. Other schemes such as javascript: never split: the click
+   * copies rather than navigates, but painting them clickable would advertise them as
+   * links.
+   */
+  function splitLinks(text) {
+    if (typeof text !== 'string' || text === '') return [];
+
+    var segments = [];
+    var plainStart = 0;
+    var i = 0;
+    while (i < text.length) {
+      var schemeLen = schemeLengthAt(text, i);
+      var end = i + schemeLen;
+      if (schemeLen && !isAsciiAlnum(text.charAt(i - 1))) {
+        while (end < text.length && isUrlCharCode(text.charCodeAt(end))) end += 1;
+      }
+      if (end > i + schemeLen) {
+        if (i > plainStart) segments.push({ url: false, text: text.slice(plainStart, i) });
+        segments.push({ url: true, text: text.slice(i, end) });
+        plainStart = end;
+        i = end;
+      } else {
+        i += 1;
+      }
+    }
+    if (i > plainStart) segments.push({ url: false, text: text.slice(plainStart) });
+    return segments;
+  }
+
+  /* text 在 i 处是否以 http:// 或 https:// 开头，是则返回 scheme 长度。
+     Whether text starts with http:// or https:// at i, returning the scheme length. */
+  function schemeLengthAt(text, i) {
+    if (text.slice(i, i + 7).toLowerCase() === 'http://') return 7;
+    if (text.slice(i, i + 8).toLowerCase() === 'https://') return 8;
+    return 0;
+  }
+
+  /* 是否 ASCII 字母或数字。charAt 越界返回空串，code 是 NaN，三个比较都为假——
+     正好把「字符串开头」也归进可切的位置。
+     Whether the character is an ASCII letter or digit. charAt out of range returns an
+     empty string whose code is NaN, all comparisons false — which lands "start of the
+     string" on the splittable side too. */
+  function isAsciiAlnum(ch) {
+    var code = ch.charCodeAt(0);
+    return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)
+      || (code >= 0x61 && code <= 0x7a);
+  }
+
+  /* 是否链接段可收的字符：ASCII 可见字符。真实 URL 里非 ASCII 本来就要转义，这条规则
+     顺带让紧贴链接的中文、表情终止链接，而不是被吞进去。
+     Whether a character may enter a link segment: printable ASCII. Non-ASCII has to be
+     escaped in a real URL anyway; as a side effect, Chinese or an emoji glued to a link
+     ends it rather than being swallowed. */
+  function isUrlCharCode(code) {
+    return code > 0x20 && code < 0x7f;
+  }
+
   return {
     MAX_TEXT_LENGTH: MAX_TEXT_LENGTH,
     initialState: initialState,
@@ -280,5 +364,6 @@
     outgoingState: outgoingState,
     parseState: parseState,
     frameKind: frameKind,
+    splitLinks: splitLinks,
   };
 });

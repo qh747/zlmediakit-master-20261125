@@ -232,6 +232,128 @@ test('outgoing keeps internal whitespace and newlines intact', () => {
   assert.deepStrictEqual(chat.outgoing('a\nb'), { kind: 'chat', text: 'a\nb' });
 });
 
+/* ---------------- 链接切段 ---------------- */
+
+test('plain text without a URL stays one text segment', () => {
+  // 没有链接就是整段文本，渲染层画一个文本节点完事。
+  // No link means one whole text segment; the renderer draws one text node for it.
+  assert.deepStrictEqual(chat.splitLinks('hello 世界'),
+    [{ url: false, text: 'hello 世界' }]);
+});
+
+test('a URL in the middle splits three ways', () => {
+  // 两头的文本原样保留，链接段夹在中间。
+  // The text on both sides is kept verbatim with the URL segment between.
+  assert.deepStrictEqual(chat.splitLinks('看这个 https://example.com/x?a=1 谢谢'),
+    [
+      { url: false, text: '看这个 ' },
+      { url: true, text: 'https://example.com/x?a=1' },
+      { url: false, text: ' 谢谢' },
+    ]);
+});
+
+test('a bare URL is one url segment, http included', () => {
+  assert.deepStrictEqual(chat.splitLinks('https://example.com'),
+    [{ url: true, text: 'https://example.com' }]);
+  assert.deepStrictEqual(chat.splitLinks('http://a.dev/path#frag'),
+    [{ url: true, text: 'http://a.dev/path#frag' }]);
+});
+
+test('the scheme is case-insensitive', () => {
+  // scheme 按 URL 语法本就不区分大小写；切段照原样保留，不改写用户输入。
+  // Schemes are case-insensitive per URL syntax; the segment keeps the text as typed.
+  assert.deepStrictEqual(chat.splitLinks('HTTPS://EXAMPLE.COM/A'),
+    [{ url: true, text: 'HTTPS://EXAMPLE.COM/A' }]);
+});
+
+test('only http and https split; everything else stays text', () => {
+  // 只切这两个 scheme：点击是复制不是导航，但把 javascript: 也画成可点元素，等于向
+  // 用户宣称「这是个链接」；裸主机名不带 scheme，同样按文本处理。
+  // Only these two schemes split: the click copies rather than navigates, but painting
+  // javascript: as a link element would advertise it as one; a bare host name carries no
+  // scheme and stays text too.
+  for (const text of [
+    'javascript:alert(1)',
+    'ftp://files.example.com',
+    'data:text/plain,hi',
+    'www.example.com',
+  ]) {
+    assert.deepStrictEqual(chat.splitLinks(text), [{ url: false, text }],
+      'must stay plain text: ' + JSON.stringify(text));
+  }
+});
+
+test('a scheme glued into a word does not split', () => {
+  // 前一个字符是字母或数字就不切：xhttps:// 里那截不是链接的开头，切了用户看到的
+  // 字就被换了个不存在的链接。
+  // No split when the scheme is glued to a letter or digit: the "http://" inside
+  // "xhttps://" is not where a link starts, and cutting there would turn what the user
+  // sees into a link that does not exist.
+  assert.deepStrictEqual(chat.splitLinks('xhttps://example.com'),
+    [{ url: false, text: 'xhttps://example.com' }]);
+});
+
+test('a segment ends at whitespace or the first non-ASCII character', () => {
+  // 中文紧贴链接收尾是聊天里的常态；链接只收 ASCII 可见字符，中文、表情、空白都终止，
+  // 否则复制出来的是一条混着汉字的坏链接。
+  // Text glued right after a link is normal in chat; a link takes printable ASCII only,
+  // ended by whitespace, Chinese or an emoji, or the copy would carry a broken URL.
+  assert.deepStrictEqual(chat.splitLinks('看https://example.com/a好'),
+    [
+      { url: false, text: '看' },
+      { url: true, text: 'https://example.com/a' },
+      { url: false, text: '好' },
+    ]);
+  assert.deepStrictEqual(chat.splitLinks('https://example.com/a\n下一行'),
+    [
+      { url: true, text: 'https://example.com/a' },
+      { url: false, text: '\n下一行' },
+    ]);
+});
+
+test('a scheme with nothing after it is not a link', () => {
+  // 光杆 https:// 后面一个字符都没有，不算链接；切了它只会给用户一个点了没用的空链。
+  // A bare "https://" with nothing after it is not a link; splitting it would only hand
+  // the user an empty link that does nothing.
+  assert.deepStrictEqual(chat.splitLinks('看 https:// 空的'),
+    [{ url: false, text: '看 https:// 空的' }]);
+});
+
+test('two URLs each get their own segment', () => {
+  assert.deepStrictEqual(chat.splitLinks('https://a.dev http://b.dev'),
+    [
+      { url: true, text: 'https://a.dev' },
+      { url: false, text: ' ' },
+      { url: true, text: 'http://b.dev' },
+    ]);
+});
+
+test('joining the segments reproduces the text exactly', () => {
+  // 渲染按段画节点，段拼起来必须与原文逐字一致，否则界面上的字被切段改写。
+  // The renderer draws a node per segment, so the join must reproduce the text
+  // verbatim, or the split has rewritten what the user sees.
+  for (const text of [
+    '',
+    'hi',
+    '看 https://a.dev/好 唷',
+    'HTTPS://A.dev/ok',
+    'xhttps://a',
+    'a https://b https://c',
+  ]) {
+    assert.strictEqual(chat.splitLinks(text).map((s) => s.text).join(''), text,
+      'the join must be verbatim: ' + JSON.stringify(text));
+  }
+});
+
+test('splitLinks never throws on non-string input', () => {
+  // 调用方来的都是字符串，这里仍然兜一层：渲染层不该为任何输入写 try/catch。
+  // Callers always pass strings; this guards anyway, so the renderer needs no
+  // try/catch for any input.
+  assert.deepStrictEqual(chat.splitLinks(null), []);
+  assert.deepStrictEqual(chat.splitLinks(undefined), []);
+  assert.deepStrictEqual(chat.splitLinks(42), []);
+});
+
 /* ---------------- 状态自报 ---------------- */
 
 test('outgoing state carries the two booleans and no from', () => {

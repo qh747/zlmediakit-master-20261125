@@ -72,6 +72,21 @@ def wait_http(url, deadline_seconds=30):
     return False
 
 
+def settle_startup_hook_retry():
+    # 媒体面比信令服务先起，它的 on_server_started 钩子在信令 HTTP 还没
+    # 监听时投递失败，约三秒后重试。重试落在用例中途会清掉全部房间、断开
+    # 所有连接（基线提交同样复现）；落在房间表为空时无害。开测前等过这
+    # 一轮重试，把它留给一张空表。
+    # The media plane boots before the Signaling Service, so its
+    # on_server_started hook is refused while the signaling HTTP listener
+    # is not up yet and retries about three seconds later. A retry that
+    # lands mid-case wipes every Room and drops every connection (the
+    # base commit reproduces it too); landing on an empty registry it is
+    # harmless. Wait past that retry before the first case, leaving it
+    # an empty table to clear.
+    time.sleep(4)
+
+
 MEDIA_CONFIG = """[api]
 apiDebug=1
 secret=e2e
@@ -456,7 +471,149 @@ async def test_no_media_permission_still_joins(page, stack):
     print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
 
 
-async def join_as(page, stack, user_id):
+async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack):
+    """协商被拒（error 帧）必须把人带回入会屏，并写出原因。
+
+    触发走真实链路：把发出去的 offer 换成没有 m 行的 SDP，信令服务的 lint 会回一帧
+    BAD_LAYOUT 的 error 且连接保持打开——这正是生产里「已入会但未协商完成」收到
+    error 的形状（offer 被拒、媒体面入会失败都只回这一帧）。唯一伪造的是 SDP 本身，
+    它代表「服务端不收这次协商」。
+
+    An error frame answering the offer must return the user to the join screen
+    with the reason. The trigger is real end to end: the outgoing offer is
+    replaced with an SDP that has no m-lines, and the signaling service's lint
+    answers one BAD_LAYOUT error frame while the socket stays open — exactly
+    the production shape of "admitted but not yet negotiated, an error
+    arrives" (a rejected offer and a failed media-plane join both answer with
+    this one frame). The only fabrication is the SDP itself, standing in for
+    "the server refuses this negotiation".
+    """
+    room = "e2e-err-esc"
+    user = USER_ID + "-esc"
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+
+    # 补丁只改 offer 这一帧；join、ping、leave 原样发出。原始 send 留下来以便复原，
+    # 复原后的那次重新入会必须真的成功——「按钮复位、可以再试」要钉到底。
+    # The patch rewrites only the offer frame; join, ping and leave pass through
+    # untouched. The original send is kept so the corruption can be undone, and
+    # the rejoin after undoing it must succeed for real — "the button resets
+    # and a retry works" gets pinned end to end.
+    await page.evaluate("""() => {
+      const original = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'offer') {
+            frame.sdp = 'v=0\\r\\n';
+            data = JSON.stringify(frame);
+          }
+        } catch (err) { /* 不是 JSON 就原样发 */
+          /* Not JSON: it goes out unchanged. */ }
+        return original.call(this, data);
+      };
+      window.__sfuRestoreSend = () => { WebSocket.prototype.send = original; };
+    }""")
+    await fill_join_form(page, room, user, ROOM_PASSWORD)
+    await page.click("#join-submit")
+
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # error 帧回来后必须回入会屏，而不是停在「正在进入会议…」遮罩后面只剩一条 6 秒的
+    # toast。等待从会议屏可见之后才开始，否则「入会屏本来就可见」会让等待立即通过。
+    # After the error frame the page must come back to the join screen, not stay
+    # behind the "entering…" overlay with only a 6-second toast. The wait starts
+    # only after the meeting screen is up, or "the join screen is already
+    # visible" would satisfy it immediately.
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=20000)
+
+    status = await page.text_content("#join-status")
+    assert "协商报文不合规" in status, \
+        "expected the lint rejection on the status line, got %r" % status
+    assert await page.is_hidden("#meeting-screen"), \
+        "an offer-rejected join must not keep the meeting screen up"
+    assert await page.is_visible("#join-screen"), \
+        "an offer-rejected join must land back on the join screen"
+
+    # 复位指按钮重新听表单的，而不是停在提交时的忙碌态。离开路径清掉口令（与手动
+    # 点顶栏离开一致），所以此刻按钮因口令为空而禁用；补上口令它必须立刻可点，
+    # 这就是「改完就能再试」。
+    # "Reset" means the button listens to the form again rather than staying in
+    # the submit-busy state. The departure path clears the token (same as the
+    # top-bar leave button), so at this moment the button is disabled because
+    # the token is empty; refilling it must make the button clickable at once —
+    # that is "fix the input and retry".
+    state = await page.evaluate("""() => ({
+      room: document.querySelector('#join-room').value,
+      token: document.querySelector('#join-token').value,
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert state["room"] == room and state["token"] == "", \
+        "the departure path keeps the room name and clears the token: %r" % state
+    assert state["submit"] is True, \
+        "with the token empty the button sits at its revalidate state: %r" % state
+    await page.fill("#join-token", ROOM_PASSWORD)
+    enabled = await page.evaluate(
+        "() => !document.querySelector('#join-submit').disabled")
+    assert enabled, "refilling the token must re-enable the join button"
+
+    await page.evaluate("() => window.__sfuRestoreSend()")
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    # 计数是整页累计的：被拒的那次 offer 也加过一，所以重试成功后停在 2。恰好多一
+    # 次也顺带证明重试没有偷偷多协商。
+    # The counter is per page: the rejected offer already added one, so a
+    # successful retry lands on 2. Exactly one more also proves the retry did
+    # not quietly renegotiate twice.
+    await page.wait_for_function("() => window.__sfuNegotiationCount === 2", timeout=30000)
+    print("ok an offer-rejected error frame returns to the join screen and a retry joins",
+          flush=True)
+
+
+async def test_error_frame_before_admission_writes_status(page, stack):
+    """还没入会时收到 error 只写状态行：不退会、不弹 toast、按钮不复位。
+
+    这个处境在真实服务上造不出来——入会前的失败回的是 join_reject，不是 error。
+    所以把 getUserMedia 换成永不 settle 的承诺，让 startMeeting 停在翻转
+    joined 之前，再按服务端写出 error 帧的原样形状经页面测试钩子喂一帧。
+
+    An error before admission only writes the join screen's status line: no
+    eviction, no toast, no button reset. This state cannot be produced against
+    the real service — a pre-admission failure answers join_reject, never
+    error — so getUserMedia is swapped for a promise that never settles,
+    startMeeting parks before it flips joined, and one frame in the exact
+    shape the server writes is fed through the page's test hook.
+    """
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => new Promise(() => {});")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-err-stuck", USER_ID + "-stuck", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+
+    await page.wait_for_function("() => !!window.__sfuTestSignal", timeout=10000)
+    await page.evaluate(
+        "() => window.__sfuTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
+
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      toast: (() => { const t = document.querySelector('#meeting-toast');
+                     return t && !t.hidden ? t.textContent : ''; })(),
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert state["status"] == "房间口令不正确", \
+        "a pre-admission error belongs on the status line: %r" % state
+    assert state["meeting"] is True and state["join"] is False, \
+        "a pre-admission error must not move any screen: %r" % state
+    assert state["toast"] == "", "no toast on this path: %r" % state
+    assert state["submit"] is True, \
+        "nothing re-enables the submit button on this path: %r" % state
+    print("ok a pre-admission error writes the status line only", flush=True)
+
+
+async def join_as(page, stack, user_id, room_id=ROOM_ID):
     """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
 
     The meeting screen unhides as soon as join_accept arrives, before startMeeting has
@@ -467,7 +624,7 @@ async def join_as(page, stack, user_id):
     """
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
-    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await fill_join_form(page, room_id, user_id, ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     # The offer is the last thing startMeeting does before waiting for the answer, so
@@ -491,7 +648,7 @@ async def await_first_layout(page):
         timeout=10000)
 
 
-async def join_without_media(page, stack, user_id):
+async def join_without_media(page, stack, user_id, room_id=ROOM_ID):
     """Join with no camera and no microphone, so nothing is on the uplink.
 
     The page must be told before it loads: captureLocalMedia runs during startMeeting, so
@@ -515,7 +672,7 @@ async def join_without_media(page, stack, user_id):
     """)
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
-    await fill_join_form(page, ROOM_ID, user_id, ROOM_PASSWORD)
+    await fill_join_form(page, room_id, user_id, ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
@@ -629,6 +786,143 @@ async def test_departure_removes_tile(page, stack, context, browser):
     tiles = await seat_tiles(page)
     assert tiles == {}, "expected no remote tiles after departure, got %r" % (tiles,)
     print("ok departure removes the tile", flush=True)
+
+
+async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, context, browser):
+    """协商完成后的 error 是会中失败：toast 提示，不退会。
+
+    走真实触发：Host 给只听成员点录制，信令服务回一帧 RECORDING_GATE 的 error。
+    断言 toast 有对应文案、会议屏还在、入会屏的状态行没被写、协商次数没涨。
+    独立房间名保证本用例的第一人是 Host，不依赖共享房间在上一用例后的清理时序。
+
+    An error once negotiation is done is an in-meeting failure: a toast, not an
+    eviction. Real trigger: the Host records a listen-only member and the
+    signaling service answers a RECORDING_GATE error frame. The toast must carry
+    the text, the meeting screen must stay, the join screen's status line must
+    stay untouched, and the negotiation count must not grow. A private room
+    name makes this test's first joiner the Host, independent of how fast the
+    shared room was cleaned up after the previous test.
+    """
+    room = "e2e-err-ng"
+    await join_as(page, stack, USER_ID + "-ng1", room)
+
+    other_ctx = await browser.new_context()
+    try:
+        other = await other_ctx.new_page()
+        await join_without_media(other, stack, USER_ID + "-ng2", room)
+
+        await page.wait_for_function(
+            "() => document.querySelectorAll('.tile[data-seat-id]').length === 1",
+            timeout=20000)
+
+        clicked = await page.evaluate("""(name) => {
+          const tile = [...document.querySelectorAll('.tile[data-seat-id]')].find(
+            el => (el.querySelector('.tile-name') || {}).textContent === name);
+          if (!tile) return { ok: false };
+          const rail = tile.querySelector('.tile-rail');
+          if (rail) rail.hidden = false;
+          const btn = tile.querySelector('.tile-record');
+          btn.click();
+          return { ok: true, userId: btn.dataset.userId };
+        }""", USER_ID + "-ng2")
+        assert clicked.get("ok"), "failed to click 录制 on the listen-only member"
+        assert clicked["userId"] == USER_ID + "-ng2", clicked
+
+        await page.wait_for_function(
+            "() => { const t = document.querySelector('#meeting-toast');"
+            "    return !!(t && !t.hidden && t.textContent.includes('对方座位未就绪')); }",
+            timeout=10000)
+
+        state = await page.evaluate("""() => ({
+          meeting: !document.querySelector('#meeting-screen').hidden,
+          join: !document.querySelector('#join-screen').hidden,
+          status: document.querySelector('#join-status').textContent,
+          negotiations: window.__sfuNegotiationCount,
+        })""")
+        assert state["meeting"] is True, \
+            "a negotiated error must not evict anyone: %r" % state
+        assert state["join"] is False, \
+            "the join screen must stay hidden: %r" % state
+        # 状态行可以留着入会时的旧文案，但会中的 error 文案绝不能写到那里：
+        # 入会屏是藏着的，写了没人看得见，还顶掉了真正的 toast。
+        # The status line may still carry the stale text from the join submit,
+        # but the in-meeting error text must never land there: the join screen
+        # is hidden, so writing there hides the reason instead of showing it.
+        assert "对方座位未就绪" not in state["status"], \
+            "an in-meeting error must not write the hidden join screen: %r" % state
+        assert state["negotiations"] == 1, \
+            "an in-meeting error must not renegotiate: %r" % state
+        print("ok a negotiated error stays a toast inside the meeting", flush=True)
+    finally:
+        await other_ctx.close()
+
+
+async def test_transfer_entry_disabled_while_recording(page, stack, context, browser):
+    """录制进行中 Host 的转让入口禁用，停录后恢复。
+
+    拒绝本身由 Go 测试钉在服务端；只有浏览器能展示的是 Host 这一侧：房间有录制
+    时转让按钮变灰，停录的帧一到就恢复。录制状态经页面钩子按服务端真实帧形状
+    注入，一条状态断言不必真写一份 MP4。独立房间名保证本用例的第一人是 Host，
+    不依赖共享房间在上一用例后的清理时序。
+
+    The refusal itself is pinned server-side by the Go suite; what only the
+    browser can show is the Host's side of it: the transfer entry goes dark
+    while the room has a recording and comes back with the stop frame. The
+    recording state is fed through the page hook in the server's own frame
+    shape, so a state assertion does not have to write a real MP4. A private
+    room name makes this test's first joiner the Host, independent of how fast
+    the shared room was cleaned up after the previous test.
+    """
+    room = "e2e-xfer"
+    host = USER_ID + "-xfer1"
+    member = USER_ID + "-xfer2"
+    await join_as(page, stack, host, room)
+
+    other_ctx = await browser.new_context()
+    try:
+        other = await other_ctx.new_page()
+        await join_as(other, stack, member, room)
+
+        await page.wait_for_function(
+            "() => window.__sfuTestView() && window.__sfuTestView().transferTargets.length === 1",
+            timeout=20000)
+        before = await layout_view(page)
+        assert before["transferTargets"] == [member], \
+            "the Host's only transfer target is the member: %r" % (before,)
+        assert before["transferControls"][0]["disabled"] is False, \
+            "with no recording the transfer entry must be usable: %r" % (before,)
+
+        # 录 member 的整帧快照按服务端形状注入；胶囊同时亮起，证明状态真的生效。
+        # The whole snapshot naming the member as recorded is injected in the
+        # server's shape; the capsule lighting up proves the state took hold.
+        await page.evaluate("""(m) => {
+          const seatID = window.__sfuTestFirstDownlinkSeat();
+          window.__sfuTestSeatUpdate({
+            seats: [{seat_id: seatID, user_id: m, stream: m, resolved: true}],
+            recording_user_id: m,
+          });
+        }""", member)
+        during = await layout_view(page)
+        assert during["recordingUserID"] == member, during
+        assert during["recordingCapsule"] == "正在录制 " + member, during
+        assert during["transferControls"][0]["disabled"] is True, \
+            "while a recording is active the transfer entry must disable: %r" % (during,)
+
+        # 停录的帧省略 recording_user_id；转让入口恢复。
+        # The stop frame omits recording_user_id; the transfer entry restores.
+        await page.evaluate("""(m) => {
+          const seatID = window.__sfuTestFirstDownlinkSeat();
+          window.__sfuTestSeatUpdate({
+            seats: [{seat_id: seatID, user_id: m, stream: m, resolved: true}],
+          });
+        }""", member)
+        after = await layout_view(page)
+        assert after["recordingUserID"] == "", after
+        assert after["transferControls"][0]["disabled"] is False, \
+            "after the stop the transfer entry must come back: %r" % (after,)
+        print("ok transfer entry disables while recording and restores after stop", flush=True)
+    finally:
+        await other_ctx.close()
 
 
 async def test_repeated_seat_update_is_idempotent(page, stack):
@@ -1360,6 +1654,58 @@ async def test_tier_options_are_pruned_by_capability(page, stack):
     print("ok tier options are pruned to the device capability", flush=True)
 
 
+async def test_tier_stack_without_720_starts_at_480(page, stack):
+    """断言：能力栈是 {480,1080}（恰好缺 720）时，初始档落在 480p，不是栈顶。
+
+    真实页面里这样的栈造不出来：裁剪只读 height.max 一个数、按档位升序各比一次，
+    单调的比法永远留不住「有 1080 却没有 720」。所以这是给初始档位函数喂一个
+    合同输入——两档、含 480 兜底、默认档不在——断言它落 480。造栈的办法是让
+    max 每次比较读到不同的值（见下），裁剪与初始选择都走真实代码。
+
+    An assertion that a {480,1080} capability stack — 720 exactly missing —
+    starts at 480p instead of the top. The real page can never prune to this
+    stack: pruning reads one height.max and compares it once per tier in
+    ascending order, a monotonic comparison that cannot keep 1080 while
+    dropping 720. So this feeds the initial-tier pick a contract input — two
+    tiers, the 480 fallback present, the default absent — and asserts 480
+    wins. The stack is built by making max read a different value per
+    comparison (below); pruning and the initial pick both run the real code.
+    """
+    await page.add_init_script("""
+      (() => {
+        /* height.max 必须是带 valueOf 的对象，不能是真数：真数对三档单调，裁不出
+           「留 1080、去 720」的栈。三次比较依次读到 1100（480 过）、500（720 不过）、
+           1100（1080 过）；filter 按升序逐档比，读值次序是确定的。取流不受影响。
+           height.max has to be an object with valueOf, never a plain number:
+           a plain number compares monotonically and cannot keep 1080 while
+           dropping 720. The three comparisons read 1100 (480 passes), 500
+           (720 fails), 1100 (1080 passes); filter visits the tiers in
+           ascending order, so the sequence is deterministic. Acquisition is
+           untouched. */
+        const original = MediaStreamTrack.prototype.getCapabilities;
+        Object.defineProperty(MediaStreamTrack.prototype, 'getCapabilities', {
+          configurable: true, writable: true,
+          value: function () {
+            const caps = original.call(this);
+            if (this.kind === 'video' && caps && caps.height) {
+              const probes = [1100, 500, 1100];
+              caps.height = { max: { valueOf() { return probes.length ? probes.shift() : 0; } } };
+            }
+            return caps;
+          }
+        });
+      })();
+    """)
+    await join_as(page, stack, USER_ID + "-pair")
+    state = await media_state(page)
+
+    assert state["tiers"] == ["480", "1080"], \
+        "the {480,1080} capability stack must offer exactly those two tiers: %r" % (state,)
+    assert state["tier"] == "480", \
+        "two tiers with 720 missing must start at 480p, not at the top: %r" % (state,)
+    print("ok a {480,1080} stack starts at 480p", flush=True)
+
+
 async def test_listen_only_hides_media_controls(page, stack):
     """Assertion: with no video track there are no tiers and no camera button.
 
@@ -2041,6 +2387,67 @@ async def test_message_text_and_sender_are_rendered(page, stack):
     print("ok the message text and sender are rendered verbatim", flush=True)
 
 
+async def test_a_chat_url_is_clickable_and_copies(page, stack):
+    """Assertion: a URL inside a message paints one link, and the click copies with a
+    toast instead of navigating.
+
+    The copy rides the same clipboard helpers the invite link uses, so the permission is
+    granted the way that case does; the toast text is the asserted outcome, matching the
+    invite case's reliability bar. javascript: must paint no link at all: click-to-copy
+    serves http and https only, and an element that looks like a link but leads nowhere is
+    exactly what the review flagged.
+    """
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    await join_as(page, stack, USER_ID + "-url")
+
+    # 中文紧贴链接两头：切段的边界规则在 DOM 上也钉一道，不能只在 node 单测里成立。
+    # Chinese glued to both ends of the URL: the split's boundary rules are pinned on the
+    # DOM too, not only in the node unit tests.
+    await page.evaluate("""() => window.__sfuTestReceiveChat({
+      kind: 'chat', from: 'bob',
+      text: '看这个 https://example.com/meet?a=1 好的'
+    })""")
+    # 其他 scheme 一律按文本：javascript: 不得画出链接元素。
+    # Any other scheme stays text: javascript: must paint no link element.
+    await page.evaluate("""() => window.__sfuTestReceiveChat({
+      kind: 'chat', from: 'bob', text: 'javascript:alert(1) 不是链接'
+    })""")
+    await page.click("#btn-chat")
+
+    state = await chat_state(page)
+    assert len(state["messages"]) == 2, "exactly the two injected messages: %r" % (state,)
+    message = state["messages"][0]
+    assert message["text"] == "看这个 https://example.com/meet?a=1 好的", \
+        "the visible text must stay verbatim: %r" % (message,)
+    assert message["links"] == [
+        {"text": "https://example.com/meet?a=1", "href": "https://example.com/meet?a=1"}], \
+        "one link segment whose href is the raw URL: %r" % (message,)
+    assert state["messages"][1]["links"] == [], \
+        "javascript: must not paint a link: %r" % (state["messages"][1],)
+
+    # 点击是复制不是导航。toast 在剪贴板的 Promise 落定之后才出现，等它而不是睡它；
+    # 文案用 evaluate 读回来断言——wait_for_function 在 async API 里回的是句柄不是值。
+    # The click copies rather than navigates. The toast appears after the clipboard
+    # Promise settles, so wait for it rather than sleeping; its text is read back with
+    # evaluate because wait_for_function in the async API returns a handle, not a value.
+    await page.click(".chat-msg-body a")
+    await page.wait_for_function(
+        """() => {
+      const t = document.querySelector('#meeting-toast');
+      return !!(t && !t.hidden);
+    }""", timeout=5000)
+    toast = await page.evaluate("""() => {
+      const t = document.querySelector('#meeting-toast');
+      return t ? t.textContent : '';
+    }""")
+    assert "链接已复制，请在浏览器打开" in toast, \
+        "the click must copy and say where to open it: %r" % (toast,)
+    still_meeting = await page.evaluate(
+        "() => document.getElementById('meeting-screen').hidden === false")
+    assert still_meeting is True, "clicking the link must not navigate away"
+    print("ok a chat URL is clickable and copies with a toast", flush=True)
+
+
 async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, stack):
     """Assertion: an open panel does not make a message read while the window is unfocused."""
     await join_as(page, stack, USER_ID + "-blur")
@@ -2129,6 +2536,13 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
     """
     await join_as(page, stack, USER_ID + "-hasmedia")
     await page.click("#btn-chat")
+
+    # 生产里通道一两秒内就开；沙箱连不上 ICE，用钩子把通道摆到已开，这条用例测的才是
+    # 「有媒体的普通成员入口可用」而不是「通道没开」。
+    # In production the channel opens within a second or two; the sandbox cannot complete
+    # ICE, so the hook places it open, and this case tests "an ordinary member with media
+    # can chat" rather than "the channel is not open".
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
     state = await chat_state(page)
 
     assert state["inputDisabled"] is False, \
@@ -2145,6 +2559,13 @@ async def test_blank_message_is_not_sent(page, stack):
     await join_as(page, stack, USER_ID + "-blank")
     await page.click("#btn-chat")
 
+    # 沙箱里 ICE 连不完，通道停在 connecting，入口按门控是禁用的；先把通道摆到已开，
+    # 这条用例测的才是「空白不发送」而不是「禁用」。
+    # ICE cannot complete in the sandbox, so the channel stays connecting and the gated
+    # entry is disabled; put the channel into open first, so this case tests "blank sends
+    # nothing" rather than "disabled".
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+
     for text in ("", "   ", "\n\t"):
         await page.fill("#chat-input", text)
         await page.click("#btn-chat-send")
@@ -2154,14 +2575,76 @@ async def test_blank_message_is_not_sent(page, stack):
     print("ok a blank message is not sent", flush=True)
 
 
-async def test_the_send_button_explains_an_unready_channel(page, stack):
-    """Assertion: with the data channel not open, sending says so instead of dropping silently.
+async def test_the_chat_entry_follows_the_data_channel_state(page, stack):
+    """Assertion: the composer is disabled while the channel is not open, recovers when it
+    opens, and disables again when it closes or errors.
 
-    The channel is still 'connecting' here because ICE cannot complete in the sandbox (see
-    section 9 of the design doc) — which makes this the natural environment for the check.
+    The sandbox cannot complete ICE, so the channel never opens on its own; the test hook
+    drives the same function the onopen/onclose/onerror handlers call to place the state
+    machine on either side. The send-time toast stays as the race fallback and is pinned by
+    test_the_send_button_explains_an_unready_channel.
+    """
+    await join_as(page, stack, USER_ID + "-gated")
+    await page.click("#btn-chat")
+
+    before = await chat_state(page)
+    # 前置：沙箱里通道确实停在握手阶段，从未到过 open。
+    # Precondition: in the sandbox the channel stays handshaking and never reaches open.
+    assert before["channelState"] != "open", \
+        "precondition: the channel is not open yet, got %r" % (before,)
+    assert before["inputDisabled"] is True, \
+        "the composer must be disabled while the channel is not open: %r" % (before,)
+    assert before["sendDisabled"] is True, \
+        "the send button must be disabled too: %r" % (before,)
+    assert "通道" in before["blockedNote"], \
+        "the note must name the channel as the reason: %r" % (before,)
+    assert "禁用" in before["blockedNote"], \
+        "the note must say the entry is disabled, not turned off: %r" % (before,)
+
+    # 通道打开：入口恢复，提示清空。
+    # The channel opens: the entry recovers and the note clears.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    opened = await chat_state(page)
+    assert opened["inputDisabled"] is False, \
+        "an open channel must re-enable the composer: %r" % (opened,)
+    assert opened["sendDisabled"] is False, \
+        "an open channel must re-enable the send button: %r" % (opened,)
+    assert opened["blockedNote"] == "", \
+        "no warning may stay once the channel is open: %r" % (opened,)
+
+    # 通道关闭或出错：复禁，原因同样写明。onclose 与 onerror 共用同一条置关路径。
+    # The channel closes or errors: disabled again with the reason shown. onclose and
+    # onerror share the one path that marks it closed.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(false)")
+    closed = await chat_state(page)
+    assert closed["inputDisabled"] is True, \
+        "a closed channel must disable the composer again: %r" % (closed,)
+    assert closed["sendDisabled"] is True, \
+        "the send button disables with it: %r" % (closed,)
+    assert "通道" in closed["blockedNote"], \
+        "the note must name the channel again: %r" % (closed,)
+    print("ok the chat entry follows the data channel state", flush=True)
+
+
+async def test_the_send_button_explains_an_unready_channel(page, stack):
+    """Assertion: a send that slips past the entry state still says so instead of dropping
+    silently.
+
+    The composer gating covers the steady state; this pins the send-time fallback for the
+    race it cannot close — the entry read "channel open", and the channel died before the
+    click. The transport really stays 'connecting' here because ICE cannot complete in the
+    sandbox, so the hook opens the flag while the channel itself never opens: exactly that
+    race, on the real send path.
     """
     await join_as(page, stack, USER_ID + "-unready")
     await page.click("#btn-chat")
+
+    # 通道摆到「已开」让入口可用；真实通道仍停在 connecting，点发送的瞬间守卫必须自己
+    # 拦下并给 toast——这正是门控关不掉的那段空档。
+    # The channel is flipped "open" so the entry is usable; the real transport still sits
+    # in connecting, so the send-time guard must catch the click itself and toast — exactly
+    # the gap the gating cannot close.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
     await page.fill("#chat-input", "does this go anywhere")
 
     state = await chat_state(page)
@@ -2221,6 +2704,11 @@ async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
     """Assertion: Enter sends, Shift+Enter inserts a newline instead of sending."""
     await join_as(page, stack, USER_ID + "-enter")
     await page.click("#btn-chat")
+
+    # 同 test_blank_message_is_not_sent：通道摆到已开，输入框才是可编辑的。
+    # As in test_blank_message_is_not_sent: the channel goes open first, or the box is not
+    # editable at all.
+    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
     await page.fill("#chat-input", "")
     await page.focus("#chat-input")
 
@@ -2472,6 +2960,81 @@ async def test_device_switching_does_not_renegotiate(page, stack):
     print("ok device switching does not renegotiate", flush=True)
 
 
+async def test_failed_mic_switch_stops_the_new_device_and_says_so(page, stack):
+    """Assertion: a failed mic switch stops the freshly acquired stream and toasts.
+
+    The audio sender's replaceTrack is made to reject with no message, so the toast
+    must fall back to the fixed text; the device this switch just opened must be
+    stopped or its indicator stays lit — the silent leak this pins. The failure
+    path must not renegotiate either.
+    """
+    await join_as(page, stack, USER_ID + "-micfail")
+    before = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert before == 1, "precondition: one negotiation: %r" % (before,)
+
+    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    # 与上一条用例同一个前提：至少两颗麦克风（默认 + 一颗真实设备）才谈得上切换。
+    # Same precondition as the case above: at least two microphones.
+    assert len(devices_state["micOptions"]) >= 2, \
+        "precondition: a microphone to switch to: %r" % (devices_state,)
+    target = None
+    for option in devices_state["micOptions"]:
+        if option["value"] and option["value"] != devices_state["micValue"]:
+            target = option["value"]
+            break
+    assert target, "precondition: another microphone exists: %r" % (devices_state,)
+
+    # 音频 sender 的 replaceTrack 拒绝且不带 message，toast 只能落到固定兜底文案上；
+    # getUserMedia 包一层只为抓住这次切换新开的那条流——它有没有被停掉正是要断言的
+    # 泄漏点，页面上没有别的入口能读到它。
+    # The audio sender's replaceTrack rejects with no message so the toast can only
+    # land on the fixed fallback text; getUserMedia is wrapped only to capture the
+    # stream this switch just opened — whether it gets stopped is exactly the leak
+    # to assert, and no other page hook exposes it.
+    await page.evaluate("""() => {
+      const pc = window.__sfuTestPc();
+      const audio = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
+      if (!audio) throw new Error('no audio sender on the pc');
+      audio.replaceTrack = function () {
+        return Promise.reject(new DOMException('', 'InvalidStateError'));
+      };
+      const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      window.__micFailStreams = [];
+      navigator.mediaDevices.getUserMedia = function (constraints) {
+        return orig(constraints).then(s => { window.__micFailStreams.push(s); return s; });
+      };
+    }""")
+
+    await page.select_option("#select-mic", target)
+
+    # 失败也必须有提示：兜底文案出现即视为切换已按失败路径走完。
+    # A failure must still say so: the fallback text means the switch has settled
+    # through the failure path.
+    await page.wait_for_function(
+        """() => {
+          const t = document.querySelector('#meeting-toast');
+          return t && !t.hidden && t.textContent.indexOf('切换麦克风失败：替换轨道失败') >= 0;
+        }""",
+        timeout=10000)
+
+    # 下拉必须解禁：一次失败不能把设备选择永久卡死。
+    # The dropdown must be re-enabled: one failure must not leave the control stuck.
+    await page.wait_for_function(
+        "() => { const s = document.querySelector('#select-mic'); return s && !s.disabled; }",
+        timeout=10000)
+
+    states = await page.evaluate(
+        "() => (window.__micFailStreams || []).map(s => s.getAudioTracks().map(t => t.readyState))")
+    assert states and states[0] and states[0][0] == "ended", \
+        "the freshly acquired microphone must be stopped after the failed switch, " \
+        "got %r" % (states,)
+
+    after = await page.evaluate("() => window.__sfuNegotiationCount")
+    assert after == 1, \
+        "a failed switch must not renegotiate, got %r" % (after,)
+    print("ok a failed mic switch stops the new device and says so", flush=True)
+
+
 async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, stack):
     """Assertion: a remembered device that vanished falls back to the default and says so.
 
@@ -2531,6 +3094,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=total) as stack:
+            settle_startup_hook_retry()
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -2739,6 +3303,7 @@ async def run(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work) as stack:
+            settle_startup_hook_retry()
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -2754,8 +3319,12 @@ async def run(media_binary, signaling_binary, headless):
                         test_host_record_hooks,
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,
+                        test_error_frame_before_negotiation_returns_to_join_screen,
+                        test_error_frame_before_admission_writes_status,
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
+                        test_error_frame_after_negotiation_keeps_the_meeting,
+                        test_transfer_entry_disabled_while_recording,
                         test_repeated_seat_update_is_idempotent,
                         test_resolution_flip_toggles_placeholder,
                         test_resolved_without_video_keeps_placeholder,
@@ -2766,6 +3335,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_tier_switch_delivers_the_tier,
                         test_failed_tier_switch_keeps_the_old_tier,
                         test_tier_options_are_pruned_by_capability,
+                        test_tier_stack_without_720_starts_at_480,
                         test_listen_only_hides_media_controls,
                         test_grid_columns_follow_the_container,
                         test_solo_hides_name_and_letterboxes,
@@ -2784,10 +3354,12 @@ async def run(media_binary, signaling_binary, headless):
                         test_message_while_closed_sets_dot_and_title_prefix,
                         test_opening_the_panel_clears_the_dot_and_prefix,
                         test_message_text_and_sender_are_rendered,
+                        test_a_chat_url_is_clickable_and_copies,
                         test_an_open_panel_on_a_blurred_window_still_counts_as_unread,
                         test_blank_message_is_not_sent,
                         test_a_member_with_no_media_cannot_send_chat,
                         test_a_member_with_media_keeps_the_chat_box_enabled,
+                        test_the_chat_entry_follows_the_data_channel_state,
                         test_the_send_button_explains_an_unready_channel,
                         test_a_malformed_frame_is_dropped_without_breaking_the_ui,
                         test_enter_sends_and_shift_enter_breaks_the_line,
@@ -2795,6 +3367,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_the_quality_dot_is_unknown_before_the_stream,
                         test_each_tile_has_a_hidden_playable_audio_element,
                         test_device_switching_does_not_renegotiate,
+                        test_failed_mic_switch_stops_the_new_device_and_says_so,
                         test_the_device_fallback_is_visible_and_reaches_the_dropdown,
                     ):
                         context = await browser.new_context()
@@ -2856,6 +3429,7 @@ async def host_mute_isolation_case(media_binary, signaling_binary, headless):
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            settle_startup_hook_retry()
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,

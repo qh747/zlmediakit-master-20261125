@@ -291,20 +291,31 @@
       var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
       return { stream: stream, reason: '' };
     } catch (err) {
-      /* 分别再试一次：只有麦克风、只有摄像头。会议里只听仍然有用。 */
-      /* Retry each alone: a voice-only or camera-only participant is still useful. */
+      /* 整取失败后逐级降试：先只取麦克风，再只取摄像头，最后去掉档位约束整取一次。
+         哪一路设备还能取到，就带着哪一路入会。 */
+      /* The combined attempt failed, so fall back one level at a time: mic only, then
+         camera only, then both without the tier constraint. Whichever side still
+         captures is the side the user joins with. */
       try {
         var audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
         return { stream: audioOnly, reason: '摄像头不可用，已关闭视频' };
       } catch (e2) {
-        /* 音频失败后再试「无约束视频」：某些环境里约束本身会导致整体拒绝，但基础流可用。
-           After audio fails, retry with unconstrained video: in some environments the
-           constraints themselves cause the rejection while the plain stream works. */
+        /* 麦克风单取失败不代表摄像头也取不到：麦克风常只是被别的程序占用，画面还能上会。 */
+        /* A failed mic does not mean the camera fails too: the mic is often merely held
+           by another program while the camera still works. */
         try {
-          var videoOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-          return { stream: videoOnly, reason: '分辨率约束不被支持，已使用默认清晰度' };
+          var cameraOnly = await navigator.mediaDevices.getUserMedia({ video: true });
+          return { stream: cameraOnly, reason: '麦克风不可用，已关闭麦克风' };
         } catch (e3) {
-          return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+          /* 最后去掉档位约束再整取一次：某些环境里约束本身会导致拒绝，基础流却可用。 */
+          /* Last, retry both without the tier constraint: in some environments the
+             constraints themselves cause the rejection while the plain stream works. */
+          try {
+            var plain = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            return { stream: plain, reason: '分辨率约束不被支持，已使用默认清晰度' };
+          } catch (e4) {
+            return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+          }
         }
       }
     }
@@ -580,13 +591,14 @@
     return TIERS[1];
   }
 
-  /* 默认 720p，设备不支持时回落到它支持的最高档（480p 档是最后的兜底）。
-     票面要求「默认落在 720p，不支持时回落到 480p」，而中间档位（只有 480p 与 1080p）
-     取最高可用的那一档更符合直觉。
-     Defaults to 720p and falls back to the highest supported tier when absent; the
-     480p tier is the last resort. The ticket says "720p by default, 480p when absent";
-     for the in-between case (480p and 1080p only) the highest available is the sensible
-     choice. */
+  /* 初始档位怎么选：默认档在，取默认档；只剩一档，取那一档；恰好剩两档且其中一档
+     是 480（比如只剩 480 与 1080）时，取 480——报不出 720 的设备先落在稳的一档，
+     要不要往上走由用户自己选；其余没有默认档的情形取最高一档。
+     How the initial tier is picked: the default when present; the only tier when
+     there is just one; 480 when exactly two tiers remain and one of them is 480
+     (480 and 1080 only, say) — a device that cannot report 720 starts on the
+     safe tier and climbing is the user's choice; every other case without the
+     default takes the highest. */
   function pickInitialTier(tiers) {
     if (!tiers || !tiers.length) return null;
     for (var i = 0; i < tiers.length; i++) {
@@ -803,6 +815,34 @@
     btnPeople.setAttribute('aria-expanded', onChat ? 'false' : 'true');
   }
 
+  /* 链接段画成的 <a>。点击不导航：把 URL 复制到剪贴板并提示去浏览器打开——在会议页里
+     点开跳走会把人带出会议，复制把「去不去、什么时候去」留给用户自己。复制走邀请链接
+     同一条 copyText 路径：备用复制必须在本次点击里同步做完，等剪贴板的 Promise 回来时
+     用户手势已结束，execCommand 会被拒绝。rel 让右键或中键打开时不把本页的地址与
+     window 交给目标站点。
+     The <a> a URL segment becomes. The click never navigates: it copies the URL and says
+     to open it in a browser — following it from the meeting page would walk the user out
+     of the meeting, while copying leaves "whether and when" to the user. The copy rides
+     the same copyText path as the invite link: the fallback must finish inside this
+     click, because by the time the clipboard Promise settles the user gesture is over and
+     execCommand gets refused. rel keeps a right-click or middle-click open from handing
+     this page's address and window to the target. */
+  function chatLink(url) {
+    var link = document.createElement('a');
+    link.href = url;
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    link.addEventListener('click', function (event) {
+      event.preventDefault();
+      copyText(url).then(function () {
+        showToast('链接已复制，请在浏览器打开');
+      }, function () {
+        showToast('复制失败');
+      });
+    });
+    return link;
+  }
+
   function appendMessage(from, text, isSelf) {
     var item = document.createElement('div');
     item.className = 'chat-msg' + (isSelf ? ' self' : '');
@@ -819,11 +859,27 @@
 
     var body = document.createElement('span');
     body.className = 'chat-msg-body';
-    /* textContent，不是 innerHTML：对端送来的文本绝不能当 HTML 解析。这是最直接的
-       XSS 面，而 textContent 顺带把换行也原样保留了。
-       textContent, never innerHTML: text from a peer must never be parsed as HTML. That is
-       the most direct XSS surface, and textContent also preserves newlines as-is. */
-    body.textContent = text;
+    /* 切段在 SfuChat.splitLinks（纯函数、有单测），这里只按段建节点：文本段是文本
+       节点，链接段交给 chatLink。两条路的字都经 textContent 落进 DOM，绝不
+       innerHTML——对端送来的文本不能当 HTML 解析，这是最直接的 XSS 面；切段保证
+       链接段以 http:// 或 https:// 开头，href 因此不会是 javascript: 这类伪协议。
+       段拼回来与原文逐字一致，界面上的字一个不多、一个不少，换行也照旧。
+       Splitting lives in SfuChat.splitLinks (pure, unit-tested); this only builds a node
+       per segment: a text node for text, chatLink for a URL. Both paths put the
+       characters into the DOM through textContent, never innerHTML — text from a peer
+       must not be parsed as HTML, the most direct XSS surface; and a URL segment is
+       guaranteed to start with http:// or https://, so href can never carry a javascript:
+       pseudo-protocol. The segments join back to the exact text, so not one character on
+       screen changes and newlines stay as they were. */
+    var segments = SfuChat.splitLinks(text);
+    for (var i = 0; i < segments.length; i += 1) {
+      var seg = segments[i];
+      if (seg.url) {
+        body.appendChild(chatLink(seg.text));
+      } else {
+        body.appendChild(document.createTextNode(seg.text));
+      }
+    }
     item.appendChild(body);
 
     chatMessages.appendChild(item);
@@ -849,6 +905,13 @@
    * 所以标记记在 session.chatBlocked 上，入会时定一次，不在每次发送时重算：
    * 重算会把"关了摄像头"误判成"发不了聊天"。
    *
+   * 上面的闩定是第一个判据，通道状态是第二个：通道没开（还在握手，或开过又断）消息
+   * 同样发不出去，入口随之禁用并写明原因。开闭由 onopen/onclose/onerror 落进
+   * session.chatChannelOpen（见 setChatChannelOpen），这里只读不重算，刷新由通道事件做。
+   *
+   * 没有会话时按默认可发送回答：控件随退会复位回可用，真正拦住发送的是 sendChat 里
+   * !session 那一道门。
+   *
    * Whether chat can be delivered.
    *
    * The test is whether the member ever published, not whether a track exists right now. The
@@ -864,16 +927,45 @@
    *
    * The flag is therefore latched once at join (session.chatBlocked) rather than recomputed per
    * send: recomputing would mistake "camera off" for "cannot chat".
+   *
+   * The latch above is the first test; the channel state is the second: with the channel not
+   * open (still handshaking, or open and then dropped) chat cannot go out either, and the
+   * entry disables with the reason shown. onopen/onclose/onerror land that state in
+   * session.chatChannelOpen (see setChatChannelOpen); this only reads it, the channel events
+   * do the refreshing.
+   *
+   * Without a session the answer is the default, sendable: the controls reset to usable on
+   * departure, and the !session guard in sendChat is what actually stops a send.
    */
   function canSendChat() {
-    return !!session && !session.chatBlocked;
+    if (!session) return true;
+    return !session.chatBlocked && !!session.chatChannelOpen;
+  }
+
+  /*
+   * 通道开闭落进 session 并刷新聊天可用性。onopen、onclose、onerror 三个回调只差一个
+   * 布尔值，共用这一份逻辑；比对通道本身，是挡住上一场会话的通道在关掉时把新会话刚
+   * 恢复的入口又按下去。
+   *
+   * The channel's open or closed lands in the session and refreshes chat availability. The
+   * onopen, onclose and onerror callbacks differ only in the boolean, so they share this one
+   * path; comparing the channel itself keeps a closing channel from the previous meeting from
+   * pushing the new session's entry back down right after it recovered.
+   */
+  function setChatChannelOpen(channel, open) {
+    if (!session || session.chatChannel !== channel) return;
+    session.chatChannelOpen = open;
+    applyChatAvailability();
   }
 
   /* 把「发不出聊天」这件事变成看得见的状态：输入框与发送按钮禁用，composer 上方写明
-     原因。可发送时清掉提示并恢复控件。
+     原因。两种原因分开写，用户能分清是整局发不了（没有上行媒体）还是暂时发不了
+     （通道没开）；无上行媒体的说明优先，它是更长久的那种。可发送时清掉提示并恢复控件。
      Turn "cannot chat" into a visible state: the input and send button are disabled and the
-     reason sits above the composer. When sending is possible the note is cleared and the
-     controls return. */
+     reason sits above the composer. The two reasons are written apart so the user can tell
+     "cannot send the whole meeting" (no uplink media) from "cannot send right now" (the
+     channel is not open); the uplink note wins, being the longer-lived one. When sending
+     is possible the note is cleared and the controls return. */
   function applyChatAvailability() {
     var allowed = canSendChat();
     chatInput.disabled = !allowed;
@@ -883,20 +975,28 @@
       chatBlocked.hidden = true;
       return;
     }
-    chatBlocked.textContent = '未取得麦克风或摄像头（也没有任何媒体在上行），'
-      + '本局无法发送消息。对面的消息仍可正常接收。';
     chatBlocked.hidden = false;
+    /* 走到这里 session 必然还在：canSendChat 对空 session 放行，那种情况上面已提前返回。 */
+    /* session is necessarily alive here: canSendChat passes an empty session through, and
+       that case returned above. */
+    chatBlocked.textContent = session.chatBlocked
+      ? '未取得麦克风或摄像头（也没有任何媒体在上行），本局无法发送消息。对面的消息仍可正常接收。'
+      : '聊天通道尚未建立或已断开，输入与发送已禁用。';
   }
 
   function sendChat() {
     if (!session) return;
 
-    /* 无上行媒体时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的 keydown 也
-       可能在禁用状态下被合成事件触发。
-       With nothing on the uplink the message cannot be delivered. The box is already
-       disabled; this guards again because a synthetic keydown can still fire. */
+    /* 无上行媒体或通道未开时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的
+       keydown 也可能在禁用状态下被合成事件触发；toast 按真实原因给，两种失败用户能
+       做的事不一样。
+       With nothing on the uplink, or the channel not open, the message cannot be delivered.
+       The box is already disabled; this guards again because a synthetic keydown can still
+       fire. The toast names the real reason: the two failures leave the user different
+       things to do. */
     if (!canSendChat()) {
-      showToast('当前没有媒体在上行，消息发不出去');
+      showToast(session.chatBlocked ? '当前没有媒体在上行，消息发不出去'
+                                    : '聊天通道尚未就绪，消息未发送');
       return;
     }
 
@@ -1618,7 +1718,18 @@
       return;
     }
 
-    await session.audioSender.replaceTrack(track);
+    try {
+      await session.audioSender.replaceTrack(track);
+    } catch (err) {
+      /* 替换失败也要停掉新取的流：它是这次切换新开的设备，留着不停，
+         麦克风指示灯会一直亮着。 */
+      /* The freshly acquired stream is stopped even on a failed replace: it is
+         the device this switch just opened, and leaving it running keeps the
+         microphone indicator lit. */
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      showToast('切换麦克风失败：' + (err && err.message ? err.message : '替换轨道失败'));
+      return;
+    }
     if (session.audioTrack) session.audioTrack.stop();
     session.audioTrack = track;
     /* 静音状态跟着新设备走：切设备不该顺手把用户静音。
@@ -2151,6 +2262,19 @@
       transferTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
         function (button) { return button.dataset.userId || ''; }),
+      /* 转让按钮的禁用态跟录制走：有一路进行时禁、停录恢复。断言读这里，不数 DOM。 */
+      /* The transfer buttons' disabled state follows the recording: disabled
+         while one is active, restored on stop. Assertions read this instead of
+         counting the DOM. */
+      transferControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            label: button.textContent || '',
+          };
+        }),
       /* 录制按钮同样只算看得见的轨。非 Host 的轨是 hidden，这里就是空的。 */
       /* Record buttons count only on a visible rail. A non-Host's rail is
          hidden, so this list is empty. */
@@ -2207,20 +2331,43 @@
       messages: Array.prototype.map.call(
         chatMessages.querySelectorAll('.chat-msg'),
         function (el) {
+          var body = el.querySelector('.chat-msg-body');
           return {
             who: (el.querySelector('.chat-msg-who') || {}).textContent || '',
-            text: (el.querySelector('.chat-msg-body') || {}).textContent || '',
+            text: (body || {}).textContent || '',
             self: el.classList.contains('self'),
+            /* 正文里画出来的链接段。href 用 getAttribute 读：DOM 的 .href 属性会把地址
+               补全成绝对地址，断言要的是写进去的原样。
+               The link segments painted in the body. href is read with getAttribute: the
+               DOM's .href property resolves the address to an absolute one, and the
+               assertion wants the raw text that went in. */
+            links: body ? Array.prototype.map.call(
+              body.querySelectorAll('a'),
+              function (a) {
+                return { text: a.textContent, href: a.getAttribute('href') };
+              }) : [],
           };
         }),
       channelState: session.chatChannel ? session.chatChannel.readyState : null,
-      /* 无上行媒体时输入被禁用。断言要能区分"发不出去"与"通道没开"这两种原因。
-         The composer is disabled when nothing is on the uplink. Assertions must be able to
-         tell "cannot send" apart from "the channel is not open". */
+      /* 无上行媒体或通道未开时输入被禁用。断言要能区分两种原因，说明文案就是凭据。
+         The composer is disabled when nothing is on the uplink or the channel is not open.
+         Assertions must be able to tell the two reasons apart, and the note text is the
+         evidence. */
       inputDisabled: chatInput.disabled,
       sendDisabled: btnChatSend.disabled,
       blockedNote: chatBlocked.hidden ? '' : chatBlocked.textContent,
     };
+  };
+
+  /* 测试钩子：把通道开闭拨到指定位。沙箱里 ICE 连不完，通道停在 connecting，
+     onopen/onclose 不会自己发生；这里调的是回调共用的同一个函数，让浏览器套件能把
+     聊天入口摆到「通道已开」或「通道已断」再断言。
+     Test hook: flip the channel to open or closed. ICE cannot complete in the sandbox, so
+     the channel stays in connecting and onopen/onclose never fire on their own; this calls
+     the same function the handlers share, letting the browser suite place the chat entry in
+     "channel open" or "channel dropped" before asserting. */
+  window.__sfuTestSetChatChannelOpen = function (open) {
+    if (session && session.chatChannel) setChatChannelOpen(session.chatChannel, open);
   };
 
   /* 测试钩子：已经发出的协议帧数（不含 ping）。 */
@@ -2546,6 +2693,20 @@
     }
   };
 
+  /* 测试钩子：把一帧信令喂给真实的分发函数。存在的理由：还没入会时收到 error 帧
+     这件事在真实服务上造不出来——入会前的失败回的是 join_reject，不是 error——
+     而这条处置不能悄悄变。喂进来的帧必须保持服务端写出 error 帧的原样形状。
+     A test hook that feeds one frame to the real dispatcher. It exists because
+     "an error frame arrives before admission" cannot be produced against the
+     real service — a pre-admission failure answers join_reject, never error —
+     yet that disposition must not silently change. What is fed in must keep
+     the exact frame shape the server writes for an error. */
+  window.__sfuTestSignal = function (msg) {
+    if (!session) return false;
+    handleSignal(msg, null);
+    return true;
+  };
+
   /* 测试钩子：直接把一条流当成某个 mid 的下行流。存在的理由是「resolved 由真变假时
      必须清掉画面」这条断言要先有画面才能观察，而在 ICE 建不起来的环境里真实下行流永远
      不会出现。断言的对象是占位的取舍，不是包从哪来。
@@ -2596,6 +2757,12 @@
     }
     releaseHostMuteMedia();
     dismissHostMuteTip();
+    /* 菜单浮层也随会话一起关：它挂在会议屏里，退会只是把整块屏藏住，浮层里的旧菜单项
+       和三个设备按钮的展开态都还留着，重入会时原样重现。
+       The menu popover closes with the session too: it lives inside the meeting screen,
+       so leaving only hides the whole screen while the popover's old items and the three
+       device buttons' expanded state survive — and rejoin reproduced them as they were. */
+    closeMenu();
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
@@ -2679,7 +2846,18 @@
       if (kind === 'chat') receiveChat(event.data);
       else if (kind === 'state') receiveState(event.data);
     };
-    chatChannel.onopen = function () { sendSelfState(); };
+    /* 通道打开：聊天入口恢复可用，自报状态照常补一份。 */
+    /* The channel opens: the chat entry becomes usable again, and the self-state goes out
+       as before. */
+    chatChannel.onopen = function () {
+      setChatChannelOpen(chatChannel, true);
+      sendSelfState();
+    };
+    /* 关闭与出错都算「通道没了」：入口复禁，原因写在 composer 上方。 */
+    /* Close and error both mean "the channel is gone": the entry disables again, with the
+       reason above the composer. */
+    chatChannel.onclose = function () { setChatChannelOpen(chatChannel, false); };
+    chatChannel.onerror = function () { setChatChannelOpen(chatChannel, false); };
     session.chatChannel = chatChannel;
 
     var media = await captureLocalMedia();
@@ -2970,9 +3148,14 @@
     return button;
   }
 
-  /* 胶囊写谁正在被录。别的录制按钮在有一路进行时禁用。非 Host 的轨保持隐藏。 */
-  /* The capsule names who is being recorded. Other record buttons disable
-     while one is active. A non-Host's rail stays hidden. */
+  /* 胶囊写谁正在被录。有一路进行时，别的录制按钮和转让按钮都禁用，停录后一起
+     恢复。转让在服务端也有同一道互斥，这里先禁掉只是让 Host 不必点一次被拒才
+     知道。非 Host 的轨保持隐藏。 */
+  /* The capsule names who is being recorded. While one is active, the other
+     record buttons and the transfer buttons all disable, and stopping restores
+     them together. The server refuses a transfer under the same mutex —
+     disabling here just spares the Host a click that would be rejected. A
+     non-Host's rail stays hidden. */
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
@@ -2984,6 +3167,9 @@
     if (target) closeRecordTray();
     var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
     if (localRail) localRail.hidden = !isHost;
+    document.querySelectorAll('.tile-transfer').forEach(function (button) {
+      button.disabled = !isHost || !!target;
+    });
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
       var stopping = !!target && id === target;
@@ -3671,6 +3857,10 @@
     railMuteButton('audio');
     railMuteButton('video');
     var transferButton = railButton('tile-transfer', function (button) {
+      /* 录制进行中这枚是禁的（见 syncRecordingChrome），禁着就不能再发帧。 */
+      /* While a recording is active this one is disabled (see
+         syncRecordingChrome), and a disabled button must not send. */
+      if (button.disabled) return;
       var target = railTarget(button);
       if (!target) return;
       sendFrame({ method: 'transfer_host', user_id: target });
@@ -3937,8 +4127,15 @@
       stage.appendChild(pip);
       if (session.pip) {
         var bounds = stage.getBoundingClientRect();
-        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - 300 - 8)));
-        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - 169 - 8)));
+        /* 钳位的边界用 layout 模块里的小窗尺寸常量算，不用在这里再写死一遍数字：
+           舞台可能比上次记位置时小，记下的比例位置要保证小窗整个落在舞台内。
+           拖动路径不走常量——它量窗格的实际尺寸。
+           The clamp goes through the layout module's pip size constants instead of
+           restating the numbers here: the stage may be smaller than when the position
+           was remembered, and the proportional position must keep the whole pip inside.
+           The drag path skips the constants — it measures the tile as laid out. */
+        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - SfuLayout.PIP_W - 8)));
+        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - SfuLayout.PIP_H - 8)));
         pip.style.left = px + 'px';
         pip.style.top = py + 'px';
         pip.style.right = 'auto';
@@ -4209,6 +4406,10 @@
                    The chat channel. There is exactly one for the whole meeting; see
                    startMeeting. */
                 chatChannel: null,
+                /* 通道开没开，由 onopen/onclose/onerror 翻转；没开时聊天入口禁用。
+                   Whether the channel is open, flipped by onopen/onclose/onerror; while it
+                   is not, the chat entry stays disabled. */
+                chatChannelOpen: false,
                 /* 远端音频分析节点，键是 seat_id。整场会议共用一个 AudioContext。
                    Remote audio analysis nodes keyed by seat_id. One AudioContext for the whole
                    meeting. */
@@ -4356,11 +4557,29 @@
         break;
 
       case 'error':
-        /* 已经在会里的失败（转让被拒）不要写进入会屏。入会屏是藏着的。 */
-        /* A failure once the meeting has started (a rejected transfer) must not write
-           onto the join screen. That screen is hidden. */
-        if (session.joined) showToast(rejectText(msg.code, msg.reason));
-        else setStatus(rejectText(msg.code, msg.reason), false);
+        /* 三种处境三种处置。已入会但协商未完成时，这帧意味着服务端已经拒了这次入会
+           ——协商报文被拒或媒体面入会失败都只回这一帧、连接还开着——停在「正在进入
+           会议…」遮罩后面就是把人困住，直接回入会屏，原因写进状态行，按钮随之
+           复位，改完就能再试。协商完成后还在会里，error 是会中的普通失败（比如
+           转让被拒），toast 就够：入会屏是藏着的，不能把人踢出会议。还没入会时
+           用户本来就看着入会屏，写状态行即可。
+           Three situations, three dispositions. Admitted but not yet negotiated, the
+           frame means the server has already refused this join — a rejected offer and
+           a failed media-plane join both answer with this one frame while the socket
+           stays open — and waiting behind the "entering the meeting…" overlay just
+           traps the user: return to the join screen, put the reason on the status
+           line, and the button resets so the input can be fixed and the join
+           retried. Once negotiation is done, an error is an ordinary in-meeting
+           failure (a rejected transfer, say) and a toast is enough: the join screen
+           is hidden, and nobody gets evicted over it. Before admission the user is
+           looking at the join screen anyway, so the status line is the place. */
+        if (!session.joined) {
+          setStatus(rejectText(msg.code, msg.reason), false);
+        } else if (!session.negotiated) {
+          leaveMeeting(rejectText(msg.code, msg.reason));
+        } else {
+          showToast(rejectText(msg.code, msg.reason));
+        }
         break;
 
       case 'pong':
@@ -4430,6 +4649,8 @@
         return '媒体面未开启录制';
       case 'LEAVE_BLOCKED':
         return '正在录制，请先停止再离开';
+      case 'TRANSFER_BLOCKED':
+        return '结束录制后才允许转主持';
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':
@@ -5023,7 +5244,16 @@
     if (audioDead) {
       showToast('麦克风已断开，已切换到系统默认设备');
       rememberDevice('audio', null);
-      await switchMic(null);
+      /* 麦克风回落失败不能连坐摄像头：两个设备互相独立，坏一半不挡另一半恢复，
+         也不能把拒绝丢给没接它的调用方。 */
+      /* A failed microphone fallback must not doom the camera: the devices are
+         independent, one broken half must not block the other's recovery, and the
+         rejection must not be dropped on a caller that never awaits it. */
+      try {
+        await switchMic(null);
+      } catch (err) {
+        showToast('麦克风恢复失败：' + (err && err.message ? err.message : '未知错误'));
+      }
     }
     if (videoDead && session) {
       /* 摄像头被拔掉时不自动重开：用户可能本来就关着它，而重新取流会点亮指示灯。
@@ -5033,7 +5263,14 @@
       if (session.camOn) {
         showToast('摄像头已断开，已切换到系统默认设备');
         rememberDevice('video', null);
-        await switchCam(null);
+        /* 同上：摄像头回落失败到这里收尾，不再往外抛拒绝。 */
+        /* Same as above: a failed camera fallback ends here instead of throwing
+           a rejection outward. */
+        try {
+          await switchCam(null);
+        } catch (err) {
+          showToast('摄像头恢复失败：' + (err && err.message ? err.message : '未知错误'));
+        }
       } else {
         session.videoTrack = null;
       }
