@@ -86,12 +86,7 @@ private:
         const MediaInfo &info, const ProtocolOption &option);
 
 private:
-    // 仅 transport poller 线程。
-    // Transport poller thread only.
     MediaTrack *findSendTrackByMid(const std::string &mid);
-    // 绑定座位
-    // Bind seats
-    Json::Value bindSeatsOnTransportThread(const Json::Value &seats);
 
 private:
     // 座位绑定列表
