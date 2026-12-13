@@ -323,6 +323,13 @@ WebRtcSfuTransport::WebRtcSfuTransport(
     CHECK(_uplink_src);
 }
 
+// 定义放源文件：这里的 seat 表元素类型 SeatBinding 只有前向声明、定义就在本文件。
+// 头文件里 = default 时，析构一旦从别的编译单元或换了删除器就会对不完整类型做 delete。
+// Keep the definition here: the SeatBinding elements of the seat table are only forward-declared in
+// the header and defined in this file. A header-side = default would delete an incomplete type as
+// soon as destruction happened from another translation unit or through a different deleter.
+WebRtcSfuTransport::~WebRtcSfuTransport() = default;
+
 #ifdef ENABLE_SCTP
 void WebRtcSfuTransport::OnSctpAssociationMessageReceived(
     RTC::SctpAssociation *sctpAssociation, uint16_t streamId, uint32_t ppid, const uint8_t *msg, size_t len) {

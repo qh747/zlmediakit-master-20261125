@@ -25,7 +25,7 @@ public:
         const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src, const std::shared_ptr<void> &ownership, const MediaInfo &info,
         const ProtocolOption &option, WebRtcTransport::Role role, WebRtcTransport::SignalingProtocols signaling_protocols);
 
-    ~WebRtcSfuTransport() override = default;
+    ~WebRtcSfuTransport() override;
 
     // 按整张表声明座位。表里没出现的已绑定座位视为空出来。
     // 改表和回调都在本传输的 poller 上，因为 ring->attach 只能在源所属的 poller 上调用。
