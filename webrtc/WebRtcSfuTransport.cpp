@@ -565,12 +565,15 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
     std::weak_ptr<WebRtcSfuTransport> weak_self = std::static_pointer_cast<WebRtcSfuTransport>(shared_from_this());
     getPoller()->async([weak_self, cb]() {
         auto strong_self = weak_self.lock();
-        Json::Value result;
+        // 成功是数组、失败是带 code 的对象，调用方按这个形状判错。没有座位时也要交空数组，
+        // 不能留 null——null 会被当成失败。
+        // Success is an array and failure is an object carrying code; the caller tells them apart by shape.
+        // A transport with no seats still answers an empty array, never null, since null reads as a failure.
+        Json::Value result(Json::arrayValue);
 
         try {
             CHECK(strong_self, "webrtc sfu transport destroyed");
 
-            Json::Value result(Json::arrayValue);
             for (auto &pr : strong_self->_seats) {
                 Json::Value item;
                 pr.second->fillState(item, pr.first);
@@ -579,6 +582,7 @@ void WebRtcSfuTransport::getSeatInfoListAsync(const std::function<void(Json::Val
                 result.append(std::move(item));
             }
         } catch (std::exception &ex) {
+            result = Json::Value(Json::objectValue);
             result["code"] = -400;
             result["msg"] = ex.what();
         }
