@@ -631,6 +631,60 @@ async def test_error_frame_before_admission_returns_to_join_screen(page, stack):
     print("ok a pre-admission error returns to the join screen", flush=True)
 
 
+async def test_late_capture_after_the_join_screen_is_gone_does_not_throw(page, stack):
+    """退会时取流还挂着，回来后不得抛空会话错误。
+
+    getUserMedia 要等用户授权，可能拖很久。这期间 error 帧或断开都会退会、把 session
+    置空；取流随后 resolve 时 startMeeting 不能继续往空 session 上写——那会把真正的
+    失败原因盖成「协商失败：Cannot set properties of null」，而且流没人停。这里用一个
+    可控的 getUserMedia：先挂住，退会之后再放行，断言页面仍停在入会屏且状态行是真实
+    原因，没有被空会话异常顶掉。
+
+    Capture waits on the user's permission and can take a long time. An error frame or a
+    disconnect in that window leaves the meeting and nulls the session; when the capture
+    then resolves, startMeeting must not keep writing to the empty session — that would
+    replace the real reason with "negotiation failed: Cannot set properties of null" and
+    leak the stream. A controllable getUserMedia parks the capture, releases it after the
+    departure, and the test asserts the join screen still shows the real reason.
+    """
+    await page.add_init_script("""
+      window.__sfuReleaseCapture = null;
+      navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
+        window.__sfuReleaseCapture = resolve;
+      });
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-late-capture", USER_ID + "-late", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => !!window.__sfuReleaseCapture", timeout=10000)
+
+    await page.wait_for_function("() => !!window.__sfuTestSignal", timeout=10000)
+    await page.evaluate(
+        "() => window.__sfuTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+
+    # 现在才让取流完成：这时 session 已经为空。
+    # Release the capture only now, when the session is already gone.
+    await page.evaluate("() => window.__sfuReleaseCapture(null)")
+
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert state["meeting"] is False and state["join"] is True, \
+        "a late capture must not move the screen: %r" % state
+    assert state["status"] == "房间口令不正确", \
+        "the real reason must survive the late capture: %r" % state
+    assert state["submit"] is True, \
+        "the button stays at its revalidate state: %r" % state
+    print("ok a capture resolving after departure leaves the join screen intact",
+          flush=True)
+
+
 async def join_as(page, stack, user_id, room_id=ROOM_ID):
     """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
 
@@ -3339,6 +3393,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_no_media_permission_still_joins,
                         test_error_frame_before_negotiation_returns_to_join_screen,
                         test_error_frame_before_admission_returns_to_join_screen,
+                        test_late_capture_after_the_join_screen_is_gone_does_not_throw,
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
                         test_error_frame_after_negotiation_keeps_the_meeting,

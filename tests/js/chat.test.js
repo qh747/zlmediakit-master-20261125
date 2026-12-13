@@ -354,6 +354,17 @@ test('a bracket paired inside the link belongs to the URL and stays', () => {
     [{ url: true, text: 'https://a.dev' }, { url: false, text: '))' }]);
 });
 
+test('angle brackets and backticks pasted around a link are trimmed too', () => {
+  // 把链接贴在 <...> 或反引号里是粘贴日志、Markdown 时的常态；这些包裹符不是地址
+  // 的一部分，收进链接段复制出去同样打不开。
+  // Wrapping a link in <...> or backticks is normal when pasting logs or Markdown; those
+  // wrappers are not part of the address and would copy a URL that does not open.
+  assert.deepStrictEqual(chat.splitLinks('看 <https://a.dev>'),
+    [{ url: false, text: '看 <' }, { url: true, text: 'https://a.dev' }, { url: false, text: '>' }]);
+  assert.deepStrictEqual(chat.splitLinks('`https://a.dev/x`'),
+    [{ url: false, text: '`' }, { url: true, text: 'https://a.dev/x' }, { url: false, text: '`' }]);
+});
+
 test('trimming punctuation can leave a bare scheme, which is not a link', () => {
   // 剥完标点不剩字符时与光杆 scheme 同一条路：https://) 里什么都没有，不算链接。
   // With the punctuation gone nothing is left, which is the bare-scheme case: "https://)"
@@ -387,6 +398,7 @@ test('joining the segments reproduces the text exactly', () => {
     '看 https://a.dev) 后面',
     'https://en.wikipedia.org/wiki/Foo_(bar)',
     '"https://a.dev/x".',
+    '看 <https://a.dev>',
   ]) {
     assert.strictEqual(chat.splitLinks(text).map((s) => s.text).join(''), text,
       'the join must be verbatim: ' + JSON.stringify(text));
