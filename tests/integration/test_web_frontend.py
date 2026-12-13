@@ -569,19 +569,24 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
           flush=True)
 
 
-async def test_error_frame_before_admission_writes_status(page, stack):
-    """还没入会时收到 error 只写状态行：不退会、不弹 toast、按钮不复位。
+async def test_error_frame_before_admission_returns_to_join_screen(page, stack):
+    """还没入会时收到 error 退回入会屏：会话复位、原因写进状态行、按钮随表单复位。
 
     这个处境在真实服务上造不出来——入会前的失败回的是 join_reject，不是 error。
     所以把 getUserMedia 换成永不 settle 的承诺，让 startMeeting 停在翻转
-    joined 之前，再按服务端写出 error 帧的原样形状经页面测试钩子喂一帧。
+    joined 之前，再按服务端写出 error 帧的原样形状经页面测试钩子喂一帧。这帧若
+    只写状态行，人就被留在会议屏上、按钮停在灰的，谁都退不出去；所以要断言它
+    走的是和「协商期失败」同一条退会路径。
 
-    An error before admission only writes the join screen's status line: no
-    eviction, no toast, no button reset. This state cannot be produced against
-    the real service — a pre-admission failure answers join_reject, never
-    error — so getUserMedia is swapped for a promise that never settles,
-    startMeeting parks before it flips joined, and one frame in the exact
-    shape the server writes is fed through the page's test hook.
+    An error before admission returns to the join screen: the session is reset, the
+    reason lands on the status line, and the button resets with the form. This state
+    cannot be produced against the real service — a pre-admission failure answers
+    join_reject, never error — so getUserMedia is swapped for a promise that never
+    settles, startMeeting parks before it flips joined, and one frame in the exact
+    shape the server writes is fed through the page's test hook. If that frame only
+    wrote the status line, the user would be stranded on the meeting screen with the
+    button stuck grey and no way out, so the test pins that it takes the same
+    departure path as a negotiation-time failure.
     """
     await page.add_init_script(
         "navigator.mediaDevices.getUserMedia = () => new Promise(() => {});")
@@ -601,16 +606,29 @@ async def test_error_frame_before_admission_writes_status(page, stack):
       status: document.querySelector('#join-status').textContent,
       toast: (() => { const t = document.querySelector('#meeting-toast');
                      return t && !t.hidden ? t.textContent : ''; })(),
+      room: document.querySelector('#join-room').value,
+      token: document.querySelector('#join-token').value,
       submit: document.querySelector('#join-submit').disabled,
     })""")
     assert state["status"] == "房间口令不正确", \
         "a pre-admission error belongs on the status line: %r" % state
-    assert state["meeting"] is True and state["join"] is False, \
-        "a pre-admission error must not move any screen: %r" % state
+    assert state["meeting"] is False and state["join"] is True, \
+        "a pre-admission error must land back on the join screen: %r" % state
     assert state["toast"] == "", "no toast on this path: %r" % state
+    # 退会路径清口令、留房间名（与手动点顶栏离开一致），按钮回到 revalidate 的状态；
+    # 补回口令它必须立刻可点，这就是「改完就能再试」。
+    # The departure path clears the token and keeps the room name (same as the top-bar
+    # leave button), so the button sits at its revalidate state; refilling the token
+    # must make it clickable at once — that is "fix the input and retry".
+    assert state["room"] == "e2e-err-stuck" and state["token"] == "", \
+        "the departure path keeps the room name and clears the token: %r" % state
     assert state["submit"] is True, \
-        "nothing re-enables the submit button on this path: %r" % state
-    print("ok a pre-admission error writes the status line only", flush=True)
+        "with the token empty the button sits at its revalidate state: %r" % state
+    await page.fill("#join-token", ROOM_PASSWORD)
+    assert await page.evaluate(
+        "() => !document.querySelector('#join-submit').disabled"), \
+        "refilling the token must re-enable the join button"
+    print("ok a pre-admission error returns to the join screen", flush=True)
 
 
 async def join_as(page, stack, user_id, room_id=ROOM_ID):
@@ -3320,7 +3338,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,
                         test_error_frame_before_negotiation_returns_to_join_screen,
-                        test_error_frame_before_admission_writes_status,
+                        test_error_frame_before_admission_returns_to_join_screen,
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
                         test_error_frame_after_negotiation_keeps_the_meeting,

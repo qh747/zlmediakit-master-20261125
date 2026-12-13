@@ -319,6 +319,51 @@ test('a scheme with nothing after it is not a link', () => {
     [{ url: false, text: '看 https:// 空的' }]);
 });
 
+test('a sentence ending right after a link keeps its punctuation out of the link', () => {
+  // 聊天里的链接常被句子标点直接收尾：右括号、句点、逗号、引号都不属于地址，
+  // 留在链接段里复制出去就是一条打不开的坏链接。剥掉它们，标点落回文本段，
+  // 拼起来仍是原文。
+  // A link in chat is often closed straight by sentence punctuation: a closing paren,
+  // a full stop, a comma, a quote — none of them belong to the address, and keeping
+  // them would copy a URL that does not open. They are trimmed back into the text
+  // segment, and the join is still verbatim.
+  assert.deepStrictEqual(chat.splitLinks('见 https://a.dev)'),
+    [{ url: false, text: '见 ' }, { url: true, text: 'https://a.dev' }, { url: false, text: ')' }]);
+  assert.deepStrictEqual(chat.splitLinks('(https://a.dev/x)'),
+    [{ url: false, text: '(' }, { url: true, text: 'https://a.dev/x' }, { url: false, text: ')' }]);
+  assert.deepStrictEqual(chat.splitLinks('看 https://a.dev/x.'),
+    [{ url: false, text: '看 ' }, { url: true, text: 'https://a.dev/x' }, { url: false, text: '.' }]);
+  assert.deepStrictEqual(chat.splitLinks('"https://a.dev/x"'),
+    [{ url: false, text: '"' }, { url: true, text: 'https://a.dev/x' }, { url: false, text: '"' }]);
+});
+
+test('a bracket paired inside the link belongs to the URL and stays', () => {
+  // 维基那种 Foo_(bar) 的路由整个都是地址；括号在段内配成对就不能剥。多出来的
+  // 右括号（段里没有对应的左括号）才是句子的标点。
+  // A wiki route like Foo_(bar) is entirely address; a bracket paired inside the segment
+  // must not be trimmed. Only a surplus closing bracket — one whose opener is absent —
+  // is the sentence's punctuation.
+  assert.deepStrictEqual(chat.splitLinks('https://en.wikipedia.org/wiki/Foo_(bar)'),
+    [{ url: true, text: 'https://en.wikipedia.org/wiki/Foo_(bar)' }]);
+  assert.deepStrictEqual(chat.splitLinks('https://en.wikipedia.org/wiki/Foo_(bar))'),
+    [
+      { url: true, text: 'https://en.wikipedia.org/wiki/Foo_(bar)' },
+      { url: false, text: ')' },
+    ]);
+  assert.deepStrictEqual(chat.splitLinks('https://a.dev))'),
+    [{ url: true, text: 'https://a.dev' }, { url: false, text: '))' }]);
+});
+
+test('trimming punctuation can leave a bare scheme, which is not a link', () => {
+  // 剥完标点不剩字符时与光杆 scheme 同一条路：https://) 里什么都没有，不算链接。
+  // With the punctuation gone nothing is left, which is the bare-scheme case: "https://)"
+  // carries no address and is not a link.
+  assert.deepStrictEqual(chat.splitLinks('https://)'),
+    [{ url: false, text: 'https://)' }]);
+  assert.deepStrictEqual(chat.splitLinks('看 https://'),
+    [{ url: false, text: '看 https://' }]);
+});
+
 test('two URLs each get their own segment', () => {
   assert.deepStrictEqual(chat.splitLinks('https://a.dev http://b.dev'),
     [
@@ -339,6 +384,9 @@ test('joining the segments reproduces the text exactly', () => {
     'HTTPS://A.dev/ok',
     'xhttps://a',
     'a https://b https://c',
+    '看 https://a.dev) 后面',
+    'https://en.wikipedia.org/wiki/Foo_(bar)',
+    '"https://a.dev/x".',
   ]) {
     assert.strictEqual(chat.splitLinks(text).map((s) => s.text).join(''), text,
       'the join must be verbatim: ' + JSON.stringify(text));

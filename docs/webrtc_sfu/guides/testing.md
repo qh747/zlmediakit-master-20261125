@@ -64,7 +64,7 @@ python3 tests/integration/test_web_frontend.py \
 
 它拉起真实的媒体面和信令服务，在 Chromium 里走进会议页。共享栈的 `max_peers` 是 2。另有 9 人满员和 3 人 Host 禁摄像头的独立栈。`--headful` 可以看见窗口。
 
-error 帧的三种处置也在共享栈里钉住：协商被拒回入会屏（offer 被换成过不了 lint 的 SDP，走真实的拒绝与重试链路）、会中被拒维持 toast（Host 录只听成员收到 `RECORDING_GATE`）、未入会只写状态行（经页面测试钩子按服务端帧形状注入）。
+error 帧的两种处置也在共享栈里钉住：协商完成前的 error 退回入会屏（offer 被换成过不了 lint 的 SDP，走真实的拒绝与重试链路；未入会的那一帧经页面测试钩子按服务端帧形状注入，同样退回入会屏）、协商完成后仍在会里维持 toast（Host 录只听成员收到 `RECORDING_GATE`）。
 
 ## CI
 

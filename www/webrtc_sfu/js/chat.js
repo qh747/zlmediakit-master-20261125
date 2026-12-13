@@ -159,6 +159,11 @@
    */
   var MAX_TEXT_LENGTH = 2000;
 
+  /* 链接段尾部会剥掉的句子标点。右括号单列：它们要先判配对，不能一刀切。
+     Sentence punctuation trimmed off a link segment's tail. Brackets are handled
+     separately: pairing decides, so they cannot be cut unconditionally. */
+  var URL_TAIL_PUNCT = '.,;:!?"\'';
+
   function parseIncoming(raw) {
     if (typeof raw !== 'string' || raw === '') return null;
 
@@ -277,9 +282,11 @@
    * 规则：只认 http 与 https，大小写都认（URL 语法本就如此）。scheme 必须在词头——
    * 前一个字符是字母或数字就不切，xhttps:// 里那截不是链接的开头。链接段只收 ASCII
    * 可见字符，碰到空白或非 ASCII（中文、表情）就停：中文紧贴链接收尾是聊天里的常态，
-   * 整段吞进去，复制出来就是一条混着汉字的坏链接。scheme 后面至少要跟一个字符，
-   * 光杆 https:// 不算链接。javascript: 之类其他 scheme 一律不切：点击是复制不是导航，
-   * 把它们画成可点元素等于向用户宣称「这是个链接」。
+   * 整段吞进去，复制出来就是一条混着汉字的坏链接。收完再把尾巴上的句子标点剥掉：
+   * 「看这个 https://a.dev)」里的右括号是句子的一部分，不是地址；但括号在段内配成对
+   * 时保留，维基的 Foo_(bar) 整个都是地址。scheme 后面至少要跟一个字符，剥完标点就
+   * 不剩字符的光杆 https:// 不算链接。javascript: 之类其他 scheme 一律不切：点击是
+   * 复制不是导航，把它们画成可点元素等于向用户宣称「这是个链接」。
    *
    * Splits a chat text into segments around http/https URLs.
    *
@@ -293,7 +300,10 @@
    * digit; the "http://" inside "xhttps://" is not where a link begins. A link segment
    * takes printable ASCII and stops at whitespace or the first non-ASCII character
    * (Chinese, an emoji): text glued right after a link is normal in chat, and swallowing
-   * it would copy a broken URL. At least one character must follow the scheme; a bare
+   * it would copy a broken URL. Sentence punctuation is then trimmed off the tail: the
+   * closing paren in "see https://a.dev)" belongs to the sentence, not the address; a
+   * bracket that is paired inside the segment stays, so the wiki Foo_(bar) keeps its own.
+   * At least one character must follow the scheme once the punctuation is gone; a bare
    * "https://" is not a link. Other schemes such as javascript: never split: the click
    * copies rather than navigates, but painting them clickable would advertise them as
    * links.
@@ -309,6 +319,7 @@
       var end = i + schemeLen;
       if (schemeLen && !isAsciiAlnum(text.charAt(i - 1))) {
         while (end < text.length && isUrlCharCode(text.charCodeAt(end))) end += 1;
+        end = trimUrlTail(text, i, end);
       }
       if (end > i + schemeLen) {
         if (i > plainStart) segments.push({ url: false, text: text.slice(plainStart, i) });
@@ -321,6 +332,48 @@
     }
     if (i > plainStart) segments.push({ url: false, text: text.slice(plainStart) });
     return segments;
+  }
+
+  /* 每剥一个字符就重新判一次：右括号配不配对取决于剥到哪为止。
+     Re-checked after every character: whether a bracket is paired depends on how far the
+     trim has got. */
+  function trimUrlTail(text, start, end) {
+    while (end > start) {
+      var ch = text.charAt(end - 1);
+      var opener = openerFor(ch);
+      if (opener) {
+        if (!isPairedCloser(text, start, end, ch, opener)) { end -= 1; continue; }
+        break;
+      }
+      if (URL_TAIL_PUNCT.indexOf(ch) !== -1) { end -= 1; continue; }
+      break;
+    }
+    return end;
+  }
+
+  /* 右括号对应的左括号；不是右括号返回空串。
+     The opener matching a closer, or the empty string when the character is not a closer. */
+  function openerFor(ch) {
+    if (ch === ')') return '(';
+    if (ch === ']') return '[';
+    if (ch === '}') return '{';
+    return '';
+  }
+
+  /* 段内 [start, end) 里这个右括号有没有自己的左括号。多出来的右括号是句子的标点，
+     所以剥；配成对的属于地址本身，所以留。
+     Whether this closer has its own opener inside [start, end). A surplus closer is the
+     sentence's punctuation and gets trimmed; a paired one belongs to the address and
+     stays. */
+  function isPairedCloser(text, start, end, closer, opener) {
+    var opens = 0;
+    var closes = 0;
+    for (var k = start; k < end; k += 1) {
+      var c = text.charAt(k);
+      if (c === opener) opens += 1;
+      else if (c === closer) closes += 1;
+    }
+    return closes <= opens;
   }
 
   /* text 在 i 处是否以 http:// 或 https:// 开头，是则返回 scheme 长度。

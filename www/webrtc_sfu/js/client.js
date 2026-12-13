@@ -4557,25 +4557,26 @@
         break;
 
       case 'error':
-        /* 三种处境三种处置。已入会但协商未完成时，这帧意味着服务端已经拒了这次入会
-           ——协商报文被拒或媒体面入会失败都只回这一帧、连接还开着——停在「正在进入
-           会议…」遮罩后面就是把人困住，直接回入会屏，原因写进状态行，按钮随之
-           复位，改完就能再试。协商完成后还在会里，error 是会中的普通失败（比如
-           转让被拒），toast 就够：入会屏是藏着的，不能把人踢出会议。还没入会时
-           用户本来就看着入会屏，写状态行即可。
-           Three situations, three dispositions. Admitted but not yet negotiated, the
-           frame means the server has already refused this join — a rejected offer and
-           a failed media-plane join both answer with this one frame while the socket
-           stays open — and waiting behind the "entering the meeting…" overlay just
-           traps the user: return to the join screen, put the reason on the status
-           line, and the button resets so the input can be fixed and the join
-           retried. Once negotiation is done, an error is an ordinary in-meeting
-           failure (a rejected transfer, say) and a toast is enough: the join screen
-           is hidden, and nobody gets evicted over it. Before admission the user is
-           looking at the join screen anyway, so the status line is the place. */
-        if (!session.joined) {
-          setStatus(rejectText(msg.code, msg.reason), false);
-        } else if (!session.negotiated) {
+        /* 三种处境，两种处置。入会屏与会议屏之间那一段（已收到 join_accept、协商还没
+           完成）收到这帧，意味着服务端已经拒了这次入会——协商报文被拒或媒体面入会
+           失败都只回这一帧、连接还开着——停在「正在进入会议…」遮罩后面就是把人困住。
+           还没入会时收到 error 也一样：此刻会议屏已经翻开，会话却还没走到能用的地步，
+           只写状态行会把人留在屏上、按钮停在灰的。两种都走退会，退回入会屏并说明
+           原因，按钮随表单复位，改完就能再试。协商完成后还在会里，error 是会中的普通
+           失败（比如转让被拒），toast 就够：入会屏是藏着的，不能把人踢出会议。
+           Three situations, two dispositions. Between the join screen and the meeting
+           screen — join_accept received, negotiation not finished — this frame means the
+           server has already refused the join: a rejected offer and a failed media-plane
+           join both answer with this one frame while the socket stays open, and waiting
+           behind the "entering the meeting…" overlay just traps the user. An error before
+           admission gets the same treatment: the meeting screen is already up but the
+           session never became usable, so writing only the status line would strand the
+           user on that screen with the button stuck grey. Both leave: back to the join
+           screen with the reason, the button reset by the form, so the input can be fixed
+           and the join retried. Once negotiation is done, an error is an ordinary
+           in-meeting failure (a rejected transfer, say) and a toast is enough: the join
+           screen is hidden, and nobody gets evicted over it. */
+        if (!session.joined || !session.negotiated) {
           leaveMeeting(rejectText(msg.code, msg.reason));
         } else {
           showToast(rejectText(msg.code, msg.reason));

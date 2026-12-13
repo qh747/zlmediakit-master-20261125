@@ -700,8 +700,8 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .strip > .tile .tile-meta { bottom: 5px; left: 6px; right: 6px; font-size: 11px; }
 
 /* 胶片条里图钉挪到左上：右上角是质量点的位置，26px 的图钉会盖住 8px 的质量点，
-   连接质量就看不见了。 */
-/* In the strip the pin moves to the top-left: the top-right corner belongs to the
+   连接质量就看不见了。
+   In the strip the pin moves to the top-left: the top-right corner belongs to the
    quality dot, and a 26px pin would cover the 8px dot entirely, hiding the
    connection quality. */
 .strip .tile-pin { left: 8px; right: auto; }
@@ -1193,8 +1193,8 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 
 /* ---------------- 设备选择 ---------------- */
 
-/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CSS 里顶栏已经是 flex。 */
-/* The top bar shrinks by priority when space runs out: resolution and devices on the
+/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CSS 里顶栏已经是 flex。
+   The top bar shrinks by priority when space runs out: resolution and devices on the
    right, the room name on the left. The top bar is already flex. */
 .meeting-field[hidden] { display: none; }
 

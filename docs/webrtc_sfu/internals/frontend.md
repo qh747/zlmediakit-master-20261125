@@ -38,7 +38,7 @@
 
 协商完成后套接字再断开，页面回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会在会中自动重连。
 
-`error` 帧按处境分三处去。已入会但协商未完成时（offer 被拒、媒体面入会失败都只回这一帧、连接不关），页面直接回入会屏，原因经 `rejectText` 写成状态行，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 提示，不退会。还没入会的 `error` 写状态行。`www/webrtc_sfu/js/client.js:4372`
+`error` 帧按处境分两处去。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，原因经 `rejectText` 写成状态行，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 提示，不退会。`www/webrtc_sfu/js/client.js:4559`
 
 `join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webrtc_sfu/js/client.js:4446`
 
@@ -134,7 +134,7 @@ Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 
 
 服务器不把你自己的聊天回显给你。发送端用 `session.userID` 立刻在本地追加一条，CSS 类是 `self`。
 
-收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文按段写入，不用 `innerHTML`：`SfuChat.splitLinks`（纯函数，node 单测钉住切分规则）把文本切成文本段与 http/https 链接段，每段都经 `textContent` 建节点。链接段画成 `<a>`，点击不跳转——复制到剪贴板并 toast「链接已复制，请在浏览器打开」，把去不去、什么时候去留给用户。只有 http 与 https 被切段，`javascript:` 之类其他 scheme 一律按文本显示。自己发出去的消息走同一条渲染路径，链接同样可点。`www/webrtc_sfu/js/client.js:846`
+收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文按段写入，不用 `innerHTML`：`SfuChat.splitLinks`（纯函数，node 单测钉住切分规则）把文本切成文本段与 http/https 链接段，每段都经 `textContent` 建节点。切段只收 ASCII 可见字符，紧贴链接的中文与表情会终止它；链接段收尾时再剥掉句子标点（`.` `,` `;` `:` `!` `?` 和引号），括号只剥不配对的——`wiki/Foo_(bar)` 里配成对的右括号属于地址本身，「见 https://a.dev)」里那个才是句子的。剥完不剩字符就按光杆 scheme 处理，不算链接。链接段画成 `<a>`，点击不跳转——复制到剪贴板并 toast「链接已复制，请在浏览器打开」，把去不去、什么时候去留给用户。只有 http 与 https 被切段，`javascript:` 之类其他 scheme 一律按文本显示。自己发出去的消息走同一条渲染路径，链接同样可点。`www/webrtc_sfu/js/client.js:846`
 
 「超长即丢」是协议级约定，不是哪一端的实现偷懒：发送端与接收端都按 2000 字截住，超长的发送端 toast 且不发、接收端整帧丢弃不亮未读；服务端只校验 `text` 非空，然后原样转发，不加长度限制。两端一致的上限让超长消息在任何一端都到不了界面，也不会让不同端看到各截各的残文。
 
