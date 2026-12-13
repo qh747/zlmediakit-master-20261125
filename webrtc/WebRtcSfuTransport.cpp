@@ -107,7 +107,8 @@ public:
     
     void switchSource(WebRtcSfuTransport &self, const std::string &seat_id) {
         switchTracks(self, seat_id, _seat_info._rtp_id);
-        _source = std::dynamic_pointer_cast<RtspMediaSource>(MediaSource::find(RTSP_SCHEMA, self._media_info.vhost, self._media_info.app, _seat_info._stream_id));
+        _source = std::dynamic_pointer_cast<RtspMediaSource>(
+            MediaSource::find(RTSP_SCHEMA, self._media_info.vhost, self._media_info.app, _seat_info._stream_id));
     }
     
     void attachReaders(WebRtcSfuTransport &self) {
@@ -171,10 +172,12 @@ public:
             if (!strong_self) {
                 return;
             }
+
             if (!data.is<toolkit::Buffer>()) {
                 WarnL << "datachannel from " << strong_self->_media_info.shortUrl() << " dropped: unexpected payload type " << data.type_name();
                 return;
             }
+            
             auto &buffer = data.get<toolkit::Buffer>();
             strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
         });
@@ -202,7 +205,8 @@ public:
         }
     
         auto current = _source.lock();
-        auto src = std::dynamic_pointer_cast<RtspMediaSource>(MediaSource::find(RTSP_SCHEMA, self._media_info.vhost, self._media_info.app, _seat_info._stream_id));
+        auto src = std::dynamic_pointer_cast<RtspMediaSource>(
+            MediaSource::find(RTSP_SCHEMA, self._media_info.vhost, self._media_info.app, _seat_info._stream_id));
         if (!src) {
             return;
         }
