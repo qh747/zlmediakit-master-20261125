@@ -4520,10 +4520,10 @@
     var connectToken = 0;
 
     function armConnectTimer() {
-      var token = ++connectToken;
+      var issued = ++connectToken;
       clearTimeout(connectTimer);
       connectTimer = setTimeout(function () {
-        if (token !== connectToken) return;
+        if (issued !== connectToken) return;
         /* joined 要等本地轨挂上，取流可以拖很久。看它的话，join_accept 之后迟到的
            闹钟会把已经进了会议画面的人拆掉。admitted 在处理 join_accept 当时就为真。 */
         /* joined stays false until the local tracks attach, and capture can take a long
