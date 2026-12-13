@@ -50,6 +50,16 @@ type server struct {
 	connsWG    sync.WaitGroup
 	draining   bool
 
+	// gatesMu 守着 gates——按 room_id + user_id 的入会闸门。闸门只把同一个
+	// user 的入会事务串起来，不参与任何其它锁序：先拿闸门、再进会话锁、
+	// 最后才是注册表或房间注册表，与既有顺序一致。
+	// gatesMu guards gates, the per room_id + user_id admission gates. A gate
+	// only serializes admission for one user and takes no part in any other
+	// lock order: gate first, then the session lock, then the registries —
+	// the existing order, unchanged.
+	gatesMu sync.Mutex
+	gates   map[string]*joinGate
+
 	// recordsMu 守着 records——Host 专属的预览 token 表。值带媒体面文件
 	// 路径、发出预览的房间和惰性过期的截止时刻，读取路径凭后两者决定
 	// 这条 token 还活不活着。浏览器拿到的只有 token。
@@ -70,6 +80,7 @@ func newServer(cfg config.Config) *server {
 		sessions: make(map[string]*session),
 		conns:    make(map[*session]struct{}),
 		records:  make(map[string]recordDownload),
+		gates:    make(map[string]*joinGate),
 	}
 }
 

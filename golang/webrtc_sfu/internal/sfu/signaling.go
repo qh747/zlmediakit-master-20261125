@@ -26,12 +26,28 @@ type session struct {
 	conn *websocket.Conn
 	srv  *server
 
-	// mu 保护身份字段（joined、negotiated、takeover、deposed、roomID、
-	// userID）。锁序是先拿这把锁、再进 sessions 注册表或房间注册表；没有
-	// 反向拿锁的路径。媒体面的 HTTP 调用永远不在这把锁里。
-	// mu guards the identity fields. Lock order is this lock first, then the
-	// sessions registry or the room registry; no path takes them in the
-	// reverse order. Media-plane HTTP calls never happen under it.
+	// mu 只保护 takeover 真的会从另一条连接 goroutine 改的那几个字段：
+	// joined、negotiated、takeover、deposed。锁序是先拿这把锁、再进
+	// sessions 注册表或房间注册表；没有反向拿锁的路径。媒体面的 HTTP 调用
+	// 永远不在这把锁里。
+	//
+	// roomID 与 userID 不相干：它们的唯一写者是这条连接自己的读循环——
+	// acceptJoin 在入会成功时写一次，此后不再变。读循环里锁外的读点（日志、
+	// 协商入参）因此安全；cleanup 与接管读它们时照样拿锁，那只是不依赖这条
+	// 推理的保险。
+	//
+	// mu guards only the fields a takeover actually changes from another
+	// connection's goroutine: joined, negotiated, takeover, deposed. Lock
+	// order is this lock first, then the sessions registry or the room
+	// registry; no path takes them in the reverse order. Media-plane HTTP
+	// calls never happen under it.
+	//
+	// roomID and userID are not part of that set: their only writer is this
+	// connection's own read loop — acceptJoin writes them once on a successful
+	// join and they never change again. The read loop's unlocked reads of them
+	// (logging, negotiate arguments) are therefore safe; cleanup and a takeover
+	// still take the lock to read them, which is just insurance that does not
+	// lean on this reasoning.
 	mu sync.Mutex
 
 	// writeMu 把对连接的写串行化：离开扇出在离开者的 goroutine 里发
@@ -168,6 +184,21 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 		})
 		return
 	}
+
+	// 同一 room_id + user_id 的入会事务在这里串起来，接管与全新入会都要排队。
+	// 没有这道闸门时，接管方可能在同 user 的前一条连接「已入会、还没登记」
+	// 之间进来：它在登记表里查不到前一条连接，却照样把 Member 的凭据清空，
+	// 结果两条连接双双自居已入会。闸门只覆盖入会事务本身，媒体面的 HTTP 调用
+	// 仍在会话锁外。
+	// Admission transactions for the same room_id + user_id queue here, and
+	// both takeover and fresh entry go through it. Without this gate a taker
+	// can arrive while the previous connection of that user is joined but not
+	// yet registered: it finds nothing in the registry yet still clears the
+	// Member's credentials, and both connections consider themselves joined.
+	// The gate covers the admission transaction only; media-plane HTTP calls
+	// still happen outside the session lock.
+	release := s.srv.acquireJoinGate(msg.RoomID, msg.UserID)
+	defer release()
 
 	// Join 的鉴权发生在 registry 锁内，同一 room_id 的并发建房不可能两个都写
 	// 进口令。既有 user_id 带上相符 token 会返回 DUPLICATE_USER：那就是接管，

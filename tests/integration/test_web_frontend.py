@@ -39,6 +39,10 @@ USER_ID = "e2e-user"
 ROOM_PASSWORD = "e2epass"
 WRONG_PASSWORD = "wrongpass"
 
+# 主题的强调色 `--accent`（css/style.css），浏览器把这串十六进制读成 rgb() 三元组。
+# The theme accent (`--accent` in css/style.css), which the browser reads as an rgb() triple.
+ACCENT_RGB = "rgb(91, 157, 255)"
+
 # Max peers 2 keeps the offer small: this test is about the browser seam, not
 # about occupancy, which the Go suite already covers.
 MAX_PEERS = 2
@@ -2492,8 +2496,9 @@ async def test_a_chat_url_is_clickable_and_copies(page, stack):
     assert message["text"] == "看这个 https://example.com/meet?a=1 好的", \
         "the visible text must stay verbatim: %r" % (message,)
     assert message["links"] == [
-        {"text": "https://example.com/meet?a=1", "href": "https://example.com/meet?a=1"}], \
-        "one link segment whose href is the raw URL: %r" % (message,)
+        {"text": "https://example.com/meet?a=1", "href": "https://example.com/meet?a=1",
+         "className": "chat-link", "color": ACCENT_RGB}], \
+        "one link segment whose href is the raw URL, carrying the theme accent colour: %r" % (message,)
     assert state["messages"][1]["links"] == [], \
         "javascript: must not paint a link: %r" % (state["messages"][1],)
 
