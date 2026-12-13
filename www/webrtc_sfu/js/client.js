@@ -829,6 +829,11 @@
      this page's address and window to the target. */
   function chatLink(url) {
     var link = document.createElement('a');
+    /* 固定类名给样式表挂主题色用。没有类名时浏览器拿默认的蓝色下划线，暗色主题下
+       这一串链接像是从别的页面粘进来的。
+       A fixed class name so the stylesheet can hang the theme colour on it. Without one the
+       browser's default blue underline makes the link look pasted in from another page. */
+    link.className = 'chat-link';
     link.href = url;
     link.rel = 'noopener noreferrer';
     link.textContent = url;
@@ -2337,14 +2342,22 @@
             text: (body || {}).textContent || '',
             self: el.classList.contains('self'),
             /* 正文里画出来的链接段。href 用 getAttribute 读：DOM 的 .href 属性会把地址
-               补全成绝对地址，断言要的是写进去的原样。
+               补全成绝对地址，断言要的是写进去的原样。color 读计算样式，用来钉住链接
+               用的是主题的强调色，而不是浏览器默认的蓝。
                The link segments painted in the body. href is read with getAttribute: the
                DOM's .href property resolves the address to an absolute one, and the
-               assertion wants the raw text that went in. */
+               assertion wants the raw text that went in. color is the computed style, which
+               pins the link to the theme's accent colour rather than the browser default
+               blue. */
             links: body ? Array.prototype.map.call(
               body.querySelectorAll('a'),
               function (a) {
-                return { text: a.textContent, href: a.getAttribute('href') };
+                return {
+                  text: a.textContent,
+                  href: a.getAttribute('href'),
+                  className: a.className,
+                  color: window.getComputedStyle(a).color,
+                };
               }) : [],
           };
         }),
