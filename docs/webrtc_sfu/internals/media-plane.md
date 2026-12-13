@@ -22,7 +22,9 @@
 
 源缺失不失败这次调用，与头文件和 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md) 一致。参数不合法仍在改表之前失败，整次不生效。
 
-每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
+每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。主持人重声明座位表导致的换源另打 `[seat=<id>] source_switch`，座位空出去不打换源日志。
+
+vhost 的归一化必须与 `MediaSource` 构造同口径：只有**关闭虚拟主机**（`enableVhost=0`）或 vhost 为空时才折叠成默认 vhost。写反的后果是开关两侧都被折叠，过滤整体失效——另一个 vhost 下同名 app+stream 的注销会被当成这颗源之死。归一化与座位源查找（`MediaSource::find`）也必须同源，否则事件能匹配上、查找却落到另一个 vhost。
 
 `[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。`close_stream` 关的是 muxer 里已注册的那份源。`WebRtcSfuTransport::close` 不在这次调用里拆掉推流对象，而是把 `onShutdown` 排到调用栈返回之后。muxer 才能把各协议那份源的指针清掉，传输随后从管理器摘掉，晚一轮事件循环。
 
@@ -40,7 +42,7 @@ flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被�
 
 没有 usrsctp 的环境也能编过整个 webrtc 目标：宏关闭后接收覆写与中继都不参与编译，datachannel 降级为一条告警日志（`webrtc/WebRtcTransport.cpp:614`）。
 
-转发前先看是不是一个 JSON 对象。
+转发前先看是不是一个 JSON 对象。解析必须先于类型判断：`Json::Value` 默认构造是 null，先判 `isObject()` 再解析的话判断恒为假、解析永不执行，每一帧都被当成「不是 JSON 对象」丢掉，中继整体不可达。正确顺序是解析先执行，解析返回值与 `isObject()` 各判一次，两者同时成立才继续。
 
 - `kind` 必须是字符串。
 - `chat` 要求 `text` 是非空字符串。送出的对象是 `kind`、`from`、`text`。
