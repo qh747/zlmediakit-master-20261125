@@ -14,14 +14,9 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
-// session 是一条 WebSocket 连接，最多持有一个 Membership。读循环是身份字段的
-// 常驻写者，但不是唯一写者：takeover 会从另一条连接的 goroutine 切换旧连接的
-// 这些字段，所以每次读写都在 mu 之下进行。离开会立刻放掉 Seat。
-// session is one WebSocket connection holding at most one membership. The read
-// loop is the identity fields' resident writer, but not the only one: a
-// takeover switches the displaced connection's fields from another
-// connection's goroutine, so every access goes through mu. Leaving frees the
-// Seat eagerly.
+// session 是一条 WebSocket 连接，最多持有一个 Membership。离开会立刻放掉 Seat。
+// session is one WebSocket connection holding at most one membership. Leaving
+// frees the Seat eagerly.
 type session struct {
 	conn *websocket.Conn
 	srv  *server
@@ -33,8 +28,7 @@ type session struct {
 	//
 	// roomID 与 userID 不相干：它们的唯一写者是这条连接自己的读循环——
 	// acceptJoin 在入会成功时写一次，此后不再变。读循环里锁外的读点（日志、
-	// 协商入参）因此安全；cleanup 与接管读它们时照样拿锁，那只是不依赖这条
-	// 推理的保险。
+	// 协商入参）因此安全；cleanup 读它们时照样拿锁，那只是不依赖这条推理的保险。
 	//
 	// mu guards only the fields a takeover actually changes from another
 	// connection's goroutine: joined, negotiated, takeover, deposed. Lock
@@ -45,9 +39,9 @@ type session struct {
 	// roomID and userID are not part of that set: their only writer is this
 	// connection's own read loop — acceptJoin writes them once on a successful
 	// join and they never change again. The read loop's unlocked reads of them
-	// (logging, negotiate arguments) are therefore safe; cleanup and a takeover
-	// still take the lock to read them, which is just insurance that does not
-	// lean on this reasoning.
+	// (logging, negotiate arguments) are therefore safe; cleanup still takes the
+	// lock to read them, which is just insurance that does not lean on this
+	// reasoning.
 	mu sync.Mutex
 
 	// writeMu 把对连接的写串行化：离开扇出在离开者的 goroutine 里发
