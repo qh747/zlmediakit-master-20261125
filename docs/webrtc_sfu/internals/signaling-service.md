@@ -53,6 +53,8 @@
 
 `Join` 在口令已经比对通过之后返回 `DUPLICATE_USER` 时，`handleJoin` 调用 `adoptTakeover`，不把这个码写成 `join_reject`。`signaling.go:162`
 
+入会事务整段被一把按 `room_id + user_id` 的闸门挡住，全新入会与接管共用它。同一 user 的第二条连接因此在第一条的登记落地之前不会继续，`sessionFor` 必能找到它，接管方也就不会在「已入会、还没登记」的间隙里把凭据清空；两条接管并发时被串行化，`Depose` 不会对同一成员二次成立。闸门按引用计数，第一个持有者创建、归零即删，不随用户数增长。锁序是闸门 → 会话锁 → 注册表/房间注册表，媒体面 HTTP 调用仍在会话锁外。
+
 `Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接还在时，`Depose` 与旧连接的字段切换在旧连接自己的锁的同一临界区里完成：`joined`、`negotiated` 清零，标上 `deposed`，摘掉注册，然后断开连接。旧连接自己的读循环并发跑到一半时，leave 见到 `deposed` 提前终止，不再放座位；在飞 offer 在 negotiate 返回后回滚——删掉刚建的传输、回一帧 error、不 `CommitTransport`。先于临界区完成的 leave 会让 `Depose` 找不到 Member，接管退回全新入会。
 
 旧传输的 `delete_webrtc` 失败只打日志，Takeover 继续。然后这条新连接带着原 Seat 的 Layout 走和普通入会一样的 `join_accept`。

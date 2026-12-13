@@ -169,6 +169,21 @@ func (s *session) handleJoin(msg protocol.ClientMessage) {
 		return
 	}
 
+	// 同一 room_id + user_id 的入会事务在这里串起来，接管与全新入会都要排队。
+	// 没有这道闸门时，接管方可能在同 user 的前一条连接「已入会、还没登记」
+	// 之间进来：它在登记表里查不到前一条连接，却照样把 Member 的凭据清空，
+	// 结果两条连接双双自居已入会。闸门只覆盖入会事务本身，媒体面的 HTTP 调用
+	// 仍在会话锁外。
+	// Admission transactions for the same room_id + user_id queue here, and
+	// both takeover and fresh entry go through it. Without this gate a taker
+	// can arrive while the previous connection of that user is joined but not
+	// yet registered: it finds nothing in the registry yet still clears the
+	// Member's credentials, and both connections consider themselves joined.
+	// The gate covers the admission transaction only; media-plane HTTP calls
+	// still happen outside the session lock.
+	release := s.srv.acquireJoinGate(msg.RoomID, msg.UserID)
+	defer release()
+
 	// Join 的鉴权发生在 registry 锁内，同一 room_id 的并发建房不可能两个都写
 	// 进口令。既有 user_id 带上相符 token 会返回 DUPLICATE_USER：那就是接管，
 	// 也是活 Seat 被收回的唯一途径。口令不符在这条分支之前就是 AUTH_FAILED，
