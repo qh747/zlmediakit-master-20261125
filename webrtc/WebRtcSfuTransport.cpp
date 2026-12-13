@@ -143,6 +143,18 @@ public:
         auto audio_id = _seat_info._audio_mid;
         auto rtp_id = _seat_info._rtp_id;
         
+        // flush 对整批计数，跟包是视频还是音频无关。缺发送轨或对不上人的包跳过。
+        // 这一批能发出去的最后一包带 flush；最后一包被跳过时，flush 落在这一批里前一个发出去的包上。
+        // flush 必须随批：ICE 选中五元组之后 socket 的自动 flush 被关掉，常态发送路径里
+        // 能触发它的只有这条批末 flush，NACK 重传要以客户端已经收到过包为前提，救不了滞留的批尾；
+        // 批末 flush 失效时，兜底只剩每 5 秒一次的周期 SR。
+        // Flush counts the whole batch, whether the packet is video or audio. A packet with no send
+        // track, or one bound to someone else, is skipped. The last packet of the batch that can be
+        // sent carries flush; when that packet is skipped, flush moves to the previous packet sent in
+        // this batch. Flush has to travel with the batch: the socket's automatic flush is turned off
+        // once ICE selects the tuple, this end-of-batch flush is the only thing the normal send path
+        // triggers, and NACK retransmissions presuppose the peer has already received packets. With
+        // this flush broken, the only fallback left is the periodic SR, once every 5 seconds.
         _reader->setReadCB([weak_self, video_id, audio_id, rtp_id](const RtspMediaSource::RingDataType &pkt) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
@@ -381,6 +393,13 @@ void WebRtcSfuTransport::onCreate() {
         auto tuple = sender.getMediaTuple();
         auto schema = sender.getSchema();
 
+        // 按值捕获 bRegist 与 tuple、schema：事件类型是宏展开出来的引用形参，回调返回后引用
+        // 就悬垂了，带进异步任务会读到已经变了的栈。tuple 与 schema 同理，而且注销发生在
+        // ~MediaSource 里，sender 的引用在那里已经不能带出去。
+        // Capture bRegist, tuple and schema by value: the event flag is a reference parameter expanded
+        // from a macro, so it dangles once the callback returns and would read a changed stack slot
+        // inside the async task. tuple and schema are the same, and a deregistration runs inside
+        // ~MediaSource, where the sender reference must not be carried out either.
         self->getPoller()->async([weak_self, tuple, schema, bRegist]() {
             auto self = weak_self.lock();
             if (!self) {
@@ -455,6 +474,12 @@ void WebRtcSfuTransport::onStartWebRTC() {
     if (is_simulcast) {
         onShutdown(SockException(Err_shutdown, "simulcast is not supported"));
     }
+    // 先 onShutdown 再断言。只断言的话只会关掉当前套接字，传输仍留在管理器里；下一次 STUN
+    // 会把它重新绑上，继续把多层 rid 写进同一颗上行源。onShutdown 顺手清上行指针、从管理器摘掉。
+    // Shut down before asserting. A bare CHECK only closes the current socket while the transport
+    // stays in the manager; the next STUN binds it again and keeps writing several layers into the
+    // same uplink source. The onShutdown above clears the uplink pointer and removes it from the
+    // manager.
     CHECK(!is_simulcast);
 
     if (canRecvRtp() && _uplink_src) {
@@ -479,6 +504,9 @@ void WebRtcSfuTransport::onDestory() {
     }
 
     if (_uplink_src && _continue_push_ms) {
+        // 先放掉推流所有权，再延时注销：重连方才能在这个宽限期内认领这颗源。
+        // Release the ownership before the delayed unregister, so a reconnecting peer can claim this
+        // source during the grace period.
         _uplink_src_ownership = nullptr;
         auto uplink_src = std::move(_uplink_src);
         getPoller()->doDelayTask(_continue_push_ms, [uplink_src]() { return 0; });
