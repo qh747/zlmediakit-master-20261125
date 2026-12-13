@@ -1076,6 +1076,19 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .chat-msg.self { align-self: flex-end; align-items: flex-end; }
 .chat-msg.self .chat-msg-body { background: #2b4a80; color: #eaf1ff; }
 
+/* 聊天里的链接跟主题走：颜色用强调色而不是浏览器默认的蓝，悬停时提亮成正文色。
+   点击是复制到剪贴板，不导航，所以不需要 visited 之类的假状态。
+   Chat links follow the theme: the accent colour instead of the browser's default blue, and
+   the text colour on hover. The click copies to the clipboard rather than navigating, so no
+   pseudo-state such as :visited applies. */
+.chat-link {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.chat-link:hover { color: var(--text); }
+
 .chat-composer {
   flex: 0 0 auto;
   padding: 12px;
