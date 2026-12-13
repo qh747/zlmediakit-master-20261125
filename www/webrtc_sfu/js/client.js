@@ -2713,7 +2713,10 @@
      This one must take the real disconnect path, so onclose stays. */
   window.__sfuTestDropSocket = function () {
     if (!session || !session.ws) return false;
-    try { session.ws.close(); } catch (e) { /* 已关 */ }
+    try { session.ws.close(); } catch (e) {
+      /* 已经关掉了。 */
+      /* Already closed. */
+    }
     return true;
   };
 
@@ -2894,7 +2897,10 @@
        Writing session.localStream from here would throw and replace the real reason with
        "negotiation failed: Cannot set properties of null". */
     if (!session) {
-      try { pc.close(); } catch (err) { /* 已关闭 */ }
+      try { pc.close(); } catch (err) {
+        /* 已经关掉了。 */
+        /* Already closed. */
+      }
       if (media.stream) media.stream.getTracks().forEach(function (t) { t.stop(); });
       return;
     }
@@ -4533,16 +4539,20 @@
       if (!session) return;
       /* 收到 join_accept 之后（admitted）的断开都要把人送回入会屏并说明原因，否则用户
          会盯着一屏黑。取流还在等授权时 joined 仍是假的，不能拿它当门槛。startMeeting
-         在取流和两次 SDP 等待之后看见 session 已空就停；协商那两处 catch 发现 session
-         已空也不再退一次会，免得用「协商失败」盖掉这里写上的原因。join_accept 之前的
-         断开仍由 onerror 和连接超时处理。
+         在取流和两次 SDP 等待之后看见 session 已空就停。offer 那处 catch 不再写
+         「协商失败」，answer 那处不再写「应用协商结果失败」；session 已空时两处都
+         直接返回。join_accept 之前这里不退会。onerror 若已经写了「信令连接出错，请重试」
+         就留着。函数开头的 clearTimeout 会拆掉连接超时，所以超时只发生在套接字还开着、
+         一直等不到 join_accept 的时候。
          A disconnect after join_accept (admitted) returns to the join screen with a reason,
          or the user stares at a black screen. joined is still false while capture waits on
          permission, so it cannot be the gate. startMeeting stops when it sees the session
-         gone after capture and after the two SDP waits; the negotiation catches do not leave
-         again once the session is gone, so "negotiation failed" does not replace the reason
-         written here. A drop before join_accept is still handled by onerror and the connect
-         timeout. */
+         gone after capture and after the two SDP waits. The offer catch no longer writes
+         "negotiation failed", and the answer catch no longer writes "failed to apply the
+         negotiation"; both return when the session is already gone. Before join_accept this
+         handler does not leave. If onerror already wrote "signaling connection error, retry",
+         that text stays. The clearTimeout at the top cancels the connect timeout, so the
+         timeout only fires while the socket is still open and join_accept never arrives. */
       if (session.admitted) {
         leaveMeeting('与信令服务的连接已断开');
       }
