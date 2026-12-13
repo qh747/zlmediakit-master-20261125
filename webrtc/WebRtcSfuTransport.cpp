@@ -497,11 +497,26 @@ void WebRtcSfuTransport::OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTra
 }
 
 void WebRtcSfuTransport::onShutdown(const SockException &ex) {
+    // 座位表只在本 poller 上读写。信令线程进来时先排回这条线程，再判下面的守卫。
+    // The seat table is read and written only on this poller. A call from another thread hops here
+    // first, so the guard below is evaluated on the owning thread.
     if (!getPoller()->isCurrentThread()) {
         safeShutdown(ex);
         return;
     }
-    
+
+    // 三个入口都会进来：关流排队的一次、DTLS close notify 的一次、超时定时器的一次。
+    // 后到的那几次只该看着，不该把后到者的错误原因覆盖掉，也不该重复打告警、重复拆座位。
+    // Three entries lead here: the one close() queues, the one from the DTLS close notify, and the
+    // one from the timeout timer. Only the first may act; the later ones must not overwrite the
+    // error with their own or repeat the warning and the seat teardown.
+    if (_shutdown_done) {
+        return;
+    }
+    _shutdown_done = true;
+
+    // 先把上行指针清空，onDestory 才不会按断连续推再留一段时间。
+    // Clear the uplink pointer first, so onDestory does not keep the stream alive for continue-push.
     _uplink_src = nullptr;
     NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
 

@@ -103,6 +103,11 @@ private:
     // 推流所有权
     // Stream ownership
     std::shared_ptr<void> _uplink_src_ownership;
+    // 关闭动作只执行一遍。close() 排队的一次、DTLS close notify 的一次、超时定时器的一次
+    // 都进 onShutdown，后到者只该看着。
+    // The shutdown runs once. The task close() queues, the DTLS close notify, and the timeout timer
+    // all reach onShutdown, and the later ones must only look on.
+    bool _shutdown_done = false;
 };
 
 } // namespace mediakit
