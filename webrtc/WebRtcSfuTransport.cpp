@@ -93,9 +93,16 @@ public:
         return _seat_info;
     }
 
-    void switchTracks(WebRtcSfuTransport &self, const std::string &seat_id, const std::string &rtp_id) {
-        WarnL << "[seat=" << seat_id << "] source_switch rtp_id=" << rtp_id;
-        
+    // 只把两条发送轨的归属和校正基准一起换到新的 rtp_id，不打日志。调用方须在本传输 poller 线程。
+    // 三个调用方语义不同，日志因此由它们各自打：bind 差量打 source_switch，源重新注册打
+    // reconcile source_switch，座位空出去不打。把日志抽在这里会把这三种混成一种，还会让
+    // 空座位多出一条座位号为空串的噪声。
+    // Switch both send tracks' owner and correction base to a new rtp_id, without logging. The caller
+    // must be on this transport's poller. The three callers differ in meaning and log on their own:
+    // a bind delta logs source_switch, a source re-registration logs reconcile source_switch, and
+    // vacating a seat logs nothing. A log inside this helper would merge all three and add a stray
+    // line with an empty seat id when a seat is vacated.
+    void switchTracks(WebRtcSfuTransport &self, const std::string &rtp_id) {
         auto mids = _seat_info.getMids();
         for (auto &mid : mids) {
             if (auto track = self.findSendTrackByMid(mid)) {
@@ -104,9 +111,10 @@ public:
             }
         }
     }
-    
+
     void switchSource(WebRtcSfuTransport &self, const std::string &seat_id) {
-        switchTracks(self, seat_id, _seat_info._rtp_id);
+        WarnL << "[seat=" << seat_id << "] source_switch rtp_id=" << _seat_info._rtp_id;
+        switchTracks(self, _seat_info._rtp_id);
         _source = std::dynamic_pointer_cast<RtspMediaSource>(
             MediaSource::find(RTSP_SCHEMA, self._media_info.vhost, self._media_info.app, _seat_info._stream_id));
     }
@@ -190,7 +198,10 @@ public:
         _seat_info._rtp_id.clear();
         _seat_info._stream_id.clear();
 
-        switchTracks(self, "", "");
+        // 座位空出去不是换源，不打任何换源日志。清空轨上的 rtp_id 只是让下一路包重新占位。
+        // Vacating a seat is not a source switch, so no source_switch line is emitted here. Clearing
+        // the track rtp_id only lets the next stream's packets claim it again.
+        switchTracks(self, "");
     }
     
     void reconcile(WebRtcSfuTransport &self, const std::string &seat_id, bool regist) {
@@ -216,7 +227,11 @@ public:
         }
 
         if (src.get() != current.get()) {
-            switchTracks(self, seat_id, _seat_info._rtp_id);
+            // 座位盯的那路流自己重新注册上来，与主持人改座位表不是一回事，日志要分开。
+            // The stream this seat watches re-registered by itself, which is not the host rewriting
+            // the seat table, so the log line must tell them apart.
+            WarnL << "[seat=" << seat_id << "] reconcile source_switch rtp_id=" << _seat_info._rtp_id;
+            switchTracks(self, _seat_info._rtp_id);
             _reader.reset();
         }
 
