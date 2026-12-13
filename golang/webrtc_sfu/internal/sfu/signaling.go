@@ -26,12 +26,28 @@ type session struct {
 	conn *websocket.Conn
 	srv  *server
 
-	// mu 保护身份字段（joined、negotiated、takeover、deposed、roomID、
-	// userID）。锁序是先拿这把锁、再进 sessions 注册表或房间注册表；没有
-	// 反向拿锁的路径。媒体面的 HTTP 调用永远不在这把锁里。
-	// mu guards the identity fields. Lock order is this lock first, then the
-	// sessions registry or the room registry; no path takes them in the
-	// reverse order. Media-plane HTTP calls never happen under it.
+	// mu 只保护 takeover 真的会从另一条连接 goroutine 改的那几个字段：
+	// joined、negotiated、takeover、deposed。锁序是先拿这把锁、再进
+	// sessions 注册表或房间注册表；没有反向拿锁的路径。媒体面的 HTTP 调用
+	// 永远不在这把锁里。
+	//
+	// roomID 与 userID 不相干：它们的唯一写者是这条连接自己的读循环——
+	// acceptJoin 在入会成功时写一次，此后不再变。读循环里锁外的读点（日志、
+	// 协商入参）因此安全；cleanup 与接管读它们时照样拿锁，那只是不依赖这条
+	// 推理的保险。
+	//
+	// mu guards only the fields a takeover actually changes from another
+	// connection's goroutine: joined, negotiated, takeover, deposed. Lock
+	// order is this lock first, then the sessions registry or the room
+	// registry; no path takes them in the reverse order. Media-plane HTTP
+	// calls never happen under it.
+	//
+	// roomID and userID are not part of that set: their only writer is this
+	// connection's own read loop — acceptJoin writes them once on a successful
+	// join and they never change again. The read loop's unlocked reads of them
+	// (logging, negotiate arguments) are therefore safe; cleanup and a takeover
+	// still take the lock to read them, which is just insurance that does not
+	// lean on this reasoning.
 	mu sync.Mutex
 
 	// writeMu 把对连接的写串行化：离开扇出在离开者的 goroutine 里发
