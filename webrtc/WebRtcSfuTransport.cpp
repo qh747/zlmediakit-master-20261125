@@ -30,12 +30,8 @@ public:
     
                 auto rtp_id = item["rtp_id"].isNull() ? "" : item["rtp_id"].asString();
     
-                auto stream_id = item["stream"].isNull() ? "" : item["stream"].asString();
+                auto stream_id = item["stream"].isNull() || rtp_id.empty() ? "" : item["stream"].asString();
                 CHECK(rtp_id.empty() || (!rtp_id.empty() && !stream_id.empty()), "stream is required when rtp_id is set");
-    
-                if (rtp_id.empty()) {
-                    stream_id = "";
-                }
     
                 auto video_mid = item["video_mid"].asString();
                 CHECK(!video_mid.empty(), "video_mid are required");
@@ -64,7 +60,6 @@ public:
         }
 
     public:
-        SeatInfo() = default;
         SeatInfo(std::string id, std::string video, std::string audio, std::string name)
             : _rtp_id(std::move(id))
             , _audio_mid(std::move(audio))
@@ -97,34 +92,21 @@ public:
     const SeatInfo& getSeatInfo() const {
         return _seat_info;
     }
-    
-    void detach(WebRtcSfuTransport &self) {
-        _reader.reset();
-        _source.reset();
-    
-        _seat_info._rtp_id.clear();
-        _seat_info._stream_id.clear();
+
+    void switchTracks(WebRtcSfuTransport &self, const std::string &seat_id, const std::string &rtp_id) {
+        WarnL << "[seat=" << seat_id << "] source_switch rtp_id=" << rtp_id;
         
         auto mids = _seat_info.getMids();
         for (auto &mid : mids) {
             if (auto track = self.findSendTrackByMid(mid)) {
-                track->rtp_id = "";
+                track->rtp_id = rtp_id;
                 track->switch_corrector.onSourceSwitch();
             }
         }
     }
     
     void switchSource(WebRtcSfuTransport &self, const std::string &seat_id) {
-        WarnL << "[seat=" << seat_id << "] source_switch rtp_id=" << _seat_info._rtp_id;
-        
-        auto mids = _seat_info.getMids();
-        for (auto &mid : mids) {
-            if (auto track = self.findSendTrackByMid(mid)) {
-                track->rtp_id = _seat_info._rtp_id;
-                track->switch_corrector.onSourceSwitch();
-            }
-        }
-        
+        switchTracks(self, seat_id, _seat_info._rtp_id);
         _source = std::dynamic_pointer_cast<RtspMediaSource>(MediaSource::find(RTSP_SCHEMA, self._media_info.vhost, self._media_info.app, _seat_info._stream_id));
     }
     
@@ -147,6 +129,7 @@ public:
     
         _reader = ring->attach(self.getPoller(), true);
         std::weak_ptr<WebRtcSfuTransport> weak_self = std::dynamic_pointer_cast<WebRtcSfuTransport>(self.shared_from_this());
+
         auto video_id = _seat_info._video_mid;
         auto audio_id = _seat_info._audio_mid;
         auto rtp_id = _seat_info._rtp_id;
@@ -196,6 +179,16 @@ public:
             strong_self->sendDatachannel(0, 51, buffer.data(), buffer.size());
         });
     }
+
+    void detachReaders(WebRtcSfuTransport &self) {
+        _reader.reset();
+        _source.reset();
+    
+        _seat_info._rtp_id.clear();
+        _seat_info._stream_id.clear();
+
+        switchTracks(self, "", "");
+    }
     
     void reconcile(WebRtcSfuTransport &self, const std::string &seat_id, bool regist) {
         if (_seat_info._rtp_id.empty()) {
@@ -219,16 +212,7 @@ public:
         }
 
         if (src.get() != current.get()) {
-            WarnL << "[seat=" << seat_id << "] reconcile source_switch rtp_id=" << _seat_info._rtp_id;
-            
-            auto mids = _seat_info.getMids();
-            for (auto &mid : mids) {
-                if (auto track = self.findSendTrackByMid(mid)) {
-                    track->rtp_id = _seat_info._rtp_id;
-                    track->switch_corrector.onSourceSwitch();
-                }
-            }
-
+            switchTracks(self, seat_id, _seat_info._rtp_id);
             _reader.reset();
         }
 
@@ -491,7 +475,7 @@ void WebRtcSfuTransport::onShutdown(const SockException &ex) {
     NoticeCenter::Instance().delListener(this, Broadcast::kBroadcastMediaChanged);
 
     for (auto &pr : _seats) {
-        pr.second->detach(*this);
+        pr.second->detachReaders(*this);
     }
     _seats.clear();
 
@@ -533,7 +517,7 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
                         continue;
                     }
 
-                    it->second->detach(*self);
+                    it->second->detachReaders(*self);
                 }
 
                 std::unique_ptr<SeatBinding> binding(new SeatBinding(info._rtp_id, info._video_mid, info._audio_mid, info._stream_id));
@@ -547,7 +531,7 @@ void WebRtcSfuTransport::bindSeatsAsync(const Json::Value &seats, const std::fun
                     ++it;
                     continue;
                 }
-                it->second->detach(*self);
+                it->second->detachReaders(*self);
                 it = self->_seats.erase(it);
             }
             

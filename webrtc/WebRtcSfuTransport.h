@@ -11,9 +11,9 @@
 #ifndef ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
 #define ZLMEDIAKIT_WEBRTCSFUTRANSPORT_H
 
+#include <map>
 #include "Rtsp/RtspMediaSource.h"
 #include "WebRtcTransport.h"
-#include <map>
 
 namespace mediakit {
 
@@ -52,8 +52,6 @@ protected:
     void OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransport) override;
 
 #ifdef ENABLE_SCTP
-    // 不调用基类。基类会按 datachannel_echo 把会议帧回给发送者。
-    // Do not call the base. The base echoes conference frames back to the sender when datachannel_echo is on.
     void OnSctpAssociationMessageReceived(RTC::SctpAssociation *sctpAssociation, uint16_t streamId, uint32_t ppid, const uint8_t *msg, size_t len) override;
 #endif
 
