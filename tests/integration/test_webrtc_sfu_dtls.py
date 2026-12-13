@@ -120,20 +120,26 @@ def count_log(log_file, needle):
         return 0
 
 
-def start_pusher(rtsp_port, stream, work):
+def start_pusher(rtsp_port, stream, work, vhost=None):
     """Start ffmpeg pushing real audio+video into /room1/<stream>.
 
     Every call creates a fresh publisher and therefore a fresh MediaSource
     instance for the same MediaTuple — the "source replacement" unit for the
     reconcile source_switch log scenario.
+
+    `vhost` appends the `vhost` query parameter, which is how a stream gets
+    registered under a non-default virtual host (enableVhost=1 only).
     """
+    url = 'rtsp://127.0.0.1:%d/room1/%s' % (rtsp_port, stream)
+    if vhost:
+        url += '?vhost=' + vhost
     return subprocess.Popen(
         ['ffmpeg', '-re', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15',
          '-f', 'lavfi', '-i', 'sine=frequency=800', '-t', '120',
          '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30',
          '-pix_fmt', 'yuv420p', '-c:a', 'aac',
          '-f', 'rtsp', '-rtsp_transport', 'tcp',
-         'rtsp://127.0.0.1:%d/room1/%s' % (rtsp_port, stream)],
+         url],
         cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -781,6 +787,148 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
         stop_pusher(pusher)
 
 
+async def run_cross_vhost_deregistration(http_port, secret, rtsp_port, work, wait_seconds):
+    """另一个 vhost 下同名流的注销不得拆掉本传输的座位（ticket 03）。
+
+    enableVhost=1 时 MediaChanged 事件带的是事件自己的 tuple.vhost。座位监听器
+    早先把 vhost 归一化条件写反了（「开启虚拟主机或为空」才折叠），两侧全被折叠成
+    `__defaultVhost__`，过滤整体失效：另一个 vhost 下同名 app+stream 的注销被当成
+    本传输那颗源之死，存活座位的读环被拆掉，画面冻结、resolved 变假。
+
+    归一化条件改成与 MediaSource 构造同口径之后，只有「关闭虚拟主机或 vhost 为
+    空」才折叠，`other` 的事件被挡在外面。
+
+    搭法照兄弟源注销场景：先让推流器注册、座位绑上并开始出包，再在另一个 vhost 下
+    起一路同名流并停掉它——确定性的「别人的源死了」事件。判据：座位 resolved 保持
+    为真、包继续增长。enableVhost 只在本场景打开，结束时恢复，其余场景仍跑默认配置。
+    """
+    stream = 'vht'
+    pusher = start_pusher(rtsp_port, stream, work)
+    other_pusher = None
+    pc = RTCPeerConnection()
+    settings_api = 'http://127.0.0.1:%d/index/api/setServerConfig?secret=%s&general.enableVhost=' % (
+        http_port, secret)
+    try:
+        await wait_media_state(http_port, secret, stream, True, 30)
+
+        # 必须先开 vhost 再入会：transport 的 _media_info.vhost 在入会时算定，
+        # 而 enableVhost=0 时源头已把一切折叠成默认 vhost，事件侧就没有可区分的东西。
+        # Enable vhosts before joining: the transport's _media_info.vhost is fixed at join,
+        # and with enableVhost=0 every source is already folded into the default vhost,
+        # leaving nothing for the event side to tell apart.
+        flipped = json.loads(urllib.request.urlopen(settings_api + '1', timeout=5).read())
+        assert flipped.get('code') == 0 and flipped.get('changed') == 1, \
+            'enableVhost could not be turned on: %s' % flipped
+
+        build_offer(pc, 2)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=vhtviewer&secret=%s'
+               % (http_port, secret))
+        answer = post_sdp(api, pc.localDescription.sdp)
+        assert answer.get('code') == 0, 'sfu offer rejected: %s' % answer
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'], type='answer'))
+        deadline = time.time() + 45
+        while pc.connectionState not in ('connected', 'completed'):
+            if time.time() > deadline:
+                raise AssertionError('DTLS did not complete, state=%s' % pc.connectionState)
+            await asyncio.sleep(0.2)
+
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': answer['id'], 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': stream, 'stream': stream},
+                         ]})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+
+        async def seat_state():
+            # token 是该 transport 的凭据；查询串里的 secret 不能代替它。
+            # The token is this transport's credential; the secret in the query is not a substitute.
+            info = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_info?secret=%s' % (http_port, secret),
+                             {'id': answer['id'], 'token': answer['token']})
+            return next(s for s in info['seats'] if s['seat_id'] == '1')
+
+        # 基线：座位必须已解析且开始出包，否则后面的增长断言什么也证明不了。
+        # Baseline: the seat must be resolved and flowing, or the growth assertion proves nothing.
+        first = None
+        deadline = time.time() + wait_seconds * 3
+        while True:
+            seat = await seat_state()
+            assert seat['resolved'] is True, 'seat must resolve the live RTSP source: %s' % seat
+            packets = seat['video'].get('packets')
+            if packets:
+                first = packets
+                break
+            if time.time() > deadline:
+                raise AssertionError('no downlink packets before the cross-vhost lifecycle')
+            await asyncio.sleep(0.5)
+
+        # 另一个 vhost 下同名 app+stream：注册后立刻停掉，注销事件就此发出。
+        # A same-name app+stream under another vhost: start it and stop it right away so the
+        # deregistration event fires.
+        other_pusher = start_pusher(rtsp_port, stream, work, vhost='other')
+        deadline = time.time() + 30
+        while True:
+            media = json.loads(urllib.request.urlopen(
+                'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+                timeout=5).read())
+            if any(d.get('stream') == stream and d.get('vhost') == 'other'
+                   for d in media.get('data', [])):
+                break
+            if time.time() > deadline:
+                raise AssertionError('the other-vhost source of %r did not register in time' % stream)
+            await asyncio.sleep(0.5)
+        stop_pusher(other_pusher)
+        other_pusher = None
+        deadline = time.time() + 30
+        while True:
+            media = json.loads(urllib.request.urlopen(
+                'http://127.0.0.1:%d/index/api/getMediaList?secret=%s' % (http_port, secret),
+                timeout=5).read())
+            if not any(d.get('stream') == stream and d.get('vhost') == 'other'
+                       for d in media.get('data', [])):
+                break
+            if time.time() > deadline:
+                raise AssertionError('the other-vhost source of %r did not deregister in time' % stream)
+            await asyncio.sleep(0.5)
+
+        # 让排队的注销事件落到 transport poller 上，然后守线：本传输那颗源没死，
+        # 座位必须保持 resolved、reader 不被拆。
+        # Let the queued deregistration land on the transport poller, then hold the line: this
+        # transport's source never died, so the seat stays resolved and keeps its reader.
+        await asyncio.sleep(2)
+        seat = await seat_state()
+        assert seat['resolved'] is True, (
+            'a deregistration under another vhost must not clear this seat: %s' % seat)
+
+        deadline = time.time() + wait_seconds * 3
+        while True:
+            seat = await seat_state()
+            assert seat['resolved'] is True, (
+                'a deregistration under another vhost must not clear this seat: %s' % seat)
+            packets = seat['video'].get('packets')
+            if packets and packets > first:
+                print('CROSS VHOST DEREGISTRATION OK (resolved stayed true, packets grew %s -> %s)'
+                      % (first, packets))
+                return
+            if time.time() > deadline:
+                raise AssertionError(
+                    'downlink packets stopped growing after another vhost\'s deregistration: %s'
+                    % seat)
+            await asyncio.sleep(0.5)
+    finally:
+        if other_pusher:
+            stop_pusher(other_pusher)
+        await pc.close()
+        stop_pusher(pusher)
+        # 恢复默认配置，后面的场景继续按 enableVhost=0 跑。
+        # Restore the default so later scenarios keep running with enableVhost=0.
+        try:
+            urllib.request.urlopen(settings_api + '0', timeout=5).read()
+        except OSError:
+            pass
+
+
 async def run_simulcast_rejected(http_port, secret, proc, dtls_timeout):
     """simulcast offer：negotiate 仍成功，DTLS 完成后传输被拆且进程存活。
 
@@ -963,6 +1111,8 @@ def main():
             asyncio.run(run_reconcile_source_switch(http_port, secret, rtsp_port, work, args.wait_seconds))
             print('--- sibling record stop scenario ---')
             asyncio.run(run_sibling_record_stop(http_port, secret, rtsp_port, work, args.wait_seconds))
+            print('--- cross vhost deregistration scenario ---')
+            asyncio.run(run_cross_vhost_deregistration(http_port, secret, rtsp_port, work, args.wait_seconds))
             print('--- simulcast rejection scenario ---')
             asyncio.run(run_simulcast_rejected(http_port, secret, proc, args.dtls_timeout))
         finally:

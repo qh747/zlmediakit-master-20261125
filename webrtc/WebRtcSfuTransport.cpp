@@ -373,8 +373,13 @@ void WebRtcSfuTransport::onCreate() {
             }
 
             GET_CONFIG(bool, enableVhost, General::kEnableVhost);
-            auto sender_vhost = enableVhost || tuple.vhost.empty() ? std::string(DEFAULT_VHOST) : tuple.vhost;
-            auto self_vhost = enableVhost || self->_media_info.vhost.empty() ? std::string(DEFAULT_VHOST) : self->_media_info.vhost;
+            // 归一化口径必须与 MediaSource 构造一致：关闭虚拟主机或 vhost 为空才折叠成默认 vhost。
+            // 座位查找（MediaSource::find）用的是同一套规则；两边不一致时事件能匹配上、查找却落到别的 vhost。
+            // The normalization must match the MediaSource constructor: fold into the default vhost only when
+            // virtual hosts are disabled or the vhost is empty. Seat lookup (MediaSource::find) applies the same
+            // rule; when the two disagree, an event matches while the lookup lands on a different vhost.
+            auto sender_vhost = enableVhost && !tuple.vhost.empty() ? tuple.vhost : std::string(DEFAULT_VHOST);
+            auto self_vhost = enableVhost && !self->_media_info.vhost.empty() ? self->_media_info.vhost : std::string(DEFAULT_VHOST);
 
             if (sender_vhost != self_vhost || tuple.app != self->_media_info.app || schema != RTSP_SCHEMA) {
                 return;
