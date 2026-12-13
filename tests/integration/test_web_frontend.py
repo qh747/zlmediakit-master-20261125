@@ -689,6 +689,128 @@ async def test_late_capture_after_the_join_screen_is_gone_does_not_throw(page, s
           flush=True)
 
 
+async def test_disconnect_during_capture_keeps_the_disconnect_reason(page, stack):
+    """取流还挂着时套接字断开，退回入会屏，原因不被随后的取流结果盖掉。
+
+    join_accept 一到会议屏就打开了，但本地轨还没挂上。这段要等用户授权，可能很久。
+    断开必须立刻退回入会屏，文案是「与信令服务的连接已断开」。取流随后完成时不能再
+    往下走，也不能把这句换成「协商失败」。
+
+    A socket drop while capture is still pending returns to the join screen, and the
+    reason survives the capture finishing. join_accept has already opened the meeting
+    screen, but the local tracks are not attached yet, and the wait on permission can
+    be long. The drop must return at once with "disconnected from the signaling
+    service". When the capture then finishes it must not continue, and it must not
+    replace that sentence with "negotiation failed".
+    """
+    await page.add_init_script("""
+      window.__sfuReleaseCapture = null;
+      navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
+        window.__sfuReleaseCapture = resolve;
+      });
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-drop-capture", USER_ID + "-dropcap", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => !!window.__sfuReleaseCapture", timeout=10000)
+    await page.wait_for_function("() => !!window.__sfuTestDropSocket", timeout=10000)
+
+    dropped = await page.evaluate("() => window.__sfuTestDropSocket()")
+    assert dropped, "the socket must still be open when capture is pending"
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+    await page.wait_for_function(
+        """() => document.querySelector('#join-status').textContent
+               === '与信令服务的连接已断开'""",
+        timeout=10000)
+
+    # 现在才让取流完成：session 已经为空，原因必须留在状态行上。
+    # Release the capture only now, when the session is already gone. The reason stays.
+    await page.evaluate("() => window.__sfuReleaseCapture(null)")
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+    })""")
+    assert state["meeting"] is False and state["join"] is True, \
+        "a late capture must not move the screen: %r" % state
+    assert state["status"] == "与信令服务的连接已断开", \
+        "the disconnect reason must survive the late capture: %r" % state
+    print("ok a disconnect during capture keeps its reason", flush=True)
+
+
+async def test_disconnect_during_offer_keeps_the_disconnect_reason(page, stack):
+    """createOffer 还挂着时套接字断开，随后的拒绝不得把断线原因换成协商失败。
+
+    本地轨已经挂上，offer 还没发出去。这时断开已经把人送回入会屏。放行 createOffer
+    会撞上已经关掉的连接而拒绝；这个拒绝若再走一遍退会，状态行会变成「协商失败：…」。
+    断言放行之后原因仍是断线那句。
+
+    A socket drop while createOffer is still pending must keep the disconnect reason
+    when that offer later rejects. The local tracks are attached and the offer has not
+    been sent. The drop has already returned to the join screen. Releasing createOffer
+    hits the closed connection and rejects; if that rejection left again, the status
+    line would become "negotiation failed: …". After the release the reason is still
+    the disconnect sentence.
+    """
+    await page.add_init_script("""
+      window.__sfuOfferSettled = false;
+      window.__sfuReleaseOffer = null;
+      var origCreateOffer = RTCPeerConnection.prototype.createOffer;
+      RTCPeerConnection.prototype.createOffer = function () {
+        var pc = this;
+        return new Promise(function (resolve, reject) {
+          window.__sfuReleaseOffer = function () {
+            window.__sfuReleaseOffer = null;
+            var pending;
+            try {
+              pending = origCreateOffer.call(pc);
+            } catch (err) {
+              window.__sfuOfferSettled = true;
+              reject(err);
+              return;
+            }
+            pending.then(function (offer) {
+              window.__sfuOfferSettled = true;
+              resolve(offer);
+            }, function (err) {
+              window.__sfuOfferSettled = true;
+              reject(err);
+            });
+          };
+        });
+      };
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-drop-offer", USER_ID + "-dropoff", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => !!window.__sfuReleaseOffer", timeout=30000)
+    await page.wait_for_function("() => !!window.__sfuTestDropSocket", timeout=10000)
+
+    dropped = await page.evaluate("() => window.__sfuTestDropSocket()")
+    assert dropped, "the socket must still be open while the offer is pending"
+    await page.wait_for_function(
+        """() => document.querySelector('#join-status').textContent
+               === '与信令服务的连接已断开'""",
+        timeout=10000)
+
+    await page.evaluate("() => window.__sfuReleaseOffer()")
+    await page.wait_for_function("() => window.__sfuOfferSettled === true", timeout=10000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+    })""")
+    assert state["meeting"] is False and state["join"] is True, \
+        "the offer rejection must not move the screen: %r" % state
+    assert state["status"] == "与信令服务的连接已断开", \
+        "the offer rejection must not replace the disconnect reason: %r" % state
+    print("ok a disconnect during createOffer keeps its reason", flush=True)
+
+
 async def join_as(page, stack, user_id, room_id=ROOM_ID):
     """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
 
@@ -3399,6 +3521,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_error_frame_before_negotiation_returns_to_join_screen,
                         test_error_frame_before_admission_returns_to_join_screen,
                         test_late_capture_after_the_join_screen_is_gone_does_not_throw,
+                        test_disconnect_during_capture_keeps_the_disconnect_reason,
+                        test_disconnect_during_offer_keeps_the_disconnect_reason,
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
                         test_error_frame_after_negotiation_keeps_the_meeting,
