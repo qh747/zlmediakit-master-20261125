@@ -811,6 +811,79 @@ async def test_disconnect_during_offer_keeps_the_disconnect_reason(page, stack):
     print("ok a disconnect during createOffer keeps its reason", flush=True)
 
 
+async def test_silence_after_open_times_out_on_the_join_screen(page, stack):
+    """套接字已经打开、页面却收不到 join_accept 时，入会表单在 10 秒后超时。
+
+    真实服务会马上回 join_accept。这条用例在页面里丢掉入站帧，套接字保持打开，
+    服务端读超时是 75 秒，不会先把连接关掉。闹钟必须在打开之后重新计时。只在
+    onopen 里拆掉、不再武装的话，状态行会一直停在「正在连接…」，按钮也一直是灰的。
+
+    A socket that is open while the page never receives join_accept times out on
+    the join form after 10 seconds. The real service answers join_accept at once,
+    so this case drops inbound frames in the page and leaves the socket open. The
+    server's read timeout is 75 seconds, so it does not close first. The timer has
+    to start over once the socket opens. Clearing it in onopen and not re-arming
+    leaves the status line on "connecting…" and the button grey.
+    """
+    await page.add_init_script("""
+      var Orig = WebSocket;
+      function Wrapped(url, protocols) {
+        var ws = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+        Object.defineProperty(ws, 'onmessage', {
+          configurable: true,
+          set: function () {},
+          get: function () { return null; }
+        });
+        return ws;
+      }
+      Wrapped.CONNECTING = Orig.CONNECTING;
+      Wrapped.OPEN = Orig.OPEN;
+      Wrapped.CLOSING = Orig.CLOSING;
+      Wrapped.CLOSED = Orig.CLOSED;
+      window.WebSocket = Wrapped;
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-open-silence", USER_ID + "-sil", ROOM_PASSWORD)
+    await page.click("#join-submit")
+
+    # 打开通常远快于 1 秒。这一拍还在「正在连接…」，说明没在打开的瞬间就超时，
+    # 也说明 join_accept 没有把人送进会议画面。
+    # Open is usually much faster than one second. Still on "connecting…" means the
+    # timeout did not fire at the instant of open, and join_accept did not enter.
+    await page.wait_for_timeout(1000)
+    early = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert early["meeting"] is False and early["join"] is True, \
+        "silence after open must stay on the join form: %r" % early
+    assert early["status"] == "正在连接…", \
+        "the wait must still be in progress at one second: %r" % early
+    assert early["submit"] is True, \
+        "the button stays disabled while the second phase runs: %r" % early
+
+    await page.wait_for_function(
+        """() => document.querySelector('#join-status').textContent
+               === '连接信令服务超时，请确认服务已启动后重试'""",
+        timeout=15000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      submit: document.querySelector('#join-submit').disabled,
+    })""")
+    assert state["meeting"] is False and state["join"] is True, \
+        "the timeout must leave the meeting screen hidden: %r" % state
+    assert state["status"] == "连接信令服务超时，请确认服务已启动后重试", \
+        "the timeout must say the connect sentence: %r" % state
+    assert state["submit"] is False, \
+        "the join button must be clickable again: %r" % state
+    print("ok silence after the socket opens times out on the join form", flush=True)
+
+
 async def join_as(page, stack, user_id, room_id=ROOM_ID):
     """Navigate, fill, and submit. Returns once the meeting is fully negotiated.
 
@@ -3523,6 +3596,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_late_capture_after_the_join_screen_is_gone_does_not_throw,
                         test_disconnect_during_capture_keeps_the_disconnect_reason,
                         test_disconnect_during_offer_keeps_the_disconnect_reason,
+                        test_silence_after_open_times_out_on_the_join_screen,
                         test_second_joiner_appears_on_first,
                         test_departure_removes_tile,
                         test_error_frame_after_negotiation_keeps_the_meeting,

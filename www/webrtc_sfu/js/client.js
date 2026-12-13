@@ -42,8 +42,11 @@
   /* Keepalive: the server's ReadTimeout is 75s, so a 30s ping keeps the socket alive. */
   var PING_INTERVAL_MS = 30000;
 
-  /* 重连等待上限。超过就告诉用户，而不是让按钮永远转下去。 */
-  /* Upper bound on waiting for the WebSocket, so the button cannot spin forever. */
+  /* 入会闹钟，两段各这么久。第一段等套接字打开；打开后重新计时，第二段等 join_accept。
+     任一段到点都告诉用户，而不是让按钮停在「正在连接…」。 */
+  /* Join timer. Each phase lasts this long. The first waits for the socket to open;
+     once it opens the clock starts over and the second waits for join_accept.
+     Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
   /* 会中提示的自动消失时间。切档失败的文案要能读完，但不能常驻盖住画面。 */
@@ -2730,7 +2733,7 @@
      the exact frame shape the server writes for an error. */
   window.__sfuTestSignal = function (msg) {
     if (!session) return false;
-    handleSignal(msg, null);
+    handleSignal(msg);
     return true;
   };
 
@@ -2797,6 +2800,10 @@
   }
 
   function leaveMeeting(reason) {
+    /* 退会把入会闹钟一起拆掉。取流或协商还挂着时闹钟不该再响，否则会用超时文案盖掉这次原因。 */
+    /* Leaving cancels the join timer too. It must not fire while capture or negotiation
+       is still pending, or the timeout text would replace this reason. */
+    if (session && session.cancelConnectTimer) session.cancelConnectTimer();
     if (session && session.ws && session.ws.readyState === WebSocket.OPEN && session.joined) {
       try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 连接已在关 */ }
     }
@@ -4501,20 +4508,49 @@
                 speechTimer: null,
                 qualityTimer: null };
 
-    /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
-       永远停在「加入中」。 */
-    /* The server may never answer at all (port closed, proxy down). A timeout says so
-       instead of leaving the button stuck on "joining". */
-    var connectTimer = setTimeout(function () {
-      if (session && session.ws === ws && !session.joined) {
+    /* 两段各 CONNECT_TIMEOUT_MS。第一段从这里开始，套接字打不开（端口没开、反代挂了）就超时。
+       打开后 onopen 拆掉这一段并重新计时，第二段等 join_accept。每武装或拆掉一次都把记号加一：
+       第一段刚好到点、套接字又刚好打开时，旧回调看见记号变了就返回，不会把刚打开的连接判成超时。
+       Two phases of CONNECT_TIMEOUT_MS. Phase one starts here: a socket that never opens
+       (port closed, proxy down) times out. onopen cancels that phase and starts the clock
+       over; phase two waits for join_accept. Each arm or cancel bumps a token. When phase
+       one expires in the same turn the socket opens, the old callback sees the token move
+       on and returns, instead of timing out a socket that just opened. */
+    var connectTimer = null;
+    var connectToken = 0;
+
+    function armConnectTimer() {
+      var token = ++connectToken;
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(function () {
+        if (token !== connectToken) return;
+        /* joined 要等本地轨挂上，取流可以拖很久。看它的话，join_accept 之后迟到的
+           闹钟会把已经进了会议画面的人拆掉。admitted 在处理 join_accept 当时就为真。 */
+        /* joined stays false until the local tracks attach, and capture can take a long
+           time. Reading it would let a late tick tear down someone already on the meeting
+           screen. admitted is true from the moment join_accept is handled. */
+        if (!session || session.ws !== ws || session.admitted) return;
         setStatus('连接信令服务超时，请确认服务已启动后重试', false);
         joinSubmit.disabled = false;
         resetSession();
-      }
-    }, CONNECT_TIMEOUT_MS);
+      }, CONNECT_TIMEOUT_MS);
+    }
+
+    function cancelConnectTimer() {
+      connectToken += 1;
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+
+    session.cancelConnectTimer = cancelConnectTimer;
+    armConnectTimer();
 
     ws.onopen = function () {
-      clearTimeout(connectTimer);
+      /* 第一段的回调可能已经排进了这一轮。会话还是这一条才重新计时并发 join。 */
+      /* The first phase's callback may already be queued for this turn. Re-arm and send
+         join only while this session still owns the socket. */
+      if (!session || session.ws !== ws) return;
+      armConnectTimer();
       ws.send(JSON.stringify({ method: 'join', room_id: roomID, user_id: userID, token: token }));
     };
 
@@ -4525,25 +4561,25 @@
       } catch (err) {
         return;
       }
-      handleSignal(msg, connectTimer);
+      handleSignal(msg);
     };
 
     ws.onerror = function () {
-      clearTimeout(connectTimer);
+      cancelConnectTimer();
       setStatus('信令连接出错，请重试', false);
       joinSubmit.disabled = false;
     };
 
     ws.onclose = function () {
-      clearTimeout(connectTimer);
+      cancelConnectTimer();
       if (!session) return;
       /* 收到 join_accept 之后（admitted）的断开都要把人送回入会屏并说明原因，否则用户
          会盯着一屏黑。取流还在等授权时 joined 仍是假的，不能拿它当门槛。startMeeting
          在取流和两次 SDP 等待之后看见 session 已空就停。offer 那处 catch 不再写
          「协商失败」，answer 那处不再写「应用协商结果失败」；session 已空时两处都
          直接返回。join_accept 之前这里不退会。onerror 若已经写了「信令连接出错，请重试」
-         就留着。函数开头的 clearTimeout 会拆掉连接超时，所以超时只发生在套接字还开着、
-         一直等不到 join_accept 的时候。
+         就留着。函数开头拆掉闹钟，所以这次断开不会再冒出超时。超时有两段，各
+         CONNECT_TIMEOUT_MS：套接字一直没打开一段，打开之后等不到 join_accept 再一段。
          A disconnect after join_accept (admitted) returns to the join screen with a reason,
          or the user stares at a black screen. joined is still false while capture waits on
          permission, so it cannot be the gate. startMeeting stops when it sees the session
@@ -4551,18 +4587,25 @@
          "negotiation failed", and the answer catch no longer writes "failed to apply the
          negotiation"; both return when the session is already gone. Before join_accept this
          handler does not leave. If onerror already wrote "signaling connection error, retry",
-         that text stays. The clearTimeout at the top cancels the connect timeout, so the
-         timeout only fires while the socket is still open and join_accept never arrives. */
+         that text stays. The cancel at the top drops the timer, so this close does not also
+         surface as a timeout. The timeout has two phases of CONNECT_TIMEOUT_MS: one while
+         the socket never opens, and another after it opens if join_accept never arrives. */
       if (session.admitted) {
         leaveMeeting('与信令服务的连接已断开');
       }
     };
   }
 
-  function handleSignal(msg, connectTimer) {
+  function handleSignal(msg) {
     if (!session) return;
     switch (msg.method) {
       case 'join_accept':
+        /* 第二段到此结束。先拆闹钟再记 admitted：取流还要很久，joined 仍是假的，
+           迟到的到点回调若还看 joined，会把已经进了会议画面的人拆掉。 */
+        /* Phase two ends here. Cancel the timer before recording admitted: capture still
+           takes a while and joined stays false, so a late tick that still read joined
+           would tear down someone already on the meeting screen. */
+        if (session.cancelConnectTimer) session.cancelConnectTimer();
         /* 从这一帧起断线就要退回入会屏。joined 要等本地轨挂上才为真，取流窗口用它会把人留在遮罩后面。
            A drop leaves for the join screen from this frame on. joined stays false until the
            local tracks are attached, and using it would leave the user behind the overlay
@@ -4599,7 +4642,7 @@
         break;
 
       case 'join_reject':
-        clearTimeout(connectTimer);
+        if (session.cancelConnectTimer) session.cancelConnectTimer();
         sfuLog('warn', 'join_reject', { code: msg.code, reason: msg.reason });
         setStatus(rejectText(msg.code, msg.reason), false);
         joinSubmit.disabled = false;

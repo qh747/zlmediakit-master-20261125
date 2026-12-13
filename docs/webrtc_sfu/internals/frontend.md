@@ -34,11 +34,11 @@
 
 `www/webrtc_sfu/js/client.js:4277`
 
-10 秒内没有 `join_accept`，页面提示超时并拆掉这次会话。`CONNECT_TIMEOUT_MS` 是 `10000`。`www/webrtc_sfu/js/client.js:48`
+连接一直没建立，10 秒后提示「连接信令服务超时，请确认服务已启动后重试」，放开加入按钮，并拆掉这次会话。连接一建立就重新计 10 秒；这段里还没有 `join_accept`，同样超时。收到 `join_accept`、`join_reject`，或套接字出错、断开，都拆掉这只闹钟。`CONNECT_TIMEOUT_MS` 是 `10000`。`www/webrtc_sfu/js/client.js:50`
 
-收到 `join_accept` 之后套接字断开（含还在等设备授权、offer 还没完成）都回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会自动重连。`join_accept` 之前的断开仍是连接错误或超时，不进这条退会。`www/webrtc_sfu/js/client.js:4556`
+收到 `join_accept` 之后套接字断开（含还在等设备授权、offer 还没完成）都回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会自动重连。`join_accept` 之前的断开仍是连接错误或超时，不进这条退会。`www/webrtc_sfu/js/client.js:4593`
 
-`error` 帧按处境分两处去。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，原因经 `rejectText` 写成状态行，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 提示，不退会。`www/webrtc_sfu/js/client.js:4641`
+`error` 帧按处境分两处去。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，原因经 `rejectText` 写成状态行，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 提示，不退会。`www/webrtc_sfu/js/client.js:4684`
 
 `join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webrtc_sfu/js/client.js:4446`
 
