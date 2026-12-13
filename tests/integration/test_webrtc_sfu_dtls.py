@@ -366,6 +366,102 @@ async def run_late_publisher(http_port, secret, wait_seconds):
         await bob.close()
 
 
+async def run_datachannel_relay(http_port, secret, wait_seconds):
+    """alice 经 DataChannel 发的聊天帧必须真的中继到 bob（解析顺序的判别门禁）。
+
+    两个 peer 各建一条协商好的 DataChannel（id 0）。alice 是本场景唯一的推流者，
+    也是发送方：她先推音频，让上行源建出 ring——中继要求上行 ring 已存在。bob 把
+    座位 1 绑到 alice 的流上，座位的 reader 回调把每条聊天转发一次。
+
+    判据三条：bob 收到同一条文本；收到的 from 是服务端覆盖后的 alice，不是客户端
+    伪造的值；非对象 JSON（这里发一个数组）不中继，也不影响随后那条正常帧。解析
+    顺序写反时第一帧就被判成「不是 json 对象」，三条全不成立。
+    """
+    alice = RTCPeerConnection()
+    bob = RTCPeerConnection()
+    tone = ToneTrack()
+    try:
+        # 两侧都要有 id 0 的协商通道：协商模式跳过 DCEP 握手，服务端按 streamId 0 发。
+        alice_dc = alice.createDataChannel('chat', negotiated=True, id=0)
+        bob_dc = bob.createDataChannel('chat', negotiated=True, id=0)
+        received = []
+
+        @bob_dc.on('message')
+        def on_message(message):
+            received.append(message)
+
+        # alice 推真实音频：上行源在首个 RTP 才建 ring，而中继要求 ring 已存在。
+        # 布局照 build_offer：mid 0/1 是上行，之后每两个 mid 一个座位。这里用 addTrack
+        # 让 mid 0 直接是那条会发帧的音频轨，视频上行只做声明。
+        alice.addTrack(tone)
+        tone.gate.set()
+        alice.addTransceiver('video', direction='sendonly')
+        for _ in range(2):
+            alice.addTransceiver('video', direction='recvonly')
+            alice.addTransceiver('audio', direction='recvonly')
+        # bob 只接收，不推流。
+        build_offer(bob, 2)
+
+        async def negotiate(pc, stream):
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            api = ('http://127.0.0.1:%d/index/api/webrtc?type=sfu&app=room1&stream=%s&secret=%s'
+                   % (http_port, stream, secret))
+            resp = post_sdp(api, pc.localDescription.sdp)
+            assert resp.get('code') == 0, 'sfu offer rejected for %s: %s' % (stream, resp)
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=resp['sdp'], type='answer'))
+            deadline = time.time() + 45
+            while pc.connectionState not in ('connected', 'completed'):
+                if time.time() > deadline:
+                    raise AssertionError('%s DTLS did not complete, state=%s' % (stream, pc.connectionState))
+                await asyncio.sleep(0.2)
+            return resp
+
+        alice_resp = await negotiate(alice, 'alice')
+        bob_resp = await negotiate(bob, 'bob')
+
+        # 源注册之后座位才能一次挂上 reader；否则要等 reconcile 补挂。
+        await wait_media_state(http_port, secret, 'alice', True, wait_seconds * 3)
+
+        bind = post_json('http://127.0.0.1:%d/index/api/webrtc_sfu_bind?secret=%s' % (http_port, secret),
+                         {'id': bob_resp['id'], 'seats': [
+                             {'seat_id': '1', 'video_mid': '2', 'audio_mid': '3',
+                              'rtp_id': 'alice', 'stream': 'alice'},
+                         ]})
+        assert bind.get('code') == 0, 'bind failed: %s' % bind
+
+        # 等 SCTP 关联就绪，否则 send 是空操作。
+        deadline = time.time() + 30
+        while alice_dc.readyState != 'open' or bob_dc.readyState != 'open':
+            if time.time() > deadline:
+                raise AssertionError('DataChannel did not open, alice=%s bob=%s'
+                                     % (alice_dc.readyState, bob_dc.readyState))
+            await asyncio.sleep(0.2)
+
+        # 非对象 JSON：解析成功但不是对象，仍走同一条丢弃告警，不中继。
+        alice_dc.send(json.dumps(['not', 'an', 'object']))
+        await asyncio.sleep(1.5)
+        assert not received, ('a non-object JSON frame must not be relayed, got %s' % received)
+
+        alice_dc.send(json.dumps({'kind': 'chat', 'text': 'relay me', 'from': 'spoofed'}))
+        deadline = time.time() + wait_seconds
+        while not received:
+            if time.time() > deadline:
+                raise AssertionError('the chat frame never reached the other peer: '
+                                     'the datachannel relay is unreachable')
+            await asyncio.sleep(0.2)
+
+        relayed = json.loads(received[0])
+        assert relayed.get('kind') == 'chat' and relayed.get('text') == 'relay me', \
+            'the relayed frame must carry the original kind and text: %s' % relayed
+        assert relayed.get('from') == 'alice', \
+            'the server must overwrite from with the sender stream, got %s' % relayed.get('from')
+        print('DATACHANNEL RELAY OK (chat relayed, from overwritten by the server)')
+    finally:
+        await alice.close()
+        await bob.close()
+
+
 async def run_close_stream(seed, http_port, secret, server_proc, wait_seconds):
     """Bound seats + /index/api/close_stream after the uplink MediaSource regist()'s.
 
@@ -861,6 +957,8 @@ def main():
             asyncio.run(run_close_stream('seed', http_port, secret, proc, args.wait_seconds))
             print('--- late publisher scenario ---')
             asyncio.run(run_late_publisher(http_port, secret, args.wait_seconds))
+            print('--- datachannel relay scenario ---')
+            asyncio.run(run_datachannel_relay(http_port, secret, args.wait_seconds))
             print('--- reconcile source-switch log scenario ---')
             asyncio.run(run_reconcile_source_switch(http_port, secret, rtsp_port, work, args.wait_seconds))
             print('--- sibling record stop scenario ---')

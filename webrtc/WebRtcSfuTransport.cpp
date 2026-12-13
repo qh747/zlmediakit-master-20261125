@@ -303,11 +303,18 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(
     try {
         CHECK(_uplink_src && _uplink_src->getRing(), "dropped: no uplink ring yet (publish media first)");
 
+        // Json::Value 默认构造是 null。先判类型再解析的话，类型判断恒为假，解析永远不执行。
+        // 解析先跑，返回值与「是对象」各判一次，两者都成立才继续。数组、数字、纯文本仍走同一条丢弃告警。
+        // A default-constructed Json::Value is null, so a type check placed before the parse is always
+        // false and the parse never runs. Parse first, then check the return value and the object type
+        // separately; only when both hold does the frame continue. Arrays, numbers and plain text still
+        // take the same drop path.
         Json::Value root;
         Json::Reader reader;
-    
+
         const char *msg_str = reinterpret_cast<const char *>(msg);
-        CHECK(root.isObject() && reader.parse(msg_str, msg_str + len, root), "dropped: not a json object");
+        auto parsed = reader.parse(msg_str, msg_str + len, root);
+        CHECK(parsed && root.isObject(), "dropped: not a json object");
     
         auto kind = root["kind"];
         CHECK(kind.isString(), "dropped: missing kind");
