@@ -159,10 +159,12 @@
    */
   var MAX_TEXT_LENGTH = 2000;
 
-  /* 链接段尾部会剥掉的句子标点。右括号单列：它们要先判配对，不能一刀切。
-     Sentence punctuation trimmed off a link segment's tail. Brackets are handled
-     separately: pairing decides, so they cannot be cut unconditionally. */
-  var URL_TAIL_PUNCT = '.,;:!?"\'';
+  /* 链接段尾部会剥掉的句子标点，以及会被一起收进链接的包裹符。右括号单列：它们要
+     先判配对，不能一刀切。
+     Sentence punctuation trimmed off a link segment's tail, plus the wrappers that would
+     otherwise be swallowed. Brackets are handled separately: pairing decides, so they
+     cannot be cut unconditionally. */
+  var URL_TAIL_PUNCT = '.,;:!?"\'<>`';
 
   function parseIncoming(raw) {
     if (typeof raw !== 'string' || raw === '') return null;

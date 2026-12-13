@@ -2861,6 +2861,17 @@
     session.chatChannel = chatChannel;
 
     var media = await captureLocalMedia();
+    /* 取流要等用户授权，可能停留很久；这段时间里 error 帧、连接断开或超时都会走退会，
+       session 已被置空。再往下写 session.localStream 会抛，把真正的失败原因盖成
+       「协商失败：Cannot set properties of null」。
+       Capturing waits on the user's permission and can stay pending a long time; an error
+       frame, a dropped socket or the connect timeout can leave the meeting in that window
+       and null the session. Writing session.localStream from here would throw and replace
+       the real reason with "negotiation failed: Cannot set properties of null". */
+    if (!session) {
+      if (media.stream) media.stream.getTracks().forEach(function (t) { t.stop(); });
+      return;
+    }
     if (media.reason) meetingFallback.textContent = media.reason;
     meetingFallback.hidden = !media.reason;
 
@@ -4482,12 +4493,14 @@
     ws.onclose = function () {
       clearTimeout(connectTimer);
       if (!session) return;
-      /* 入会成功后的断开要把人送回入会屏并说明原因；否则用户会盯着一屏黑。
-         入会前的断开由 ws.onerror / 超时处理，这里不重复报。 */
-      /* A disconnect after admission returns to the join screen with a reason;
-         otherwise the user stares at a black screen. Pre-admission disconnects are
-         reported by onerror or the timeout, so they are not repeated here. */
-      if (session.joined && session.negotiated) {
+      /* 收到 join_accept 之后的断开都要把人送回入会屏并说明原因，否则用户会盯着一屏
+         黑。「协商完成」不能当门槛：入会事务还在跑时断开，同样是一场没有下文的入会，
+         而 startMeeting 的后续步骤会看见 session 已空就停手。
+         A disconnect after join_accept returns to the join screen with a reason, or the
+         user stares at a black screen. Negotiation must not be the gate: a drop while the
+         join transaction is still running is just as much a join with no ending, and
+         startMeeting stops as soon as it sees the session gone. */
+      if (session.joined) {
         leaveMeeting('与信令服务的连接已断开');
       }
     };
@@ -4560,22 +4573,23 @@
         /* 三种处境，两种处置。入会屏与会议屏之间那一段（已收到 join_accept、协商还没
            完成）收到这帧，意味着服务端已经拒了这次入会——协商报文被拒或媒体面入会
            失败都只回这一帧、连接还开着——停在「正在进入会议…」遮罩后面就是把人困住。
-           还没入会时收到 error 也一样：此刻会议屏已经翻开，会话却还没走到能用的地步，
-           只写状态行会把人留在屏上、按钮停在灰的。两种都走退会，退回入会屏并说明
-           原因，按钮随表单复位，改完就能再试。协商完成后还在会里，error 是会中的普通
-           失败（比如转让被拒），toast 就够：入会屏是藏着的，不能把人踢出会议。
+           连 join_accept 都没收到时收到 error 也走同一条路：会话已经建了一半、按钮停在
+           灰的，只写状态行会让人卡在一个进不去也退不出的屏上。两种都退会，退回入会
+           屏并说明原因，按钮随表单复位，改完就能再试。协商完成后还在会里，error 是
+           会中的普通失败（比如转让被拒），toast 就够：入会屏是藏着的，不能把人踢出
+           会议。
            Three situations, two dispositions. Between the join screen and the meeting
            screen — join_accept received, negotiation not finished — this frame means the
            server has already refused the join: a rejected offer and a failed media-plane
            join both answer with this one frame while the socket stays open, and waiting
-           behind the "entering the meeting…" overlay just traps the user. An error before
-           admission gets the same treatment: the meeting screen is already up but the
-           session never became usable, so writing only the status line would strand the
-           user on that screen with the button stuck grey. Both leave: back to the join
-           screen with the reason, the button reset by the form, so the input can be fixed
-           and the join retried. Once negotiation is done, an error is an ordinary
-           in-meeting failure (a rejected transfer, say) and a toast is enough: the join
-           screen is hidden, and nobody gets evicted over it. */
+           behind the "entering the meeting…" overlay just traps the user. An error that
+           arrives before join_accept takes the same path: the session is half-built and the
+           button is stuck grey, so writing only the status line would leave the user on a
+           screen they can neither enter nor leave. Both leave: back to the join screen with
+           the reason, the button reset by the form, so the input can be fixed and the join
+           retried. Once negotiation is done, an error is an ordinary in-meeting failure (a
+           rejected transfer, say) and a toast is enough: the join screen is hidden, and
+           nobody gets evicted over it. */
         if (!session.joined || !session.negotiated) {
           leaveMeeting(rejectText(msg.code, msg.reason));
         } else {
