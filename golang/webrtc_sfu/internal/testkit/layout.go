@@ -31,13 +31,14 @@ func SeatIDs(l layout.Layout) map[string]bool {
 }
 
 // SeatFromLayout 从 Member 的 Layout 报出他自己的 Seat，Layout 描述不出这样
-// 的座位就让测试失败。推导在 layout.Layout.OwnSeat 里，只有 Go 测试经这个助手
-// 使用它。会议页不调用它：远端按 seat_update 渲染，本地预览的 id 是 local。
+// 的座位就让测试失败。推导在 layout.Layout.OwnSeat 里。Go 测试有的直接调用
+// OwnSeat，有的经这个助手。会议页不调用它：远端按 seat_update 渲染，本地预览的
+// id 是 local。
 // SeatFromLayout reports a Member's own Seat from their Layout, failing the
 // test when the Layout does not describe one. The derivation lives in
-// layout.Layout.OwnSeat and only Go tests use it through this helper. The
-// meeting page does not call it: remotes render from seat_update, and the
-// local preview's id is local.
+// layout.Layout.OwnSeat. Some Go tests call OwnSeat directly, others go through
+// this helper. The meeting page does not call it: remotes render from
+// seat_update, and the local preview's id is local.
 func SeatFromLayout(t *testing.T, l layout.Layout) int {
 	t.Helper()
 	seat, ok := l.OwnSeat()

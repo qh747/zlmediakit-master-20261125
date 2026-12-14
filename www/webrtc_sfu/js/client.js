@@ -3013,11 +3013,20 @@
 
     var offer = await pc.createOffer();
     /* 这两次等待期间退会会关掉 pc。人可能再次入会。承诺若仍兑现，不能往新会话上发 offer。
+       这一场自己的 pc 和轨在这里再关一次：退会若已经关过，再关是空操作。
        A departure during these two waits closes the pc. The person may join again.
-       A promise that still fulfills must not send the offer on the new session. */
-    if (session !== mine) return;
+       A promise that still fulfills must not send the offer on the new session.
+       Close this attempt's pc and tracks again here: if departure already did, closing
+       again is a no-op. */
+    if (session !== mine) {
+      dropThisAttempt(media && media.stream);
+      return;
+    }
     await pc.setLocalDescription(offer);
-    if (session !== mine) return;
+    if (session !== mine) {
+      dropThisAttempt(media && media.stream);
+      return;
+    }
     window.__sfuNegotiationCount += 1;
     window.__sfuTrackInfo.offerMids = accept.layout.mids.map(function (m) { return m.mid; });
 
@@ -4679,17 +4688,16 @@
       case 'answer': {
         var mine = session;
         var answerPc = session.pc;
-        if (!answerPc) break;
         var desc = { type: 'answer', sdp: msg.sdp };
         answerPc.setRemoteDescription(desc).then(function () {
           if (session !== mine || session.pc !== answerPc) return;
           session.negotiated = true;
         }).catch(function (err) {
-          /* 与 startMeeting 的 catch 同一条：session 已经没了，或已经换成另一次入会，
-             就别再退会，也别把失败文案盖到新会话上。
-             Same as the startMeeting catch: if the session is already gone, or it is a
-             later join, do not leave and do not paint the failure onto the new session. */
-          if (session !== mine) return;
+          /* 与 startMeeting 的 catch 同一条：session 已经没了、已经换成另一次入会，
+             或这条连接已经不是当时的 pc，就别再退会。
+             Same as the startMeeting catch: if the session is already gone, it is a
+             later join, or this connection is no longer the pc from that moment, do not leave. */
+          if (session !== mine || session.pc !== answerPc) return;
           leaveMeeting('应用协商结果失败：' + err.message);
         });
         break;

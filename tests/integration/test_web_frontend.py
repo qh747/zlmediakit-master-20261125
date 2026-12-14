@@ -744,9 +744,9 @@ async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
     """取流还挂着时断线再入会，旧取流兑现不得改写新会话，也不得发出 offer。
 
     第一次入会停在 getUserMedia。断开回到入会屏后再入会，第二次也停在取流。
-    放行第一次取流时，全局 session 已经是第二次的对象。旧续体若只判空，会把
-    上一场的 pc 写进去并发出 offer。断言协商次数仍是 0、pc 仍空，且第二次取流
-    还挂着时聊天入口已经禁用。
+    放行第一次取流时，全局 session 已经是第二次的对象。旧的取流回调若只判空，
+    会把上一场的 pc 写进去并发出 offer。断言协商次数仍是 0、pc 仍空，且第二次
+    取流还挂着时聊天入口已经禁用。
 
     A disconnect and a new join while capture is pending must ignore the stale
     capture. The first join parks in getUserMedia. After the drop, a second join
@@ -782,12 +782,6 @@ async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     await page.wait_for_function("() => window.__sfuCaptureResolvers.length === 2", timeout=10000)
 
-    chat = await chat_state(page)
-    assert chat["inputDisabled"] is True and chat["sendDisabled"] is True, \
-        "chat must be disabled while the second capture is still pending: %r" % (chat,)
-    assert "通道" in chat["blockedNote"], \
-        "the note must name the channel: %r" % (chat,)
-
     await page.evaluate("() => window.__sfuCaptureResolvers[0](null)")
     await page.wait_for_function(
         """() => window.__sfuNegotiationCount === 0 && !window.__sfuTestPc()
@@ -803,6 +797,11 @@ async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
         "the second join must stay on the meeting screen: %r" % state
     assert state["negs"] == 0 and state["hasPc"] is False, \
         "the stale capture must not negotiate or install a pc: %r" % state
+    chat = await chat_state(page)
+    assert chat["inputDisabled"] is True and chat["sendDisabled"] is True, \
+        "chat must stay disabled while the second capture is still pending: %r" % (chat,)
+    assert "通道" in chat["blockedNote"], \
+        "the note must name the channel: %r" % (chat,)
     print("ok a stale capture after rejoin does not touch the new session", flush=True)
 
 
