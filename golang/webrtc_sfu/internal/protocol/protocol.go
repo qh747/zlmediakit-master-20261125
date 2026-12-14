@@ -86,10 +86,13 @@ const (
 	// from the Member's Layout. The media plane is never called.
 	ErrCodeBadDirection = "BAD_DIRECTION"
 	// ErrCodeZLMError 报告入会事务里媒体面的失败（协商、绑定或结构错误的
-	// answer）。媒体面带错误消息时 reason 原样转述。
+	// answer）。reason 是脱敏后的媒体面说明：查询参数 secret 和 hook_secret
+	// 的值已换成 redacted。页面按错误码显示固定中文，不展示这句。
 	// ErrCodeZLMError reports a media-plane failure in the join transaction
-	// (negotiation, binding, or a structurally wrong answer). The reason
-	// carries the media plane's message when there is one.
+	// (negotiation, binding, or a structurally wrong answer). The reason is the
+	// media plane's message after redaction: secret and hook_secret query values
+	// are replaced with redacted. The page shows a fixed sentence for the code
+	// and does not display this text.
 	ErrCodeZLMError = "ZLM_ERROR"
 	// ErrCodeAuthFailed 拒绝 token 与 Room 口令不符的入会。token 缺失与写错
 	// 共用这一个码和同一句 reason：区分两者等于告诉未通过验证的客户端到底

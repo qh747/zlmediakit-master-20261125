@@ -59,9 +59,22 @@
   var HOST_MUTE_TIP_MS = 5000;
 
   /* 浏览器控制台日志。不写文件；F12 里用 [sfu] 过滤即可。
-     Browser console logging. No files; filter F12 on [sfu]. */
+     信令带回来的 reason 可能含查询密钥，写控制台之前先抹掉。
+     Browser console logging. No files; filter F12 on [sfu].
+     A reason from the signaling service may carry a query secret, so it is
+     redacted before it reaches the console. */
+  function redactQuerySecrets(text) {
+    if (!text) return text;
+    return String(text).replace(/(^|[?&\s])(hook_secret|secret)(=|%3[Dd])[^&\s]*/gi, function (_m, pre, key, eq) {
+      return pre + key + eq + 'redacted';
+    });
+  }
+
   function sfuLog(level, event, detail) {
     var fn = console[level] || console.log;
+    if (detail && typeof detail.reason === 'string') {
+      detail = Object.assign({}, detail, { reason: redactQuerySecrets(detail.reason) });
+    }
     if (detail === undefined) fn.call(console, '[sfu]', event);
     else fn.call(console, '[sfu]', event, detail);
   }
@@ -4741,6 +4754,7 @@
            retried. Once negotiation is done, an error is an ordinary in-meeting failure (a
            rejected transfer, say) and a toast is enough: the join screen is hidden, and
            nobody gets evicted over it. */
+        sfuLog('warn', 'error', { code: msg.code, reason: msg.reason || '' });
         if (!session.joined || !session.negotiated) {
           leaveMeeting(rejectText(msg.code, msg.reason));
         } else {
@@ -4820,14 +4834,16 @@
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':
-        return '请求不合法：' + (reason || '请检查填写内容');
+        return '请求不合法，请检查填写内容';
       case 'BAD_LAYOUT':
       case 'BAD_DIRECTION':
-        return '协商报文不合规：' + (reason || code);
+        return '协商报文不合规';
       case 'ZLM_ERROR':
-        return '媒体面出错：' + (reason || '请稍后重试');
+        return '媒体面出错，请稍后重试';
+      case 'SERVER_RESTARTED':
+        return '媒体面已重启，请重新入会';
       default:
-        return reason || ('入会失败：' + code);
+        return '入会失败：' + code;
     }
   }
 

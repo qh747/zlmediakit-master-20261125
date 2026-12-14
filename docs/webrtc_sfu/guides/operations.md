@@ -42,7 +42,7 @@ bind 回 `-100`。`media.secret` 和媒体面 `[api] secret` 不一致。
 
 bind 回 `-500`。`id` 不是 SFU 传输，或传输已经销毁。媒体面若刚重启，信令服务应已收到 `on_server_started` 并清空房间。没配这个 hook 时，旧 transport id 会一直失败。
 
-媒体面进程假死——端口还在、请求收下、不回包。控制面调用 10 秒超时：offer 回一帧 `ZLM_ERROR`，reason 形如 `negotiate: media plane did not answer within 10s`；`record_start` / `record_stop` 同理，start 失败会清掉录制槽。入会本身不失败，`join_accept` 的 `ice_servers` 是空数组。录制文件下载 300 秒后对浏览器回 502。日志里同一句 reason 出现在 `join failed`、`record start`、`record file` 这些行里。
+媒体面进程假死——端口还在、请求收下、不回包。控制面调用 10 秒超时：offer 回一帧 `ZLM_ERROR`，帧里的 reason 形如 `negotiate: media plane did not answer within 10s`，页面只显示「媒体面出错，请稍后重试」，这句 reason 在信令日志和浏览器控制台里。查询参数 `secret`、`hook_secret` 的值在日志和控制台里都是 `redacted`。`record_start` / `record_stop` 同理，start 失败会清掉录制槽。入会本身不失败，`join_accept` 的 `ice_servers` 是空数组。录制文件下载 300 秒后对浏览器回 502。日志里同一句 reason 出现在 `join failed`、`record start`、`record file` 这些行里。
 
 Host 点录制得到「媒体面未开启录制」。这是 `RECORDING_DISABLED`，不是静默成功。「对方座位未就绪，或麦克风和摄像头没有都打开」是 `RECORDING_GATE`。
 

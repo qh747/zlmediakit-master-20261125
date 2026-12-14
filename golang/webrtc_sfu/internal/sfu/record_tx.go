@@ -75,8 +75,9 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 			s.sendError(msg.TransactionID, protocol.ErrCodeRecordingDisabled, "media plane recording is disabled")
 			return
 		}
-		logger.Errorf("record start %s/%s target %s: %v", s.roomID, s.userID, msg.UserID, err)
-		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, err.Error())
+		reason := media.RedactQuerySecrets(err.Error())
+		logger.Errorf("record start %s/%s target %s: %s", s.roomID, s.userID, msg.UserID, reason)
+		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, reason)
 		return
 	}
 	// 起录调用在两把房间锁之外飞行，期间目标可能已经离开：离开会清掉槽
@@ -92,7 +93,7 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 	// error — the Room and the media plane must not be left disagreeing.
 	if !s.srv.rooms.RecordingStillTarget(s.roomID, msg.UserID) {
 		if err := s.srv.media.StopRecord(s.roomID, msg.UserID); err != nil {
-			logger.Errorf("record start %s/%s target %s: revert stop failed: %v", s.roomID, s.userID, msg.UserID, err)
+			logger.Errorf("record start %s/%s target %s: revert stop failed: %s", s.roomID, s.userID, msg.UserID, media.RedactQuerySecrets(err.Error()))
 		}
 		logger.Infof("record start %s/%s target %s: target left during start, recording stopped", s.roomID, s.userID, msg.UserID)
 		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, "the recording target left while the recording was starting")
@@ -124,8 +125,9 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 	}
 
 	if err := s.srv.media.StopRecord(s.roomID, target); err != nil {
-		logger.Errorf("record stop %s/%s target %s: %v", s.roomID, s.userID, target, err)
-		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, err.Error())
+		reason := media.RedactQuerySecrets(err.Error())
+		logger.Errorf("record stop %s/%s target %s: %s", s.roomID, s.userID, target, reason)
+		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, reason)
 		return
 	}
 

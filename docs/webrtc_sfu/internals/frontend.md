@@ -38,7 +38,7 @@
 
 收到 `join_accept` 之后套接字断开（含还在等设备授权、offer 还没完成）都回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会自动重连。`join_accept` 之前的断开仍是连接错误或超时，不进这条退会。`www/webrtc_sfu/js/client.js:4593`
 
-`error` 帧按处境分两处去。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，原因经 `rejectText` 写成状态行，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 提示，不退会。`www/webrtc_sfu/js/client.js:4684`
+`error` 帧按处境分两处去。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，状态行是 `rejectText` 按错误码给出的固定中文，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 是同一句固定中文，不退会。帧里的 `reason` 只进浏览器控制台，并且 `secret`、`hook_secret` 的查询值已换成 `redacted`。`www/webrtc_sfu/js/client.js:4684`
 
 `join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webrtc_sfu/js/client.js:4446`
 

@@ -212,6 +212,9 @@ func (s *session) eventKind() string {
 // their pre-join tables re-pushed as whole-table declarations, which simply
 // overwrite anything partially applied.
 func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn string, cause error) {
+	if cause != nil {
+		cause = &media.Error{Msg: media.RedactQuerySecrets(cause.Error())}
+	}
 	kind := s.eventKind()
 	logger.Errorf("%s failed %s/%s: %v", kind, s.roomID, s.userID, cause)
 	if neg != nil {

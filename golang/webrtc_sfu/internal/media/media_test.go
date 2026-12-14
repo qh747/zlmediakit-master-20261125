@@ -10,11 +10,13 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 )
 
-// 媒体面客户端契约：negotiate 是带着 SFU 查询参数对原始 offer SDP 的 POST，
-// API 错误以 HTTP 200 加非零 code 到达，其 msg 原样带给客户端。
+// 媒体面客户端契约：negotiate 是带着 SFU 查询参数对原始 offer SDP 的 POST。
+// API 错误以 HTTP 200 加非零 code 到达。msg 里的 secret 和 hook_secret 查询值
+// 换成 redacted 之后才交给调用方。
 // The media-plane client contract: negotiate is a POST of the raw offer SDP
-// with the SFU query parameters, and API errors arrive as HTTP 200 with a
-// non-zero code whose msg is carried to the client.
+// with the SFU query parameters. API errors arrive as HTTP 200 with a non-zero
+// code. secret and hook_secret query values in msg are replaced with redacted
+// before the caller sees them.
 
 func TestNegotiateSendsOfferAndRetainsDeleteCredentials(t *testing.T) {
 	fake := fakeplane.New(t)
@@ -525,5 +527,52 @@ func assertRecordingDisabled(t *testing.T, err error) {
 	}
 	if strings.Contains(err.Error(), "test-secret") {
 		t.Fatalf("secret leaked in error: %v", err)
+	}
+}
+
+// TestRedactQuerySecrets：hook URL 进了错误文本时，secret 和 hook_secret 的值
+// 换成 redacted。路径和「必配」前缀留下。hook_secret 不能被切成 hook_ 再套
+// secret 的规则。没有这两个参数的句子原样留下。
+// TestRedactQuerySecrets: when a hook URL lands in an error, the secret and
+// hook_secret values become redacted. The path and the 必配 prefix stay.
+// hook_secret must not be sliced into hook_ plus the secret rule. A sentence
+// with neither parameter is unchanged.
+func TestRedactQuerySecrets(t *testing.T) {
+	raw := "非法的http url:必配 http://192.168.31.168:8080/hook/on_sfu_join?hook_secret=qh747&secret=api-value"
+	got := media.RedactQuerySecrets(raw)
+	if strings.Contains(got, "qh747") || strings.Contains(got, "api-value") {
+		t.Fatalf("query secret survived: %s", got)
+	}
+	if !strings.Contains(got, "必配 ") || !strings.Contains(got, "/hook/on_sfu_join?hook_secret=redacted") {
+		t.Fatalf("path or prefix lost: %s", got)
+	}
+	if !strings.Contains(got, "secret=redacted") || strings.Contains(got, "hook_redacted") {
+		t.Fatalf("hook_secret was sliced: %s", got)
+	}
+
+	encoded := "hook_secret%3Dqh747"
+	if got := media.RedactQuerySecrets(encoded); got != "hook_secret%3Dredacted" {
+		t.Fatalf("encoded key = %q", got)
+	}
+	plain := "negotiate: media plane did not answer within 10s"
+	if got := media.RedactQuerySecrets(plain); got != plain {
+		t.Fatalf("plain error changed: %q", got)
+	}
+}
+
+func TestNegotiateRedactsHookSecretInMsg(t *testing.T) {
+	fake := fakeplane.New(t)
+	fake.NegotiateCode = -400
+	fake.NegotiateMsg = "非法的http url:必配 http://127.0.0.1:8080/hook/on_sfu_join?hook_secret=qh747"
+	client := media.NewClient(fake.URL(), "other-api-secret")
+	_, err := client.Negotiate("room", "alice", "v=0")
+	if err == nil {
+		t.Fatal("Negotiate succeeded")
+	}
+	if strings.Contains(err.Error(), "qh747") {
+		t.Fatalf("hook secret leaked in negotiate error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "必配 ") || !strings.Contains(err.Error(), "hook_secret=redacted") {
+		t.Fatalf("redacted negotiate error = %v", err)
 	}
 }

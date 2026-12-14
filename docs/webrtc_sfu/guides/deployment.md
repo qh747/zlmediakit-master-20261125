@@ -22,7 +22,7 @@ gitee 上的子模块不可达时，先按 [验证编译](../../agents/verify-bu
 golang/webrtc_sfu/scripts/build.sh Release
 ```
 
-不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 保持原样。
+不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 不改 www、`media.url`、`media.secret`。旁边 `config.ini` 里仍为空的三条会议 hook 会被填上；非回环监听且 `[hook] secret` 仍为空时，只补这一把密钥。
 
 启动参数只有 `-c`。见 [ADR 0006](../../adr/0006-signaling-config-file.md)。
 
@@ -47,7 +47,7 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 | `signaling.read_timeout_sec` | `75` | 至少 1 秒 |
 | `media.url` | 空。`build.sh` 填 `http://127.0.0.1:<port>` | 绝对的 `http` 或 `https`。主机只能是 IP 或 `localhost` |
 | `media.secret` | 空。`build.sh` 从 `[api] secret` 填入 | 非空 |
-| `hook.secret` | 空。`build.sh` 不填 | 可空。留空则只有回环能调用 hook。配上之后，非回环来源要在三条 hook URL 上带查询参数 `hook_secret`，值与这里相同。回环仍可不带 |
+| `hook.secret` | 空。回环监听时 `build.sh` 不填；非回环监听且此键为空时生成一把，不打印出来 | 可空。留空则只有回环能调用 hook。配上之后，非回环来源要在三条 hook URL 上带查询参数 `hook_secret`，值与这里相同。回环仍可不带 |
 | `log.level` | `1` | 0 Trace 到 4 Error |
 | `log.dir` | `log/sfu` | 不要和 MediaServer 的 `log/` 混用 |
 | `log.max_day` | `7` | 至少 1 |
@@ -89,7 +89,7 @@ hook 正文的上限是 131072 字节，与媒体面 `[http] maxReqSize` 同值�
 
 ## 启动顺序
 
-1. 在运行目录的 `config.ini` 里完成上表的 hook 必配：`[hook] enable=1`，以及 `on_sfu_join`、`on_stream_changed`、`on_server_started` 三条 URL。同机用 `127.0.0.1`，`[hook] secret` 留空。分机则写上 secret，三条 URL 带同一个 `hook_secret`。样本留空，不会代填。同时改好 `sigConf.ini`。
+1. 产物目录已有 `config.ini` 时，`build.sh` 会给仍为空的 `on_sfu_join`、`on_stream_changed`、`on_server_started` 填上指向 `sigConf.ini` `http.addr` 的 URL，并把 `[hook] enable` 写成 `1`。已经写过的键不动。样本 `conf/config.ini` 留空，不会代填。非回环监听且 `[hook] secret` 为空时，脚本生成一把并写进这个空键。同时核对 `sigConf.ini` 里手改过的项。
 2. 启动 `MediaServer`。
 3. 启动 `webrtc_sfu`。日志里应有 `signaling started`，以及 `http`、`zlm`、`www`、`max_peers`。
 4. 浏览器打开 `http://<signaling addr>/`。模板是 `http://127.0.0.1:8080/`。

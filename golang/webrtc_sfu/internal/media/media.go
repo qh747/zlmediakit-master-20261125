@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,7 +271,8 @@ func (c *Client) Negotiate(app, stream, offerSDP string) (*NegotiateResult, erro
 		return nil, &Error{Msg: fmt.Sprintf("negotiate: response is not valid JSON: %v", err)}
 	}
 	if body.Code != 0 {
-		return nil, &Error{Msg: body.Msg, AlreadyPublishing: isAlreadyPublishing(body.Msg)}
+		msg := c.redact(body.Msg)
+		return nil, &Error{Msg: msg, AlreadyPublishing: isAlreadyPublishing(msg)}
 	}
 	if body.SDP == "" || body.ID == "" || body.Token == "" {
 		return nil, &Error{Msg: "negotiate: response is missing sdp, id or token"}
@@ -283,14 +285,7 @@ func (c *Client) Negotiate(app, stream, offerSDP string) (*NegotiateResult, erro
 // transportErr reports a failed HTTP call without the API secret. net/http
 // puts the full request URL, query included, into the error text.
 func (c *Client) transportErr(op string, err error) *Error {
-	msg := err.Error()
-	if c.secret != "" {
-		msg = strings.ReplaceAll(msg, c.secret, "redacted")
-		if enc := url.QueryEscape(c.secret); enc != c.secret {
-			msg = strings.ReplaceAll(msg, enc, "redacted")
-		}
-	}
-	return &Error{Msg: op + ": " + msg}
+	return &Error{Msg: op + ": " + c.redact(err.Error())}
 }
 
 // endpoint 把一条路径接到媒体面基址上，并附上编码后的查询串。
@@ -381,7 +376,7 @@ func (c *Client) Bind(transportID string, seats []BindSeat) error {
 		return &Error{Msg: fmt.Sprintf("bind: response is not valid JSON: %v", err)}
 	}
 	if body.Code != 0 {
-		return &Error{Msg: body.Msg}
+		return &Error{Msg: c.redact(body.Msg)}
 	}
 
 	// 对成功体做结构检查：每个回显 Seat 必须是声明过的，且不得出现两次。
@@ -581,7 +576,7 @@ func (c *Client) postRecord(op, app, stream string) error {
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		msg := strings.TrimSpace(string(bodyBytes))
+		msg := c.redact(strings.TrimSpace(string(bodyBytes)))
 		if recordingDisabled(msg) {
 			return &Error{Msg: msg, RecordingDisabled: true}
 		}
@@ -596,6 +591,7 @@ func (c *Client) postRecord(op, app, stream string) error {
 		if msg == "" {
 			msg = op + " failed"
 		}
+		msg = c.redact(msg)
 		return &Error{Msg: msg, RecordingDisabled: recordingDisabled(msg)}
 	}
 	return nil
@@ -770,9 +766,29 @@ func (c *Client) Download(filePath, rangeHeader string) (*http.Response, error) 
 	return resp, nil
 }
 
-// redact 把可能展示给客户端的字符串里的 API 密钥抹掉。
-// redact removes the API secret from a string that might be shown to a client.
+// querySecret 匹配查询参数 secret 和 hook_secret。hook_secret 写在前面，避免
+// 被 secret 的规则切成 hook_。键前要有边界，免得 mysecret= 被误伤。等号可以
+// 是原文，也可以是百分号编码。
+// querySecret matches the query parameters secret and hook_secret. hook_secret
+// comes first so the secret rule cannot slice it into hook_. The key needs a
+// boundary, so mysecret= is left alone. The equals sign may be raw or
+// percent-encoded.
+var querySecret = regexp.MustCompile(`(?i)(^|[?&\s])(hook_secret|secret)(=|%3[Dd])[^&\s]*`)
+
+// RedactQuerySecrets 把文本里 secret 和 hook_secret 的查询值换成 redacted。
+// 不依赖配置里的密钥字面值：媒体面带回的 URL 可能用了另一把。
+// RedactQuerySecrets replaces the query values of secret and hook_secret with
+// redacted. It does not depend on the configured secret text: a URL the media
+// plane sent back may carry a different one.
+func RedactQuerySecrets(msg string) string {
+	return querySecret.ReplaceAllString(msg, "${1}${2}${3}redacted")
+}
+
+// redact 把可能展示给客户端的字符串里的查询密钥和 API 密钥抹掉。
+// redact removes query secrets and the API secret from a string that might be
+// shown to a client.
 func (c *Client) redact(msg string) string {
+	msg = RedactQuerySecrets(msg)
 	if c.secret == "" || msg == "" {
 		return msg
 	}
