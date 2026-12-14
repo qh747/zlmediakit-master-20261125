@@ -120,7 +120,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webrtc_sfu/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webrtc_sfu/js/client.js:4402`
 
-`applyHostMute` 把上行换成静音或黑帧，并关掉对应的底栏状态。音频是增益为 0 的振荡器。视频是 160×90 的画布，每 200ms 重画，`captureStream(5)`。提示「Host 已禁止你的麦克风」或摄像头，5 秒后消失。关掉提示不会把设备打开。`www/webrtc_sfu/js/client.js:1951`
+`applyHostMute` 把上行换成静音或黑帧，并关掉对应的底栏状态。音频是增益为 0 的振荡器。视频是 160×90 的画布，每 200ms 重画，`captureStream(5)`。别人发来的禁麦提示「Host 已禁止你的麦克风」或摄像头，和其余会中提示共用窗格正上方的一条，5 秒后消失，也可以点 × 提前关掉。关掉提示不会把设备打开。自己点底栏或自己窗格上的开关时不写这句，只写短句：关麦「已静音」，开麦「麦克风已打开」，关摄像头「摄像头关」，开摄像头「摄像头已打开」。
 
 `applyHostUnmute` 只恢复当前关着的那一路。已经开着的不动。麦克风失败和摄像头失败各自吞掉，一路失败不取消另一路的成功提示。`www/webrtc_sfu/js/client.js:1985`
 
@@ -152,7 +152,9 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id`。已经有一路录制时，其他录制按钮禁用，点击不会改目标。非 Host 的轨保持 `hidden`。`www/webrtc_sfu/js/client.js:2960`
 
-录制进行中，`#recording-capsule` 显示「正在录制 {userId}」。
+录制进行中，被录成员的窗格左上角显示红点和「录制中」。顶栏「文字」关掉后只留红点。录制按钮的悬停是「录制」。Host 在录制中点转让：按钮变灰但仍可点，提示「结束录制后才允许转主持」，不发 `transfer_host`。停录后按钮恢复。会中提示永远只有最新一条，浮在窗格正上方，不压缩画面。
+
+自己的窗格左下角：麦关是黄胶囊「已静音」，摄像头关是同一格式的「摄像头关」，两个都关时并排，静音在前。别人的窗格不画这两枚。「文字」关掉后只留划掉的麦克风和划掉的摄像头。
 
 停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」。这个文件是该 Member 的上行，不是混好的会议室画面。界面只写归属者，这句话留在文档里。`www/webrtc_sfu/js/client.js:3032`
 

@@ -260,39 +260,6 @@ h1, p { margin: 0; }
   z-index: 1;
 }
 
-/* Host-muted 提示在标题下面，不占底部 toast 的位置。颜色跟 .meeting-toast 同一套，
-   可以关掉，几秒后也会消失；麦和摄像头不跟着消失。 */
-/* The Host-muted tip sits under the title, not in the bottom toast slot. The
-   colours match .meeting-toast. It closes or fades after a few seconds; the
-   mic and camera do not. */
-.host-mute-tip {
-  flex: none;
-  align-self: center;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 8px 16px 0;
-  max-width: min(560px, calc(100% - 32px));
-  padding: 9px 10px 9px 16px;
-  border-radius: 10px;
-  background: rgba(20, 25, 35, .96);
-  border: 1px solid rgba(230, 178, 60, .38);
-  color: #f0d79a;
-  font-size: 12.5px;
-  box-shadow: var(--shadow);
-}
-
-.host-mute-tip-text { flex: 1; min-width: 0; }
-
-.host-mute-tip-close {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  color: var(--muted);
-  flex: none;
-}
-
-.host-mute-tip-close:hover { background: var(--btn-hover); color: var(--text); }
 
 .meeting-fallback {
   font-size: 11.5px;
@@ -363,7 +330,8 @@ html[data-labels="off"] .menu-btn { width: auto; padding: 0 8px; }
 /* The rail buttons' text follows the same toggle (ticket 08): with the text hidden
    the button shrinks to an icon capsule; title/aria-label keep the full words (see
    setRailButtonContent), so the screen reader loses nothing. */
-html[data-labels="off"] .tile-rail .rail-text { display: none; }
+html[data-labels="off"] .tile-rail .rail-text,
+html[data-labels="off"] .badge-text { display: none; }
 html[data-labels="off"] .tile-transfer,
 html[data-labels="off"] .tile-record,
 html[data-labels="off"] .tile-mute { padding: 0 8px; }
@@ -425,11 +393,9 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .meeting-select:focus { border-color: #5b9dff; }
 .meeting-select:disabled { opacity: .5; cursor: not-allowed; }
 
-/* 会中提示条。浮在窗格区上而不是挤进顶栏：顶栏在 9 人房里已经很挤。绝对定位，
-   参照系是窗格区，所以它不会跑到侧栏底下。
-   The in-meeting notice floats over the tile area rather than squeezing into the top bar,
-   which is already crowded in a 9-seat room. It is absolutely positioned against the tile
-   area, so it does not end up underneath the column. */
+/* 入会遮罩盖住窗格区，直到第一次排版。绝对定位，不占高度。 */
+/* The joining overlay covers the tile area until the first layout. Absolutely
+   positioned, so it takes no height. */
 .meeting-joining {
   position: absolute;
   inset: 0;
@@ -444,14 +410,20 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   background: var(--bg);
 }
 
+/* 会中提示浮在窗格区顶部正中，盖在画面上，不把窗格往下挤。关闭按钮在右侧。 */
+/* The in-meeting notice floats at the top centre of the tile area, over the
+   picture, so it does not push the tiles down. The close button is on the right. */
 .meeting-toast {
   position: absolute;
   left: 50%;
-  bottom: 78px;
+  top: 12px;
   z-index: 35;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
   max-width: min(560px, calc(100% - 40px));
-  padding: 9px 16px;
+  padding: 9px 10px 9px 16px;
   border-radius: 10px;
   background: rgba(20, 25, 35, .96);
   border: 1px solid rgba(230, 178, 60, .38);
@@ -460,20 +432,32 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   box-shadow: 0 12px 34px rgba(0, 0, 0, .5);
 }
 
-/* 录制进行中的胶囊，浮在画布上，不占窗格的格子。主题色，不另起一套。 */
-/* Recording-in-progress capsule. It floats on the canvas and does not take a
-   grid cell. Theme colours only. */
-.recording-capsule {
+.meeting-toast-text { flex: 1; min-width: 0; }
+
+.meeting-toast-close,
+#meeting-toast-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--muted);
+  flex: none;
+}
+
+#meeting-toast-close:hover { background: var(--btn-hover); color: var(--text); }
+
+/* 录制标记贴在被录窗格的左上角。红点是关掉文字后留下的图标。 */
+/* The recording mark sits at the top left of the recorded tile. The red dot
+   is the icon that remains when words are hidden. */
+.tile-recording {
   position: absolute;
-  top: 12px;
-  left: 50%;
-  z-index: 6;
-  transform: translateX(-50%);
+  top: 8px;
+  left: 8px;
+  z-index: 4;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin: 0;
-  padding: 4px 12px 4px 8px;
+  padding: 4px 10px 4px 8px;
   border-radius: 999px;
   background: var(--bar);
   border: 1px solid var(--line);
@@ -482,7 +466,7 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   pointer-events: none;
 }
 
-.recording-capsule[hidden] { display: none; }
+html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 .recording-dot {
   width: 8px;
@@ -1305,9 +1289,13 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   color: #dfe6f2;
 }
 
-/* 窗格内的小徽章（目前只有静音）。与名字同排，不另占一行。 */
-/* Small in-tile badge (mute so far). Sits on the name row, not a row of its own. */
+/* 自己窗格左下角的状态胶囊：静音和摄像头关同一格式，跟名字同一排。 */
+/* Status badges on your own tile, bottom left: mute and camera-off share one
+   format and sit on the name row. */
 .tile-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -1316,7 +1304,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   white-space: nowrap;
 }
 
-.tile-badge.muted {
+.tile-badge svg { flex: none; }
+
+.tile-badge.muted,
+.tile-badge.cam-off {
   background: rgba(230, 178, 60, .2);
   color: #e6b23c;
 }
@@ -1389,11 +1380,12 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   .tile-mute { padding: 0 8px; }
 }
 
-.tile-transfer:hover,
+.tile-transfer:hover:not([aria-disabled="true"]),
 .tile-mute:hover,
 .tile-record:hover:not(:disabled) { background: var(--btn-hover); }
 
-.tile-record:disabled {
+.tile-record:disabled,
+.tile-transfer[aria-disabled="true"] {
   opacity: .4;
   cursor: not-allowed;
 }

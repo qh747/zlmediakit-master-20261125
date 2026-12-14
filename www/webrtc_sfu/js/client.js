@@ -49,14 +49,10 @@
      Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
-  /* 会中提示的自动消失时间。切档失败的文案要能读完，但不能常驻盖住画面。 */
-  /* How long an in-meeting notice stays. Long enough to read a failed-tier message,
-     short enough not to cover the picture permanently. */
-  var TOAST_TIMEOUT_MS = 6000;
-  /* Host-muted 的提示只占标题下一小会儿。禁麦本身不跟着消失，要等自己在底栏再打开。 */
-  /* The Host-muted tip only sits under the title for a moment. The mute itself
-     stays until the Member turns the mic or camera back on from the dock. */
-  var HOST_MUTE_TIP_MS = 5000;
+  /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
+  /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
+     5 seconds is enough to read, and longer would cover the picture. */
+  var TOAST_TIMEOUT_MS = 5000;
 
   /* 浏览器控制台日志。不写文件；F12 里用 [sfu] 过滤即可。
      信令带回来的 reason 可能含查询密钥，写控制台之前先抹掉。
@@ -98,17 +94,13 @@
   var meetingRoomName = document.getElementById('meeting-room-name');
   var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
-  var recordingCapsule = document.getElementById('recording-capsule');
-  var recordingCapsuleText = document.getElementById('recording-capsule-text');
+  var meetingToastText = document.getElementById('meeting-toast-text');
+  var meetingToastClose = document.getElementById('meeting-toast-close');
   var recordTray = document.getElementById('record-tray');
   var recordTrayCopy = document.getElementById('record-tray-copy');
   var recordTrayVideo = document.getElementById('record-tray-video');
   var recordTrayDownload = document.getElementById('record-tray-download');
   var recordTrayClose = document.getElementById('record-tray-close');
-  var hostMuteTip = document.getElementById('host-mute-tip');
-  var hostMuteTipText = document.getElementById('host-mute-tip-text');
-  var hostMuteTipClose = document.getElementById('host-mute-tip-close');
-  var hostMuteTipTimer = null;
   var meetingJoining = document.getElementById('meeting-joining');
   var btnLeave = document.getElementById('btn-leave');
   var btnLabels = document.getElementById('btn-labels');
@@ -1856,17 +1848,18 @@
       clearTimeout(toastTimer);
       toastTimer = null;
     }
+    if (!meetingToast) return;
+    /* 只写文字节点。写到容器上会把关闭按钮一起抹掉，× 也会混进读屏和测试钩子。 */
+    /* Write the text node only. Writing the container would erase the close button
+       and mix the × into the screen reader and the test hook. */
     if (!text) {
       meetingToast.hidden = true;
-      meetingToast.textContent = '';
+      if (meetingToastText) meetingToastText.textContent = '';
       return;
     }
-    meetingToast.textContent = text;
+    if (meetingToastText) meetingToastText.textContent = text;
     meetingToast.hidden = false;
-    toastTimer = setTimeout(function () {
-      meetingToast.hidden = true;
-      meetingToast.textContent = '';
-    }, TOAST_TIMEOUT_MS);
+    toastTimer = setTimeout(function () { showToast(''); }, TOAST_TIMEOUT_MS);
   }
 
   /* 写入 host_user_id 的唯一入口。prev 为空是第一次入会，当时还没有上一任，
@@ -1882,11 +1875,9 @@
     if (became) showToast('你已成为会议主持人');
   }
 
-  /* Host-muted 的提示用会议提示的颜色，但放在标题下面，不占用底部那条 toast。
-     关闭这条提示不会把麦或摄像头打开。 */
-  /* The Host-muted tip uses the meeting notice colours, and sits under the
-     title rather than in the bottom toast. Dismissing it does not turn the
-     mic or camera back on. */
+  /* Host 禁麦的文案。它和其余会中提示共用窗格正上方的一条。关掉这条不会把麦或摄像头打开。 */
+  /* Wording for a Host mute. It shares the one notice above the tiles.
+     Dismissing it does not turn the mic or camera back on. */
   function hostMuteTipTextFor(audio, video) {
     var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
     return 'Host 已禁止你的' + what + '（可自行再打开）';
@@ -1902,28 +1893,15 @@
   }
 
   function dismissHostMuteTip() {
-    if (hostMuteTipTimer) {
-      clearTimeout(hostMuteTipTimer);
-      hostMuteTipTimer = null;
-    }
-    if (hostMuteTipText) hostMuteTipText.textContent = '';
-    if (hostMuteTip) hostMuteTip.hidden = true;
+    showToast('');
   }
 
   function showHostMuteTip(audio, video) {
-    if (!hostMuteTip || !hostMuteTipText) return;
-    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
-    hostMuteTipText.textContent = hostMuteTipTextFor(audio, video);
-    hostMuteTip.hidden = false;
-    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+    showToast(hostMuteTipTextFor(audio, video));
   }
 
   function showHostRestoreTip(audio, video) {
-    if (!hostMuteTip || !hostMuteTipText) return;
-    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
-    hostMuteTipText.textContent = hostRestoreTipTextFor(audio, video);
-    hostMuteTip.hidden = false;
-    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+    showToast(hostRestoreTipTextFor(audio, video));
   }
 
   function ensureSilentAudioTrack() {
@@ -2079,7 +2057,7 @@
   /* After host_mute: the named uplink becomes silence or a black canvas, the
      dock shows off, and the existing state report goes out. The tip goes away
      on its own; the mic and camera wait for this person to turn them on. */
-  function applyHostMute(audio, video) {
+  function applyHostMute(audio, video, notify) {
     if (!session || (!audio && !video)) return;
     if (audio) {
       session.hostMutedAudio = true;
@@ -2090,7 +2068,10 @@
       session.hostMutedVideo = true;
       session.camOn = false;
     }
-    showHostMuteTip(audio, video);
+    /* 别人发来的禁麦才写 Host 那句。自己点的传入 false，改由点击处写短句，避免两条叠在一起。 */
+    /* Only a mute that arrived from someone else uses the Host sentence. A self click
+       passes false and writes its own short line, so the two do not stack. */
+    if (notify !== false) showHostMuteTip(audio, video);
     renderLocalTile();
     renderSidebar();
     renderMediaControls();
@@ -2164,9 +2145,9 @@
     var camLabel = btnCam.querySelector('.meeting-btn-text');
     var micLabel = btnMic.querySelector('.meeting-btn-text');
     return {
-      tipVisible: !!(hostMuteTip && !hostMuteTip.hidden),
-      tipText: hostMuteTipText ? hostMuteTipText.textContent : '',
-      autoDismissArmed: !!hostMuteTipTimer,
+      tipVisible: !!(meetingToast && !meetingToast.hidden),
+      tipText: meetingToastText ? meetingToastText.textContent : '',
+      autoDismissArmed: !!toastTimer,
       micOn: session.micOn,
       camOn: session.camOn,
       hostMutedAudio: !!session.hostMutedAudio,
@@ -2274,8 +2255,19 @@
       hostUserID: session.hostUserID || '',
       recordingUserID: session.recordingUserID || '',
       recordingCapsule: (function () {
-        if (!recordingCapsule || recordingCapsule.hidden || !recordingCapsuleText) return '';
-        return recordingCapsuleText.textContent || '';
+        var text = document.querySelector('.tile-recording .badge-text');
+        return text ? text.textContent : '';
+      })(),
+      /* 录制标记贴在被录的那个人的窗格上。钩子报这个人的 user_id，空表示没在录。 */
+      /* The recording mark sits on the recorded person's tile. The hook reports
+         that user_id, empty when nothing is recording. */
+      recordingTile: (function () {
+        var mark = document.querySelector('.tile-recording');
+        if (!mark || !session) return '';
+        var tile = mark.closest('.tile');
+        if (!tile) return '';
+        if (tile.dataset.mid === 'local') return session.userID || '';
+        return (session.occupants && session.occupants[tile.dataset.seatId]) || '';
       })(),
       /* 转让按钮只在本地 Host 的悬停轨上，且不在自己的 Tile 上。hidden 的轨不算。 */
       /* Transfer buttons exist only on the local Host's hover rail, and not on
@@ -2283,16 +2275,16 @@
       transferTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
         function (button) { return button.dataset.userId || ''; }),
-      /* 转让按钮的禁用态跟录制走：有一路进行时禁、停录恢复。断言读这里，不数 DOM。 */
-      /* The transfer buttons' disabled state follows the recording: disabled
-         while one is active, restored on stop. Assertions read this instead of
-         counting the DOM. */
+      /* 转让按钮在录制中变灰但仍可点：aria-disabled 表示灰，HTML disabled 会把点击吃掉。 */
+      /* Transfer buttons go grey while recording but stay clickable: aria-disabled
+         is the grey state, because HTML disabled would swallow the click. */
       transferControls: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
         function (button) {
           return {
             userId: button.dataset.userId || '',
             disabled: !!button.disabled,
+            blocked: button.getAttribute('aria-disabled') === 'true',
             label: button.textContent || '',
           };
         }),
@@ -2637,7 +2629,8 @@
   window.__sfuTestInvite = function () {
     return {
       url: lastInviteURL,
-      toast: meetingToast.hidden ? '' : meetingToast.textContent,
+      toast: (meetingToast && !meetingToast.hidden && meetingToastText)
+        ? meetingToastText.textContent : '',
       popover: !!document.getElementById('invite-pop')
     };
   };
@@ -2855,10 +2848,6 @@
     applyChatAvailability();
     document.title = '会议';
     showToast('');
-    if (recordingCapsule) {
-      recordingCapsule.hidden = true;
-      if (recordingCapsuleText) recordingCapsuleText.textContent = '';
-    }
     closeRecordTray();
     lastInviteURL = '';
     meetingScreen.hidden = true;
@@ -3118,21 +3107,16 @@
     name.textContent = session.userID + '（本地预览）';
     meta.appendChild(name);
 
-    /* 静音状态只标在自己窗格上：别人听不到是真的，但「我按了静音」这件事需要反馈。
-       The mute state is shown on your own tile only: others genuinely cannot hear you, but
-       "I pressed mute" needs feedback. */
-    if (!session.micOn) {
-      var micBadge = document.createElement('span');
-      micBadge.className = 'tile-badge muted';
-      micBadge.textContent = '已静音';
-      meta.appendChild(micBadge);
-    }
+    /* 静音和摄像头关只标在自己窗格上，同一排黄胶囊。别人的窗格不画这两枚。 */
+    /* Mute and camera-off are marked on your own tile only, as one row of yellow
+       badges. Other people's tiles do not draw these two. */
+    if (!session.micOn) meta.appendChild(makeStatusBadge('muted', UI_ICONS.micOff, '已静音'));
+    if (!session.camOn) meta.appendChild(makeStatusBadge('cam-off', UI_ICONS.camOff, '摄像头关'));
 
     tile.appendChild(meta);
 
     var hint = document.createElement('span');
     hint.className = 'tile-hint';
-    if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
     /* 自己的窗格轨（票 05）：录制之外还有禁麦/禁摄。它们是 **禁止**——关时走
@@ -3160,13 +3144,24 @@
         event.stopPropagation();
         if (!session) return;
         if (kind === 'audio') {
-          if (session.micOn) applyHostMute(true, false);
-          else if (session.hostMutedAudio) restoreHostMutedMic();
-          else setMicEnabled(true);
+          if (session.micOn) {
+            applyHostMute(true, false, false);
+            showToast('已静音');
+          } else if (session.hostMutedAudio) {
+            restoreHostMutedMic().then(function () {
+              if (session && session.micOn) showToast('麦克风已打开');
+            });
+          } else {
+            setMicEnabled(true);
+            showToast('麦克风已打开');
+          }
         } else if (session.camOn) {
-          applyHostMute(false, true);
+          applyHostMute(false, true, false);
+          showToast('摄像头关');
         } else {
-          setCamEnabled(true);
+          setCamEnabled(true).then(function () {
+            if (session && session.camOn) showToast('摄像头已打开');
+          });
         }
       });
       return button;
@@ -3234,7 +3229,7 @@
     button.type = 'button';
     button.className = 'tile-record';
     button.dataset.userId = userID || '';
-    setRailButtonContent(button, UI_ICONS.record, '录制', '录制上行');
+    setRailButtonContent(button, UI_ICONS.record, '录制');
     button.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -3244,27 +3239,77 @@
     return button;
   }
 
-  /* 胶囊写谁正在被录。有一路进行时，别的录制按钮和转让按钮都禁用，停录后一起
-     恢复。转让在服务端也有同一道互斥，这里先禁掉只是让 Host 不必点一次被拒才
-     知道。非 Host 的轨保持隐藏。 */
-  /* The capsule names who is being recorded. While one is active, the other
-     record buttons and the transfer buttons all disable, and stopping restores
-     them together. The server refuses a transfer under the same mutex —
-     disabling here just spares the Host a click that would be rejected. A
-     non-Host's rail stays hidden. */
+  /* 左下角状态胶囊。图标和文字分开，文字开关只藏字，aria-label 仍是全文。 */
+  /* Status badge at the bottom left. Icon and words are separate so the label
+     toggle hides only the words; aria-label keeps the full phrase. */
+  function makeStatusBadge(className, icon, text) {
+    var badge = document.createElement('span');
+    badge.className = 'tile-badge ' + className;
+    badge.innerHTML = icon;
+    badge.setAttribute('aria-label', text);
+    var label = document.createElement('span');
+    label.className = 'badge-text';
+    label.textContent = text;
+    badge.appendChild(label);
+    return badge;
+  }
+
+  function tileElementForUser(userID) {
+    if (!session || !userID) return null;
+    if (userID === session.userID) return document.querySelector('.tile[data-mid="local"]');
+    var tiles = session.tiles || {};
+    var seats = Object.keys(tiles);
+    for (var i = 0; i < seats.length; i++) {
+      if (session.occupants && session.occupants[seats[i]] === userID) return tiles[seats[i]].element;
+    }
+    return null;
+  }
+
+  /* 红点加「录制中」，贴在被录的那个人的窗格左上角。全场只有这一枚。 */
+  /* A red dot plus 「录制中」, on the recorded person's tile, top left.
+     The whole room has only this one. */
+  function paintRecordingMark() {
+    document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
+    if (!session || !session.recordingUserID) return;
+    var tile = tileElementForUser(session.recordingUserID);
+    if (!tile) return;
+    var mark = document.createElement('span');
+    mark.className = 'tile-recording';
+    mark.setAttribute('aria-label', '录制中');
+    var dot = document.createElement('span');
+    dot.className = 'recording-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    var text = document.createElement('span');
+    text.className = 'badge-text';
+    text.textContent = '录制中';
+    mark.appendChild(dot);
+    mark.appendChild(text);
+    tile.appendChild(mark);
+  }
+
+  /* 有一路进行时，别的录制按钮禁用，转让按钮变灰但仍可点（点了只说明原因）。
+     停录后一起恢复。转让在服务端也有同一道互斥。非 Host 的轨保持隐藏。
+     录制标记画在被录的那个人的窗格左上角，文案是「录制中」。 */
+  /* While one recording is active, the other record buttons disable and the
+     transfer buttons go grey but stay clickable (a click only explains why).
+     Stopping restores them together. The server keeps the same mutex. A
+     non-Host's rail stays hidden. The recording mark is drawn on the recorded
+     person's tile, top left, and reads 「录制中」. */
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
     var isHost = isSessionHost();
-    if (recordingCapsule && recordingCapsuleText) {
-      recordingCapsule.hidden = !target;
-      recordingCapsuleText.textContent = target ? ('正在录制 ' + target) : '';
-    }
+    paintRecordingMark();
     if (target) closeRecordTray();
     var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
     if (localRail) localRail.hidden = !isHost;
     document.querySelectorAll('.tile-transfer').forEach(function (button) {
-      button.disabled = !isHost || !!target;
+      /* HTML disabled 不接点击。录制中改用 aria-disabled，点击才能弹出原因。 */
+      /* HTML disabled does not receive clicks. While recording, aria-disabled
+         keeps the click so the reason can be shown. */
+      button.disabled = !isHost;
+      if (isHost && target) button.setAttribute('aria-disabled', 'true');
+      else button.removeAttribute('aria-disabled');
     });
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
@@ -3274,7 +3319,7 @@
       /* The record/stop icon flips with the action (ticket 08): record is the dot,
          stop the square. */
       setRailButtonContent(button, stopping ? UI_ICONS.stop : UI_ICONS.record,
-        stopping ? '停止' : '录制', stopping ? '停止录制' : '录制上行');
+        stopping ? '停止' : '录制', stopping ? '停止录制' : '录制');
     });
   }
 
@@ -3953,9 +3998,13 @@
     railMuteButton('audio');
     railMuteButton('video');
     var transferButton = railButton('tile-transfer', function (button) {
-      /* 录制进行中这枚是禁的（见 syncRecordingChrome），禁着就不能再发帧。 */
-      /* While a recording is active this one is disabled (see
-         syncRecordingChrome), and a disabled button must not send. */
+      /* 录制进行中变灰但仍可点。点了只说明原因，不发转让帧。 */
+      /* Grey while a recording is active, but still clickable. The click only
+         explains why, and does not send a transfer. */
+      if (session && session.recordingUserID) {
+        showToast(rejectText('TRANSFER_BLOCKED', ''));
+        return;
+      }
       if (button.disabled) return;
       var target = railTarget(button);
       if (!target) return;
@@ -3966,7 +4015,7 @@
       if (button.disabled) return;
       sendRecordToggle(button.dataset.userId);
     });
-    setRailButtonContent(recordButton, UI_ICONS.record, '录制', '录制上行');
+    setRailButtonContent(recordButton, UI_ICONS.record, '录制');
     element.appendChild(rail);
 
     var hint = document.createElement('span');
@@ -4921,11 +4970,11 @@
     copyInvite();
   });
 
-  if (hostMuteTipClose) {
-    hostMuteTipClose.addEventListener('click', function (event) {
+  if (meetingToastClose) {
+    meetingToastClose.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
-      dismissHostMuteTip();
+      showToast('');
     });
   }
 
@@ -5297,7 +5346,7 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .host-mute-tip, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {
@@ -5346,19 +5395,35 @@
 
   btnMic.addEventListener('click', function () {
     if (!session || !session.audioTrack) return;
-    setMicEnabled(!session.micOn);
+    var turningOn = !session.micOn;
+    var done = setMicEnabled(turningOn);
+    /* 成功才写短句。打开失败时 restore 已经写了失败句，这里看到麦仍关着就不再盖掉。 */
+    /* The short line is only for success. A failed open already wrote the failure,
+       and a mic that is still off must not replace that line. */
+    function announce() {
+      if (!session) return;
+      if (turningOn && session.micOn) showToast('麦克风已打开');
+      else if (!turningOn && !session.micOn) showToast('已静音');
+    }
+    if (done && typeof done.then === 'function') done.then(announce, function () {});
+    else announce();
   });
 
   btnCam.addEventListener('click', function () {
     if (!session || !session.tiers) return;
+    var turningOn = !session.camOn;
     /* 切摄像头是异步的（关是同步的，开要重新取流）。禁用按钮避免连点两次并发取流，
-       取流失败时 finally 会恢复。 */
+       取流失败时 finally 会恢复。成功才写短句，失败句已经由取流路径写过。 */
     /* Toggling the camera is async (off is sync, on re-acquires). The button is disabled
        to stop a double click from running two acquisitions; finally restores it, so a
-       failure does not leave it stuck. */
+       failure does not leave it stuck. The short line is only for success; the acquire
+       path already wrote the failure. */
     btnCam.disabled = true;
-    setCamEnabled(!session.camOn).finally(function () {
+    setCamEnabled(turningOn).finally(function () {
       renderMediaControls();
+      if (!session) return;
+      if (turningOn && session.camOn) showToast('摄像头已打开');
+      else if (!turningOn && !session.camOn) showToast('摄像头关');
     });
   });
 

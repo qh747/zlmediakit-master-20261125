@@ -522,7 +522,7 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
     await page.click("#join-submit")
 
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    # error 帧回来后必须回入会屏，而不是停在「正在进入会议…」遮罩后面只剩一条 6 秒的
+    # error 帧回来后必须回入会屏，而不是停在「正在进入会议…」遮罩后面只剩一条 5 秒的
     # toast。等待从会议屏可见之后才开始，否则「入会屏本来就可见」会让等待立即通过。
     # After the error frame the page must come back to the join screen, not stay
     # behind the "entering…" overlay with only a 6-second toast. The wait starts
@@ -1194,20 +1194,23 @@ async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, cont
 
 
 async def test_transfer_entry_disabled_while_recording(page, stack, context, browser):
-    """录制进行中 Host 的转让入口禁用，停录后恢复。
+    """录制进行中 Host 的转让入口变灰但仍可点，点击只说明原因，停录后恢复。
 
     拒绝本身由 Go 测试钉在服务端；只有浏览器能展示的是 Host 这一侧：房间有录制
-    时转让按钮变灰，停录的帧一到就恢复。录制状态经页面钩子按服务端真实帧形状
-    注入，一条状态断言不必真写一份 MP4。独立房间名保证本用例的第一人是 Host，
-    不依赖共享房间在上一用例后的清理时序。
+    时转让按钮变灰，点一下弹出「结束录制后才允许转主持」且 Host 不变，停录的帧
+    一到就恢复。录制标记在被录成员的窗格上，文案是「录制中」。录制状态经页面钩子
+    按服务端真实帧形状注入，一条状态断言不必真写一份 MP4。独立房间名保证本用例
+    的第一人是 Host，不依赖共享房间在上一用例后的清理时序。
 
     The refusal itself is pinned server-side by the Go suite; what only the
-    browser can show is the Host's side of it: the transfer entry goes dark
-    while the room has a recording and comes back with the stop frame. The
-    recording state is fed through the page hook in the server's own frame
-    shape, so a state assertion does not have to write a real MP4. A private
-    room name makes this test's first joiner the Host, independent of how fast
-    the shared room was cleaned up after the previous test.
+    browser can show is the Host's side of it: the transfer entry goes grey
+    while the room has a recording, a click shows the refusal without changing
+    Host, and the stop frame restores it. The recording mark sits on the
+    recorded member's tile and reads 「录制中」. The recording state is fed
+    through the page hook in the server's own frame shape, so a state assertion
+    does not have to write a real MP4. A private room name makes this test's
+    first joiner the Host, independent of how fast the shared room was cleaned
+    up after the previous test.
     """
     room = "e2e-xfer"
     host = USER_ID + "-xfer1"
@@ -1227,10 +1230,11 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
             "the Host's only transfer target is the member: %r" % (before,)
         assert before["transferControls"][0]["disabled"] is False, \
             "with no recording the transfer entry must be usable: %r" % (before,)
+        assert before["transferControls"][0]["blocked"] is False, before
 
-        # 录 member 的整帧快照按服务端形状注入；胶囊同时亮起，证明状态真的生效。
+        # 录 member 的整帧快照按服务端形状注入；标记出现在他的窗格上。
         # The whole snapshot naming the member as recorded is injected in the
-        # server's shape; the capsule lighting up proves the state took hold.
+        # server's shape; the mark appears on that member's tile.
         await page.evaluate("""(m) => {
           const seatID = window.__sfuTestFirstDownlinkSeat();
           window.__sfuTestSeatUpdate({
@@ -1240,9 +1244,35 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
         }""", member)
         during = await layout_view(page)
         assert during["recordingUserID"] == member, during
-        assert during["recordingCapsule"] == "正在录制 " + member, during
-        assert during["transferControls"][0]["disabled"] is True, \
-            "while a recording is active the transfer entry must disable: %r" % (during,)
+        assert during["recordingCapsule"] == "录制中", during
+        assert during["recordingTile"] == member, during
+        assert during["transferControls"][0]["disabled"] is False, \
+            "the transfer entry must stay clickable while recording: %r" % (during,)
+        assert during["transferControls"][0]["blocked"] is True, \
+            "while a recording is active the transfer entry must go grey: %r" % (during,)
+        host_before = during["hostUserID"]
+        await page.evaluate("""() => {
+          const button = document.querySelector('.tile-rail:not([hidden]) .tile-transfer');
+          button.click();
+        }""")
+        clicked = await page.evaluate("""() => {
+          const text = document.querySelector('#meeting-toast-text');
+          const toast = document.querySelector('#meeting-toast');
+          return {
+            hidden: !toast || toast.hidden,
+            text: text ? text.textContent : '',
+            hostUserID: window.__sfuTestView().hostUserID,
+          };
+        }""")
+        assert clicked["hidden"] is False, clicked
+        assert clicked["text"] == "结束录制后才允许转主持", clicked
+        assert clicked["hostUserID"] == host_before, clicked
+        await page.click("#meeting-toast-close")
+        closed = await page.evaluate("""() => {
+          const toast = document.querySelector('#meeting-toast');
+          return toast ? toast.hidden : null;
+        }""")
+        assert closed is True, "the close button must dismiss the notice"
 
         # 停录的帧省略 recording_user_id；转让入口恢复。
         # The stop frame omits recording_user_id; the transfer entry restores.
@@ -1254,9 +1284,11 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
         }""", member)
         after = await layout_view(page)
         assert after["recordingUserID"] == "", after
+        assert after["recordingCapsule"] == "", after
         assert after["transferControls"][0]["disabled"] is False, \
             "after the stop the transfer entry must come back: %r" % (after,)
-        print("ok transfer entry disables while recording and restores after stop", flush=True)
+        assert after["transferControls"][0]["blocked"] is False, after
+        print("ok transfer entry goes grey while recording, explains a click, and restores after stop", flush=True)
     finally:
         await other_ctx.close()
 
@@ -1733,6 +1765,10 @@ async def media_state(page):
         local_video_hidden: video ? video.hidden : null,
         local_hint: local ? (local.querySelector('.tile-hint') || {}).textContent : null,
         local_muted_badge: !!(local && local.querySelector('.tile-badge.muted')),
+        local_cam_badge: (() => {
+          const el = local && local.querySelector('.tile-badge.cam-off .badge-text');
+          return el ? el.textContent : '';
+        })(),
         track_settings: track ? track.getSettings() : null,
         toast: (() => { const t = document.querySelector('#meeting-toast');
                         return t && !t.hidden ? t.textContent : ''; })(),
@@ -1800,8 +1836,10 @@ async def test_camera_off_shows_placeholder(page, stack):
 
     assert off["local_video_hidden"] is True, \
         "camera off must hide the video element, got %r" % (off,)
-    assert off["local_hint"] == "摄像头已关", \
-        "camera off must say so under the avatar, got %r" % (off,)
+    assert off["local_hint"] == "", \
+        "camera off must not use the centred hint, got %r" % (off,)
+    assert off["local_cam_badge"] == "摄像头关", \
+        "camera off must use the same badge row as mute, got %r" % (off,)
     assert off["cam_text"] == "摄像头关", "expected the off label, got %r" % (off,)
     assert off["negotiations"] == 1, \
         "turning the camera off must not renegotiate, got %r" % (off,)
@@ -1814,6 +1852,17 @@ async def test_camera_off_shows_placeholder(page, stack):
     }""")
     assert placeholder["hidden"] is False, "the avatar must be visible: %r" % (placeholder,)
     assert placeholder["text"] != "", "the avatar must carry initials: %r" % (placeholder,)
+
+    # 麦和摄像头同时关着时，两枚胶囊在名字右侧并排，静音在前。
+    # With both off, the two badges sit in one row to the right of the name, mute first.
+    await page.click("#btn-mic")
+    await page.wait_for_function(
+        "() => document.querySelector('#btn-mic').getAttribute('aria-pressed') === 'true'",
+        timeout=5000)
+    both = await page.evaluate("""() => [...document.querySelectorAll(
+      '.tile[data-mid="local"] .tile-meta .tile-badge .badge-text')].map(el => el.textContent)""")
+    assert both == ["已静音", "摄像头关"], both
+    await page.click("#btn-mic")
 
     # 轨必须真的停掉，而不是只置 enabled=false。置 false 只是不再编码，设备仍被占用，
     # 且「关摄像头」的语义是释放设备；只置 false 的实现能通过上面所有界面断言（实测），
