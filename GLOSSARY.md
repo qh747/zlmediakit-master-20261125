@@ -110,6 +110,10 @@ _Avoid_: 重连, DUPLICATE_USER
 The Go process that owns Room, Seat, and Layout state, and drives the media plane through HTTP. The media plane holds no Room semantics: it only knows which `MediaSource` a `mid` should read from.
 _Avoid_: 信令层, 服务端 (both too broad — the media plane is also a server)
 
+**Hook secret**
+A shared secret that, once set, lets a caller outside loopback invoke the **Signaling Service**'s media-plane hooks.
+_Avoid_: token, api secret, 房间口令
+
 ## Repository
 
 **基线**:

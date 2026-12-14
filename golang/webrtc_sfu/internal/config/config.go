@@ -42,6 +42,13 @@ type Config struct {
 	// Secret 是媒体面 API 的密钥，不允许为空。
 	// Secret is the media plane API secret; must be non-empty.
 	Secret string
+	// HookSecret 是分机调用 hook 的共享密钥。为空时只有回环来源能改房间状态；
+	// 配上之后回环仍可不带，其他来源必须在查询参数 hook_secret 里带上同一个值。
+	// HookSecret is the shared secret a hook caller from another machine presents.
+	// Empty means only a loopback caller may change Room state. Once set, loopback
+	// may still omit it, and every other caller must present the same value in
+	// the hook_secret query parameter.
+	HookSecret string
 	// MaxPeers 是每个 Room 的 Seat 数，取值 [2, 9]。
 	// MaxPeers is the Seat count of every Room, in [2, 9].
 	MaxPeers int
@@ -219,6 +226,15 @@ func applyINI(cfg *Config, ini map[string]map[string]string) error {
 	}
 	if v, ok := media["secret"]; ok {
 		cfg.Secret = v
+	}
+
+	// 缺节或空白都是未配置：空字符串，启动不失败。parseINI 已经去掉两侧空白。
+	// A missing section or a blank value is unset: the empty string, and startup
+	// still succeeds. parseINI has already stripped the surrounding whitespace.
+	if hook, ok := ini["hook"]; ok {
+		if v, ok := hook["secret"]; ok {
+			cfg.HookSecret = v
+		}
 	}
 
 	logSec := ini["log"]

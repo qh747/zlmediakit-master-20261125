@@ -15,7 +15,8 @@
 - [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。侧栏宽度可拖，并记在 localStorage。
 - [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。入会走 `on_sfu_join`。座位绑定走 `CHECK_SECRET`。
 - [ADR 0011](../../adr/0011-sfu-one-ring-reader-per-seat.md)。每个座位只挂一个 ring reader。
-- [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。三个 hook 端点只接受本机来源，正文限长 131072 字节；不引入共享密钥，同机部署是安全前提。
+- [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。hook 正文限长 131072 字节。只认回环、不引入共享密钥已被 ADR 0013 取代。
+- [ADR 0013](../../adr/0013-sfu-hook-secret.md)。分机 hook 用 hook secret。回环免检。密钥为空时仍只认回环。
 
 术语表是仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md)。
 

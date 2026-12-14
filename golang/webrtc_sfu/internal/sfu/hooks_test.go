@@ -585,6 +585,73 @@ func TestHookEndpointsRefuseNonLoopbackCallers(t *testing.T) {
 	}
 }
 
+// TestHookSecretAdmitsRemoteCaller：配了 hook secret 之后，非回环来源带上
+// 同一个 hook_secret 就能改房间状态；没带或不对则 403，房间表不动。回环
+// 不看这个参数，带错也放行。
+//
+// TestHookSecretAdmitsRemoteCaller: once a hook secret is set, a non-loopback
+// caller that presents the same hook_secret may change Room state. A missing
+// or wrong value is 403 and the room table stays put. Loopback ignores the
+// parameter, including when the value is wrong.
+func TestHookSecretAdmitsRemoteCaller(t *testing.T) {
+	const secret = "hook-s3cret"
+	s, ts := newTestServerWith(t, func(cfg *config.Config) {
+		cfg.HookSecret = secret
+	})
+	joinOne(t, ts, "room-a", "alice")
+	h := s.handler()
+
+	// postFrom 经真实路由表 POST。query 原样拼进 URL，由服务端解码。
+	// postFrom posts through the real routing table. query is appended to the
+	// URL as written and decoded by the server.
+	postFrom := func(remote, path, query, body string) int {
+		t.Helper()
+		target := path
+		if query != "" {
+			target += "?" + query
+		}
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.RemoteAddr = remote
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	remote := "192.0.2.9:55555"
+	if code := postFrom(remote, "/hook/on_stream_changed", "", `{"regist":true,"app":"room-a","stream":"alice"}`); code != http.StatusForbidden {
+		t.Fatalf("remote without hook_secret = HTTP %d, want 403", code)
+	}
+	if code := postFrom(remote, "/hook/on_server_started", "hook_secret=wrong", `{}`); code != http.StatusForbidden {
+		t.Fatalf("remote with the wrong hook_secret = HTTP %d, want 403", code)
+	}
+	if remaining := roomCount(s); remaining != 1 {
+		t.Fatalf("rejected remote hooks left %d rooms, want the untouched 1", remaining)
+	}
+	assertResolved(t, s, "room-a", "alice", false)
+
+	// hook%2Ds3cret 解码后才是配置里的 hook-s3cret。
+	// hook%2Ds3cret is the configured hook-s3cret only after decoding.
+	encoded := "hook_secret=hook%2Ds3cret"
+	if code := postFrom(remote, "/hook/on_stream_changed", encoded, `{"regist":true,"app":"room-a","stream":"alice"}`); code != http.StatusOK {
+		t.Fatalf("remote with the hook secret = HTTP %d, want 200", code)
+	}
+	assertResolved(t, s, "room-a", "alice", true)
+
+	// 百分号编码后的值与配置里的明文比较。
+	// The percent-encoded value is compared with the configured plaintext.
+	if code := postFrom(remote, "/hook/on_sfu_join", "hook_secret=hook-s3cret%2Fextra", `{"app":"room-a","stream":"alice"}`); code != http.StatusForbidden {
+		t.Fatalf("remote with a decoded mismatch = HTTP %d, want 403", code)
+	}
+	assertResolved(t, s, "room-a", "alice", true)
+
+	if code := postFrom("127.0.0.1:55555", "/hook/on_server_started", "hook_secret=wrong", `{}`); code != http.StatusOK {
+		t.Fatalf("loopback with a wrong hook_secret = HTTP %d, want 200", code)
+	}
+	if remaining := roomCount(s); remaining != 0 {
+		t.Fatalf("%d rooms survived a loopback on_server_started with a wrong secret, want 0", remaining)
+	}
+}
+
 // TestHookBodiesOverTheLimitChangeNothing：超过 131072 字节的正文按无效
 // 请求处理：三个端点都回 code 0，状态一点不动——未知房间的入会闸门没被
 // 咨询、resolved 没翻转、房间没清空。

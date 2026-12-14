@@ -1,5 +1,9 @@
 # SFU hook 端点鉴权走 loopback，不引入共享密钥
 
+> **部分取代（2026-12-15）**：分机放行改由
+> [ADR-0013](0013-sfu-hook-secret.md) 的 hook secret 承担。回环免检、正文限长、
+> 403 且状态不动仍然有效。下文保留为当时为何先只认回环的依据。
+
 ## Status
 
 Accepted

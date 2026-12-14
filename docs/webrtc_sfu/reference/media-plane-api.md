@@ -107,7 +107,7 @@ SFU 不另注册录制路由。信令服务对一路上行调用既有的 MP4 �
 | `hook.on_stream_changed` | `POST /hook/on_stream_changed` | 流注册或注销。信令服务据此翻转 `resolved` 并广播 `seat_update` |
 | `hook.on_server_started` | `POST /hook/on_server_started` | 媒体面起来了。信令服务清空全部房间 |
 
-三条 hook 都只接受来自本机的请求（`127.0.0.1`、`::1`），其他来源 403 且状态不动。正文上限 131072 字节，与 `[http] maxReqSize` 同值，超限按无效请求处理（code 0，媒体面不会重试）。取舍见 [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。
+回环（`127.0.0.1`、`::1`）始终放行。`sigConf.ini` 的 `[hook] secret` 留空时，其他来源 403 且状态不动。配上之后，非回环来源要在 URL 上带查询参数 `hook_secret`，值与这把密钥相同；不对或没带仍是 403。正文上限 131072 字节，与 `[http] maxReqSize` 同值，超限按无效请求处理（code 0，媒体面不会重试）。取舍见 [ADR 0013](../../adr/0013-sfu-hook-secret.md)。
 
 `on_sfu_join` 的应答是 JSON，整数 `code`。`0` 放行。非 0 拒绝，`getAnswerSdp` 失败。网络错误、非 200、`code` 不是整数时，按 `hook.retry` 重试，然后拒绝入会。
 

@@ -47,6 +47,7 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 | `signaling.read_timeout_sec` | `75` | 至少 1 秒 |
 | `media.url` | 空。`build.sh` 填 `http://127.0.0.1:<port>` | 绝对的 `http` 或 `https`。主机只能是 IP 或 `localhost` |
 | `media.secret` | 空。`build.sh` 从 `[api] secret` 填入 | 非空 |
+| `hook.secret` | 空。`build.sh` 不填 | 可空。留空则只有回环能调用 hook。配上之后，非回环来源要在三条 hook URL 上带查询参数 `hook_secret`，值与这里相同。回环仍可不带 |
 | `log.level` | `1` | 0 Trace 到 4 Error |
 | `log.dir` | `log/sfu` | 不要和 MediaServer 的 `log/` 混用 |
 | `log.max_day` | `7` | 至少 1 |
@@ -59,14 +60,14 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 
 媒体面实际读的是 `release/<os>/<type>/config.ini`，除非启动时用 `-c` 指到别处。改仓库里的 `conf/config.ini` 之后要重新配置那份运行副本。
 
-样本里 `[hook] enable` 是 `0`，`on_sfu_join`、`on_stream_changed`、`on_server_started` 留空。非会议部署打开 hook 开关时因此不会向本机 8080 发请求。会议部署必须在运行副本里做成下表的必配：`enable=1`，三条 URL 都要写上。主机和端口跟信令的 `http.addr` 走，模板是 `127.0.0.1:8080`。缺一条时入会协议仍能对上，远端窗格或重启后的房间对不上。
+样本里 `[hook] enable` 是 `0`，`on_sfu_join`、`on_stream_changed`、`on_server_started` 留空。非会议部署打开 hook 开关时因此不会向本机 8080 发请求。会议部署必须在运行副本里做成下表的必配：`enable=1`，三条 URL 都要写上。主机和端口跟信令的 `http.addr` 走。同机模板是 `127.0.0.1:8080`，`sigConf.ini` 的 `[hook] secret` 留空。分机时 URL 指向信令主机，并带上 `hook_secret`。缺一条时入会协议仍能对上，远端窗格或重启后的房间对不上。
 
 | 键 | 样本 | 会议里的作用 |
 | --- | --- | --- |
 | `[hook] enable` | `0` | 必改为 `1`。为 `0` 时不发 `on_sfu_join`，入会不做 HTTP 鉴权 |
-| `on_sfu_join` | 空 | 必配 `http://127.0.0.1:8080/hook/on_sfu_join`。入会鉴权 |
-| `on_stream_changed` | 空 | 必配 `http://127.0.0.1:8080/hook/on_stream_changed`。翻转 `resolved`。留空则座位一直 `resolved=false` |
-| `on_server_started` | 空 | 必配 `http://127.0.0.1:8080/hook/on_server_started`。媒体面重启后让信令服务清空房间 |
+| `on_sfu_join` | 空 | 必配 `http://127.0.0.1:8080/hook/on_sfu_join`。分机写成 `http://<信令主机>:8080/hook/on_sfu_join?hook_secret=<与 hook.secret 相同>`。入会鉴权 |
+| `on_stream_changed` | 空 | 必配 `http://127.0.0.1:8080/hook/on_stream_changed`。分机同样加上 `hook_secret`。翻转 `resolved`。留空则座位一直 `resolved=false` |
+| `on_server_started` | 空 | 必配 `http://127.0.0.1:8080/hook/on_server_started`。分机同样加上 `hook_secret`。媒体面重启后让信令服务清空房间 |
 | `[http] maxReqSize` | `131072` | offer 正文的缓冲上限。超过则连接被关掉，没有 HTTP 错误。满员 offer 大约几十 KB，旧的 `40960` 会把 9 人入会掐断。`conf/config.ini:445` |
 | `[api] secret` | 样本里有一把 | `webrtc_sfu_bind`、`startRecord`、`stopRecord` 要它。必须和 `sigConf.ini` 的 `media.secret` 相同 |
 | `[rtc] datachannel_echo` | `1` | `type=sfu` 不读这个开关。会议 DataChannel 走房间中继 |
@@ -76,17 +77,19 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 
 接口字段见 [媒体面接口](../reference/media-plane-api.md)。
 
-## 同机部署是安全前提
+## hook 来源
 
-三个 hook 端点只接受来自本机的请求，其余来源一律 403，且什么都不发生：房间不清空、`resolved` 不翻转、入会闸门不被咨询。hook 正文的上限是 131072 字节，与媒体面 `[http] maxReqSize` 同值，超限的请求同样不改变任何状态。取舍见 [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。
+`[hook] secret` 留空时，三个 hook 只接受本机回环（`127.0.0.1`、`::1`）。其余来源一律 403，且什么都不发生：房间不清空、`resolved` 不翻转、入会闸门不被咨询。同机部署把三条 URL 写成 `127.0.0.1`，密钥留空。
 
-媒体面的 hook 调用不带任何鉴权凭据，同机的 loopback 地址是唯一能把媒体面和网络内其他调用者区分开的判据。因此媒体面与信令服务必须部署在同一台机器上，上表三条 hook URL 写 `127.0.0.1` 不只是模板写法，而是这套鉴权的前提。把其中一边挪到另一台机器的部署不会被支持：hook 一断，入会鉴权、`resolved` 翻转与重启清房同时失效。
+分机部署在 `sigConf.ini` 的 `[hook] secret` 写一把 **Hook secret**，三条 URL 带上同一个查询参数 `hook_secret`。非回环来源必须带对；回环仍可不带，带错也放行。同机若把 URL 写成局域网地址，来源不是回环，同样要带这把密钥。它和 `media.secret`、房间口令、传输 token 都分开。媒体面 hook 失败日志会打出完整 URL，密钥会进那份日志。跨不可信网络时 hook URL 用 https。
+
+hook 正文的上限是 131072 字节，与媒体面 `[http] maxReqSize` 同值，超限的请求同样不改变任何状态。取舍见 [ADR 0013](../../adr/0013-sfu-hook-secret.md)。正文限长仍以 [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md) 为准。
 
 `http.ssl_addr` 打开 HTTPS 时，公网部署必须换上真实的证书与私钥。仓库根目录的 `default.pem` 是公开的演示密钥，直接拿来对外服务等于没有加密。
 
 ## 启动顺序
 
-1. 在运行目录的 `config.ini` 里完成上表的 hook 必配：`[hook] enable=1`，以及 `on_sfu_join`、`on_stream_changed`、`on_server_started` 三条 URL。样本留空，不会代填。同时改好 `sigConf.ini`。
+1. 在运行目录的 `config.ini` 里完成上表的 hook 必配：`[hook] enable=1`，以及 `on_sfu_join`、`on_stream_changed`、`on_server_started` 三条 URL。同机用 `127.0.0.1`，`[hook] secret` 留空。分机则写上 secret，三条 URL 带同一个 `hook_secret`。样本留空，不会代填。同时改好 `sigConf.ini`。
 2. 启动 `MediaServer`。
 3. 启动 `webrtc_sfu`。日志里应有 `signaling started`，以及 `http`、`zlm`、`www`、`max_peers`。
 4. 浏览器打开 `http://<signaling addr>/`。模板是 `http://127.0.0.1:8080/`。

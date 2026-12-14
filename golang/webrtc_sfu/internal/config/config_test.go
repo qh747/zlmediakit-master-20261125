@@ -345,6 +345,51 @@ func TestParseConfigTrimsValueWhitespace(t *testing.T) {
 	}
 }
 
+// TestParseConfigHookSecret：缺节、空白都是未配置，启动照常；写了的值去掉
+// 两侧空白，并且不碰到媒体面的 api secret。
+// TestParseConfigHookSecret: a missing section or a blank value is unset and
+// startup still succeeds. A written value has its surrounding space removed,
+// and the media-plane api secret is left alone.
+func TestParseConfigHookSecret(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := load(t, exe, baseINI(www, "s3cret"), nil)
+	if err != nil {
+		t.Fatalf("parseConfig without [hook]: %v", err)
+	}
+	if cfg.HookSecret != "" {
+		t.Errorf("HookSecret = %q, want empty when the section is missing", cfg.HookSecret)
+	}
+	if cfg.Secret != "s3cret" {
+		t.Errorf("Secret = %q, want the api secret untouched", cfg.Secret)
+	}
+
+	blank := baseINI(www, "s3cret") + "\n[hook]\nsecret=\n"
+	cfg, err = load(t, exe, blank, nil)
+	if err != nil {
+		t.Fatalf("parseConfig with a blank hook secret: %v", err)
+	}
+	if cfg.HookSecret != "" {
+		t.Errorf("HookSecret = %q, want empty when the value is blank", cfg.HookSecret)
+	}
+
+	spaced := baseINI(www, "s3cret") + "\n[hook]\nsecret= hook-s3cret \n"
+	cfg, err = load(t, exe, spaced, nil)
+	if err != nil {
+		t.Fatalf("parseConfig with a padded hook secret: %v", err)
+	}
+	if cfg.HookSecret != "hook-s3cret" {
+		t.Errorf("HookSecret = %q, want the surrounding spaces stripped", cfg.HookSecret)
+	}
+	if cfg.Secret != "s3cret" {
+		t.Errorf("Secret = %q, want the api secret untouched", cfg.Secret)
+	}
+}
+
 func TestParseConfigAcceptsValidHosts(t *testing.T) {
 	exe := t.TempDir()
 	www := filepath.Join(exe, "www")
