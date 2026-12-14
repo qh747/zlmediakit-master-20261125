@@ -4,6 +4,10 @@
 # sigConf.ini 时放上一份。已有的 sigConf.ini 不覆盖 www、url、secret。
 # 旁边的 config.ini 里，三条会议 hook 仍为空的键会被填上；已经写过的键不动。
 # 非回环监听且 hook secret 仍为空时，只补这一把密钥。
+# An existing sigConf.ini keeps www, url, and the api secret.
+# Empty meeting-hook keys in the neighboring config.ini are filled; a key that
+# already has a value is left alone. A non-loopback listen address whose hook
+# secret is still empty gets only that one key filled in.
 #
 # CMake 把 MediaServer 写到 release/${操作系统}/${编译类型}/（见仓库根
 # CMakeLists.txt 的 OUTPUT_DIR）。第一次拷贝时，url 和 secret 从旁边那份

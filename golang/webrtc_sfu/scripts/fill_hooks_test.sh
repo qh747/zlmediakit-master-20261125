@@ -42,6 +42,8 @@ EOF
 }
 
 # 回环监听：三条空 URL 写成 127.0.0.1，不加查询串，enable=1。已有的 on_publish 不动。
+# Loopback listen: three empty URLs become 127.0.0.1 with no query, enable=1.
+# An existing on_publish stays.
 loop=$tmp/loop
 mkdir -p "$loop"
 write_media "$loop"
@@ -57,6 +59,8 @@ sigsecret=$(awk -F= '/^secret=/ { v = substr($0, index($0, "=") + 1) } END { pri
 [ -z "$sigsecret" ] || fail "loopback generated a hook secret"
 
 # 非回环：空 URL 带 hook_secret，sigConf 的空密钥被填上，www 和 api secret 不动。日志不含密钥。
+# Non-loopback: empty URLs carry hook_secret, the empty sigConf secret is filled,
+# www and the api secret stay, and the log does not contain the secret.
 lan=$tmp/lan
 mkdir -p "$lan"
 write_media "$lan"
@@ -84,11 +88,13 @@ www=$(awk -F= '/^www=/ { print substr($0, index($0, "=") + 1) }' "$lan/sigConf.i
 [ "$www" = "/tmp/www" ] || fail "www changed to $www"
 
 # 已经写过的键不动，包括写错的 URL。
+# A key that already has a value stays, including a wrong URL.
 kept=$tmp/kept
 mkdir -p "$kept"
 write_media "$kept"
 printf 'on_sfu_join=必配 http://bad\n' >> "$kept/config.ini"
-# write_media already has an empty on_sfu_join. Replace it.
+# write_media 已经写了一条空的 on_sfu_join，这里换成写错的值。
+# write_media already wrote an empty on_sfu_join; replace it with a wrong value.
 awk 'BEGIN { done = 0 }
     /^on_sfu_join=/ && !done { print "on_sfu_join=必配 http://bad"; done = 1; next }
     { print }
@@ -102,6 +108,7 @@ changed=$(awk -F= '/^on_stream_changed=/ { print substr($0, index($0, "=") + 1) 
 [ "$changed" = "http://127.0.0.1:8080/hook/on_stream_changed" ] || fail "empty sibling not filled: $changed"
 
 # 没有 config.ini：警告，退出码 0。
+# No config.ini: a warning, exit code 0.
 missing=$tmp/missing
 mkdir -p "$missing"
 write_sig "$missing" ":8080"

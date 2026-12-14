@@ -166,7 +166,7 @@ func (s *session) publishStoppedRecording(target string) {
 func (s *server) previewNote(roomID, target string) *recordFileNote {
 	files, err := s.media.ListMP4(roomID, target)
 	if err != nil {
-		logger.Errorf("record list %s target %s: %v", roomID, target, err)
+		logger.Errorf("record list %s target %s: %s", roomID, target, media.RedactQuerySecrets(err.Error()))
 		return nil
 	}
 	if len(files) == 0 {
@@ -176,7 +176,7 @@ func (s *server) previewNote(roomID, target string) *recordFileNote {
 	file := files[len(files)-1]
 	token, err := newRecordToken()
 	if err != nil {
-		logger.Errorf("record token %s target %s: %v", roomID, target, err)
+		logger.Errorf("record token %s target %s: %s", roomID, target, media.RedactQuerySecrets(err.Error()))
 		return nil
 	}
 	s.keepRecord(token, roomID, file.Path)
@@ -278,7 +278,7 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 
 	upstream, err := s.media.Download(path, r.Header.Get("Range"))
 	if err != nil {
-		logger.Errorf("record file %s: %v", token, err)
+		logger.Errorf("record file %s: %s", token, media.RedactQuerySecrets(err.Error()))
 		http.Error(w, "unavailable", http.StatusBadGateway)
 		return
 	}
@@ -296,7 +296,7 @@ func (s *server) handleRecordFile(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(status)
 	if _, err := io.Copy(w, upstream.Body); err != nil {
-		logger.Errorf("record file %s: %v", token, err)
+		logger.Errorf("record file %s: %s", token, media.RedactQuerySecrets(err.Error()))
 	}
 }
 

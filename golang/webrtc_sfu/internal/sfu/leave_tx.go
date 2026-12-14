@@ -3,6 +3,7 @@ package sfu
 import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/layout"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/logger"
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/media"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/room"
 )
 
@@ -88,13 +89,13 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	var note *recordFileNote
 	if ev.StopRecordUserID != "" {
 		if err := s.media.StopRecord(roomID, ev.StopRecordUserID); err != nil {
-			logger.Errorf("leave %s/%s: stopRecord failed (continuing): %v", roomID, userID, err)
+			logger.Errorf("leave %s/%s: stopRecord failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
 		}
 		note = s.previewNote(roomID, ev.StopRecordUserID)
 	}
 	if ev.TransportID != "" {
 		if err := s.media.DeleteTransport(ev.TransportID, ev.Token); err != nil {
-			logger.Errorf("leave %s/%s: delete_webrtc failed (continuing): %v", roomID, userID, err)
+			logger.Errorf("leave %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
 	for _, m := range ev.Members {
@@ -106,7 +107,7 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 		seats := room.BuildSeatTable(layout.Build(ev.MaxPeers, m.Seat), room.OccupantsOf(ev.Seats))
 		err := s.media.Bind(m.TransportID, seats)
 		if err != nil {
-			logger.Errorf("leave %s/%s: rebind for %s failed (continuing): %v", roomID, userID, m.UserID, err)
+			logger.Errorf("leave %s/%s: rebind for %s failed (continuing): %s", roomID, userID, m.UserID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
 	// 只有在媒体面更新完之后：留下的人经 WS 拿到同一张更新后的表，释放的

@@ -156,7 +156,7 @@ func (s *session) failDeposedOffer(neg *media.NegotiateResult, txn string) {
 	logger.Errorf("takeover %s/%s: in-flight offer displaced, rolling back transport %s",
 		s.roomID, s.userID, neg.TransportID)
 	if err := s.srv.media.DeleteTransport(neg.TransportID, neg.Token); err != nil {
-		logger.Errorf("takeover rollback %s/%s: delete_webrtc failed: %v", s.roomID, s.userID, err)
+		logger.Errorf("takeover rollback %s/%s: delete_webrtc failed: %s", s.roomID, s.userID, media.RedactQuerySecrets(err.Error()))
 	}
 	s.sendError(txn, protocol.ErrCodeZLMError, "connection was displaced by a reconnect")
 }
@@ -219,7 +219,7 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 	logger.Errorf("%s failed %s/%s: %v", kind, s.roomID, s.userID, cause)
 	if neg != nil {
 		if err := s.srv.media.DeleteTransport(neg.TransportID, neg.Token); err != nil {
-			logger.Errorf("%s rollback %s/%s: delete_webrtc failed: %v", kind, s.roomID, s.userID, err)
+			logger.Errorf("%s rollback %s/%s: delete_webrtc failed: %s", kind, s.roomID, s.userID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
 	s.mu.Lock()
@@ -269,7 +269,7 @@ func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn str
 	s.mu.Unlock()
 	for _, restore := range restores {
 		if err := s.srv.media.Bind(restore.TransportID, restore.Seats); err != nil {
-			logger.Errorf("%s rollback %s/%s: rebind for %s failed: %v", kind, roomID, userID, restore.UserID, err)
+			logger.Errorf("%s rollback %s/%s: rebind for %s failed: %s", kind, roomID, userID, restore.UserID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
 	// 回到入会前状态：入会被拒，客户端可以在同一条连接上重新入会。新来者
