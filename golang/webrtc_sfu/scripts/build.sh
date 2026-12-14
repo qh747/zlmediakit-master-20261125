@@ -253,11 +253,6 @@ fill_hooks() {
     printf 'hook URLs filled: %s\n' "$media"
 }
 
-if [ "${1:-}" = "--fill-hooks" ]; then
-    fill_hooks "${2:-}"
-    exit 0
-fi
-
 dest=$(out_dir "${1:-}")
 mkdir -p "$dest"
 
