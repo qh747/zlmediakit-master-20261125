@@ -1875,18 +1875,17 @@
     if (became) showToast('你已成为会议主持人');
   }
 
-  /* Host 禁麦的文案。它和其余会中提示共用窗格正上方的一条。关掉这条不会把麦或摄像头打开。 */
-  /* Wording for a Host mute. It shares the one notice above the tiles.
-     Dismissing it does not turn the mic or camera back on. */
+  /* 别人禁麦时给用户看的那一句。关麦、关摄像头，或两样一起，各有一句。 */
+  /* The sentence shown when someone else mutes you. Mic, camera, or both
+     each get their own line. */
   function hostMuteTipTextFor(audio, video) {
     var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
     return 'Host 已禁止你的' + what + '（可自行再打开）';
   }
 
-  /* 恢复提示与禁止提示共用同一条横幅与同一个计时器：一件事占用一个位置，两条横幅
-     交替出现比复用一条更吵。
-     The restore tip shares the banner and the timer with the mute tip: one slot
-     for one matter — two banners alternating would be noisier than reuse. */
+  /* 别人恢复麦或摄像头时给用户看的那一句。关着的那一路才写进句子。 */
+  /* The sentence shown when someone else turns your mic or camera back on.
+     Only the track that was off is named. */
   function hostRestoreTipTextFor(audio, video) {
     var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
     return 'Host 已恢复你的' + what;
@@ -3287,14 +3286,12 @@
     tile.appendChild(mark);
   }
 
-  /* 有一路进行时，别的录制按钮禁用，转让按钮变灰但仍可点（点了只说明原因）。
-     停录后一起恢复。转让在服务端也有同一道互斥。非 Host 的轨保持隐藏。
-     录制标记画在被录的那个人的窗格左上角，文案是「录制中」。 */
+  /* 有一路进行时，别的录制按钮禁用，转让按钮变灰但仍可点。停录后一起恢复。
+     非 Host 的轨保持隐藏。录制标记画在被录的那个人的窗格左上角，文案是「录制中」。 */
   /* While one recording is active, the other record buttons disable and the
-     transfer buttons go grey but stay clickable (a click only explains why).
-     Stopping restores them together. The server keeps the same mutex. A
-     non-Host's rail stays hidden. The recording mark is drawn on the recorded
-     person's tile, top left, and reads 「录制中」. */
+     transfer buttons go grey but stay clickable. Stopping restores them
+     together. A non-Host's rail stays hidden. The recording mark is drawn on
+     the recorded person's tile, top left, and reads 「录制中」. */
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';

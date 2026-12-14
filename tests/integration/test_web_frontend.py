@@ -525,7 +525,7 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
     # error 帧回来后必须回入会屏，而不是停在「正在进入会议…」遮罩后面只剩一条 5 秒的
     # toast。等待从会议屏可见之后才开始，否则「入会屏本来就可见」会让等待立即通过。
     # After the error frame the page must come back to the join screen, not stay
-    # behind the "entering…" overlay with only a 6-second toast. The wait starts
+    # behind the "entering…" overlay with only a 5-second toast. The wait starts
     # only after the meeting screen is up, or "the join screen is already
     # visible" would satisfy it immediately.
     await page.wait_for_selector("#join-screen:not([hidden])", timeout=20000)
