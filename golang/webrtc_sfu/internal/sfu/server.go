@@ -104,9 +104,9 @@ func newServer(cfg config.Config) *server {
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.handleWS)
-	mux.HandleFunc("/hook/on_sfu_join", hookLocalOnly(s.cfg.HookSecret, s.handleHookSfuJoin))
-	mux.HandleFunc("/hook/on_stream_changed", hookLocalOnly(s.cfg.HookSecret, s.handleHookStreamChanged))
-	mux.HandleFunc("/hook/on_server_started", hookLocalOnly(s.cfg.HookSecret, s.handleHookServerStarted))
+	mux.HandleFunc("/hook/on_sfu_join", admitHook(s.cfg.HookSecret, s.handleHookSfuJoin))
+	mux.HandleFunc("/hook/on_stream_changed", admitHook(s.cfg.HookSecret, s.handleHookStreamChanged))
+	mux.HandleFunc("/hook/on_server_started", admitHook(s.cfg.HookSecret, s.handleHookServerStarted))
 	mux.HandleFunc("/hook/", handleHookPlaceholder)
 	mux.HandleFunc("/record/", s.handleRecordFile)
 	mux.Handle("/", noCacheFileServer(http.Dir(s.cfg.WWW)))

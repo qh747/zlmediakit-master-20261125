@@ -46,11 +46,11 @@ type hookEnvelope struct {
 // huge post.
 const hookBodyLimit = 131072
 
-// isLoopbackRemote 判断这次请求是不是从本机发起。来源地址不是
-// 127.0.0.1 或 ::1 就不是本机。
+// isLoopbackRemote 判断这次请求是不是从本机回环发起。判定用
+// ip.IsLoopback：IPv4 的 127.0.0.0/8，以及 ::1。
 //
-// isLoopbackRemote reports whether the request came from this machine: the
-// source address must be 127.0.0.1 or ::1.
+// isLoopbackRemote reports whether the request came from loopback.
+// The check is ip.IsLoopback: 127.0.0.0/8, and ::1.
 func isLoopbackRemote(r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -61,11 +61,11 @@ func isLoopbackRemote(r *http.Request) bool {
 }
 
 // hookSecretMatches 比较配置里的 hook secret 和查询参数解码后的值。长度不同
-// 直接拒绝。长度相同才做常量时间比较，日志也不记录对方送来的值。
+// 直接拒绝。长度相同才做常量时间比较。
 //
 // hookSecretMatches compares the configured hook secret with the decoded query
 // value. A different length is a rejection. Equal lengths are compared in
-// constant time, and the presented value is never logged.
+// constant time.
 func hookSecretMatches(configured, presented string) bool {
 	if len(configured) != len(presented) {
 		return false
@@ -73,19 +73,20 @@ func hookSecretMatches(configured, presented string) bool {
 	return subtle.ConstantTimeCompare([]byte(configured), []byte(presented)) == 1
 }
 
-// hookLocalOnly 给一个 hook 处理器套上来源闸门。回环（127.0.0.1、::1）直接
-// 放行，不看密钥。其他来源只有在 secret 非空、且查询参数 hook_secret 与它
-// 一致时放行。没配密钥，或没带、不对，一律 403，状态一点不动。日志只记路径
-// 和来源，不记查询串。路由表里每条 hook 路由都套它，新加路由也不会漏。
+// admitHook 给一个 hook 处理器套上来源闸门。回环（ip.IsLoopback）直接放行，
+// 不看密钥。其他来源只有在 secret 非空、且查询参数 hook_secret 与它一致时
+// 放行。没配密钥，或没带、不对，一律 403，状态一点不动。日志只记路径和来源，
+// 不记查询串，也不记对方送来的值。路由表里每条 hook 路由都套它，新加路由也
+// 不会漏。
 //
-// hookLocalOnly wraps a hook handler with the source gate. Loopback
-// (127.0.0.1, ::1) is admitted without looking at the secret. Any other source
-// is admitted only when secret is non-empty and the hook_secret query parameter
-// matches it. An unset secret, or a missing or wrong one, is 403 and no state
-// is touched. The log records the path and the source, not the query string.
-// Every hook route in the routing table is wrapped, so a new one cannot be
-// added without the gate.
-func hookLocalOnly(secret string, next http.HandlerFunc) http.HandlerFunc {
+// admitHook wraps a hook handler with the source gate. Loopback (ip.IsLoopback)
+// is admitted without looking at the secret. Any other source is admitted only
+// when secret is non-empty and the hook_secret query parameter matches it. An
+// unset secret, or a missing or wrong one, is 403 and no state is touched. The
+// log records the path and the source, not the query string or the presented
+// value. Every hook route in the routing table is wrapped, so a new one cannot
+// be added without the gate.
+func admitHook(secret string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if isLoopbackRemote(r) {
 			next(w, r)

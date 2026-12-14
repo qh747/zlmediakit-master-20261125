@@ -42,7 +42,7 @@ type Config struct {
 	// Secret 是媒体面 API 的密钥，不允许为空。
 	// Secret is the media plane API secret; must be non-empty.
 	Secret string
-	// HookSecret 是分机调用 hook 的共享密钥。为空时只有回环来源能改房间状态；
+	// HookSecret 是另一台机器调用 hook 的共享密钥。为空时只有回环来源能改房间状态；
 	// 配上之后回环仍可不带，其他来源必须在查询参数 hook_secret 里带上同一个值。
 	// HookSecret is the shared secret a hook caller from another machine presents.
 	// Empty means only a loopback caller may change Room state. Once set, loopback
