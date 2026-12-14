@@ -332,13 +332,15 @@ func (reg *Registry) TransferHost(roomID, callerID, targetID string) (*Snapshot,
 		return nil, err
 	}
 
-	// 录制进行中不允许转主持。一场录制只有 Host 能停：转出去之后原 Host 只是
-	// 普通 Member，可以径直离开，这场录制就没人管了。停录即解锁转让。
+	// 录制进行中不允许转主持。停录和「录制中不能离开」都挂在现任 Host 上：
+	// 转出去之后这两件事变成新 Host 的，原 Host 可以离开。拒绝是为了不在录制
+	// 中途把停录交给另一个人。停录即解锁转让。
 	//
-	// No Host hand-off while a recording is active. Only the Host can stop
-	// one: a former Host is an ordinary Member free to leave, which would
-	// strand the recording with nobody in control. Stopping the recording
-	// unlocks the transfer.
+	// No Host hand-off while a recording is active. Stopping the recording and
+	// the leave block both sit on the current Host: after a hand-off both
+	// belong to the new Host, and the former Host may leave. The refusal keeps
+	// that decision from moving to someone else mid-recording. Stopping the
+	// recording unlocks the transfer.
 	if r.recordingUserID != "" {
 		return nil, &JoinError{Code: protocol.ErrCodeTransferBlocked, Reason: "stop recording before transferring Host"}
 	}

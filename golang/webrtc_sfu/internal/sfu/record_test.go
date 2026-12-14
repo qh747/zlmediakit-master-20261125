@@ -431,16 +431,17 @@ func TestHostLeaveRefusedWhileRecording(t *testing.T) {
 }
 
 func TestTransferHostRefusedWhileRecording(t *testing.T) {
-	// 录制进行中转主持被拒。一场录制只有 Host 能停：转出去之后原 Host 只是
-	// 普通 Member，可以径直离开，这场录制就没人管了。拒绝要带录制互斥的错误码
-	// 和提到录制的文案；谁也看不到房间变化，媒体面不被触碰。停录之后同一笔
-	// 转让必须成功。
-	// A transfer is refused while a recording runs. Only the Host can stop one:
-	// a former Host is an ordinary Member free to leave, which would strand the
-	// recording with nobody in control. The refusal carries the recording-mutex
-	// error code and a reason that names the recording; nobody's view changes
-	// and the media plane is not touched. After the stop, the same transfer
-	// must go through.
+	// 录制进行中转主持被拒。停录和「录制中不能离开」都挂在现任 Host 上：转出去
+	// 之后这两件事变成新 Host 的，原 Host 可以离开。拒绝是为了不在录制中途把
+	// 停录交给另一个人。拒绝要带录制互斥的错误码和提到录制的文案；谁也看不到
+	// 房间变化，媒体面不被触碰。停录之后同一笔转让必须成功。
+	// A transfer is refused while a recording runs. Stopping the recording and
+	// the leave block both sit on the current Host: after a hand-off both
+	// belong to the new Host, and the former Host may leave. The refusal keeps
+	// that decision from moving to someone else mid-recording. It carries the
+	// recording-mutex error code and a reason that names the recording; nobody's
+	// view changes and the media plane is not touched. After the stop, the same
+	// transfer must go through.
 	fake, _, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")

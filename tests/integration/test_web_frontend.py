@@ -740,6 +740,72 @@ async def test_disconnect_during_capture_keeps_the_disconnect_reason(page, stack
     print("ok a disconnect during capture keeps its reason", flush=True)
 
 
+async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
+    """取流还挂着时断线再入会，旧取流兑现不得改写新会话，也不得发出 offer。
+
+    第一次入会停在 getUserMedia。断开回到入会屏后再入会，第二次也停在取流。
+    放行第一次取流时，全局 session 已经是第二次的对象。旧续体若只判空，会把
+    上一场的 pc 写进去并发出 offer。断言协商次数仍是 0、pc 仍空，且第二次取流
+    还挂着时聊天入口已经禁用。
+
+    A disconnect and a new join while capture is pending must ignore the stale
+    capture. The first join parks in getUserMedia. After the drop, a second join
+    parks there too. Releasing the first capture finds the global session already
+    replaced. A null check alone would write the previous pc onto it and send an
+    offer. The negotiation count stays 0, the pc stays empty, and the chat entry
+    is already disabled while the second capture is still pending.
+    """
+    await page.add_init_script("""
+      window.__sfuCaptureResolvers = [];
+      navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
+        window.__sfuCaptureResolvers.push(resolve);
+      });
+    """)
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, "e2e-rejoin-cap", USER_ID + "-rejoin", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => window.__sfuCaptureResolvers.length === 1", timeout=10000)
+    await page.wait_for_function("() => !!window.__sfuTestDropSocket", timeout=10000)
+
+    dropped = await page.evaluate("() => window.__sfuTestDropSocket()")
+    assert dropped, "the socket must still be open when the first capture is pending"
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+    await page.wait_for_function(
+        """() => document.querySelector('#join-status').textContent
+               === '与信令服务的连接已断开'""",
+        timeout=10000)
+
+    await page.fill("#join-token", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => window.__sfuCaptureResolvers.length === 2", timeout=10000)
+
+    chat = await chat_state(page)
+    assert chat["inputDisabled"] is True and chat["sendDisabled"] is True, \
+        "chat must be disabled while the second capture is still pending: %r" % (chat,)
+    assert "通道" in chat["blockedNote"], \
+        "the note must name the channel: %r" % (chat,)
+
+    await page.evaluate("() => window.__sfuCaptureResolvers[0](null)")
+    await page.wait_for_function(
+        """() => window.__sfuNegotiationCount === 0 && !window.__sfuTestPc()
+               && window.__sfuCaptureResolvers.length === 2""",
+        timeout=3000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      negs: window.__sfuNegotiationCount,
+      hasPc: !!window.__sfuTestPc(),
+    })""")
+    assert state["meeting"] is True and state["join"] is False, \
+        "the second join must stay on the meeting screen: %r" % state
+    assert state["negs"] == 0 and state["hasPc"] is False, \
+        "the stale capture must not negotiate or install a pc: %r" % state
+    print("ok a stale capture after rejoin does not touch the new session", flush=True)
+
+
 async def test_disconnect_during_offer_keeps_the_disconnect_reason(page, stack):
     """createOffer 还挂着时套接字断开，随后的拒绝不得把断线原因换成协商失败。
 
@@ -3595,6 +3661,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_error_frame_before_admission_returns_to_join_screen,
                         test_late_capture_after_the_join_screen_is_gone_does_not_throw,
                         test_disconnect_during_capture_keeps_the_disconnect_reason,
+                        test_rejoin_during_capture_ignores_the_stale_capture,
                         test_disconnect_during_offer_keeps_the_disconnect_reason,
                         test_silence_after_open_times_out_on_the_join_screen,
                         test_second_joiner_appears_on_first,

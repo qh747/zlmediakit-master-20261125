@@ -2860,6 +2860,13 @@
   }
 
   async function startMeeting(accept) {
+    /* 记下发起这次入会的会话对象。取流和两次 SDP 等待期间，断线再入会会用新对象
+       覆盖全局 session。只判空会把这一场的 pc 和轨写进下一场。
+       Remember the session object that started this join. A disconnect and a new
+       join during capture or the two SDP waits replace the global session. A
+       null check alone would write this attempt's pc and tracks into the next one. */
+    var mine = session;
+    if (!mine) return;
     var pc = new RTCPeerConnection({ iceServers: accept.ice_servers || [] });
 
     /* negotiated datachannel：id 由双方事先约定，不依赖 DCEP 打开。它同时是 offer 里
@@ -2892,23 +2899,35 @@
        reason above the composer. */
     chatChannel.onclose = function () { setChatChannelOpen(chatChannel, false); };
     chatChannel.onerror = function () { setChatChannelOpen(chatChannel, false); };
-    session.chatChannel = chatChannel;
+    mine.chatChannel = chatChannel;
 
-    var media = await captureLocalMedia();
-    /* 取流要等用户授权，可能停留很久；这段时间里 error 帧或连接断开会走退会，
-       session 已被置空。pc 还没写进 session，退会关不到它，这里补关。再往下写
-       session.localStream 会抛，把真正的失败原因盖成「协商失败：Cannot set properties of null」。
-       Capturing waits on the user's permission and can stay pending a long time; an error
-       frame or a dropped socket can leave the meeting in that window and null the session.
-       The pc is not on the session yet, so departure cannot close it — close it here.
-       Writing session.localStream from here would throw and replace the real reason with
-       "negotiation failed: Cannot set properties of null". */
-    if (!session) {
+    /* 这次入会自己建的 pc 和轨。身份已经换成另一场时，退会关不到它们，这里补关。
+       The pc and tracks this attempt owns. A departure cannot close them once the
+       session has been replaced, so close them here. */
+    function dropThisAttempt(stream) {
       try { pc.close(); } catch (err) {
         /* 已经关掉了。 */
         /* Already closed. */
       }
-      if (media.stream) media.stream.getTracks().forEach(function (t) { t.stop(); });
+      if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    }
+
+    var media;
+    try {
+      media = await captureLocalMedia();
+    } catch (err) {
+      dropThisAttempt(null);
+      throw err;
+    }
+    /* 取流要等用户授权，可能停留很久；这段时间里 error 帧或连接断开会走退会。
+       人可能还停在入会屏（session 为空），也可能已经再次入会（session 是另一个对象）。
+       两种都不能把这一场的 pc 和轨写进去。
+       Capturing waits on the user's permission and can stay pending a long time; an error
+       frame or a dropped socket can leave the meeting in that window. The person may still
+       be on the join screen (session is null) or already in a new join (session is another
+       object). Neither may receive this attempt's pc and tracks. */
+    if (session !== mine) {
+      dropThisAttempt(media && media.stream);
       return;
     }
     if (media.reason) meetingFallback.textContent = media.reason;
@@ -2993,12 +3012,12 @@
     };
 
     var offer = await pc.createOffer();
-    /* 这两次等待期间退会会关掉 pc 并清空 session。承诺若仍兑现，不能继续发 offer。
-       A departure during these two waits closes the pc and clears the session.
-       A promise that still fulfills must not go on to send the offer. */
-    if (!session) return;
+    /* 这两次等待期间退会会关掉 pc。人可能再次入会。承诺若仍兑现，不能往新会话上发 offer。
+       A departure during these two waits closes the pc. The person may join again.
+       A promise that still fulfills must not send the offer on the new session. */
+    if (session !== mine) return;
     await pc.setLocalDescription(offer);
-    if (!session) return;
+    if (session !== mine) return;
     window.__sfuNegotiationCount += 1;
     window.__sfuTrackInfo.offerMids = accept.layout.mids.map(function (m) { return m.mid; });
 
@@ -3011,7 +3030,7 @@
     /* A host_mute that arrived while media was being captured is overwritten
        when micOn is set from the new tracks. Re-apply it here so joining does
        not clear Host-muted. */
-    if (session && (session.hostMutedAudio || session.hostMutedVideo)) {
+    if (session === mine && (session.hostMutedAudio || session.hostMutedVideo)) {
       if (session.hostMutedAudio) {
         session.micOn = false;
         if (session.audioTrack) session.audioTrack.enabled = false;
@@ -4575,17 +4594,19 @@
       if (!session) return;
       /* 收到 join_accept 之后（admitted）的断开都要把人送回入会屏并说明原因，否则用户
          会盯着一屏黑。取流还在等授权时 joined 仍是假的，不能拿它当门槛。startMeeting
-         在取流和两次 SDP 等待之后看见 session 已空就停。offer 那处 catch 不再写
-         「协商失败」，answer 那处不再写「应用协商结果失败」；session 已空时两处都
-         直接返回。join_accept 之前这里不退会。onerror 若已经写了「信令连接出错，请重试」
+         在取流和两次 SDP 等待之后看见 session 已空、或已经换成另一次入会，就停。
+         offer 那处 catch 不再写「协商失败」，answer 那处不再写「应用协商结果失败」；
+         session 已空或已经换成另一次入会时两处都直接返回。join_accept 之前这里不退会。
+         onerror 若已经写了「信令连接出错，请重试」
          就留着。函数开头拆掉闹钟，所以这次断开不会再冒出超时。超时有两段，各
          CONNECT_TIMEOUT_MS：套接字一直没打开一段，打开之后等不到 join_accept 再一段。
          A disconnect after join_accept (admitted) returns to the join screen with a reason,
          or the user stares at a black screen. joined is still false while capture waits on
          permission, so it cannot be the gate. startMeeting stops when it sees the session
-         gone after capture and after the two SDP waits. The offer catch no longer writes
-         "negotiation failed", and the answer catch no longer writes "failed to apply the
-         negotiation"; both return when the session is already gone. Before join_accept this
+         gone, or replaced by a later join, after capture and after the two SDP waits. The
+         offer catch no longer writes "negotiation failed", and the answer catch no longer
+         writes "failed to apply the negotiation"; both return when the session is already
+         gone or is a later join. Before join_accept this
          handler does not leave. If onerror already wrote "signaling connection error, retry",
          that text stays. The cancel at the top drops the timer, so this close does not also
          surface as a timeout. The timeout has two phases of CONNECT_TIMEOUT_MS: one while
@@ -4623,6 +4644,10 @@
            unread prefix behind. */
         chatState = SfuChat.initialState();
         document.title = SfuChat.titleFor(chatState, msg.room_id);
+        /* 取流还要很久。通道要等协商完才开，这段时间输入必须已经禁用。
+           Capture still takes a while. The channel opens only after negotiation, and the
+           composer must already be disabled for that whole wait. */
+        applyChatAvailability();
         /* 保活从这里开始：服务端只回 pong，从不主动 ping。 */
         /* Keepalive starts here: the server only answers pong, never originates ping. */
         session.pingTimer = setInterval(function () {
@@ -4630,13 +4655,15 @@
             session.ws.send(JSON.stringify({ method: 'ping' }));
           }
         }, PING_INTERVAL_MS);
+        var mine = session;
         startMeeting(msg).catch(function (err) {
-          /* 退会已经发生过：session 空了，真实原因在状态行上。再退一次会用
-             「协商失败」把它盖掉。session 还在，才是这次协商自己失败。
-             Departure already happened: the session is gone and the real reason is on the
-             status line. Leaving again would replace it with "negotiation failed". Only a
-             still-present session is this negotiation failing on its own. */
-          if (!session) return;
+          /* 退会已经发生过：session 空了，或已经换成另一次入会。真实原因在状态行上。
+             再退一次会拆掉新会话，或用「协商失败」盖掉原因。仍是这一场，才是这次协商自己失败。
+             Departure already happened: the session is gone, or it is a later join. The real
+             reason is on the status line. Leaving again would tear down the new session, or
+             replace the reason with "negotiation failed". Only this same session is this
+             negotiation failing on its own. */
+          if (session !== mine) return;
           leaveMeeting('协商失败：' + err.message);
         });
         break;
@@ -4650,15 +4677,19 @@
         break;
 
       case 'answer': {
+        var mine = session;
+        var answerPc = session.pc;
+        if (!answerPc) break;
         var desc = { type: 'answer', sdp: msg.sdp };
-        session.pc.setRemoteDescription(desc).then(function () {
-          if (!session) return;
+        answerPc.setRemoteDescription(desc).then(function () {
+          if (session !== mine || session.pc !== answerPc) return;
           session.negotiated = true;
         }).catch(function (err) {
-          /* 与 startMeeting 的 catch 同一条：session 已经没了就别再用失败文案盖掉状态行。
-             Same as the startMeeting catch: if the session is already gone, do not overwrite
-             the status line with a failure message. */
-          if (!session) return;
+          /* 与 startMeeting 的 catch 同一条：session 已经没了，或已经换成另一次入会，
+             就别再退会，也别把失败文案盖到新会话上。
+             Same as the startMeeting catch: if the session is already gone, or it is a
+             later join, do not leave and do not paint the failure onto the new session. */
+          if (session !== mine) return;
           leaveMeeting('应用协商结果失败：' + err.message);
         });
         break;

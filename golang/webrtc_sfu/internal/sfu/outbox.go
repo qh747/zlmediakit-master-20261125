@@ -103,11 +103,11 @@ func (o *outbox) len() int {
 	return len(o.items)
 }
 
-// setLimit 调低队列上界，让测试不必真的造 outboxLimit 帧。调用方持有
-// outbox 自己的锁，与并发 push 安全。
-// setLimit lowers the queue bound, so a test can exercise overflow without
-// producing outboxLimit frames. Called under the outbox's own lock, so it is
-// safe against a concurrent push.
+// setLimit 调低队列上界，让测试不必真的造 outboxLimit 帧。setLimit
+// 自己取 outbox 的锁，与并发 push 互斥。调用方不得持有 o.mu：这把锁不可重入。
+// setLimit lowers the queue bound so a test can exercise overflow without
+// producing outboxLimit frames. setLimit takes the outbox lock itself and
+// excludes a concurrent push. The caller must not hold o.mu: the mutex is not reentrant.
 func (o *outbox) setLimit(n int) {
 	if n < 1 {
 		return

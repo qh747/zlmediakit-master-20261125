@@ -344,7 +344,7 @@ void WebRtcSfuTransport::OnSctpAssociationMessageReceived(
 
         NOTICE_EMIT(BroadcastRtcSctpReceivedArgs, Broadcast::kBroadcastRtcSctpReceived, *this, streamId, ppid, msg, len);
     } catch (std::exception &ex) {
-        WarnL << "datachannel from " << _media_info.shortUrl() << ex.what();
+        WarnL << "datachannel from " << _media_info.shortUrl() << ": " << ex.what();
     }
 }
 #endif // ENABLE_SCTP

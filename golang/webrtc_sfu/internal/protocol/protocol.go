@@ -124,14 +124,15 @@ const (
 	// ErrCodeLeaveBlocked rejects an explicit leave from the Host while a
 	// recording is active. Disconnect still leaves.
 	ErrCodeLeaveBlocked = "LEAVE_BLOCKED"
-	// ErrCodeTransferBlocked 拒绝录制进行中的转主持。一场录制只有 Host 能停：
-	// 转出去之后原 Host 只是普通 Member，可以径直离开，这场录制就没人管了。
-	// 停录之后转让恢复。
+	// ErrCodeTransferBlocked 拒绝录制进行中的转主持。停录和「录制中不能离开」
+	// 都挂在现任 Host 上：转出去之后这两件事变成新 Host 的，原 Host 可以离开。
+	// 拒绝是为了不在录制中途把停录交给另一个人。停录之后转让恢复。
 	//
 	// ErrCodeTransferBlocked refuses a Host hand-off while a recording is
-	// active. Only the Host can stop one: a former Host is an ordinary Member
-	// free to leave, which would strand the recording with nobody in control.
-	// Stopping the recording lifts the refusal.
+	// active. Stopping the recording and the leave block both sit on the
+	// current Host: after a hand-off both belong to the new Host, and the
+	// former Host may leave. The refusal keeps that decision from moving to
+	// someone else mid-recording. Stopping the recording lifts the refusal.
 	ErrCodeTransferBlocked = "TRANSFER_BLOCKED"
 	// ErrCodeServerRestarted 由服务端主动发出，不回应任何客户端请求：媒体面
 	// 重启清掉了所有房间，这条连接入会的房间连同传输一起没了。这帧 error
