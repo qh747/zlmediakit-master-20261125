@@ -478,9 +478,9 @@ async def test_no_media_permission_still_joins(page, stack):
             (text.textContent.indexOf('只听') !== -1 || text.textContent.indexOf('不可用') !== -1);
         }""",
         timeout=10000)
-    fallback = await page.text_content("#meeting-toast-text")
-    assert "只听" in fallback or "不可用" in fallback, \
-        "expected a listen-only notice, got %r" % fallback
+    notice = await page.text_content("#meeting-toast-text")
+    assert "只听" in notice or "不可用" in notice, \
+        "expected a listen-only notice, got %r" % notice
     assert await page.query_selector("#meeting-fallback") is None, \
         "the top bar must not keep a listen-only badge"
     print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
