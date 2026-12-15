@@ -10,6 +10,8 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
+// methodHostUnmute 是协作恢复的线上方法名。它与 host_mute 镜像：同一套校验、
+// 同样的单收件人转发、不留任何状态。
 // methodHostUnmute is the wire name of a collaborative restore. It mirrors
 // host_mute: same validation, same single-recipient relay, no stored state.
 const methodHostUnmute = "host_unmute"
@@ -39,6 +41,8 @@ func readHostUnmuteError(t *testing.T, conn *websocket.Conn, txn, target string,
 	return em
 }
 
+// requireHostUnmute 断言 raw 是目标会话必须看到的那次恢复：同一方法、目标
+// user_id，且轨道恰是 Host 点名的那些，否则测试失败。
 // requireHostUnmute fails unless raw is the restore the target session must
 // see: the same method, the target user_id, and exactly the tracks the Host
 // named.

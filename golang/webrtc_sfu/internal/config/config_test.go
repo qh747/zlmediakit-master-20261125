@@ -55,6 +55,8 @@ func writeCert(t *testing.T, path string) {
 	writeFile(t, path, buf.String())
 }
 
+// baseINI 是一份合法配置。www 与 pem 写绝对路径，测试不依赖可执行文件住在
+// 哪里。HTTPS 默认关闭，要用时由具体用例打开。
 // baseINI is a legal file. www and pem are absolute so the test does not
 // depend on where the executable lives. HTTPS is off unless a case turns it on.
 func baseINI(www, secret string) string {
@@ -112,6 +114,7 @@ func TestParseConfigFile(t *testing.T) {
 	if cfg.WWW != www {
 		t.Errorf("WWW = %q, want %q", cfg.WWW, www)
 	}
+	// 相对的日志目录按可执行文件所在目录解析。
 	// A relative log dir is resolved against the executable directory.
 	if cfg.Log.Dir != filepath.Join(exe, "log", "sfu") {
 		t.Errorf("log dir = %q, want it under the executable directory", cfg.Log.Dir)
@@ -293,6 +296,8 @@ func TestParseConfigRejects(t *testing.T) {
 	}
 }
 
+// TestParseConfigIgnoresLegacyRoomPassword：room_password 过去用来拦入会、拒
+// 短于 4 的值。它现在不再被读取，遗留的短值或带标点的值都不得让启动失败。
 // TestParseConfigIgnoresLegacyRoomPassword: room_password used to gate joins
 // and reject values shorter than 4. It is no longer read, so a short or
 // punctuated leftover must not fail startup.
@@ -309,6 +314,79 @@ func TestParseConfigIgnoresLegacyRoomPassword(t *testing.T) {
 				t.Fatalf("parseConfig(room_password=%s): %v", pw, err)
 			}
 		})
+	}
+}
+
+// TestParseConfigTrimsValueWhitespace：手改 ini 常见的形状是值带尾随空格或
+// 两侧空白。「max_peers=9 」要能照常解析成 9，secret 两侧的空白也不能混进
+// 配置里去。
+// TestParseConfigTrimsValueWhitespace: the shape a hand-edited ini commonly
+// carries is a value with trailing or surrounding whitespace. A
+// "max_peers=9 " must still parse as 9, and spaces around the secret must
+// not end up in it.
+func TestParseConfigTrimsValueWhitespace(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := baseINI(www, "s3cret")
+	body = strings.Replace(body, "max_peers=3\n", "max_peers=3 \n", 1)
+	body = strings.Replace(body, "secret=s3cret\n", "secret= s3cret \n", 1)
+	cfg, err := load(t, exe, body, nil)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if cfg.MaxPeers != 3 {
+		t.Errorf("MaxPeers = %d, want 3 with the trailing space ignored", cfg.MaxPeers)
+	}
+	if cfg.Secret != "s3cret" {
+		t.Errorf("Secret = %q, want the surrounding spaces stripped", cfg.Secret)
+	}
+}
+
+// TestParseConfigHookSecret：缺节、空白都是未配置，启动照常；写了的值去掉
+// 两侧空白，并且不碰到媒体面的 api secret。
+// TestParseConfigHookSecret: a missing section or a blank value is unset and
+// startup still succeeds. A written value has its surrounding space removed,
+// and the media-plane api secret is left alone.
+func TestParseConfigHookSecret(t *testing.T) {
+	exe := t.TempDir()
+	www := filepath.Join(exe, "www")
+	if err := os.Mkdir(www, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := load(t, exe, baseINI(www, "s3cret"), nil)
+	if err != nil {
+		t.Fatalf("parseConfig without [hook]: %v", err)
+	}
+	if cfg.HookSecret != "" {
+		t.Errorf("HookSecret = %q, want empty when the section is missing", cfg.HookSecret)
+	}
+	if cfg.Secret != "s3cret" {
+		t.Errorf("Secret = %q, want the api secret untouched", cfg.Secret)
+	}
+
+	blank := baseINI(www, "s3cret") + "\n[hook]\nsecret=\n"
+	cfg, err = load(t, exe, blank, nil)
+	if err != nil {
+		t.Fatalf("parseConfig with a blank hook secret: %v", err)
+	}
+	if cfg.HookSecret != "" {
+		t.Errorf("HookSecret = %q, want empty when the value is blank", cfg.HookSecret)
+	}
+
+	spaced := baseINI(www, "s3cret") + "\n[hook]\nsecret= hook-s3cret \n"
+	cfg, err = load(t, exe, spaced, nil)
+	if err != nil {
+		t.Fatalf("parseConfig with a padded hook secret: %v", err)
+	}
+	if cfg.HookSecret != "hook-s3cret" {
+		t.Errorf("HookSecret = %q, want the surrounding spaces stripped", cfg.HookSecret)
+	}
+	if cfg.Secret != "s3cret" {
+		t.Errorf("Secret = %q, want the api secret untouched", cfg.Secret)
 	}
 }
 

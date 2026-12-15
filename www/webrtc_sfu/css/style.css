@@ -1,5 +1,8 @@
 /* webrtc_sfu 会议前端。视觉取自 layout-b 原型的变体 B：logo 在左、标题居中、
-   底栏悬浮。原型是凭据，这里是产品代码。 */
+   底栏悬浮。原型是凭据，这里是产品代码。
+   The webrtc_sfu meeting front end. The look follows variant B of the layout-b
+   prototype: logo on the left, centred title, floating bottom bar. The prototype
+   was evidence; this is the product code. */
 
 /* 仅暗色主题。明暗切换已去掉。
    Dark theme only. The light/dark toggle is gone. */
@@ -22,7 +25,10 @@ html[data-theme="dark"], html {
   --shadow: 0 16px 40px rgba(0, 0, 0, .45);
 }
 
-/* The height chain matters. The prototype's C variant collapsed to 0 height because
+/* 高度链条不能断。原型的 C 变体塌成 0 高，原因就是 #root 用了 auto。html 到网格之间
+   的每一层都要给足显式高度或 flex:1 + min-height:0，
+   grid-template-rows: repeat(n, 1fr) 才有一个算得出数的父级。
+   The height chain matters. The prototype's C variant collapsed to 0 height because
    #root was auto. Every level between html and the grid gets an explicit height or
    flex:1 + min-height:0, so grid-template-rows: repeat(n, 1fr) has a resolved parent. */
 html, body, #root { height: 100%; }
@@ -130,13 +136,16 @@ h1, p { margin: 0; }
   box-shadow: 0 0 0 3px rgba(91, 157, 255, .15);
 }
 
-/* aria-invalid is the single source of truth for the red border; the error text is
+/* 红框只认 aria-invalid 这一个事实来源；错误文案在 client.js 里由同一条判定驱动，
+   所以两边不会各说各话。
+   aria-invalid is the single source of truth for the red border; the error text is
    driven from the same rule in client.js, so the two cannot disagree. */
 .field input[aria-invalid="true"] { border-color: #e0574b; }
 
 .field-err { font-size: 11.5px; color: #ff9c92; min-height: 15px; }
 
-/* Password stays hidden until the eye in this field is pressed. The submit
+/* 口令默认藏起来，点了这个框里的眼睛才显示；下面的提交按钮不受影响。
+   Password stays hidden until the eye in this field is pressed. The submit
    button below is unchanged. */
 .token-field { position: relative; }
 .token-field input { width: 100%; padding-right: 42px; }
@@ -182,7 +191,10 @@ h1, p { margin: 0; }
 
 /* ---------------- 会议屏 ---------------- */
 
-/* The whole chain below hangs off a resolved height: .meeting-screen is 100% of
+/* 下面整条链都挂在一个算得出数的高度上：.meeting-screen 是 #root 的 100%，
+   .meeting-stage 用 flex:1 + min-height:0 吃掉剩余，到 .grid 这一行高才能是
+   真实像素数的份数。
+   The whole chain below hangs off a resolved height: .meeting-screen is 100% of
    #root, .meeting-stage takes the leftover with flex:1 + min-height:0, and only then
    can .grid's rows be fractions of a real number of pixels. */
 .meeting-screen {
@@ -248,57 +260,6 @@ h1, p { margin: 0; }
   z-index: 1;
 }
 
-/* Host-muted 提示在标题下面，不占底部 toast 的位置。颜色跟 .meeting-toast 同一套，
-   可以关掉，几秒后也会消失；麦和摄像头不跟着消失。 */
-/* The Host-muted tip sits under the title, not in the bottom toast slot. The
-   colours match .meeting-toast. It closes or fades after a few seconds; the
-   mic and camera do not. */
-.host-mute-tip {
-  flex: none;
-  align-self: center;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 8px 16px 0;
-  max-width: min(560px, calc(100% - 32px));
-  padding: 9px 10px 9px 16px;
-  border-radius: 10px;
-  background: rgba(20, 25, 35, .96);
-  border: 1px solid rgba(230, 178, 60, .38);
-  color: #f0d79a;
-  font-size: 12.5px;
-  box-shadow: var(--shadow);
-}
-
-.host-mute-tip-text { flex: 1; min-width: 0; }
-
-.host-mute-tip-close {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  color: var(--muted);
-  flex: none;
-}
-
-.host-mute-tip-close:hover { background: var(--btn-hover); color: var(--text); }
-
-.meeting-brand { font-weight: 600; letter-spacing: .3px; }
-
-.meeting-room { display: flex; flex-direction: column; line-height: 1.25; }
-.meeting-room small { color: #7d8aa3; font-size: 11.5px; }
-
-.meeting-spacer { flex: 1; }
-
-.meeting-actions { display: flex; align-items: center; gap: 8px; }
-
-.meeting-fallback {
-  font-size: 11.5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: rgba(230, 178, 60, .16);
-  color: #e6b23c;
-}
-
 /* 视图切换（网格 / 演讲）。它显示的是「谁被钉住了」这一个状态，所以按下态跟着
    pin 走，不另存一份。
    The view switch (grid / speaker). It shows the one state that is "who is pinned", so the
@@ -360,7 +321,8 @@ html[data-labels="off"] .menu-btn { width: auto; padding: 0 8px; }
 /* The rail buttons' text follows the same toggle (ticket 08): with the text hidden
    the button shrinks to an icon capsule; title/aria-label keep the full words (see
    setRailButtonContent), so the screen reader loses nothing. */
-html[data-labels="off"] .tile-rail .rail-text { display: none; }
+html[data-labels="off"] .tile-rail .rail-text,
+html[data-labels="off"] .badge-text { display: none; }
 html[data-labels="off"] .tile-transfer,
 html[data-labels="off"] .tile-record,
 html[data-labels="off"] .tile-mute { padding: 0 8px; }
@@ -377,7 +339,6 @@ html[data-labels="on"] .icon-eye-off { display: none; }
    Off is the user turning the mic or camera off: the icon itself is red. On, the icon
    itself is green. The plate stays neutral. No device uses :disabled below and stays
    uncoloured. */
-.meeting-btn.on .icon { color: var(--off); }
 
 /* 没有对应设备时禁用，但不要变成看不出文字的一团灰：用户需要知道「这里有一个控件，
    只是我没有麦克风」。
@@ -396,13 +357,22 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   color: #93a2b9;
 }
 
-.meeting-field-label { white-space: nowrap; }
-
+/* 设备与档位下拉不直接显示，藏在 1px 里：旁边的按钮把选项渲染成可点菜单，select
+   存选项与当前值。这里的样式声明都在生效。
+   The device and tier selects are never shown directly; they are tucked into 1px:
+   the button beside each renders the options as a clickable menu, while the select
+   keeps the options and the current value. The styling declarations here are all
+   in effect. */
 .meeting-select {
-  height: 34px;
-  padding: 0 9px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, .1);
   background: rgba(255, 255, 255, .06);
   color: #dde5f2;
   font: inherit;
@@ -414,11 +384,9 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .meeting-select:focus { border-color: #5b9dff; }
 .meeting-select:disabled { opacity: .5; cursor: not-allowed; }
 
-/* 会中提示条。浮在窗格区上而不是挤进顶栏：顶栏在 9 人房里已经很挤。绝对定位，
-   参照系是窗格区，所以它不会跑到侧栏底下。
-   The in-meeting notice floats over the tile area rather than squeezing into the top bar,
-   which is already crowded in a 9-seat room. It is absolutely positioned against the tile
-   area, so it does not end up underneath the column. */
+/* 入会遮罩盖住窗格区，直到第一次排版。绝对定位，不占高度。 */
+/* The joining overlay covers the tile area until the first layout. Absolutely
+   positioned, so it takes no height. */
 .meeting-joining {
   position: absolute;
   inset: 0;
@@ -433,14 +401,20 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   background: var(--bg);
 }
 
+/* 会中提示浮在窗格区顶部正中，盖在画面上，不把窗格往下挤。关闭按钮在右侧。 */
+/* The in-meeting notice floats at the top centre of the tile area, over the
+   picture, so it does not push the tiles down. The close button is on the right. */
 .meeting-toast {
   position: absolute;
   left: 50%;
-  bottom: 78px;
+  top: 12px;
   z-index: 35;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
   max-width: min(560px, calc(100% - 40px));
-  padding: 9px 16px;
+  padding: 9px 10px 9px 16px;
   border-radius: 10px;
   background: rgba(20, 25, 35, .96);
   border: 1px solid rgba(230, 178, 60, .38);
@@ -449,20 +423,32 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   box-shadow: 0 12px 34px rgba(0, 0, 0, .5);
 }
 
-/* 录制进行中的胶囊，浮在画布上，不占窗格的格子。主题色，不另起一套。 */
-/* Recording-in-progress capsule. It floats on the canvas and does not take a
-   grid cell. Theme colours only. */
-.recording-capsule {
+.meeting-toast-text { flex: 1; min-width: 0; }
+
+.meeting-toast-close,
+#meeting-toast-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--muted);
+  flex: none;
+}
+
+#meeting-toast-close:hover { background: var(--btn-hover); color: var(--text); }
+
+/* 录制标记贴在被录窗格的左上角。红点是关掉文字后留下的图标。 */
+/* The recording mark sits at the top left of the recorded tile. The red dot
+   is the icon that remains when words are hidden. */
+.tile-recording {
   position: absolute;
-  top: 12px;
-  left: 50%;
-  z-index: 6;
-  transform: translateX(-50%);
+  top: 8px;
+  left: 8px;
+  z-index: 4;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin: 0;
-  padding: 4px 12px 4px 8px;
+  padding: 4px 10px 4px 8px;
   border-radius: 999px;
   background: var(--bar);
   border: 1px solid var(--line);
@@ -471,7 +457,7 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   pointer-events: none;
 }
 
-.recording-capsule[hidden] { display: none; }
+html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 .recording-dot {
   width: 8px;
@@ -505,7 +491,11 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 /* 网格。列数与行数由 JS 按容器尺寸算好后写进 grid-template-columns / rows，
-   所以这里只负责「照着排」：每格 16:9，高度由宽度推出来，行高因此是 auto。 */
+   所以这里只负责「照着排」：每格 16:9，高度由宽度推出来，行高因此是 auto。
+   The grid. JS works out the column and row counts from the container size and writes
+   them into grid-template-columns / rows, so all this rule does is lay tiles out as
+   told: each tile is 16:9, its height follows its width, and the row height is auto
+   for exactly that reason. */
 .grid {
   flex: 1;
   min-height: 0;
@@ -513,7 +503,12 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   gap: var(--sfu-tile-gap, 12px);
   /* 列轨是「minmax(0, tileWidth px)」：letterbox 时两侧有留白，水平居中；
      垂直 safe center：放得下就居中，真溢出来时顶对齐，避免把第一行顶出视口。
-     overflow-y 只作亚像素兜底；几何本身应当装进容器。 */
+     overflow-y 只作亚像素兜底；几何本身应当装进容器。
+     The column tracks are minmax(0, tileWidth px): when the tiles letterbox there is
+     slack on the sides, so they centre horizontally; vertically, safe center — centred
+     when it fits, top-aligned only on a true overflow, so the first row is never
+     pushed out of view. overflow-y is a subpixel fallback only; the geometry itself
+     should fit the container. */
   justify-content: center;
   align-content: safe center;
   overflow-y: auto;
@@ -521,10 +516,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 /* 窗格保持 16:9，画面不被裁切。比例与间隙都从 JS 写进来的自定义属性读；这里的兜底
-   默认值是第二份拷贝，由 tests/js/layout.test.js 的一条断言钉住两边一致。
+   默认值是第二份拷贝，由一条单测断言钉住两边一致。
    The tiles keep 16:9 so the picture is not cropped. The ratio and the gap are read from
    the custom properties the renderer writes; the fallback defaults here are the second
-   copy, and a unit test in tests/js/layout.test.js pins the two sides together. */
+   copy, and a unit-test assertion pins the two sides together. */
 .grid > .tile,
 .strip > .tile {
   aspect-ratio: var(--sfu-tile-aspect, 16 / 9);
@@ -550,7 +545,9 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   display: flex;
 }
 
-/* 大窗里的窗格撑满。它是 .tile，所以圆角与占位样式直接复用。 */
+/* 大窗里的窗格撑满。它是 .tile，所以圆角与占位样式直接复用。
+   The tile inside the big window fills it. Being a .tile, it reuses the rounding and
+   the placeholder styles as they are. */
 .stage > .tile {
   flex: 1;
   min-height: 0;
@@ -608,7 +605,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .tile-pin.on { background: var(--accent); }
 
 /* 控件坞。**绝对定位而不是 fixed**：参照系是窗格区，于是它居中于窗格区而不是整个
-   视口——侧栏占了 320px 之后，按视口居中会偏到侧栏底下。 */
+   视口——侧栏占了 320px 之后，按视口居中会偏到侧栏底下。
+   The control dock. **Absolutely positioned, not fixed**: the containing block is the
+   tile area, so the dock centres on the tile area rather than the viewport — with the
+   column holding 320px, centring on the viewport would land under the column. */
 .meeting-dock {
   position: absolute;
   left: 50%;
@@ -629,16 +629,6 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 }
 
 .meeting-field { position: relative; }
-.meeting-select {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  border: 0;
-}
 
 .menu-pop {
   position: fixed;
@@ -684,10 +674,15 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .strip > .tile .tile-hint { display: none; }
 .strip > .tile .tile-meta { bottom: 5px; left: 6px; right: 6px; font-size: 11px; }
 
+/* 胶片条里图钉挪到左上：右上角是质量点的位置，26px 的图钉会盖住 8px 的质量点，
+   连接质量就看不见了。
+   In the strip the pin moves to the top-left: the top-right corner belongs to the
+   quality dot, and a 26px pin would cover the 8px dot entirely, hiding the
+   connection quality. */
+.strip .tile-pin { left: 8px; right: auto; }
+
 /* 网格/主舞台里的窗格可点：pin 的入口。给一个可点的视觉提示，否则用户不知道能点。
    Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
-   or nobody discovers it. */
-/* Grid and stage tiles are clickable — the way into pinning. A hover affordance is needed
    or nobody discovers it. */
 .grid > .tile,
 .stage > .tile,
@@ -701,13 +696,22 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 
 /* ---------------- 右侧常驻栏 ---------------- */
 
-/* 侧栏。默认 320px，常驻在窗格区右边；左缘有拖条可加宽（>900px 时），拖后的宽度记在
-   localStorage，320px 退化为「没有存储值时的默认」。这是对票 11 / ADR 0007「永远占
-   320px」取舍的修订，理由与边界记在 ADR 0009。
-   The column. 320px by default, docked to the right of the tile area; its left edge has a
-   resize handle (above 900px) and a dragged width is remembered in localStorage, so 320px is
-   demoted to "the default when nothing is stored". This revises the "always 320px" trade-off
-   of ticket 11 / ADR 0007; the reasoning and bounds live in ADR 0009. */
+/* 侧栏。常驻在窗格区右边而不是做成用时才出的浮层：会议里「房间里还有谁、谁在说话」
+   要一直看得见，浮层省回的那条宽度换不来这个，于是窗格区永久让出 320px 这一份，
+   窄到 900px 以下收成抽屉兜底。宽度从 320px 起步但不写死：实际用下来，长名字与长
+   消息常让人想临时换宽度，而列数本来就按容器宽自适应，拖宽后每格变小随拖随调，
+   不必替用户定死；拖到的宽度记进 localStorage，320px 退化为「没有存储值时的默认」，
+   夹取边界与抽屉态不拖都在 JS 里。
+   The column. Docked to the right of the tile area rather than made an on-demand overlay:
+   in a meeting "who else is in the room, who is talking" has to stay visible, and the
+   width an overlay would hand back does not buy that, so the tile area gives up its 320px
+   share for good, collapsing into a drawer below 900px as the fallback. The width starts
+   at 320px but is not set in stone: in practice long names and long messages keep asking
+   for a different width, and since the column count already follows the container width,
+   the smaller tiles after a drag correct themselves as you drag — no need to pick for the
+   user. The dragged width is remembered in localStorage, 320px is demoted to "the default
+   when nothing is stored", and the clamping bounds and the no-drag drawer state live in
+   the JS. */
 .sidebar {
   flex: 0 0 320px;
   width: 320px;
@@ -1047,6 +1051,19 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 .chat-msg.self { align-self: flex-end; align-items: flex-end; }
 .chat-msg.self .chat-msg-body { background: #2b4a80; color: #eaf1ff; }
 
+/* 聊天里的链接跟主题走：颜色用强调色而不是浏览器默认的蓝，悬停时提亮成正文色。
+   点击是复制到剪贴板，不导航，所以不需要 visited 之类的假状态。
+   Chat links follow the theme: the accent colour instead of the browser's default blue, and
+   the text colour on hover. The click copies to the clipboard rather than navigating, so no
+   pseudo-state such as :visited applies. */
+.chat-link {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.chat-link:hover { color: var(--text); }
+
 .chat-composer {
   flex: 0 0 auto;
   padding: 12px;
@@ -1164,23 +1181,20 @@ html[data-labels="on"] .icon-eye-off { display: none; }
 
 /* ---------------- 设备选择 ---------------- */
 
-/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CS S 里顶栏已经是 flex，
-   这里只保证 select 不会被压成 0 宽。 */
-/* The top bar shrinks by priority when space runs out: resolution and devices on the right, the
-   room name on the left. The top bar is already flex; this only keeps a select from collapsing
-   to zero width. */
+/* 顶栏放不下时按重要性收缩：分辨率与设备靠右，房间名靠左。CSS 里顶栏已经是 flex。
+   The top bar shrinks by priority when space runs out: resolution and devices on the
+   right, the room name on the left. The top bar is already flex. */
 .meeting-field[hidden] { display: none; }
-
-.meeting-select {
-  min-width: 0;
-  max-width: none;
-}
 
 /* ---------------- 窗格 ---------------- */
 
 /* 悬浮卡皮肤。圆角 14px、细描边加一层投影——窗格从底色里浮起来一点，而不是贴在
    屏幕上。投影用 box-shadow 而不是 border，border 会改盒模型，网格里每格的高度会
-   跟着跳一次，9 人房里整屏抖一下。 */
+   跟着跳一次，9 人房里整屏抖一下。
+   The floating-card skin. 14px corners, a thin outline plus a layer of shadow — the tile
+   lifts a little off the background instead of sitting flat on it. The shadow is a
+   box-shadow rather than a border: a border changes the box model, every grid cell's
+   height jumps once, and a 9-seat room twitches as a whole. */
 .tile {
   position: relative;
   border-radius: 14px;
@@ -1204,7 +1218,9 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   width: 100%;
   height: 100%;
   object-fit: cover;
-  /* A local preview is a mirror: the person expects to see themselves as others do
+  /* 本地预览是镜像：人照镜子看惯了自己，预览也该是这个方向——别人眼里的自己
+     可不是这一面。只有本地窗格挂这个类。
+     A local preview is a mirror: the person expects to see themselves as others do
      not. Only the local tile gets this class. */
   background: #0c1017;
 }
@@ -1264,9 +1280,13 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   color: #dfe6f2;
 }
 
-/* 窗格内的小徽章（目前只有静音）。与名字同排，不另占一行。 */
-/* Small in-tile badge (mute so far). Sits on the name row, not a row of its own. */
+/* 自己窗格左下角的状态胶囊：静音和摄像头关同一格式，跟名字同一排。 */
+/* Status badges on your own tile, bottom left: mute and camera-off share one
+   format and sit on the name row. */
 .tile-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -1275,7 +1295,10 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   white-space: nowrap;
 }
 
-.tile-badge.muted {
+.tile-badge svg { flex: none; }
+
+.tile-badge.muted,
+.tile-badge.cam-off {
   background: rgba(230, 178, 60, .2);
   color: #e6b23c;
 }
@@ -1348,11 +1371,12 @@ html[data-labels="on"] .icon-eye-off { display: none; }
   .tile-mute { padding: 0 8px; }
 }
 
-.tile-transfer:hover,
+.tile-transfer:hover:not([aria-disabled="true"]),
 .tile-mute:hover,
 .tile-record:hover:not(:disabled) { background: var(--btn-hover); }
 
-.tile-record:disabled {
+.tile-record:disabled,
+.tile-transfer[aria-disabled="true"] {
   opacity: .4;
   cursor: not-allowed;
 }

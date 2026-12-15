@@ -49,9 +49,9 @@ python3 tests/integration/test_config_body_limit.py
 
 `test_webrtc_sfu.py` 不建 DTLS。它检查 answer 镜像、bind 和 info 的声明语义、`resolved=false` 在发布前是成功、坏 offer 不会留下无法再入会的流，以及 `on_sfu_join` 拒绝时不创建 `MediaSource`。
 
-`test_webrtc_sfu_dtls.py` 需要 `aiortc` 和 `av`。它检查 DTLS 之后座位上的包在增加、`close_stream` 清空座位且进程还在、迟到发布者跨线程挂上、换源时出现一句 `reconcile source_switch`。可选参数有 `--rtsp-direct-proxy`、`--dtls-timeout` 和 `--wait-seconds`。
+`test_webrtc_sfu_dtls.py` 需要 `aiortc` 和 `av`。它检查 DTLS 之后座位上的包在增加、绑定完成后 ≤2 秒客户端真的收到首个下行 RTP（服务端 info 的 packets 计数先于 flush 决策、分辨不了发送时延，断言锚在 aiortc 入站统计上）、`close_stream` 清空座位且进程还在、迟到发布者跨线程挂上、换源时出现一句 `reconcile source_switch`，`startRecord(hls)`→`stopRecord(hls)` 触发兄弟源注销后座位 `resolved` 保持 true 且包继续增长，以及上行 video 带 `a=rid`/`a=simulcast` 的 offer 在 negotiate 仍成功后于 DTLS 完成被拒绝（`webrtc_sfu_info` 查不到该 transport、MediaServer 进程仍存活）。可选参数有 `--rtsp-direct-proxy`、`--dtls-timeout` 和 `--wait-seconds`。
 
-`test_config_body_limit.py` 不启动服务器。它只读样本 `conf/config.ini`，确认 `maxReqSize` 是 `131072`，并且三条 hook URL 非空、指向 `:8080/hook/`。
+`test_config_body_limit.py` 不启动服务器。它只读样本 `conf/config.ini`，确认 `maxReqSize` 是 `131072`，并且 `on_sfu_join`、`on_stream_changed`、`on_server_started` 存在且为空。
 
 浏览器套件需要 Playwright 和 Chromium。
 
@@ -63,6 +63,8 @@ python3 tests/integration/test_web_frontend.py \
 ```
 
 它拉起真实的媒体面和信令服务，在 Chromium 里走进会议页。共享栈的 `max_peers` 是 2。另有 9 人满员和 3 人 Host 禁摄像头的独立栈。`--headful` 可以看见窗口。
+
+error 帧的两种处置也在共享栈里钉住：协商完成前的 error 退回入会屏（offer 被换成过不了 lint 的 SDP，走真实的拒绝与重试链路；未入会的那一帧经页面测试钩子按服务端帧形状注入，同样退回入会屏）、协商完成后仍在会里维持 toast（Host 录只听成员收到 `RECORDING_GATE`）。收到 `join_accept` 之后的断线同样钉住：取流还挂着时关掉套接字，以及 `createOffer` 还挂着时关掉套接字，都回入会屏且状态行保持「与信令服务的连接已断开」，放行之后不被「协商失败」盖掉。取流还挂着时断线再入会，放行第一次取流不得改写新会话或发出 offer；这次再入会在取流结束前聊天入口已禁用。套接字已经打开、页面却收不到 `join_accept` 时同样钉住：入站帧被丢掉、套接字保持打开，约 10 秒后状态行是「连接信令服务超时，请确认服务已启动后重试」，加入按钮可再点，会议画面仍藏着。切档失败且回滚成功时，提示保留原分辨率；回滚再失败时，提示写明摄像头已关闭，摄像头关掉。
 
 ## CI
 

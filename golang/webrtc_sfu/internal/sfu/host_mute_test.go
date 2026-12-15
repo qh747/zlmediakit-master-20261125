@@ -10,6 +10,8 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
+// methodHostMute 是协作静音的线上方法名。它是 WebSocket 方法，不是
+// DataChannel 类型。
 // methodHostMute is the wire name of a collaborative mute. It is a WebSocket
 // method, not a DataChannel kind.
 const methodHostMute = "host_mute"
@@ -39,6 +41,8 @@ func readHostMuteError(t *testing.T, conn *websocket.Conn, txn, target string, a
 	return em
 }
 
+// requireHostMute 断言 raw 是目标会话必须看到的那次转发：同一方法、目标
+// user_id，且轨道恰是 Host 点名的那些，否则测试失败。
 // requireHostMute fails unless raw is the relay the target session must see:
 // the same method, the target user_id, and exactly the tracks the Host named.
 func requireHostMute(t *testing.T, raw json.RawMessage, txn, userID string, audio, video bool) {

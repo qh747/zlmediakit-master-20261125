@@ -51,5 +51,6 @@ transport id 并不保密——`getServerPrefix()` 是 `base64(服务器 IP + rt
 - 开启 hook 后，每次绑定多一次 HTTP 往返（超时受 `hook.timeoutSec` 控制，默认 10 秒）。
 - 未配置 `on_sfu_bind` 就不鉴权。这是刻意的默认：与推拉流一致，避免升级后静默阻断。
   部署时必须显式配置，否则等于没有门禁。
-- `webrtc_sfu_info` 只读不鉴权。它回显座位表与发送统计，用于排障；泄露的是"谁在看谁"，
-  与"谁能改"不是同一风险等级，暂不追加 hook。
+- `webrtc_sfu_info` 当时只读不鉴权。它回显座位表与发送统计；泄露的是"谁在看谁"，
+  与"谁能改"不是同一风险等级，当时不追加 hook。**2026-12-10 作废**：见
+  [ADR-0010](0010-sfu-join-auth-and-bind-secret.md) 修订，改为只认 per-transport token。

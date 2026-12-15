@@ -1,7 +1,18 @@
 #!/bin/sh
 #
 # 编译信令服务，二进制放到与 MediaServer 相同的目录，并在该目录还没有
-# sigConf.ini 时放上一份。已有的 sigConf.ini 不覆盖。
+# sigConf.ini 时放上一份。已有的 sigConf.ini 不覆盖 www、url、secret。
+# 旁边的 config.ini 里，三条会议 hook 仍为空的 URL 会被填上；已经写过的 URL 不动。
+# 只要这三条里还有空的，并且 http.addr 有端口，[hook] enable 写成 1，原来的 0
+# 也会被盖掉。三条都有值，或没有 config.ini、没有 sigConf.ini、http.addr 没有
+# 端口时，enable 保持原样。非回环监听且 hook secret 仍为空时，只补这一把密钥。
+# An existing sigConf.ini keeps www, url, and the api secret.
+# Empty meeting-hook URLs in the neighboring config.ini are filled; a URL that
+# already has a value is left alone. If any of those three is still empty and
+# http.addr has a port, [hook] enable is set to 1, including over a previous 0.
+# When all three URLs are set, or config.ini or sigConf.ini is missing, or
+# http.addr has no port, enable is left as it is. A non-loopback listen
+# address whose hook secret is still empty gets only that one key filled in.
 #
 # CMake 把 MediaServer 写到 release/${操作系统}/${编译类型}/（见仓库根
 # CMakeLists.txt 的 OUTPUT_DIR）。第一次拷贝时，url 和 secret 从旁边那份
@@ -58,7 +69,12 @@ out_dir() {
     printf '%s\n' "$REPO/release/$os/Release"
 }
 
-# 只取指定段里的 key。config.ini 是 CRLF，段名比较前先去掉行尾 \r。
+# 只取指定段里的 key。config.ini 是 CRLF，段名比较前先去掉行尾 \r；值两侧
+# 的空白也一并去掉，手改出的「secret=xxx 」不会把尾随空格带进 sigConf.ini。
+# Reads one key from one section. config.ini is CRLF, so the trailing \r is
+# stripped before the section name is compared; the value's surrounding
+# whitespace is stripped too, so a hand-edited "secret=xxx " does not carry
+# its trailing space into sigConf.ini.
 ini_get() {
     file=$1
     section=$2
@@ -71,7 +87,9 @@ ini_get() {
             next
         }
         in_section && index($0, key "=") == 1 {
-            print substr($0, length(key) + 2)
+            val = substr($0, length(key) + 2)
+            gsub(/^[ \t]+|[ \t]+$/, "", val)
+            print val
             exit
         }
     ' "$file"
@@ -109,7 +127,7 @@ install_conf() {
     fi
 
     SFU_WWW="$www" SFU_URL="$url" SFU_SECRET="$secret" awk '
-        { sub(/\r$/, "") }
+        { sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
         /^\[/ { section = $0; print; next }
         section == "[signaling]" && index($0, "www=") == 1 { print "www=" ENVIRON["SFU_WWW"]; next }
         section == "[media]" && index($0, "url=") == 1 { print "url=" ENVIRON["SFU_URL"]; next }
@@ -118,6 +136,133 @@ install_conf() {
     ' "$tmpl" > "$dest_ini.tmp"
     mv "$dest_ini.tmp" "$dest_ini"
     printf 'sigConf.ini -> %s\n' "$dest_ini"
+}
+
+# ini_set 改一段里的一个键。键还没有就补在该段末尾；段也没有就接到文件末尾。
+# 行尾的 CR 留着。值经环境变量传入，避免密钥里的字符被 shell 再展开。
+# ini_set replaces one key in one section. A missing key is added at the end of
+# the section; a missing section is appended. A trailing CR stays. The value
+# arrives through the environment so a secret is not expanded again by the shell.
+ini_set() {
+    file=$1
+    SFU_SECTION=$2 SFU_KEY=$3 SFU_VAL=$4 awk '
+        BEGIN {
+            section = ENVIRON["SFU_SECTION"]
+            key = ENVIRON["SFU_KEY"]
+            val = ENVIRON["SFU_VAL"]
+        }
+        {
+            raw = $0
+            sub(/\r$/, "", raw)
+            cr = ($0 ~ /\r$/) ? "\r" : ""
+            if (raw ~ /^\[/) {
+                if (in_section && !found) {
+                    printf "%s=%s%s\n", key, val, cr
+                    found = 1
+                }
+                in_section = (raw == "[" section "]")
+                print
+                next
+            }
+            if (in_section && index(raw, key "=") == 1) {
+                printf "%s=%s%s\n", key, val, cr
+                found = 1
+                next
+            }
+            print
+        }
+        END {
+            if (found) {
+                exit
+            }
+            if (!in_section) {
+                printf "\n[%s]\n", section
+            }
+            printf "%s=%s\n", key, val
+        }
+    ' "$file" > "$file.tmp"
+    mv "$file.tmp" "$file"
+}
+
+# fill_hooks 只填 config.ini 里仍为空的三条会议 hook URL，已经写过的 URL 不动。
+# 只要这三条里还有空的，并且 http.addr 有端口，[hook] enable 写成 1，原来的 0
+# 也会被盖掉。三条都有值，或没有 config.ini、没有 sigConf.ini、http.addr 没有
+# 端口时，enable 保持原样，函数直接返回。主机和端口来自旁边 sigConf.ini 的
+# http.addr。回环或未写主机时用 127.0.0.1，密钥为空就不加查询串。其它地址要带
+# hook_secret；密钥还空着就生成一把，只写入这个空键。构建日志不打印密钥。没有
+# config.ini 就警告并跳过，enable 也不动。
+# fill_hooks fills only the three meeting-hook URLs that are still empty; a URL
+# that already has a value is left alone. If any of those three is still empty
+# and http.addr has a port, [hook] enable is set to 1, including over a
+# previous 0. When all three are set, or config.ini or sigConf.ini is missing,
+# or http.addr has no port, enable is left as it is and the function returns.
+# Host and port come from the neighboring sigConf.ini http.addr. Loopback, or
+# an empty host, uses 127.0.0.1 and omits the query when the secret is empty.
+# Any other address carries hook_secret; an empty secret is generated and
+# written only into that empty key. The build log does not print the secret.
+# A missing config.ini warns and skips, and enable is left as it is.
+fill_hooks() {
+    dest_dir=$1
+    media="$dest_dir/config.ini"
+    sig="$dest_dir/sigConf.ini"
+    if [ ! -f "$media" ]; then
+        printf 'warning: 没有 %s，会议 hook 不填。\n' "$media" >&2
+        return 0
+    fi
+    if [ ! -f "$sig" ]; then
+        printf 'warning: 没有 %s，会议 hook 不填。\n' "$sig" >&2
+        return 0
+    fi
+
+    join=$(ini_get "$media" hook on_sfu_join)
+    changed=$(ini_get "$media" hook on_stream_changed)
+    started=$(ini_get "$media" hook on_server_started)
+    if [ -n "$join" ] && [ -n "$changed" ] && [ -n "$started" ]; then
+        printf 'hook URLs unchanged: %s\n' "$media"
+        return 0
+    fi
+
+    addr=$(ini_get "$sig" http addr)
+    host=${addr%:*}
+    port=${addr##*:}
+    case "$port" in
+        ''|*[!0-9]*)
+            printf 'warning: %s 的 http.addr %s 没有端口，会议 hook 不填。\n' "$sig" "$addr" >&2
+            return 0
+            ;;
+    esac
+    case "$host" in
+        ''|127.0.0.1|localhost|::1|'[::1]')
+            url_host=127.0.0.1
+            loopback=1
+            ;;
+        *)
+            url_host=$host
+            loopback=0
+            ;;
+    esac
+
+    secret=$(ini_get "$sig" hook secret)
+    if [ "$loopback" -eq 0 ] && [ -z "$secret" ]; then
+        secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        ini_set "$sig" hook secret "$secret"
+    fi
+    query=
+    if [ -n "$secret" ]; then
+        query="?hook_secret=$secret"
+    fi
+
+    if [ -z "$join" ]; then
+        ini_set "$media" hook on_sfu_join "http://$url_host:$port/hook/on_sfu_join$query"
+    fi
+    if [ -z "$changed" ]; then
+        ini_set "$media" hook on_stream_changed "http://$url_host:$port/hook/on_stream_changed$query"
+    fi
+    if [ -z "$started" ]; then
+        ini_set "$media" hook on_server_started "http://$url_host:$port/hook/on_server_started$query"
+    fi
+    ini_set "$media" hook enable 1
+    printf 'hook URLs filled: %s\n' "$media"
 }
 
 dest=$(out_dir "${1:-}")
@@ -130,6 +275,7 @@ mkdir -p "$dest"
 
 printf 'webrtc_sfu -> %s\n' "$dest/webrtc_sfu"
 install_conf "$dest"
+fill_hooks "$dest"
 if [ ! -f "$dest/MediaServer" ]; then
     printf 'note: %s 里还没有 MediaServer。先按仓库根的方式编一次媒体面。\n' "$dest" >&2
 fi

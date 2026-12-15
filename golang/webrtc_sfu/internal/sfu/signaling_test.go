@@ -38,6 +38,8 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 	if aliceSeat != 1 {
 		t.Errorf("alice seat = %d, want 1 (lowest free)", aliceSeat)
 	}
+	// alice 在 3 座房间里坐 Seat 1：Uplink 占 mids 0,1，两个远端 Seat 占 2,3
+	// 与 4,5。无论坐哪个座位 mid 都连续，因为浏览器按顺序分配、写不出洞。
 	// alice holds Seat 1 in a 3-Seat Room: Uplink takes mids 0,1 and the two
 	// remote Seats take 2,3 and 4,5. mid values are contiguous whatever the
 	// Seat, because a browser assigns them sequentially and cannot write holes.
@@ -54,10 +56,14 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 	if bobSeat != 2 {
 		t.Errorf("bob seat = %d, want 2", bobSeat)
 	}
+	// bob 坐 Seat 2：mids 仍是 0..5，但 Seat 1 与 Seat 3 那两对携带的
+	// seat_id 与 alice 的 Layout 不同。
 	// bob holds Seat 2: still mids 0..5, but Seat 1's pair and Seat 3's pair
 	// carry different seat_ids than in alice's Layout.
 	assertMidSet(t, bobAcc.Layout, []string{"0", "1", "2", "3", "4", "5"})
 
+	// 自己的座位不编进 mid 值里，所以必须只凭 seat_ids 就能找回——与前端用的
+	// 是同一个推导。
 	// The own Seat is not encoded in the mid values, so it must be recoverable
 	// from the seat_ids alone — the same derivation the front end uses.
 	if got := testkit.SeatFromLayout(t, acc.Layout); got != 1 {
@@ -67,6 +73,7 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 		t.Errorf("bob's own seat = %d, want 2", got)
 	}
 
+	// 每份 Layout 里 Uplink 那对都坐在 mid 0/1。
 	// Uplink pair sits at mid 0/1 in every Layout.
 	for name, l := range map[string]layout.Layout{"alice": acc.Layout, "bob": bobAcc.Layout} {
 		if g := l.Mids[0]; g.Mid != "0" || g.Kind != "uplink" || g.Type != "audio" || g.Direction != "sendonly" {
@@ -131,6 +138,8 @@ func TestWSRoomFullLeavesRoomUntouched(t *testing.T) {
 		t.Errorf("transaction_id = %q, want tx-carol", rej.TransactionID)
 	}
 
+	// 被拒的入会不得碰 Room 半根毫毛：carol 再试仍被拒，而一次离开恰好给她
+	// 空出一个座位。
 	// The rejected join must not have touched the Room: carol is still
 	// rejected, and one leave frees exactly one seat for her.
 	writeMsg(t, carol, joinMsg("", "room-a", "carol"))
@@ -189,6 +198,7 @@ func TestWSLastLeaveDestroysRoom(t *testing.T) {
 	}
 	leaveAndSync(t, alice)
 
+	// Room 已经没了：之后对同一 room_id 的入会拿到全新 Layout、坐最低号座。
 	// The Room is gone: a later join to the same room_id gets a fresh Layout
 	// at the lowest Seat.
 	bob := dialWS(t, ts)
@@ -217,6 +227,7 @@ func TestWSGeneratesRoomID(t *testing.T) {
 		t.Errorf("generated room_id %q violates the permitted character set", acc.RoomID)
 	}
 
+	// 生成的 id 就是房间的地址：第二个 Member 拿它入会，坐到下一个座位。
 	// The generated id addresses the Room: a second Member joining it lands
 	// in the next seat.
 	bob := dialWS(t, ts)
@@ -255,6 +266,7 @@ func TestWSRejectsBadCharset(t *testing.T) {
 				t.Fatalf("got %+v, want join_reject %s", rej, protocol.ErrCodeInvalidArgument)
 			}
 
+			// 被拒的入会不得把连接弄坏：随后一次合法入会照样成功。
 			// A rejected join must not poison the connection: a valid join
 			// afterwards succeeds.
 			writeMsg(t, conn, joinMsg("", fmt.Sprintf("room-ok-%d", i), "alice"))
@@ -271,6 +283,7 @@ func TestWSEnvelopeErrors(t *testing.T) {
 	ts := newTestServer(t, nil)
 	conn := dialWS(t, ts)
 
+	// 坏帧收到的是一条非致命的 error 消息。
 	// A malformed frame is answered with a non-fatal error message.
 	conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if err := conn.WriteMessage(websocket.TextMessage, []byte("{not json")); err != nil {
@@ -282,8 +295,9 @@ func TestWSEnvelopeErrors(t *testing.T) {
 		t.Fatalf("got %+v, want error %s", em, protocol.ErrCodeInvalidArgument)
 	}
 
-	// An unknown method is answered the same way. `offer` is implemented
-	// (ticket 04), so the unknown method here is anything else.
+	// 未知方法同样如此应答。`offer` 已实现，这里的未知方法取任意别的名字。
+	// An unknown method is answered the same way. `offer` is implemented, so
+	// the unknown method here is anything else.
 	writeMsg(t, conn, map[string]any{"method": "bogus", "transaction_id": "tx1", "sdp": "v=0"})
 	readMsg(t, conn, &em)
 	if em.Method != protocol.MethodError || em.Code != protocol.ErrCodeInvalidArgument {
@@ -293,6 +307,7 @@ func TestWSEnvelopeErrors(t *testing.T) {
 		t.Errorf("transaction_id = %q, want tx1", em.TransactionID)
 	}
 
+	// 两次错误之后连接都还活着。
 	// The connection survives both errors.
 	writeMsg(t, conn, joinMsg("", "room-a", "alice"))
 	var acc protocol.JoinAccept
@@ -316,6 +331,8 @@ func assertMidSet(t *testing.T, l layout.Layout, want []string) {
 	}
 }
 
+// TestWSRejectsSecondJoinOnOneConnection：一条连接至多持有一个成员身份；第二
+// 次 join 被拒绝，而不是悄悄把会话改绑到另一个 Room。
 // TestWSRejectsSecondJoinOnOneConnection: a connection holds at most one
 // membership; a second join is refused rather than silently rebinding the
 // session to another Room.

@@ -1,17 +1,16 @@
 /*
  * webrtc_sfu 会议前端：信令、协商与窗格绑定。
  *
- * 设计约束来自 docs/webrtc_sfu/design.md 与 ADR 0005，两条决定了整个文件的形状：
+ * 两条约束决定了整个文件的形状：
  *
  * 1. **一次协商固定到会议结束。** 入会时按 Layout 建好全部 transceiver 与
  *    datachannel，此后换人、静音、关摄像头、切换分辨率都不得再产生 SDP。
  *    这条约束是座位可以换人的前提：mid 稳定，服务端才能把另一颗源绑到同一个
  *    mid 上，前端只换 srcObject。
  * 2. **mid 由浏览器按 transceiver 创建顺序分配，连续且从 0 开始。** 因此必须严格
- *    按 Layout 的数组顺序建 transceiver，不能跳、不能换序。ADR 0005 记录了为什么
- *    放弃「每座位固定 Slot」。
+ *    按 Layout 的数组顺序建 transceiver，不能跳、不能换序。浏览器按创建顺序发 mid，跳一个就会空一号。
  *
- * Design constraints from docs/webrtc_sfu/design.md and ADR 0005 shape this file:
+ * Two constraints shape this file:
  * one negotiation fixes the conference (seat swaps, mute, camera off and tier changes
  * must never produce SDP), and mid is assigned by the browser in transceiver creation
  * order, so the Layout array order is the contract.
@@ -43,23 +42,35 @@
   /* Keepalive: the server's ReadTimeout is 75s, so a 30s ping keeps the socket alive. */
   var PING_INTERVAL_MS = 30000;
 
-  /* 重连等待上限。超过就告诉用户，而不是让按钮永远转下去。 */
-  /* Upper bound on waiting for the WebSocket, so the button cannot spin forever. */
+  /* 入会闹钟，两段各这么久。第一段等套接字打开；打开后重新计时，第二段等 join_accept。
+     任一段到点都告诉用户，而不是让按钮停在「正在连接…」。 */
+  /* Join timer. Each phase lasts this long. The first waits for the socket to open;
+     once it opens the clock starts over and the second waits for join_accept.
+     Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
-  /* 会中提示的自动消失时间。切档失败的文案要能读完，但不能常驻盖住画面。 */
-  /* How long an in-meeting notice stays. Long enough to read a failed-tier message,
-     short enough not to cover the picture permanently. */
-  var TOAST_TIMEOUT_MS = 6000;
-  /* Host-muted 的提示只占标题下一小会儿。禁麦本身不跟着消失，要等自己在底栏再打开。 */
-  /* The Host-muted tip only sits under the title for a moment. The mute itself
-     stays until the Member turns the mic or camera back on from the dock. */
-  var HOST_MUTE_TIP_MS = 5000;
+  /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
+  /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
+     5 seconds is enough to read, and longer would cover the picture. */
+  var TOAST_TIMEOUT_MS = 5000;
 
   /* 浏览器控制台日志。不写文件；F12 里用 [sfu] 过滤即可。
-     Browser console logging. No files; filter F12 on [sfu]. */
+     信令带回来的 reason 可能含查询密钥，写控制台之前先抹掉。
+     Browser console logging. No files; filter F12 on [sfu].
+     A reason from the signaling service may carry a query secret, so it is
+     redacted before it reaches the console. */
+  function redactQuerySecrets(text) {
+    if (!text) return text;
+    return String(text).replace(/(^|[?&\s])(hook_secret|secret)(=|%3[Dd])[^&\s]*/gi, function (_m, pre, key, eq) {
+      return pre + key + eq + 'redacted';
+    });
+  }
+
   function sfuLog(level, event, detail) {
     var fn = console[level] || console.log;
+    if (detail && typeof detail.reason === 'string') {
+      detail = Object.assign({}, detail, { reason: redactQuerySecrets(detail.reason) });
+    }
     if (detail === undefined) fn.call(console, '[sfu]', event);
     else fn.call(console, '[sfu]', event, detail);
   }
@@ -81,19 +92,14 @@
      reads this and the toast. */
   var lastInviteURL = '';
   var meetingRoomName = document.getElementById('meeting-room-name');
-  var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
-  var recordingCapsule = document.getElementById('recording-capsule');
-  var recordingCapsuleText = document.getElementById('recording-capsule-text');
+  var meetingToastText = document.getElementById('meeting-toast-text');
+  var meetingToastClose = document.getElementById('meeting-toast-close');
   var recordTray = document.getElementById('record-tray');
   var recordTrayCopy = document.getElementById('record-tray-copy');
   var recordTrayVideo = document.getElementById('record-tray-video');
   var recordTrayDownload = document.getElementById('record-tray-download');
   var recordTrayClose = document.getElementById('record-tray-close');
-  var hostMuteTip = document.getElementById('host-mute-tip');
-  var hostMuteTipText = document.getElementById('host-mute-tip-text');
-  var hostMuteTipClose = document.getElementById('host-mute-tip-close');
-  var hostMuteTipTimer = null;
   var meetingJoining = document.getElementById('meeting-joining');
   var btnLeave = document.getElementById('btn-leave');
   var btnLabels = document.getElementById('btn-labels');
@@ -246,7 +252,7 @@
   /* ---------------- 媒体采集 ---------------- */
 
   /*
-   * 三档分辨率。数值是「长边」，比例按 16:9 推另一边，与 spec.md 第 29 条一致。
+   * 三档分辨率。数值是「长边」，比例按 16:9 推另一边。
    *
    * 用 ideal 而不是 exact：exact 在不支持的设备上直接抛 OverconstrainedError，而
    * 三档的意义恰好是「能到哪档就哪档」。真正的档位裁剪由 probeTiers 从 getCapabilities
@@ -292,20 +298,31 @@
       var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
       return { stream: stream, reason: '' };
     } catch (err) {
-      /* 分别再试一次：只有麦克风、只有摄像头。会议里只听仍然有用。 */
-      /* Retry each alone: a voice-only or camera-only participant is still useful. */
+      /* 整取失败后逐级降试：先只取麦克风，再只取摄像头，最后去掉档位约束整取一次。
+         哪一路设备还能取到，就带着哪一路入会。 */
+      /* The combined attempt failed, so fall back one level at a time: mic only, then
+         camera only, then both without the tier constraint. Whichever side still
+         captures is the side the user joins with. */
       try {
         var audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
         return { stream: audioOnly, reason: '摄像头不可用，已关闭视频' };
       } catch (e2) {
-        /* 音频失败后再试「无约束视频」：某些环境里约束本身会导致整体拒绝，但基础流可用。
-           After audio fails, retry with unconstrained video: in some environments the
-           constraints themselves cause the rejection while the plain stream works. */
+        /* 麦克风单取失败不代表摄像头也取不到：麦克风常只是被别的程序占用，画面还能上会。 */
+        /* A failed mic does not mean the camera fails too: the mic is often merely held
+           by another program while the camera still works. */
         try {
-          var videoOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-          return { stream: videoOnly, reason: '分辨率约束不被支持，已使用默认清晰度' };
+          var cameraOnly = await navigator.mediaDevices.getUserMedia({ video: true });
+          return { stream: cameraOnly, reason: '麦克风不可用，已关闭麦克风' };
         } catch (e3) {
-          return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+          /* 最后去掉档位约束再整取一次：某些环境里约束本身会导致拒绝，基础流却可用。 */
+          /* Last, retry both without the tier constraint: in some environments the
+             constraints themselves cause the rejection while the plain stream works. */
+          try {
+            var plain = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            return { stream: plain, reason: '分辨率约束不被支持，已使用默认清晰度' };
+          } catch (e4) {
+            return { stream: null, reason: '摄像头与麦克风都不可用，以只听模式入会' };
+          }
         }
       }
     }
@@ -581,13 +598,14 @@
     return TIERS[1];
   }
 
-  /* 默认 720p，设备不支持时回落到它支持的最高档（480p 档是最后的兜底）。
-     票面要求「默认落在 720p，不支持时回落到 480p」，而中间档位（只有 480p 与 1080p）
-     取最高可用的那一档更符合直觉。
-     Defaults to 720p and falls back to the highest supported tier when absent; the
-     480p tier is the last resort. The ticket says "720p by default, 480p when absent";
-     for the in-between case (480p and 1080p only) the highest available is the sensible
-     choice. */
+  /* 初始档位怎么选：默认档在，取默认档；只剩一档，取那一档；恰好剩两档且其中一档
+     是 480（比如只剩 480 与 1080）时，取 480——报不出 720 的设备先落在稳的一档，
+     要不要往上走由用户自己选；其余没有默认档的情形取最高一档。
+     How the initial tier is picked: the default when present; the only tier when
+     there is just one; 480 when exactly two tiers remain and one of them is 480
+     (480 and 1080 only, say) — a device that cannot report 720 starts on the
+     safe tier and climbing is the user's choice; every other case without the
+     default takes the highest. */
   function pickInitialTier(tiers) {
     if (!tiers || !tiers.length) return null;
     for (var i = 0; i < tiers.length; i++) {
@@ -702,11 +720,9 @@
        A short delivery is a failure too: the camera took the constraints and gave less,
        which makes the tier label a lie. */
     if (acquired.track && !tierDelivered(tier, acquired.track)) {
-      var got = acquired.track.getSettings ? acquired.track.getSettings() : {};
       acquired.stream.getTracks().forEach(function (t) { t.stop(); });
       acquired = { track: null, stream: null,
-                   error: '摄像头无法交付 ' + tier.label + '（实际 ' +
-                          (got.width || '?') + '×' + (got.height || '?') + '）' };
+                   error: '切换到 ' + tier.id + 'p 失败，已保留原分辨率' };
     }
 
     if (!acquired.track) {
@@ -716,8 +732,11 @@
          Only a successful rollback may claim the old resolution was kept. A failed one
          has already turned the camera off and must say so, or the user believes there is
          still a picture. Whether "kept" applies is decided here, not in acquireTierVideo. */
-      var reason = acquired.error.replace('已保留原分辨率', '').replace(/，$/, '');
-      showToast(rolledBack ? reason : reason + '，摄像头已关闭');
+      /* 成功时原文保留「已保留原分辨率」。失败时先拿掉这句，再写摄像头已关闭。 */
+      /* On success the original sentence keeps 「已保留原分辨率」. On failure that
+         claim is removed and the toast says the camera is off. */
+      var stripped = acquired.error.replace('已保留原分辨率', '').replace(/，$/, '');
+      showToast(rolledBack ? acquired.error : stripped + '，摄像头已关闭');
       return false;
     }
 
@@ -804,6 +823,39 @@
     btnPeople.setAttribute('aria-expanded', onChat ? 'false' : 'true');
   }
 
+  /* 链接段画成的 <a>。点击不导航：把 URL 复制到剪贴板并提示去浏览器打开——在会议页里
+     点开跳走会把人带出会议，复制把「去不去、什么时候去」留给用户自己。复制走邀请链接
+     同一条 copyText 路径：备用复制必须在本次点击里同步做完，等剪贴板的 Promise 回来时
+     用户手势已结束，execCommand 会被拒绝。rel 让右键或中键打开时不把本页的地址与
+     window 交给目标站点。
+     The <a> a URL segment becomes. The click never navigates: it copies the URL and says
+     to open it in a browser — following it from the meeting page would walk the user out
+     of the meeting, while copying leaves "whether and when" to the user. The copy rides
+     the same copyText path as the invite link: the fallback must finish inside this
+     click, because by the time the clipboard Promise settles the user gesture is over and
+     execCommand gets refused. rel keeps a right-click or middle-click open from handing
+     this page's address and window to the target. */
+  function chatLink(url) {
+    var link = document.createElement('a');
+    /* 固定类名给样式表挂主题色用。没有类名时浏览器拿默认的蓝色下划线，暗色主题下
+       这一串链接像是从别的页面粘进来的。
+       A fixed class name so the stylesheet can hang the theme colour on it. Without one the
+       browser's default blue underline makes the link look pasted in from another page. */
+    link.className = 'chat-link';
+    link.href = url;
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    link.addEventListener('click', function (event) {
+      event.preventDefault();
+      copyText(url).then(function () {
+        showToast('链接已复制，请在浏览器打开');
+      }, function () {
+        showToast('复制失败');
+      });
+    });
+    return link;
+  }
+
   function appendMessage(from, text, isSelf) {
     var item = document.createElement('div');
     item.className = 'chat-msg' + (isSelf ? ' self' : '');
@@ -820,11 +872,27 @@
 
     var body = document.createElement('span');
     body.className = 'chat-msg-body';
-    /* textContent，不是 innerHTML：对端送来的文本绝不能当 HTML 解析。这是最直接的
-       XSS 面，而 textContent 顺带把换行也原样保留了。
-       textContent, never innerHTML: text from a peer must never be parsed as HTML. That is
-       the most direct XSS surface, and textContent also preserves newlines as-is. */
-    body.textContent = text;
+    /* 切段在 SfuChat.splitLinks（纯函数、有单测），这里只按段建节点：文本段是文本
+       节点，链接段交给 chatLink。两条路的字都经 textContent 落进 DOM，绝不
+       innerHTML——对端送来的文本不能当 HTML 解析，这是最直接的 XSS 面；切段保证
+       链接段以 http:// 或 https:// 开头，href 因此不会是 javascript: 这类伪协议。
+       段拼回来与原文逐字一致，界面上的字一个不多、一个不少，换行也照旧。
+       Splitting lives in SfuChat.splitLinks (pure, unit-tested); this only builds a node
+       per segment: a text node for text, chatLink for a URL. Both paths put the
+       characters into the DOM through textContent, never innerHTML — text from a peer
+       must not be parsed as HTML, the most direct XSS surface; and a URL segment is
+       guaranteed to start with http:// or https://, so href can never carry a javascript:
+       pseudo-protocol. The segments join back to the exact text, so not one character on
+       screen changes and newlines stay as they were. */
+    var segments = SfuChat.splitLinks(text);
+    for (var i = 0; i < segments.length; i += 1) {
+      var seg = segments[i];
+      if (seg.url) {
+        body.appendChild(chatLink(seg.text));
+      } else {
+        body.appendChild(document.createTextNode(seg.text));
+      }
+    }
     item.appendChild(body);
 
     chatMessages.appendChild(item);
@@ -850,6 +918,13 @@
    * 所以标记记在 session.chatBlocked 上，入会时定一次，不在每次发送时重算：
    * 重算会把"关了摄像头"误判成"发不了聊天"。
    *
+   * 上面的闩定是第一个判据，通道状态是第二个：通道没开（还在握手，或开过又断）消息
+   * 同样发不出去，入口随之禁用并写明原因。开闭由 onopen/onclose/onerror 落进
+   * session.chatChannelOpen（见 setChatChannelOpen），这里只读不重算，刷新由通道事件做。
+   *
+   * 没有会话时按默认可发送回答：控件随退会复位回可用，真正拦住发送的是 sendChat 里
+   * !session 那一道门。
+   *
    * Whether chat can be delivered.
    *
    * The test is whether the member ever published, not whether a track exists right now. The
@@ -865,16 +940,43 @@
    *
    * The flag is therefore latched once at join (session.chatBlocked) rather than recomputed per
    * send: recomputing would mistake "camera off" for "cannot chat".
+   *
+   * The latch above is the first test; the channel state is the second: with the channel not
+   * open (still handshaking, or open and then dropped) chat cannot go out either, and the
+   * entry disables with the reason shown. onopen/onclose/onerror land that state in
+   * session.chatChannelOpen (see setChatChannelOpen); this only reads it, the channel events
+   * do the refreshing.
+   *
+   * Without a session the answer is the default, sendable: the controls reset to usable on
+   * departure, and the !session guard in sendChat is what actually stops a send.
    */
   function canSendChat() {
-    return !!session && !session.chatBlocked;
+    if (!session) return true;
+    return !session.chatBlocked && !!session.chatChannelOpen;
   }
 
-  /* 把「发不出聊天」这件事变成看得见的状态：输入框与发送按钮禁用，composer 上方写明
-     原因。可发送时清掉提示并恢复控件。
-     Turn "cannot chat" into a visible state: the input and send button are disabled and the
-     reason sits above the composer. When sending is possible the note is cleared and the
-     controls return. */
+  /*
+   * 通道开闭落进 session 并刷新聊天可用性。onopen、onclose、onerror 三个回调只差一个
+   * 布尔值，共用这一份逻辑；比对通道本身，是挡住上一场会话的通道在关掉时把新会话刚
+   * 恢复的入口又按下去。
+   *
+   * The channel's open or closed lands in the session and refreshes chat availability. The
+   * onopen, onclose and onerror callbacks differ only in the boolean, so they share this one
+   * path; comparing the channel itself keeps a closing channel from the previous meeting from
+   * pushing the new session's entry back down right after it recovered.
+   */
+  function setChatChannelOpen(channel, open) {
+    if (!session || session.chatChannel !== channel) return;
+    session.chatChannelOpen = open;
+    applyChatAvailability();
+  }
+
+  /* 把「发不出聊天」变成看得见的状态：输入框与发送按钮禁用，上方写一句。没有麦和摄像头
+     时是「您无法发送消息，但可正常接收消息。」；通道没开是另一句。前者优先。可发送时清掉。
+     Turn "cannot chat" into a visible state: the input and send button are disabled and one
+     sentence sits above them. No mic and no camera says you cannot send but can still
+     receive. A closed channel has its own sentence. The first wins. When sending is
+     possible the note is cleared and the controls return. */
   function applyChatAvailability() {
     var allowed = canSendChat();
     chatInput.disabled = !allowed;
@@ -884,20 +986,28 @@
       chatBlocked.hidden = true;
       return;
     }
-    chatBlocked.textContent = '未取得麦克风或摄像头（也没有任何媒体在上行），'
-      + '本局无法发送消息。对面的消息仍可正常接收。';
     chatBlocked.hidden = false;
+    /* 走到这里 session 必然还在：canSendChat 对空 session 放行，那种情况上面已提前返回。 */
+    /* session is necessarily alive here: canSendChat passes an empty session through, and
+       that case returned above. */
+    chatBlocked.textContent = session.chatBlocked
+      ? '您无法发送消息，但可正常接收消息。'
+      : '聊天通道尚未建立或已断开，输入与发送已禁用。';
   }
 
   function sendChat() {
     if (!session) return;
 
-    /* 无上行媒体时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的 keydown 也
-       可能在禁用状态下被合成事件触发。
-       With nothing on the uplink the message cannot be delivered. The box is already
-       disabled; this guards again because a synthetic keydown can still fire. */
+    /* 无上行媒体或通道未开时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的
+       keydown 也可能在禁用状态下被合成事件触发。没有麦和摄像头时只写一句失败；通道没开
+       仍点名通道，两种失败用户能做的事不一样。
+       With nothing on the uplink, or the channel not open, the message cannot be delivered.
+       The box is already disabled; this guards again because a synthetic keydown can still
+       fire. No mic and no camera is one short failure; a closed channel still names the
+       channel. The two failures leave the user different things to do. */
     if (!canSendChat()) {
-      showToast('当前没有媒体在上行，消息发不出去');
+      showToast(session.chatBlocked ? '消息发送失败'
+                                    : '聊天通道尚未就绪，消息未发送');
       return;
     }
 
@@ -1536,12 +1646,21 @@
     fillDeviceSelect(selectCam, SfuDevices.ofKind(listed, 'videoinput'),
       remembered.video, '摄像头');
 
-    /* 没有视频设备时整个摄像头下拉隐藏：留一个只有「系统默认」的空下拉会让用户点了
-       没反应。与档位控件的处理一致。 */
-    /* With no video device the whole camera dropdown is hidden: an empty dropdown holding only
-       "system default" does nothing when clicked. The same treatment as the tier control. */
+    /* 没有音频轨就藏起麦克风设备：权限被拒时列表里往往还有设备，不能只看列表。
+       自己静音时轨还在，按钮仍在。摄像头设备在入会时就没有视频轨，或列表里已经
+       没有摄像头时藏起。自己关掉摄像头后按钮还留着。 */
+    /* Hide the mic device when there is no audio track: a denied permission
+       often still lists devices, so the list alone is not enough. Muting keeps
+       the track, so the button stays. Hide the camera device when join had no
+       video track, or when the list has no cameras. Turning the camera off
+       later leaves the button. */
+    var micField = selectMic.closest('.meeting-field');
     var camField = selectCam.closest('.meeting-field');
-    if (camField) camField.hidden = SfuDevices.ofKind(listed, 'videoinput').length === 0;
+    if (micField) micField.hidden = !session.audioTrack;
+    if (camField) {
+      camField.hidden = !!session.joinedWithoutVideo ||
+        SfuDevices.ofKind(listed, 'videoinput').length === 0;
+    }
   }
 
   function fillDeviceSelect(select, devices, rememberedID, kindLabel) {
@@ -1619,7 +1738,18 @@
       return;
     }
 
-    await session.audioSender.replaceTrack(track);
+    try {
+      await session.audioSender.replaceTrack(track);
+    } catch (err) {
+      /* 替换失败也要停掉新取的流：它是这次切换新开的设备，留着不停，
+         麦克风指示灯会一直亮着。 */
+      /* The freshly acquired stream is stopped even on a failed replace: it is
+         the device this switch just opened, and leaving it running keeps the
+         microphone indicator lit. */
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      showToast('切换麦克风失败：' + (err && err.message ? err.message : '替换轨道失败'));
+      return;
+    }
     if (session.audioTrack) session.audioTrack.stop();
     session.audioTrack = track;
     /* 静音状态跟着新设备走：切设备不该顺手把用户静音。
@@ -1725,17 +1855,18 @@
       clearTimeout(toastTimer);
       toastTimer = null;
     }
+    if (!meetingToast) return;
+    /* 只写文字节点。写到容器上会把关闭按钮一起抹掉，× 也会混进读屏和测试钩子。 */
+    /* Write the text node only. Writing the container would erase the close button
+       and mix the × into the screen reader and the test hook. */
     if (!text) {
       meetingToast.hidden = true;
-      meetingToast.textContent = '';
+      if (meetingToastText) meetingToastText.textContent = '';
       return;
     }
-    meetingToast.textContent = text;
+    if (meetingToastText) meetingToastText.textContent = text;
     meetingToast.hidden = false;
-    toastTimer = setTimeout(function () {
-      meetingToast.hidden = true;
-      meetingToast.textContent = '';
-    }, TOAST_TIMEOUT_MS);
+    toastTimer = setTimeout(function () { showToast(''); }, TOAST_TIMEOUT_MS);
   }
 
   /* 写入 host_user_id 的唯一入口。prev 为空是第一次入会，当时还没有上一任，
@@ -1751,48 +1882,32 @@
     if (became) showToast('你已成为会议主持人');
   }
 
-  /* Host-muted 的提示用会议提示的颜色，但放在标题下面，不占用底部那条 toast。
-     关闭这条提示不会把麦或摄像头打开。 */
-  /* The Host-muted tip uses the meeting notice colours, and sits under the
-     title rather than in the bottom toast. Dismissing it does not turn the
-     mic or camera back on. */
+  /* 别人禁麦时给用户看的那一句。关麦、关摄像头，或两样一起，各有一句。 */
+  /* The sentence shown when someone else mutes you. Mic, camera, or both
+     each get their own line. */
   function hostMuteTipTextFor(audio, video) {
     var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
     return 'Host 已禁止你的' + what + '（可自行再打开）';
   }
 
-  /* 恢复提示与禁止提示共用同一条横幅与同一个计时器：一件事占用一个位置，两条横幅
-     交替出现比复用一条更吵。
-     The restore tip shares the banner and the timer with the mute tip: one slot
-     for one matter — two banners alternating would be noisier than reuse. */
+  /* 别人恢复麦或摄像头时给用户看的那一句。关着的那一路才写进句子。 */
+  /* The sentence shown when someone else turns your mic or camera back on.
+     Only the track that was off is named. */
   function hostRestoreTipTextFor(audio, video) {
     var what = audio && video ? '麦克风和摄像头' : (audio ? '麦克风' : '摄像头');
     return 'Host 已恢复你的' + what;
   }
 
   function dismissHostMuteTip() {
-    if (hostMuteTipTimer) {
-      clearTimeout(hostMuteTipTimer);
-      hostMuteTipTimer = null;
-    }
-    if (hostMuteTipText) hostMuteTipText.textContent = '';
-    if (hostMuteTip) hostMuteTip.hidden = true;
+    showToast('');
   }
 
   function showHostMuteTip(audio, video) {
-    if (!hostMuteTip || !hostMuteTipText) return;
-    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
-    hostMuteTipText.textContent = hostMuteTipTextFor(audio, video);
-    hostMuteTip.hidden = false;
-    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+    showToast(hostMuteTipTextFor(audio, video));
   }
 
   function showHostRestoreTip(audio, video) {
-    if (!hostMuteTip || !hostMuteTipText) return;
-    if (hostMuteTipTimer) clearTimeout(hostMuteTipTimer);
-    hostMuteTipText.textContent = hostRestoreTipTextFor(audio, video);
-    hostMuteTip.hidden = false;
-    hostMuteTipTimer = setTimeout(dismissHostMuteTip, HOST_MUTE_TIP_MS);
+    showToast(hostRestoreTipTextFor(audio, video));
   }
 
   function ensureSilentAudioTrack() {
@@ -1948,7 +2063,7 @@
   /* After host_mute: the named uplink becomes silence or a black canvas, the
      dock shows off, and the existing state report goes out. The tip goes away
      on its own; the mic and camera wait for this person to turn them on. */
-  function applyHostMute(audio, video) {
+  function applyHostMute(audio, video, notify) {
     if (!session || (!audio && !video)) return;
     if (audio) {
       session.hostMutedAudio = true;
@@ -1959,7 +2074,10 @@
       session.hostMutedVideo = true;
       session.camOn = false;
     }
-    showHostMuteTip(audio, video);
+    /* 别人发来的禁麦才写 Host 那句。自己点的传入 false，改由点击处写短句，避免两条叠在一起。 */
+    /* Only a mute that arrived from someone else uses the Host sentence. A self click
+       passes false and writes its own short line, so the two do not stack. */
+    if (notify !== false) showHostMuteTip(audio, video);
     renderLocalTile();
     renderSidebar();
     renderMediaControls();
@@ -2033,9 +2151,9 @@
     var camLabel = btnCam.querySelector('.meeting-btn-text');
     var micLabel = btnMic.querySelector('.meeting-btn-text');
     return {
-      tipVisible: !!(hostMuteTip && !hostMuteTip.hidden),
-      tipText: hostMuteTipText ? hostMuteTipText.textContent : '',
-      autoDismissArmed: !!hostMuteTipTimer,
+      tipVisible: !!(meetingToast && !meetingToast.hidden),
+      tipText: meetingToastText ? meetingToastText.textContent : '',
+      autoDismissArmed: !!toastTimer,
       micOn: session.micOn,
       camOn: session.camOn,
       hostMutedAudio: !!session.hostMutedAudio,
@@ -2143,8 +2261,19 @@
       hostUserID: session.hostUserID || '',
       recordingUserID: session.recordingUserID || '',
       recordingCapsule: (function () {
-        if (!recordingCapsule || recordingCapsule.hidden || !recordingCapsuleText) return '';
-        return recordingCapsuleText.textContent || '';
+        var text = document.querySelector('.tile-recording .badge-text');
+        return text ? text.textContent : '';
+      })(),
+      /* 录制标记贴在被录的那个人的窗格上。钩子报这个人的 user_id，空表示没在录。 */
+      /* The recording mark sits on the recorded person's tile. The hook reports
+         that user_id, empty when nothing is recording. */
+      recordingTile: (function () {
+        var mark = document.querySelector('.tile-recording');
+        if (!mark || !session) return '';
+        var tile = mark.closest('.tile');
+        if (!tile) return '';
+        if (tile.dataset.mid === 'local') return session.userID || '';
+        return (session.occupants && session.occupants[tile.dataset.seatId]) || '';
       })(),
       /* 转让按钮只在本地 Host 的悬停轨上，且不在自己的 Tile 上。hidden 的轨不算。 */
       /* Transfer buttons exist only on the local Host's hover rail, and not on
@@ -2152,6 +2281,19 @@
       transferTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
         function (button) { return button.dataset.userId || ''; }),
+      /* 转让按钮在录制中变灰但仍可点：aria-disabled 表示灰，HTML disabled 会把点击吃掉。 */
+      /* Transfer buttons go grey while recording but stay clickable: aria-disabled
+         is the grey state, because HTML disabled would swallow the click. */
+      transferControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-transfer'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            blocked: button.getAttribute('aria-disabled') === 'true',
+            label: button.textContent || '',
+          };
+        }),
       /* 录制按钮同样只算看得见的轨。非 Host 的轨是 hidden，这里就是空的。 */
       /* Record buttons count only on a visible rail. A non-Host's rail is
          hidden, so this list is empty. */
@@ -2208,20 +2350,51 @@
       messages: Array.prototype.map.call(
         chatMessages.querySelectorAll('.chat-msg'),
         function (el) {
+          var body = el.querySelector('.chat-msg-body');
           return {
             who: (el.querySelector('.chat-msg-who') || {}).textContent || '',
-            text: (el.querySelector('.chat-msg-body') || {}).textContent || '',
+            text: (body || {}).textContent || '',
             self: el.classList.contains('self'),
+            /* 正文里画出来的链接段。href 用 getAttribute 读：DOM 的 .href 属性会把地址
+               补全成绝对地址，断言要的是写进去的原样。color 读计算样式，用来钉住链接
+               用的是主题的强调色，而不是浏览器默认的蓝。
+               The link segments painted in the body. href is read with getAttribute: the
+               DOM's .href property resolves the address to an absolute one, and the
+               assertion wants the raw text that went in. color is the computed style, which
+               pins the link to the theme's accent colour rather than the browser default
+               blue. */
+            links: body ? Array.prototype.map.call(
+              body.querySelectorAll('a'),
+              function (a) {
+                return {
+                  text: a.textContent,
+                  href: a.getAttribute('href'),
+                  className: a.className,
+                  color: window.getComputedStyle(a).color,
+                };
+              }) : [],
           };
         }),
       channelState: session.chatChannel ? session.chatChannel.readyState : null,
-      /* 无上行媒体时输入被禁用。断言要能区分"发不出去"与"通道没开"这两种原因。
-         The composer is disabled when nothing is on the uplink. Assertions must be able to
-         tell "cannot send" apart from "the channel is not open". */
+      /* 无上行媒体或通道未开时输入被禁用。断言要能区分两种原因，说明文案就是凭据。
+         The composer is disabled when nothing is on the uplink or the channel is not open.
+         Assertions must be able to tell the two reasons apart, and the note text is the
+         evidence. */
       inputDisabled: chatInput.disabled,
       sendDisabled: btnChatSend.disabled,
       blockedNote: chatBlocked.hidden ? '' : chatBlocked.textContent,
     };
+  };
+
+  /* 测试钩子：把通道开闭拨到指定位。沙箱里 ICE 连不完，通道停在 connecting，
+     onopen/onclose 不会自己发生；这里调的是回调共用的同一个函数，让浏览器套件能把
+     聊天入口摆到「通道已开」或「通道已断」再断言。
+     Test hook: flip the channel to open or closed. ICE cannot complete in the sandbox, so
+     the channel stays in connecting and onopen/onclose never fire on their own; this calls
+     the same function the handlers share, letting the browser suite place the chat entry in
+     "channel open" or "channel dropped" before asserting. */
+  window.__sfuTestSetChatChannelOpen = function (open) {
+    if (session && session.chatChannel) setChatChannelOpen(session.chatChannel, open);
   };
 
   /* 测试钩子：已经发出的协议帧数（不含 ping）。 */
@@ -2230,11 +2403,11 @@
   };
 
   /* 测试钩子：按服务端会发出的帧形状喂一条消息给接收路径。存在的理由是集成测试里两个
-     浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上（见设计文档 §9 末尾）。
+     浏览器之间的真实 datachannel 需要 ICE 连通，而沙箱里连不上。
      这里走的是 onmessage 会走的那条函数，只是绕开了传输层。
      Feeds one message to the receive path in the shape the server sends. It exists because a
-     real datachannel between two browsers needs ICE to complete, which the sandbox cannot do
-     (see the end of section 9). This calls the same function onmessage would, skipping only
+     real datachannel between two browsers needs ICE to complete, which the sandbox cannot do.
+     This calls the same function onmessage would, skipping only
      the transport. */
   window.__sfuTestReceiveChat = function (framed) {
     receiveChat(typeof framed === 'string' ? framed : JSON.stringify(framed));
@@ -2462,7 +2635,8 @@
   window.__sfuTestInvite = function () {
     return {
       url: lastInviteURL,
-      toast: meetingToast.hidden ? '' : meetingToast.textContent,
+      toast: (meetingToast && !meetingToast.hidden && meetingToastText)
+        ? meetingToastText.textContent : '',
       popover: !!document.getElementById('invite-pop')
     };
   };
@@ -2547,6 +2721,34 @@
     }
   };
 
+  /* 测试钩子：关掉套接字，但留下 onclose。上面那个钩子会先摘掉 onclose，好让渲染断言
+     停掉推送时人不被送回入会屏。这条要走真实的断开退会，所以不能摘。
+     Closes the socket but leaves onclose in place. The hook above detaches onclose so a
+     rendering assertion can stop pushes without sending the user back to the join screen.
+     This one must take the real disconnect path, so onclose stays. */
+  window.__sfuTestDropSocket = function () {
+    if (!session || !session.ws) return false;
+    try { session.ws.close(); } catch (e) {
+      /* 已经关掉了。 */
+      /* Already closed. */
+    }
+    return true;
+  };
+
+  /* 测试钩子：把一帧信令喂给真实的分发函数。存在的理由：还没入会时收到 error 帧
+     这件事在真实服务上造不出来——入会前的失败回的是 join_reject，不是 error——
+     而这条处置不能悄悄变。喂进来的帧必须保持服务端写出 error 帧的原样形状。
+     A test hook that feeds one frame to the real dispatcher. It exists because
+     "an error frame arrives before admission" cannot be produced against the
+     real service — a pre-admission failure answers join_reject, never error —
+     yet that disposition must not silently change. What is fed in must keep
+     the exact frame shape the server writes for an error. */
+  window.__sfuTestSignal = function (msg) {
+    if (!session) return false;
+    handleSignal(msg);
+    return true;
+  };
+
   /* 测试钩子：直接把一条流当成某个 mid 的下行流。存在的理由是「resolved 由真变假时
      必须清掉画面」这条断言要先有画面才能观察，而在 ICE 建不起来的环境里真实下行流永远
      不会出现。断言的对象是占位的取舍，不是包从哪来。
@@ -2597,6 +2799,12 @@
     }
     releaseHostMuteMedia();
     dismissHostMuteTip();
+    /* 菜单浮层也随会话一起关：它挂在会议屏里，退会只是把整块屏藏住，浮层里的旧菜单项
+       和三个设备按钮的展开态都还留着，重入会时原样重现。
+       The menu popover closes with the session too: it lives inside the meeting screen,
+       so leaving only hides the whole screen while the popover's old items and the three
+       device buttons' expanded state survive — and rejoin reproduced them as they were. */
+    closeMenu();
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
@@ -2604,6 +2812,10 @@
   }
 
   function leaveMeeting(reason) {
+    /* 退会把入会闹钟一起拆掉。取流或协商还挂着时闹钟不该再响，否则会用超时文案盖掉这次原因。 */
+    /* Leaving cancels the join timer too. It must not fire while capture or negotiation
+       is still pending, or the timeout text would replace this reason. */
+    if (session && session.cancelConnectTimer) session.cancelConnectTimer();
     if (session && session.ws && session.ws.readyState === WebSocket.OPEN && session.joined) {
       try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 连接已在关 */ }
     }
@@ -2642,10 +2854,6 @@
     applyChatAvailability();
     document.title = '会议';
     showToast('');
-    if (recordingCapsule) {
-      recordingCapsule.hidden = true;
-      if (recordingCapsuleText) recordingCapsuleText.textContent = '';
-    }
     closeRecordTray();
     lastInviteURL = '';
     meetingScreen.hidden = true;
@@ -2660,6 +2868,13 @@
   }
 
   async function startMeeting(accept) {
+    /* 记下发起这次入会的会话对象。取流和两次 SDP 等待期间，断线再入会会用新对象
+       覆盖全局 session。只判空会把这一场的 pc 和轨写进下一场。
+       Remember the session object that started this join. A disconnect and a new
+       join during capture or the two SDP waits replace the global session. A
+       null check alone would write this attempt's pc and tracks into the next one. */
+    var mine = session;
+    if (!mine) return;
     var pc = new RTCPeerConnection({ iceServers: accept.ice_servers || [] });
 
     /* negotiated datachannel：id 由双方事先约定，不依赖 DCEP 打开。它同时是 offer 里
@@ -2680,12 +2895,53 @@
       if (kind === 'chat') receiveChat(event.data);
       else if (kind === 'state') receiveState(event.data);
     };
-    chatChannel.onopen = function () { sendSelfState(); };
-    session.chatChannel = chatChannel;
+    /* 通道打开：聊天入口恢复可用，自报状态照常补一份。 */
+    /* The channel opens: the chat entry becomes usable again, and the self-state goes out
+       as before. */
+    chatChannel.onopen = function () {
+      setChatChannelOpen(chatChannel, true);
+      sendSelfState();
+    };
+    /* 关闭与出错都算「通道没了」：入口复禁，原因写在 composer 上方。 */
+    /* Close and error both mean "the channel is gone": the entry disables again, with the
+       reason above the composer. */
+    chatChannel.onclose = function () { setChatChannelOpen(chatChannel, false); };
+    chatChannel.onerror = function () { setChatChannelOpen(chatChannel, false); };
+    mine.chatChannel = chatChannel;
 
-    var media = await captureLocalMedia();
-    if (media.reason) meetingFallback.textContent = media.reason;
-    meetingFallback.hidden = !media.reason;
+    /* 这次入会自己建的 pc 和轨。身份已经换成另一场时，退会关不到它们，这里补关。
+       The pc and tracks this attempt owns. A departure cannot close them once the
+       session has been replaced, so close them here. */
+    function dropThisAttempt(stream) {
+      try { pc.close(); } catch (err) {
+        /* 已经关掉了。 */
+        /* Already closed. */
+      }
+      if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    }
+
+    var media;
+    try {
+      media = await captureLocalMedia();
+    } catch (err) {
+      dropThisAttempt(null);
+      throw err;
+    }
+    /* 取流要等用户授权，可能停留很久；这段时间里 error 帧或连接断开会走退会。
+       人可能还停在入会屏（session 为空），也可能已经再次入会（session 是另一个对象）。
+       两种都不能把这一场的 pc 和轨写进去。
+       Capturing waits on the user's permission and can stay pending a long time; an error
+       frame or a dropped socket can leave the meeting in that window. The person may still
+       be on the join screen (session is null) or already in a new join (session is another
+       object). Neither may receive this attempt's pc and tracks. */
+    if (session !== mine) {
+      dropThisAttempt(media && media.stream);
+      return;
+    }
+    /* 取流失败的说明进窗格正上方那条提示，5 秒后自己消失。不写进顶栏，避免一直占着。 */
+    /* A capture failure goes to the notice above the tiles and leaves after 5
+       seconds. It does not stay in the top bar. */
+    if (media.reason) showToast(media.reason);
 
     var audioTrack = null;
     var videoTrack = null;
@@ -2723,6 +2979,12 @@
 
     session.audioTrack = audioTrack;
     session.videoTrack = videoTrack;
+    /* 入会时没有视频轨才藏摄像头设备。自己稍后关掉摄像头也会让 videoTrack 变空，
+       那个不能把设备按钮藏掉。 */
+    /* The camera device is hidden only when join itself had no video track.
+       Turning the camera off later also clears videoTrack, and that must not
+       hide the device button. */
+    session.joinedWithoutVideo = !videoTrack;
     session.audioSender = audioSender;
     session.videoSender = videoSender;
     session.micOn = !!audioTrack;
@@ -2766,7 +3028,21 @@
     };
 
     var offer = await pc.createOffer();
+    /* 这两次等待期间退会会关掉 pc。人可能再次入会。承诺若仍兑现，不能往新会话上发 offer。
+       这一场自己的 pc 和轨在这里再关一次：退会若已经关过，再关是空操作。
+       A departure during these two waits closes the pc. The person may join again.
+       A promise that still fulfills must not send the offer on the new session.
+       Close this attempt's pc and tracks again here: if departure already did, closing
+       again is a no-op. */
+    if (session !== mine) {
+      dropThisAttempt(media && media.stream);
+      return;
+    }
     await pc.setLocalDescription(offer);
+    if (session !== mine) {
+      dropThisAttempt(media && media.stream);
+      return;
+    }
     window.__sfuNegotiationCount += 1;
     window.__sfuTrackInfo.offerMids = accept.layout.mids.map(function (m) { return m.mid; });
 
@@ -2779,7 +3055,7 @@
     /* A host_mute that arrived while media was being captured is overwritten
        when micOn is set from the new tracks. Re-apply it here so joining does
        not clear Host-muted. */
-    if (session && (session.hostMutedAudio || session.hostMutedVideo)) {
+    if (session === mine && (session.hostMutedAudio || session.hostMutedVideo)) {
       if (session.hostMutedAudio) {
         session.micOn = false;
         if (session.audioTrack) session.audioTrack.enabled = false;
@@ -2845,21 +3121,16 @@
     name.textContent = session.userID + '（本地预览）';
     meta.appendChild(name);
 
-    /* 静音状态只标在自己窗格上：别人听不到是真的，但「我按了静音」这件事需要反馈。
-       The mute state is shown on your own tile only: others genuinely cannot hear you, but
-       "I pressed mute" needs feedback. */
-    if (!session.micOn) {
-      var micBadge = document.createElement('span');
-      micBadge.className = 'tile-badge muted';
-      micBadge.textContent = '已静音';
-      meta.appendChild(micBadge);
-    }
+    /* 静音和摄像头关只标在自己窗格上，同一排黄胶囊。别人的窗格不画这两枚。 */
+    /* Mute and camera-off are marked on your own tile only, as one row of yellow
+       badges. Other people's tiles do not draw these two. */
+    if (!session.micOn) meta.appendChild(makeStatusBadge('muted', UI_ICONS.micOff, '已静音'));
+    if (!session.camOn) meta.appendChild(makeStatusBadge('cam-off', UI_ICONS.camOff, '摄像头关'));
 
     tile.appendChild(meta);
 
     var hint = document.createElement('span');
     hint.className = 'tile-hint';
-    if (!session.camOn) hint.textContent = '摄像头已关';
     tile.appendChild(hint);
 
     /* 自己的窗格轨（票 05）：录制之外还有禁麦/禁摄。它们是 **禁止**——关时走
@@ -2887,13 +3158,24 @@
         event.stopPropagation();
         if (!session) return;
         if (kind === 'audio') {
-          if (session.micOn) applyHostMute(true, false);
-          else if (session.hostMutedAudio) restoreHostMutedMic();
-          else setMicEnabled(true);
+          if (session.micOn) {
+            applyHostMute(true, false, false);
+            showToast('已静音');
+          } else if (session.hostMutedAudio) {
+            restoreHostMutedMic().then(function () {
+              if (session && session.micOn) showToast('麦克风已打开');
+            });
+          } else {
+            setMicEnabled(true);
+            showToast('麦克风已打开');
+          }
         } else if (session.camOn) {
-          applyHostMute(false, true);
+          applyHostMute(false, true, false);
+          showToast('摄像头关');
         } else {
-          setCamEnabled(true);
+          setCamEnabled(true).then(function () {
+            if (session && session.camOn) showToast('摄像头已打开');
+          });
         }
       });
       return button;
@@ -2961,7 +3243,7 @@
     button.type = 'button';
     button.className = 'tile-record';
     button.dataset.userId = userID || '';
-    setRailButtonContent(button, UI_ICONS.record, '录制', '录制上行');
+    setRailButtonContent(button, UI_ICONS.record, '录制');
     button.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -2971,20 +3253,76 @@
     return button;
   }
 
-  /* 胶囊写谁正在被录。别的录制按钮在有一路进行时禁用。非 Host 的轨保持隐藏。 */
-  /* The capsule names who is being recorded. Other record buttons disable
-     while one is active. A non-Host's rail stays hidden. */
+  /* 左下角状态胶囊。图标和文字分开，文字开关只藏字，aria-label 仍是全文。 */
+  /* Status badge at the bottom left. Icon and words are separate so the label
+     toggle hides only the words; aria-label keeps the full phrase. */
+  function makeStatusBadge(className, icon, text) {
+    var badge = document.createElement('span');
+    badge.className = 'tile-badge ' + className;
+    badge.innerHTML = icon;
+    badge.setAttribute('aria-label', text);
+    var label = document.createElement('span');
+    label.className = 'badge-text';
+    label.textContent = text;
+    badge.appendChild(label);
+    return badge;
+  }
+
+  function tileElementForUser(userID) {
+    if (!session || !userID) return null;
+    if (userID === session.userID) return document.querySelector('.tile[data-mid="local"]');
+    var tiles = session.tiles || {};
+    var seats = Object.keys(tiles);
+    for (var i = 0; i < seats.length; i++) {
+      if (session.occupants && session.occupants[seats[i]] === userID) return tiles[seats[i]].element;
+    }
+    return null;
+  }
+
+  /* 红点加「录制中」，贴在被录的那个人的窗格左上角。全场只有这一枚。 */
+  /* A red dot plus 「录制中」, on the recorded person's tile, top left.
+     The whole room has only this one. */
+  function paintRecordingMark() {
+    document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
+    if (!session || !session.recordingUserID) return;
+    var tile = tileElementForUser(session.recordingUserID);
+    if (!tile) return;
+    var mark = document.createElement('span');
+    mark.className = 'tile-recording';
+    mark.setAttribute('aria-label', '录制中');
+    var dot = document.createElement('span');
+    dot.className = 'recording-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    var text = document.createElement('span');
+    text.className = 'badge-text';
+    text.textContent = '录制中';
+    mark.appendChild(dot);
+    mark.appendChild(text);
+    tile.appendChild(mark);
+  }
+
+  /* 有一路进行时，别的录制按钮禁用，转让按钮变灰但仍可点。停录后一起恢复。
+     非 Host 的轨保持隐藏。录制标记画在被录的那个人的窗格左上角，文案是「录制中」。 */
+  /* While one recording is active, the other record buttons disable and the
+     transfer buttons go grey but stay clickable. Stopping restores them
+     together. A non-Host's rail stays hidden. The recording mark is drawn on
+     the recorded person's tile, top left, and reads 「录制中」. */
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
     var isHost = isSessionHost();
-    if (recordingCapsule && recordingCapsuleText) {
-      recordingCapsule.hidden = !target;
-      recordingCapsuleText.textContent = target ? ('正在录制 ' + target) : '';
-    }
+    paintRecordingMark();
     if (target) closeRecordTray();
     var localRail = document.querySelector('.tile[data-mid="local"] .tile-rail');
     if (localRail) localRail.hidden = !isHost;
+    document.querySelectorAll('.tile-transfer').forEach(function (button) {
+      /* HTML disabled 不接点击。录制中改用 aria-disabled，点击才能弹出原因。 */
+      /* HTML disabled does not receive clicks. While recording, aria-disabled
+         keeps the click so the reason can be shown. */
+      button.disabled = !isHost;
+      if (isHost && target) button.setAttribute('aria-disabled', 'true');
+      else button.removeAttribute('aria-disabled');
+    });
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
       var stopping = !!target && id === target;
@@ -2993,7 +3331,7 @@
       /* The record/stop icon flips with the action (ticket 08): record is the dot,
          stop the square. */
       setRailButtonContent(button, stopping ? UI_ICONS.stop : UI_ICONS.record,
-        stopping ? '停止' : '录制', stopping ? '停止录制' : '录制上行');
+        stopping ? '停止' : '录制', stopping ? '停止录制' : '录制');
     });
   }
 
@@ -3672,6 +4010,14 @@
     railMuteButton('audio');
     railMuteButton('video');
     var transferButton = railButton('tile-transfer', function (button) {
+      /* 录制进行中变灰但仍可点。点了只说明原因，不发转让帧。 */
+      /* Grey while a recording is active, but still clickable. The click only
+         explains why, and does not send a transfer. */
+      if (session && session.recordingUserID) {
+        showToast(rejectText('TRANSFER_BLOCKED', ''));
+        return;
+      }
+      if (button.disabled) return;
       var target = railTarget(button);
       if (!target) return;
       sendFrame({ method: 'transfer_host', user_id: target });
@@ -3681,7 +4027,7 @@
       if (button.disabled) return;
       sendRecordToggle(button.dataset.userId);
     });
-    setRailButtonContent(recordButton, UI_ICONS.record, '录制', '录制上行');
+    setRailButtonContent(recordButton, UI_ICONS.record, '录制');
     element.appendChild(rail);
 
     var hint = document.createElement('span');
@@ -3938,8 +4284,15 @@
       stage.appendChild(pip);
       if (session.pip) {
         var bounds = stage.getBoundingClientRect();
-        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - 300 - 8)));
-        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - 169 - 8)));
+        /* 钳位的边界用 layout 模块里的小窗尺寸常量算，不用在这里再写死一遍数字：
+           舞台可能比上次记位置时小，记下的比例位置要保证小窗整个落在舞台内。
+           拖动路径不走常量——它量窗格的实际尺寸。
+           The clamp goes through the layout module's pip size constants instead of
+           restating the numbers here: the stage may be smaller than when the position
+           was remembered, and the proportional position must keep the whole pip inside.
+           The drag path skips the constants — it measures the tile as laid out. */
+        var px = Math.max(8, Math.min(session.pip.x * bounds.width, Math.max(8, bounds.width - SfuLayout.PIP_W - 8)));
+        var py = Math.max(8, Math.min(session.pip.y * bounds.height, Math.max(8, bounds.height - SfuLayout.PIP_H - 8)));
         pip.style.left = px + 'px';
         pip.style.top = py + 'px';
         pip.style.right = 'auto';
@@ -4010,6 +4363,7 @@
    * 参会者列表。只读。转让不在这里，在 Tile 的悬停轨上。
    *
    * 每一行同一行：Host 徽标、名字、麦克风、摄像头、信号格；本地那个标「你」。
+   * Host 那一行在最前，其余人保持「自己，再按座位号」的先后。
    * 徽标只跟着快照里的 host_user_id，不自己猜。没有屏幕共享，不画那个标记。
    *
    * 麦克风来自 state 的 audio_muted，摄像头来自同一帧的 video_muted。表里没有这个人，
@@ -4018,7 +4372,8 @@
    * The participants list. Read-only. Transfer is not here; it is on the Tile hover rail.
    *
    * Each row is one line: Host badge, name, microphone, camera, signal bars; the local
-   * one is marked "you". The badge follows host_user_id from the snapshot and is not
+   * one is marked "you". The Host row is first; everyone else stays in the order
+   * "you, then the others by seat number". The badge follows host_user_id from the snapshot and is not
    * guessed. There is no screen sharing, so that marker is not drawn.
    *
    * The microphone comes from audio_muted and the camera from video_muted on the same
@@ -4028,8 +4383,10 @@
   function renderSidebar() {
     if (!session) return;
 
-    var rows = [];
-    rows.push(peopleRow({
+    /* 先放自己，再按座位号放别人，然后把 Host 提到第一行。其余人的先后不动。 */
+    /* List yourself first, then the others by seat number, then move the Host
+       row to the top. Everyone else keeps that order. */
+    var people = [{
       id: 'local',
       name: session.userID,
       self: true,
@@ -4041,13 +4398,13 @@
       /* The local level comes from the uplink stats (tickQuality writes selfQualityLevel
          every 5 seconds) instead of a hardcoded unknown grey (ticket 04). */
       quality: session.selfQualityLevel || 'unknown',
-    }));
+    }];
 
     Object.keys(session.occupants).forEach(function (seatID) {
       var userID = session.occupants[seatID];
       if (!userID) return;
       var tile = session.tiles[seatID];
-      rows.push(peopleRow({
+      people.push({
         id: seatID,
         name: userID,
         self: false,
@@ -4055,12 +4412,16 @@
         muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
         cameraOff: !!(session.videoMuted && session.videoMuted[userID] === true),
         quality: (tile && qualityLevelOf(tile)) || 'unknown',
-      }));
+      });
+    });
+    people.sort(function (a, b) {
+      if (a.host === b.host) return 0;
+      return a.host ? -1 : 1;
     });
 
     peopleList.textContent = '';
-    rows.forEach(function (row) { peopleList.appendChild(row); });
-    peopleCount.textContent = String(rows.length);
+    people.forEach(function (person) { peopleList.appendChild(peopleRow(person)); });
+    peopleCount.textContent = String(people.length);
   }
 
   /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
@@ -4173,7 +4534,15 @@
       return;
     }
 
-    session = { ws: ws, roomID: roomID, userID: userID, token: token, joined: false, pc: null, localStream: null,
+    session = { ws: ws, roomID: roomID, userID: userID, token: token, joined: false,
+                /* 收到 join_accept 后置真。断线从那时退回入会屏，不等本地轨挂上。
+                   joined 仍是「轨已挂上」，自报状态和关页时的 leave 继续看它。
+                   Set once join_accept has been handled. A drop from then on returns to the
+                   join screen without waiting for local tracks. joined still means the tracks
+                   are attached; the state report and the leave on page hide keep reading it. */
+                admitted: false,
+                joinedWithoutVideo: false,
+                pc: null, localStream: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -4210,6 +4579,10 @@
                    The chat channel. There is exactly one for the whole meeting; see
                    startMeeting. */
                 chatChannel: null,
+                /* 通道开没开，由 onopen/onclose/onerror 翻转；没开时聊天入口禁用。
+                   Whether the channel is open, flipped by onopen/onclose/onerror; while it
+                   is not, the chat entry stays disabled. */
+                chatChannelOpen: false,
                 /* 远端音频分析节点，键是 seat_id。整场会议共用一个 AudioContext。
                    Remote audio analysis nodes keyed by seat_id. One AudioContext for the whole
                    meeting. */
@@ -4246,20 +4619,49 @@
                 speechTimer: null,
                 qualityTimer: null };
 
-    /* 服务端可能一直不回应（端口没开、反代挂了）。超时就明确告诉用户，而不是让按钮
-       永远停在「加入中」。 */
-    /* The server may never answer at all (port closed, proxy down). A timeout says so
-       instead of leaving the button stuck on "joining". */
-    var connectTimer = setTimeout(function () {
-      if (session && session.ws === ws && !session.joined) {
+    /* 两段各 CONNECT_TIMEOUT_MS。第一段从这里开始，套接字打不开（端口没开、反代挂了）就超时。
+       打开后 onopen 拆掉这一段并重新计时，第二段等 join_accept。每武装或拆掉一次都把记号加一：
+       第一段刚好到点、套接字又刚好打开时，旧回调看见记号变了就返回，不会把刚打开的连接判成超时。
+       Two phases of CONNECT_TIMEOUT_MS. Phase one starts here: a socket that never opens
+       (port closed, proxy down) times out. onopen cancels that phase and starts the clock
+       over; phase two waits for join_accept. Each arm or cancel bumps a token. When phase
+       one expires in the same turn the socket opens, the old callback sees the token move
+       on and returns, instead of timing out a socket that just opened. */
+    var connectTimer = null;
+    var connectToken = 0;
+
+    function armConnectTimer() {
+      var issued = ++connectToken;
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(function () {
+        if (issued !== connectToken) return;
+        /* joined 要等本地轨挂上，取流可以拖很久。看它的话，join_accept 之后迟到的
+           闹钟会把已经进了会议画面的人拆掉。admitted 在处理 join_accept 当时就为真。 */
+        /* joined stays false until the local tracks attach, and capture can take a long
+           time. Reading it would let a late tick tear down someone already on the meeting
+           screen. admitted is true from the moment join_accept is handled. */
+        if (!session || session.ws !== ws || session.admitted) return;
         setStatus('连接信令服务超时，请确认服务已启动后重试', false);
         joinSubmit.disabled = false;
         resetSession();
-      }
-    }, CONNECT_TIMEOUT_MS);
+      }, CONNECT_TIMEOUT_MS);
+    }
+
+    function cancelConnectTimer() {
+      connectToken += 1;
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+
+    session.cancelConnectTimer = cancelConnectTimer;
+    armConnectTimer();
 
     ws.onopen = function () {
-      clearTimeout(connectTimer);
+      /* 第一段的回调可能已经排进了这一轮。会话还是这一条才重新计时并发 join。 */
+      /* The first phase's callback may already be queued for this turn. Re-arm and send
+         join only while this session still owns the socket. */
+      if (!session || session.ws !== ws) return;
+      armConnectTimer();
       ws.send(JSON.stringify({ method: 'join', room_id: roomID, user_id: userID, token: token }));
     };
 
@@ -4270,33 +4672,58 @@
       } catch (err) {
         return;
       }
-      handleSignal(msg, connectTimer);
+      handleSignal(msg);
     };
 
     ws.onerror = function () {
-      clearTimeout(connectTimer);
+      cancelConnectTimer();
       setStatus('信令连接出错，请重试', false);
       joinSubmit.disabled = false;
     };
 
     ws.onclose = function () {
-      clearTimeout(connectTimer);
+      cancelConnectTimer();
       if (!session) return;
-      /* 入会成功后的断开要把人送回入会屏并说明原因；否则用户会盯着一屏黑。
-         入会前的断开由 ws.onerror / 超时处理，这里不重复报。 */
-      /* A disconnect after admission returns to the join screen with a reason;
-         otherwise the user stares at a black screen. Pre-admission disconnects are
-         reported by onerror or the timeout, so they are not repeated here. */
-      if (session.joined && session.negotiated) {
+      /* 收到 join_accept 之后（admitted）的断开都要把人送回入会屏并说明原因，否则用户
+         会盯着一屏黑。取流还在等授权时 joined 仍是假的，不能拿它当门槛。startMeeting
+         在取流和两次 SDP 等待之后看见 session 已空、或已经换成另一次入会，就停。
+         offer 那处 catch 不再写「协商失败」，answer 那处不再写「应用协商结果失败」；
+         session 已空或已经换成另一次入会时两处都直接返回。join_accept 之前这里不退会。
+         onerror 若已经写了「信令连接出错，请重试」
+         就留着。函数开头拆掉闹钟，所以这次断开不会再冒出超时。超时有两段，各
+         CONNECT_TIMEOUT_MS：套接字一直没打开一段，打开之后等不到 join_accept 再一段。
+         A disconnect after join_accept (admitted) returns to the join screen with a reason,
+         or the user stares at a black screen. joined is still false while capture waits on
+         permission, so it cannot be the gate. startMeeting stops when it sees the session
+         gone, or replaced by a later join, after capture and after the two SDP waits. The
+         offer catch no longer writes "negotiation failed", and the answer catch no longer
+         writes "failed to apply the negotiation"; both return when the session is already
+         gone or is a later join. Before join_accept this
+         handler does not leave. If onerror already wrote "signaling connection error, retry",
+         that text stays. The cancel at the top drops the timer, so this close does not also
+         surface as a timeout. The timeout has two phases of CONNECT_TIMEOUT_MS: one while
+         the socket never opens, and another after it opens if join_accept never arrives. */
+      if (session.admitted) {
         leaveMeeting('与信令服务的连接已断开');
       }
     };
   }
 
-  function handleSignal(msg, connectTimer) {
+  function handleSignal(msg) {
     if (!session) return;
     switch (msg.method) {
       case 'join_accept':
+        /* 第二段到此结束。先拆闹钟再记 admitted：取流还要很久，joined 仍是假的，
+           迟到的到点回调若还看 joined，会把已经进了会议画面的人拆掉。 */
+        /* Phase two ends here. Cancel the timer before recording admitted: capture still
+           takes a while and joined stays false, so a late tick that still read joined
+           would tear down someone already on the meeting screen. */
+        if (session.cancelConnectTimer) session.cancelConnectTimer();
+        /* 从这一帧起断线就要退回入会屏。joined 要等本地轨挂上才为真，取流窗口用它会把人留在遮罩后面。
+           A drop leaves for the join screen from this frame on. joined stays false until the
+           local tracks are attached, and using it would leave the user behind the overlay
+           for the whole capture. */
+        session.admitted = true;
         session.roomID = msg.room_id;
         session.userID = msg.user_id;
         meetingRoomName.textContent = msg.room_id;
@@ -4309,6 +4736,10 @@
            unread prefix behind. */
         chatState = SfuChat.initialState();
         document.title = SfuChat.titleFor(chatState, msg.room_id);
+        /* 取流还要很久。通道要等协商完才开，这段时间输入必须已经禁用。
+           Capture still takes a while. The channel opens only after negotiation, and the
+           composer must already be disabled for that whole wait. */
+        applyChatAvailability();
         /* 保活从这里开始：服务端只回 pong，从不主动 ping。 */
         /* Keepalive starts here: the server only answers pong, never originates ping. */
         session.pingTimer = setInterval(function () {
@@ -4316,13 +4747,21 @@
             session.ws.send(JSON.stringify({ method: 'ping' }));
           }
         }, PING_INTERVAL_MS);
+        var mine = session;
         startMeeting(msg).catch(function (err) {
+          /* 退会已经发生过：session 空了，或已经换成另一次入会。真实原因在状态行上。
+             再退一次会拆掉新会话，或用「协商失败」盖掉原因。仍是这一场，才是这次协商自己失败。
+             Departure already happened: the session is gone, or it is a later join. The real
+             reason is on the status line. Leaving again would tear down the new session, or
+             replace the reason with "negotiation failed". Only this same session is this
+             negotiation failing on its own. */
+          if (session !== mine) return;
           leaveMeeting('协商失败：' + err.message);
         });
         break;
 
       case 'join_reject':
-        clearTimeout(connectTimer);
+        if (session.cancelConnectTimer) session.cancelConnectTimer();
         sfuLog('warn', 'join_reject', { code: msg.code, reason: msg.reason });
         setStatus(rejectText(msg.code, msg.reason), false);
         joinSubmit.disabled = false;
@@ -4330,10 +4769,18 @@
         break;
 
       case 'answer': {
+        var mine = session;
+        var answerPc = session.pc;
         var desc = { type: 'answer', sdp: msg.sdp };
-        session.pc.setRemoteDescription(desc).then(function () {
+        answerPc.setRemoteDescription(desc).then(function () {
+          if (session !== mine || session.pc !== answerPc) return;
           session.negotiated = true;
         }).catch(function (err) {
+          /* 与 startMeeting 的 catch 同一条：session 已经没了、已经换成另一次入会，
+             或这条连接已经不是当时的 pc，就别再退会。
+             Same as the startMeeting catch: if the session is already gone, it is a
+             later join, or this connection is no longer the pc from that moment, do not leave. */
+          if (session !== mine || session.pc !== answerPc) return;
           leaveMeeting('应用协商结果失败：' + err.message);
         });
         break;
@@ -4357,11 +4804,32 @@
         break;
 
       case 'error':
-        /* 已经在会里的失败（转让被拒）不要写进入会屏。入会屏是藏着的。 */
-        /* A failure once the meeting has started (a rejected transfer) must not write
-           onto the join screen. That screen is hidden. */
-        if (session.joined) showToast(rejectText(msg.code, msg.reason));
-        else setStatus(rejectText(msg.code, msg.reason), false);
+        /* 三种处境，两种处置。入会屏与会议屏之间那一段（已收到 join_accept、协商还没
+           完成）收到这帧，意味着服务端已经拒了这次入会——协商报文被拒或媒体面入会
+           失败都只回这一帧、连接还开着——停在「正在进入会议…」遮罩后面就是把人困住。
+           连 join_accept 都没收到时收到 error 也走同一条路：会话已经建了一半、按钮停在
+           灰的，只写状态行会让人卡在一个进不去也退不出的屏上。两种都退会，退回入会
+           屏并说明原因，按钮随表单复位，改完就能再试。协商完成后还在会里，error 是
+           会中的普通失败（比如转让被拒），toast 就够：入会屏是藏着的，不能把人踢出
+           会议。
+           Three situations, two dispositions. Between the join screen and the meeting
+           screen — join_accept received, negotiation not finished — this frame means the
+           server has already refused the join: a rejected offer and a failed media-plane
+           join both answer with this one frame while the socket stays open, and waiting
+           behind the "entering the meeting…" overlay just traps the user. An error that
+           arrives before join_accept takes the same path: the session is half-built and the
+           button is stuck grey, so writing only the status line would leave the user on a
+           screen they can neither enter nor leave. Both leave: back to the join screen with
+           the reason, the button reset by the form, so the input can be fixed and the join
+           retried. Once negotiation is done, an error is an ordinary in-meeting failure (a
+           rejected transfer, say) and a toast is enough: the join screen is hidden, and
+           nobody gets evicted over it. */
+        sfuLog('warn', 'error', { code: msg.code, reason: msg.reason || '' });
+        if (!session.joined || !session.negotiated) {
+          leaveMeeting(rejectText(msg.code, msg.reason));
+        } else {
+          showToast(rejectText(msg.code, msg.reason));
+        }
         break;
 
       case 'pong':
@@ -4426,22 +4894,26 @@
       case 'RECORDING_BUSY':
         return '房间里已有一路录制';
       case 'RECORDING_GATE':
-        return '对方座位未就绪，或麦克风和摄像头没有都打开';
+        return '对方尚未就绪';
       case 'RECORDING_DISABLED':
-        return '媒体面未开启录制';
+        return '录制功能未开启';
       case 'LEAVE_BLOCKED':
         return '正在录制，请先停止再离开';
+      case 'TRANSFER_BLOCKED':
+        return '结束录制后才允许转主持';
       case 'ROOM_FULL':
         return '房间已满员';
       case 'INVALID_ARGUMENT':
-        return '请求不合法：' + (reason || '请检查填写内容');
+        return '请求不合法，请检查填写内容';
       case 'BAD_LAYOUT':
       case 'BAD_DIRECTION':
-        return '协商报文不合规：' + (reason || code);
+        return '连接参数不正确';
       case 'ZLM_ERROR':
-        return '媒体面出错：' + (reason || '请稍后重试');
+        return '视频服务出错，请稍后重试';
+      case 'SERVER_RESTARTED':
+        return '视频服务已重启，请重新入会';
       default:
-        return reason || ('入会失败：' + code);
+        return '入会失败：' + code;
     }
   }
 
@@ -4519,11 +4991,11 @@
     copyInvite();
   });
 
-  if (hostMuteTipClose) {
-    hostMuteTipClose.addEventListener('click', function (event) {
+  if (meetingToastClose) {
+    meetingToastClose.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
-      dismissHostMuteTip();
+      showToast('');
     });
   }
 
@@ -4650,12 +5122,12 @@
     });
   });
 
-  /* 松手与中断分手（票 01 / ADR 0009 的拍板）：松手持久化拖到的宽度；中断既不持久化，
-     也把界面退回拖前那格——半途打断不留半截宽度，注释、票面与行为三者一致。 */
-  /* The pointerup and the cancel part ways (the ticket 01 / ADR 0009 call): pointerup
+  /* 松手与中断分手：松手持久化拖到的宽度；中断既不持久化，
+     也把界面退回拖前那格。半途打断不留半截宽度。 */
+  /* The pointerup and the cancel part ways: pointerup
      persists the dragged width; a cancel neither persists nor leaves the screen on the
-     half-dragged width — it restores what the drag started from. No half width survives an
-     aborted gesture; the comment, the ticket and the behaviour agree. */
+     half-dragged width. It restores what the drag started from. An aborted gesture does not
+     leave a half width. */
   function endSidebarDrag(event, canceled) {
     if (!sidebarDrag || (event && event.pointerId !== sidebarDrag.pointer)) return;
     var moved = sidebarDrag.moved;
@@ -4895,7 +5367,7 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .host-mute-tip, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {
@@ -4944,19 +5416,35 @@
 
   btnMic.addEventListener('click', function () {
     if (!session || !session.audioTrack) return;
-    setMicEnabled(!session.micOn);
+    var turningOn = !session.micOn;
+    var done = setMicEnabled(turningOn);
+    /* 成功才写短句。打开失败时 restore 已经写了失败句，这里看到麦仍关着就不再盖掉。 */
+    /* The short line is only for success. A failed open already wrote the failure,
+       and a mic that is still off must not replace that line. */
+    function announce() {
+      if (!session) return;
+      if (turningOn && session.micOn) showToast('麦克风已打开');
+      else if (!turningOn && !session.micOn) showToast('已静音');
+    }
+    if (done && typeof done.then === 'function') done.then(announce, function () {});
+    else announce();
   });
 
   btnCam.addEventListener('click', function () {
     if (!session || !session.tiers) return;
+    var turningOn = !session.camOn;
     /* 切摄像头是异步的（关是同步的，开要重新取流）。禁用按钮避免连点两次并发取流，
-       取流失败时 finally 会恢复。 */
+       取流失败时 finally 会恢复。成功才写短句，失败句已经由取流路径写过。 */
     /* Toggling the camera is async (off is sync, on re-acquires). The button is disabled
        to stop a double click from running two acquisitions; finally restores it, so a
-       failure does not leave it stuck. */
+       failure does not leave it stuck. The short line is only for success; the acquire
+       path already wrote the failure. */
     btnCam.disabled = true;
-    setCamEnabled(!session.camOn).finally(function () {
+    setCamEnabled(turningOn).finally(function () {
       renderMediaControls();
+      if (!session) return;
+      if (turningOn && session.camOn) showToast('摄像头已打开');
+      else if (!turningOn && !session.camOn) showToast('摄像头关');
     });
   });
 
@@ -5024,7 +5512,16 @@
     if (audioDead) {
       showToast('麦克风已断开，已切换到系统默认设备');
       rememberDevice('audio', null);
-      await switchMic(null);
+      /* 麦克风回落失败不能连坐摄像头：两个设备互相独立，坏一半不挡另一半恢复，
+         也不能把拒绝丢给没接它的调用方。 */
+      /* A failed microphone fallback must not doom the camera: the devices are
+         independent, one broken half must not block the other's recovery, and the
+         rejection must not be dropped on a caller that never awaits it. */
+      try {
+        await switchMic(null);
+      } catch (err) {
+        showToast('麦克风恢复失败：' + (err && err.message ? err.message : '未知错误'));
+      }
     }
     if (videoDead && session) {
       /* 摄像头被拔掉时不自动重开：用户可能本来就关着它，而重新取流会点亮指示灯。
@@ -5034,7 +5531,14 @@
       if (session.camOn) {
         showToast('摄像头已断开，已切换到系统默认设备');
         rememberDevice('video', null);
-        await switchCam(null);
+        /* 同上：摄像头回落失败到这里收尾，不再往外抛拒绝。 */
+        /* Same as above: a failed camera fallback ends here instead of throwing
+           a rejection outward. */
+        try {
+          await switchCam(null);
+        } catch (err) {
+          showToast('摄像头恢复失败：' + (err && err.message ? err.message : '未知错误'));
+        }
       } else {
         session.videoTrack = null;
       }

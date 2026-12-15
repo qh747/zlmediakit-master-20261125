@@ -26,7 +26,7 @@ Single-context: one `GLOSSARY.md` plus `docs/adr/` at the repo root. See `docs/a
 
 ### Coding standards
 
-`CODING_STANDARDS.md`（仓库根）是评审 agent 的判断题规则，评审时读。写代码的 agent 只在要写"与 X 常量对齐"这类注释时查它。
+`CODING_STANDARDS.md`（仓库根）是评审 agent 的判断题规则，评审时读。写注释的 agent 也读它：双语、人话、不指向 markdown 或 ADR 编号；写"与 X 常量对齐"时先核对定义值。
 
 ### Patch ledger
 
@@ -63,6 +63,8 @@ Single-context: one `GLOSSARY.md` plus `docs/adr/` at the repo root. See `docs/a
 
 发版推 `master` 必须：`MLK_RELEASE_PUSH=1 git push origin master`。
 新克隆跑 `tools/git-baseline/setup.sh`。机制见 `docs/agents/git-remotes.md`。
+
+`upstream/master` 已有的文件，改之前必须先得到维护者许可。把这类改动还原时，该处注释、空行、空格与 upstream 逐字节一致。
 
 ## Task pointers
 

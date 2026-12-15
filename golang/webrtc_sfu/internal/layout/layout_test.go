@@ -7,6 +7,8 @@ import (
 )
 
 func TestBuildLayoutGolden(t *testing.T) {
+	// 3 座房间坐 2 号座位的 Member 拿到 mids 0..5：Uplink 占 0 与 1，Seat 1
+	// 占 2 与 3，Seat 3 占 4 与 5。Seat 2 是他自己的座位，一条 m-line 都不出。
 	// A Member holding Seat 2 in a 3-Seat Room gets mids 0..5: Uplink takes 0
 	// and 1, then Seat 1 takes 2 and 3, Seat 3 takes 4 and 5. Seat 2 is the
 	// Member's own, so it contributes no m-line at all.
@@ -81,6 +83,8 @@ func TestBuildLayoutGolden(t *testing.T) {
 	}
 }
 
+// TestBuildLayoutInvariants 是浏览器能复现的契约：mid 按 0,1,2,… 无空洞、
+// 升序推进。出洞就得改 SDP 原文，所以这条性质永远不许回退。
 // TestBuildLayoutInvariants is the contract a browser can reproduce: mid values
 // run 0,1,2,... with no gaps, in ascending order. Any hole would be unwritable
 // without munging the SDP, so this is the property that must never regress.
@@ -90,6 +94,8 @@ func TestBuildLayoutInvariants(t *testing.T) {
 			t.Run(fmt.Sprintf("max_peers=%d seat=%d", maxPeers, seat), func(t *testing.T) {
 				l := Build(maxPeers, seat)
 
+				// m-line 总数是 2 * max_peers：两条 Uplink 加每个远端 Seat
+				// 一对。
 				// Total m-line count is 2 * max_peers: two Uplink plus one
 				// pair per remote Seat.
 				if len(l.Mids) != 2*maxPeers {
@@ -99,6 +105,7 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					t.Errorf("MaxPeers = %d, want %d", l.MaxPeers, maxPeers)
 				}
 
+				// Uplink：mid "0" 是音频、mid "1" 是视频，都是 sendonly。
 				// Uplink: mid "0" is AUDIO, mid "1" is VIDEO, both sendonly.
 				if g := l.Mids[0]; g.Mid != "0" || g.Kind != "uplink" || g.Type != "audio" || g.Direction != "sendonly" || g.SeatID != nil {
 					t.Errorf("mids[0] = %+v, want uplink audio sendonly at mid 0", g)
@@ -107,6 +114,8 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					t.Errorf("mids[1] = %+v, want uplink video sendonly at mid 1", g)
 				}
 
+				// 除 Member 自己以外的每个 Seat 恰好出现两次：一对视频/音频
+				// 的 recvonly，带那个 seat_id。
 				// Every Seat except the Member's own appears exactly twice, as
 				// a video/audio recvonly pair carrying that seat_id.
 				perSeat := make(map[string]int, maxPeers)
@@ -135,6 +144,8 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					}
 				}
 
+				// 整个改动为之存在的那条性质：从 0 起连续且升序，任何座位都
+				// 不留洞。
 				// The property this whole change exists for: contiguous and
 				// ascending from 0, with no gaps for any seat.
 				for i, e := range l.Mids {
@@ -143,6 +154,8 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					}
 				}
 
+				// 自己的座位必须只凭 SeatIDs 就能找回来，因为连续的 mid 不含
+				// 座位含义。
 				// The own Seat must be recoverable from the SeatIDs alone,
 				// since a contiguous mid carries no seat meaning.
 				if got, ok := l.OwnSeat(); !ok || got != seat {
@@ -153,10 +166,13 @@ func TestBuildLayoutInvariants(t *testing.T) {
 	}
 }
 
+// TestSeatReportsNoHole 覆盖退化输入：点名了每个 Seat 的 Layout 没有自己的
+// 座位可报，调用方不得把它误当 Seat 1。
 // TestSeatReportsNoHole covers the degenerate input: a Layout that names every
 // Seat has no own Seat to report, and callers must not mistake that for Seat 1.
 func TestSeatReportsNoHole(t *testing.T) {
 	l := Build(2, 1)
+	// 手工把缺的座位补上，让 Layout 不再有洞。
 	// Fill in the missing seat by hand, so no hole remains.
 	id := "1"
 	l.Mids = append(l.Mids,

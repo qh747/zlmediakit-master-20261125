@@ -2,10 +2,10 @@
  * 谁在说话：从每个远端音频流的 RMS 到一个「当前说话人」。纯函数，不碰 DOM、不碰
  * WebAudio、不碰 WebRTC。
  *
- * 为什么不能只用 RTP 扩展：`audio-level` 扩展在下行转发时被剥掉
- * （`webrtc/WebRtcSfuTransport.cpp:57-90`），`getSynchronizationSources().audioLevel`
- * 因此拿不到真实值——它恒为 undefined 或 0。所以每个远端音频流挂一个 `AnalyserNode`
- * 自己算 RMS。
+ * 为什么不能只用 RTP 扩展：SFU 转发没有上游 extmap 可供重编号，下行 `onBeforeEncryptRtp`
+ * 按 RFC 8285 把整个扩展区清成填充，`audio-level` 跟着一起没了，
+ * `getSynchronizationSources().audioLevel` 因此恒为 undefined 或 0。所以每个远端音频流
+ * 挂一个 `AnalyserNode` 自己算 RMS。
  *
  * 为什么不把两个时钟揉进一个 if：响应快慢是两件事。「小窗 200ms 内亮」要的是别迟钝，
  * 「大窗持续 1 秒才抢占」要的是别抖，方向相反。写在一起会互相抵消，所以分成
@@ -14,9 +14,10 @@
  * Who is talking: from each remote audio stream's RMS to a "current speaker". Pure: no
  * DOM, no WebAudio, no WebRTC.
  *
- * The RTP extension cannot be used: the audio-level extension is stripped on downlink
- * forwarding (webrtc/WebRtcSfuTransport.cpp:57-90), so getSynchronizationSources().audioLevel
- * carries no real value — it is always undefined or 0. Each remote audio stream therefore gets
+ * The RTP extension cannot be used: the SFU has no upstream extmap to renumber from,
+ * so downlink onBeforeEncryptRtp clears the whole extension area to padding per RFC 8285,
+ * taking audio-level with it, and getSynchronizationSources().audioLevel carries no real
+ * value — it is always undefined or 0. Each remote audio stream therefore gets
  * an AnalyserNode of its own and computes RMS.
  *
  * The two clocks are separate because fast response and stability point opposite ways:

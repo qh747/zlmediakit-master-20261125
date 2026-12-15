@@ -11,7 +11,7 @@
 | `join` | `join_accept` | `join_reject`。口令正确且 `user_id` 已在房间里时不拒绝，改为 Takeover。`signaling.go:123` |
 | `offer` | `answer`，然后 `seat_update` | `error` |
 | `leave` | 无应答 | Host 正在录制时 `error` / `LEAVE_BLOCKED` |
-| `transfer_host` | 给所有人 `seat_update` | `error` 只回给调用者 |
+| `transfer_host` | 给所有人 `seat_update` | `error` 只回给调用者。录制进行中是 `TRANSFER_BLOCKED`，其余照旧 |
 | `publish_state` | 记下该 Member 的麦和摄像头开关，无应答，也不发 `seat_update` | `error` |
 | `record_start` | `seat_update` | `error` |
 | `record_stop` | `seat_update`。预览只出现在停止者那一帧的 `record_file` | `error` |
@@ -46,7 +46,7 @@
 | --- | --- |
 | `join_accept` | `room_id`、`user_id`、`layout`、`ice_servers`。ICE 关闭时 `ice_servers` 是空数组 |
 | `join_reject` | `code`、`reason` |
-| `answer` | `sdp`、`transport_id`。每张座位表都 bind 成功之后才发 |
+| `answer` | `sdp`、`transport_id`、`token`。`token` 是该 transport 的媒体面随机串，取自入会事务里已经保存的值，供 `webrtc_sfu_info` 使用。它不是 `join` 上的房间口令。前端可以忽略。每张座位表都 bind 成功之后才发 |
 | `error` | `code`、`reason` |
 | `pong` | 只有头 |
 | `host_mute`、`host_unmute` | `user_id`、`audio`、`video`。`false` 也会出现 |
@@ -68,6 +68,8 @@
 | `RECORDING_GATE` | 目标 Seat 尚未 `resolved`，或最近一次自报里麦和摄像头没有都开着 |
 | `RECORDING_DISABLED` | 媒体面拒绝录制 |
 | `LEAVE_BLOCKED` | Host 在录制进行中发了显式 `leave`。套接字断开不受这一条限制 |
+| `TRANSFER_BLOCKED` | Host 在录制进行中转主持。一场录制只有 Host 能停，转走后原 Host 可以径直离开，录制就没人管了。停录后可再转 |
+| `SERVER_RESTARTED` | 服务端主动告知，不回应任何请求：媒体面重启，`on_server_started` 清空了房间，这条连接入会的房间连同传输都没了。这帧 `error` 之后服务端关闭连接，原因是「媒体面已重启，请重新入会」，客户端回入会屏重新入会 |
 
 创建房间时口令不是 4 到 32 位字母或数字，用 `INVALID_ARGUMENT`，原因是 `room password must be 4-32 letters or digits`。已有房间的口令问题一律 `AUTH_FAILED`。见 [ADR 0008](../../adr/0008-room-password-owned-by-room.md)。
 

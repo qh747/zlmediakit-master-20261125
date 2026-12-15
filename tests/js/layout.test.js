@@ -367,6 +367,38 @@ test('the CSS fallbacks match the constants', () => {
     'the CSS gap fallback and layout.js disagree');
 });
 
+test('the CSS pip size matches the constants', () => {
+  // 画中画小窗的尺寸在 layout.js 里定义（首定位的钳位按它算舞台内的边界），CSS 里
+  // 另有一份（.stage > .tile.pip-float 的 width 与 height），窗格真正显示成多大由
+  // 那份说了算。两份拷贝迟早对不上：对不上就是钳位留出的边界与窗格实际尺寸差一截，
+  // 小窗贴角时要么留一道缝、要么探出舞台。所以这里直接读那份 CSS 把两边钉住。
+  // 拖动路径不走这两个常量——它量窗格的实际尺寸，没有第二份拷贝。
+  // The floating pip's size is defined in layout.js (the first placement clamps against
+  // it to stay inside the stage); the CSS carries a second copy (the width and height of
+  // .stage > .tile.pip-float), and that copy decides how big the tile actually renders.
+  // Two copies drift apart eventually: drift leaves the clamp a few pixels off the tile's
+  // real size, so a pip docked to the corner either leaves a gap or pokes past the stage.
+  // So this reads that CSS and pins the two sides together. The drag path does not read
+  // these constants — it measures the tile, so it has no second copy.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webrtc_sfu', 'css', 'style.css'), 'utf8');
+
+  const rule = css.match(/\.stage\s*>\s*\.tile\.pip-float\s*\{([^}]*)\}/);
+  assert.ok(rule, 'the CSS must size the floating pip');
+
+  const width = rule[1].match(/(?:^|[\s;])width:\s*([0-9]+)px/);
+  assert.ok(width, 'the pip rule must carry a width');
+  assert.strictEqual(Number(width[1]), layout.PIP_W,
+    'the CSS pip width and layout.js disagree');
+
+  const height = rule[1].match(/(?:^|[\s;])height:\s*([0-9]+)px/);
+  assert.ok(height, 'the pip rule must carry a height');
+  assert.strictEqual(Number(height[1]), layout.PIP_H,
+    'the CSS pip height and layout.js disagree');
+});
+
 /* ---------------- 常量 ---------------- */
 
 test('the local preview identity is distinct from every seat id', () => {

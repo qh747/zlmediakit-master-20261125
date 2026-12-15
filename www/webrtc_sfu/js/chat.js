@@ -159,6 +159,13 @@
    */
   var MAX_TEXT_LENGTH = 2000;
 
+  /* 链接段尾部会剥掉的句子标点，以及会被一起收进链接的包裹符。右括号单列：它们要
+     先判配对，不能一刀切。
+     Sentence punctuation trimmed off a link segment's tail, plus the wrappers that would
+     otherwise be swallowed. Brackets are handled separately: pairing decides, so they
+     cannot be cut unconditionally. */
+  var URL_TAIL_PUNCT = '.,;:!?"\'<>`';
+
   function parseIncoming(raw) {
     if (typeof raw !== 'string' || raw === '') return null;
 
@@ -198,7 +205,7 @@
   /*
    * 自己的静音状态，供别人判断「这个人静音了所以不参与说话高亮」。
    *
-   * 状态自报与聊天共用一条通道（见 design.md §7.6.1）：两者都是「小、低频」，为状态单开
+   * 状态自报与聊天共用一条通道：两者都是「小、低频」，为状态单开
    * 一条通道要多一条 m-line，而 m-line 在入会时就被冻结了。
    *
    * 不发 from：服务端用 user_id 覆盖。字段名与服务端读的一致（audio_muted / video_muted），
@@ -207,7 +214,7 @@
    * Your own mute state, so others can tell "this person is muted and takes no part in the
    * speech highlight".
    *
-   * State shares the chat channel (see design.md §7.6.1): both are small and infrequent, and a
+   * State shares the chat channel: both are small and infrequent, and a
    * second channel for state would need another m-line, which is frozen at join.
    *
    * No from: the server overwrites it with user_id. The field names match what the server reads
@@ -267,6 +274,138 @@
     return null;
   }
 
+  /*
+   * 把一段聊天文本按 http/https URL 切成段。
+   *
+   * 为什么放在这里：切段的每条规则（什么算链接、从哪开始到哪结束）都要能单测钉住，
+   * 而渲染层只该管「一段怎么画成节点」。返回 [{ url: true|false, text }]，url 为真的
+   * 段是链接；把所有 text 拼回来与原文逐字一致，渲染才不会改写用户看到的字。
+   *
+   * 规则：只认 http 与 https，大小写都认（URL 语法本就如此）。scheme 必须在词头——
+   * 前一个字符是字母或数字就不切，xhttps:// 里那截不是链接的开头。链接段只收 ASCII
+   * 可见字符，碰到空白或非 ASCII（中文、表情）就停：中文紧贴链接收尾是聊天里的常态，
+   * 整段吞进去，复制出来就是一条混着汉字的坏链接。收完再把尾巴上的句子标点剥掉：
+   * 「看这个 https://a.dev)」里的右括号是句子的一部分，不是地址；但括号在段内配成对
+   * 时保留，维基的 Foo_(bar) 整个都是地址。scheme 后面至少要跟一个字符，剥完标点就
+   * 不剩字符的光杆 https:// 不算链接。javascript: 之类其他 scheme 一律不切：点击是
+   * 复制不是导航，把它们画成可点元素等于向用户宣称「这是个链接」。
+   *
+   * Splits a chat text into segments around http/https URLs.
+   *
+   * Why here: every rule of the split (what is a link, where it starts and ends) must be
+   * unit-testable, while the renderer only decides how a segment becomes a node. Returns
+   * [{ url: true|false, text }]; joining every text reproduces the input verbatim, so
+   * rendering never rewrites what the user sees.
+   *
+   * Rules: only http and https, either case (URL syntax is case-insensitive already). The
+   * scheme must start at a word head — no split when the previous character is a letter or
+   * digit; the "http://" inside "xhttps://" is not where a link begins. A link segment
+   * takes printable ASCII and stops at whitespace or the first non-ASCII character
+   * (Chinese, an emoji): text glued right after a link is normal in chat, and swallowing
+   * it would copy a broken URL. Sentence punctuation is then trimmed off the tail: the
+   * closing paren in "see https://a.dev)" belongs to the sentence, not the address; a
+   * bracket that is paired inside the segment stays, so the wiki Foo_(bar) keeps its own.
+   * At least one character must follow the scheme once the punctuation is gone; a bare
+   * "https://" is not a link. Other schemes such as javascript: never split: the click
+   * copies rather than navigates, but painting them clickable would advertise them as
+   * links.
+   */
+  function splitLinks(text) {
+    if (typeof text !== 'string' || text === '') return [];
+
+    var segments = [];
+    var plainStart = 0;
+    var i = 0;
+    while (i < text.length) {
+      var schemeLen = schemeLengthAt(text, i);
+      var end = i + schemeLen;
+      if (schemeLen && !isAsciiAlnum(text.charAt(i - 1))) {
+        while (end < text.length && isUrlCharCode(text.charCodeAt(end))) end += 1;
+        end = trimUrlTail(text, i, end);
+      }
+      if (end > i + schemeLen) {
+        if (i > plainStart) segments.push({ url: false, text: text.slice(plainStart, i) });
+        segments.push({ url: true, text: text.slice(i, end) });
+        plainStart = end;
+        i = end;
+      } else {
+        i += 1;
+      }
+    }
+    if (i > plainStart) segments.push({ url: false, text: text.slice(plainStart) });
+    return segments;
+  }
+
+  /* 每剥一个字符就重新判一次：右括号配不配对取决于剥到哪为止。
+     Re-checked after every character: whether a bracket is paired depends on how far the
+     trim has got. */
+  function trimUrlTail(text, start, end) {
+    while (end > start) {
+      var ch = text.charAt(end - 1);
+      var opener = openerFor(ch);
+      if (opener) {
+        if (!isPairedCloser(text, start, end, ch, opener)) { end -= 1; continue; }
+        break;
+      }
+      if (URL_TAIL_PUNCT.indexOf(ch) !== -1) { end -= 1; continue; }
+      break;
+    }
+    return end;
+  }
+
+  /* 右括号对应的左括号；不是右括号返回空串。
+     The opener matching a closer, or the empty string when the character is not a closer. */
+  function openerFor(ch) {
+    if (ch === ')') return '(';
+    if (ch === ']') return '[';
+    if (ch === '}') return '{';
+    return '';
+  }
+
+  /* 段内 [start, end) 里这个右括号有没有自己的左括号。多出来的右括号是句子的标点，
+     所以剥；配成对的属于地址本身，所以留。
+     Whether this closer has its own opener inside [start, end). A surplus closer is the
+     sentence's punctuation and gets trimmed; a paired one belongs to the address and
+     stays. */
+  function isPairedCloser(text, start, end, closer, opener) {
+    var opens = 0;
+    var closes = 0;
+    for (var k = start; k < end; k += 1) {
+      var c = text.charAt(k);
+      if (c === opener) opens += 1;
+      else if (c === closer) closes += 1;
+    }
+    return closes <= opens;
+  }
+
+  /* text 在 i 处是否以 http:// 或 https:// 开头，是则返回 scheme 长度。
+     Whether text starts with http:// or https:// at i, returning the scheme length. */
+  function schemeLengthAt(text, i) {
+    if (text.slice(i, i + 7).toLowerCase() === 'http://') return 7;
+    if (text.slice(i, i + 8).toLowerCase() === 'https://') return 8;
+    return 0;
+  }
+
+  /* 是否 ASCII 字母或数字。charAt 越界返回空串，code 是 NaN，三个比较都为假——
+     正好把「字符串开头」也归进可切的位置。
+     Whether the character is an ASCII letter or digit. charAt out of range returns an
+     empty string whose code is NaN, all comparisons false — which lands "start of the
+     string" on the splittable side too. */
+  function isAsciiAlnum(ch) {
+    var code = ch.charCodeAt(0);
+    return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)
+      || (code >= 0x61 && code <= 0x7a);
+  }
+
+  /* 是否链接段可收的字符：ASCII 可见字符。真实 URL 里非 ASCII 本来就要转义，这条规则
+     顺带让紧贴链接的中文、表情终止链接，而不是被吞进去。
+     Whether a character may enter a link segment: printable ASCII. Non-ASCII has to be
+     escaped in a real URL anyway; as a side effect, Chinese or an emoji glued to a link
+     ends it rather than being swallowed. */
+  function isUrlCharCode(code) {
+    return code > 0x20 && code < 0x7f;
+  }
+
   return {
     MAX_TEXT_LENGTH: MAX_TEXT_LENGTH,
     initialState: initialState,
@@ -280,5 +419,6 @@
     outgoingState: outgoingState,
     parseState: parseState,
     frameKind: frameKind,
+    splitLinks: splitLinks,
   };
 });

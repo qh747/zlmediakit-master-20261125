@@ -8,7 +8,7 @@
 | `internal/layout` | 入会时发出的那份 m-line 清单 |
 | `internal/sdp` | 解析 m-line，并在调用媒体面之前 lint |
 | `internal/room` | Room、Member、Seat、口令、Host、录制槽。不做 I/O |
-| `internal/media` | 对媒体面的 HTTP 客户端 |
+| `internal/media` | 对媒体面的 HTTP 客户端。控制面 10 秒、下载 300 秒预算，超时按失败返回 |
 | `internal/sfu` | WebSocket、事务、hook、静态文件、`/record/` |
 | `internal/config` | 只从 `-c` 指向的 ini 读配置 |
 | `internal/logger` | 标准错误和 `log/sfu` 下的按日切片 |
@@ -20,7 +20,7 @@
 
 ## join
 
-`handleJoin` 在 offer 之前就把 Member 放进房间。`internal/sfu/signaling.go:108`
+`handleJoin` 在 offer 之前就把 Member 放进房间。`internal/sfu/signaling.go:146`
 
 `handleOffer` 再做这些事。
 
@@ -36,7 +36,7 @@
 
 ## leave
 
-显式 `leave` 先问 `RecordingBlocksLeave`。只有「调用者是当前 Host 且 `recordingUserID` 非空」才拒绝，码是 `LEAVE_BLOCKED`。`signaling.go:164`
+显式 `leave` 先问 `RecordingBlocksLeave`。只有「调用者是当前 Host 且 `recordingUserID` 非空」才拒绝，码是 `LEAVE_BLOCKED`。`signaling.go:204`
 
 套接字读失败或对端关掉时不经过 `handleLeave`，直接 `leave`。所以 Host 的浏览器被关掉时，录制槽还在，Host 传给下一位，下一位还能 `record_stop`。
 
@@ -51,9 +51,11 @@
 
 ## takeover
 
-`Join` 在口令已经比对通过之后返回 `DUPLICATE_USER` 时，`handleJoin` 调用 `adoptTakeover`，不把这个码写成 `join_reject`。`signaling.go:123`
+`Join` 在口令已经比对通过之后返回 `DUPLICATE_USER` 时，`handleJoin` 调用 `adoptTakeover`，不把这个码写成 `join_reject`。`signaling.go:162`
 
-`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接被标成未入会并关掉。它随后的清理看到 `joined` 已是 false，不会再把座位放掉，也不会删第二次。
+入会事务整段被一把按 `room_id + user_id` 的闸门挡住，全新入会与接管共用它。同一 user 的第二条连接因此在第一条的登记落地之前不会继续，`sessionFor` 必能找到它，接管方也就不会在「已入会、还没登记」的间隙里把凭据清空；两条接管并发时被串行化，`Depose` 不会对同一成员二次成立。闸门按引用计数，第一个持有者创建、归零即删，不随用户数增长。锁序是闸门 → 会话锁 → 注册表/房间注册表，媒体面 HTTP 调用仍在会话锁外。
+
+`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接还在时，`Depose` 与旧连接的字段切换在旧连接自己的锁的同一临界区里完成：`joined`、`negotiated` 清零，标上 `deposed`，摘掉注册，然后断开连接。旧连接自己的读循环并发跑到一半时，leave 见到 `deposed` 提前终止，不再放座位；在飞 offer 在 negotiate 返回后回滚——删掉刚建的传输、回一帧 error、不 `CommitTransport`。先于临界区完成的 leave 会让 `Depose` 找不到 Member，接管退回全新入会。
 
 旧传输的 `delete_webrtc` 失败只打日志，Takeover 继续。然后这条新连接带着原 Seat 的 Layout 走和普通入会一样的 `join_accept`。
 
@@ -63,9 +65,19 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 
 房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。
 
+`session.mu` 保护 `joined`、`negotiated`、`takeover`、`deposed`。接管从另一条连接改的是旧连接上的 `joined`、`negotiated`、`deposed`，不读也不写旧连接的 `roomID` / `userID`。这两个字段只由本连接的读循环在入会成功时写入。`joined` 被清掉之后，同一次连接再入会会再写一次，房间和用户都可以换成另一对。读循环里锁外读它们是安全的，因为没有别的写者；cleanup 读它们时仍拿锁。锁序统一为先 `session.mu`、再进 sessions 注册表或 `Registry`，没有反向路径，媒体面 HTTP 也不在 `session.mu` 里发。takeover 的「`Depose` + 字段切换」、leave 的「座位去留」、offer 的「凭据写回 + `negotiated` 置位」各构成一段临界区，两两互斥。会话对自己 Member 的移除（`Leave`、`RollbackJoin`）都在自己的临界区内完成，注册条目活到移除之后——takeover 才总能通过注册表找到旧会话，用它的锁与在飞的移除互斥，不会出现「Member 还在、旧连接已查无此人」的窗口。
+
 每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
 
-hook 自己不调用媒体面，也不直接写 WebSocket。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，不关套接字，也不发 `seat_update`。清空之后，连接上的 `joined` 仍可能是 true，而注册表已经是空的。
+hook 处理本身不调用媒体面，应答也不等任何 WebSocket 对端。三条 hook 路由都套了来源闸门：回环（`127.0.0.1`、`::1`）直接放行。没配 hook secret 时，其他来源一律 403，状态不动；配了之后，非回环来源要带上同一个 `hook_secret`，不对或没带同样 403。正文限长 131072 字节，超限按无效正文处理。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，然后遍历注册表里还入着会的会话：每条在自己的 goroutine 里先收到一帧 `SERVER_RESTARTED` 的 `error`（原因是「媒体面已重启，请重新入会」），随后连接被服务端关闭。关闭让读循环退出、走正常清理——`joined` 清零、注册条目摘除——不再有对着空房间表还 `joined` 为 true 的僵尸会话，客户端也不再困在 offer 得 `INVALID_ARGUMENT`、再 join 得 already joined 的双死路里。仍不发 `seat_update`：该收到它的会话都在被断开。
+
+## 媒体面调用预算
+
+`internal/media` 的每个 HTTP 请求都带自己的 context 预算：控制面调用（negotiate、bind、delete_webrtc、start/stopRecord、getMP4RecordFile、getServerConfig）10 秒；downloadFile 300 秒，且覆盖从发请求到读完整个文件的全程。预算耗尽时错误写明操作与等待时长，如 `negotiate: media plane did not answer within 10s`。
+
+客户端可见形态：offer 回一帧 `ZLM_ERROR`。帧里的 `reason` 是脱敏后的说明（超时则仍是 `negotiate: media plane did not answer within 10s` 这种句子；查询参数 `secret` 和 `hook_secret` 的值换成 `redacted`）。页面不展示这句，状态行是「视频服务出错，请稍后重试」。`record_start` / `record_stop` 同理，且 start 失败会清掉录制槽；getServerConfig 超时只让 `join_accept` 的 `ice_servers` 为空，入会不失败；`/record/` 下载 300 秒后对浏览器回 502。离开与回滚里的 delete、rebind 失败只打日志，照常继续。
+
+WS 读空闲（默认 75 秒）只管 `ReadMessage` 里等下一帧的连接，管不住阻塞在 HTTP 调用里的 goroutine，预算才是那道界。主动退出的等待仍是 5 秒：控制面预算比它长，到点放弃剩余会话。
 
 ## outbox
 
@@ -80,7 +92,7 @@ hook 自己不调用媒体面，也不直接写 WebSocket。`on_stream_changed` 
 - 第一位 Member 成为 Host。转让只有 Host 能发，目标必须是房间里的另一位。成功是一次 `seat_update`，没有单独的应答帧。
 - `host_mute` 和 `host_unmute` 要求调用者是 Host，目标是另一位还连着的 Member，并且 `audio` 或 `video` 至少一个为 true。服务器不保存禁止状态，只把一帧转给目标。房间里其他人要等目标自己的 `publish_state` 才看见开关。
 - `publish_state` 的两个布尔都必须在。存在 Member 上。没有应答，也不发 `seat_update`。还没上报过不等于未静音。
-- `record_start` 要求 Host、当前没有录制、目标是 Member、Seat 已 `resolved`、并且最近一次自报里麦和摄像头都开着。然后 `startRecord`，`type=1`。媒体调用失败会把槽清掉。媒体面明确拒绝时是 `RECORDING_DISABLED`。
+- `record_start` 要求 Host、当前没有录制、目标是 Member、Seat 已 `resolved`、并且最近一次自报里麦和摄像头都开着。然后 `startRecord`，`type=1`。媒体调用失败会把槽清掉。媒体面明确拒绝时是 `RECORDING_DISABLED`。`startRecord` 落地后锁内复核槽位仍归目标——目标在调用飞行期间离开会清掉槽位甚至带走整个 Room，失配就把刚开的录立即停掉、回 `ZLM_ERROR`，不广播一场房间里查无此人的录制。
 - `record_stop` 先停录制再清槽。停止失败不清槽。预览 URL 是 `/record/` 加上 16 字节随机数的十六进制，URL 里是 32 个字符。`internal/sfu/record_tx.go:154`secret 和磁盘路径留在服务器上。`GET` 和 `HEAD` 才提供文件，token 里不能有 `/`。
 
 关进程时，`SIGINT` 或 `SIGTERM` 让 `Serve` 返回。每个已经协商的传输会被删除。还没入会的连接只关掉，不删传输。某一次删除卡住时，等待上限是 5 秒，然后放弃剩余会话。

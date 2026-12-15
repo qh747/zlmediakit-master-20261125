@@ -7,16 +7,22 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
+	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/config"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
-// Uplink recording (ticket 05). The Host starts and stops one MP4 recording of
-// one Member's uplink, including their own. The media plane sees
+// 上行流（Uplink）录制：Host 开始并停止一个 Member 上行流的 MP4 录制，录制
+// 他自己也算。媒体面看到的是 type=1、vhost=__defaultVhost__、app=room_id、
+// stream=user_id。API 密钥只留在那一跳：浏览器帧绝不能带它。
+// Uplink recording: the Host starts and stops one MP4 recording of one
+// Member's uplink, including their own. The media plane sees
 // type=1, vhost=__defaultVhost__, app=room_id, stream=user_id. The API secret
 // stays on that hop: a browser frame must not carry it.
 
@@ -29,14 +35,29 @@ const (
 	codeRecordingGate     = "RECORDING_GATE"
 	codeRecordingDisabled = "RECORDING_DISABLED"
 	codeLeaveBlocked      = "LEAVE_BLOCKED"
+	codeTransferBlocked   = "TRANSFER_BLOCKED"
 
 	recordPathStart = "/index/api/startRecord"
 	recordPathStop  = "/index/api/stopRecord"
 )
 
 func readyToRecord(t *testing.T) (*fakeplane.Plane, *httptest.Server, *websocket.Conn, *websocket.Conn) {
+	fake, _, ts, alice, bob := readyToRecordServer(t)
+	return fake, ts, alice, bob
+}
+
+// readyToRecordServer 是 readyToRecord 加上 server 句柄：要直接看预览
+// token 表的用例用这副，其余用例仍只要 httptest 服务器。
+// readyToRecordServer is readyToRecord plus the server handle, for the
+// cases that look at the preview-token table itself; the rest keep taking
+// only the httptest server.
+func readyToRecordServer(t *testing.T) (*fakeplane.Plane, *server, *httptest.Server, *websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	fake, ts := newHostServer(t, 3)
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
 	alice, _, _ := joinHostMember(t, ts, "room-a", "alice")
 	bob, _, _ := joinHostMember(t, ts, "room-a", "bob")
 	drainPair(t, alice, bob, "joined")
@@ -45,7 +66,7 @@ func readyToRecord(t *testing.T) (*fakeplane.Plane, *httptest.Server, *websocket
 	reportState(t, alice, "alice-state", false, false)
 	reportState(t, bob, "bob-state", false, false)
 	fake.ResetRequests()
-	return fake, ts, alice, bob
+	return fake, srv, ts, alice, bob
 }
 
 func drainPair(t *testing.T, alice, bob *websocket.Conn, tag string) {
@@ -363,6 +384,7 @@ func TestRecordingDisabledSurfacesAnError(t *testing.T) {
 	if msgs := collectUntilPong(t, alice, "no-slot"); len(msgs) != 0 {
 		t.Fatalf("disabled start still published %s", msgs)
 	}
+	// 槽位不得被卡住：Host 离开只在录制进行中被拒。
 	// The slot must not stick: Host leave is only refused while a recording is active.
 	leaveAndSync(t, alice)
 }
@@ -408,6 +430,58 @@ func TestHostLeaveRefusedWhileRecording(t *testing.T) {
 	}
 }
 
+func TestTransferHostRefusedWhileRecording(t *testing.T) {
+	// 录制进行中转主持被拒。停录和「录制中不能离开」都挂在现任 Host 上：转出去
+	// 之后这两件事变成新 Host 的，原 Host 可以离开。拒绝是为了不在录制中途把
+	// 停录交给另一个人。拒绝要带录制互斥的错误码和提到录制的文案；谁也看不到
+	// 房间变化，媒体面不被触碰。停录之后同一笔转让必须成功。
+	// A transfer is refused while a recording runs. Stopping the recording and
+	// the leave block both sit on the current Host: after a hand-off both
+	// belong to the new Host, and the former Host may leave. The refusal keeps
+	// that decision from moving to someone else mid-recording. It carries the
+	// recording-mutex error code and a reason that names the recording; nobody's
+	// view changes and the media plane is not touched. After the stop, the same
+	// transfer must go through.
+	fake, _, alice, bob := readyToRecord(t)
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	expectRecording(t, alice, "alice", "bob")
+	expectRecording(t, bob, "alice", "bob")
+
+	fake.ResetRequests()
+	em := readTransferError(t, alice, "tx-transfer", "bob")
+	if em.Code != codeTransferBlocked {
+		t.Fatalf("transfer while recording got %+v, want %s", em, codeTransferBlocked)
+	}
+	if !strings.Contains(em.Reason, "recording") {
+		t.Fatalf("transfer refusal reason %q does not name the recording", em.Reason)
+	}
+	if msgs := collectUntilPong(t, alice, "alice-refused"); len(msgs) != 0 {
+		t.Fatalf("refused transfer changed the refusing Host's view: %s", msgs)
+	}
+	if msgs := collectUntilPong(t, bob, "bob-refused"); len(msgs) != 0 {
+		t.Fatalf("refused transfer changed the target's view: %s", msgs)
+	}
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("refused transfer touched the media plane: %+v", reqs)
+	}
+
+	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
+	expectRecording(t, alice, "alice", "")
+	expectRecording(t, bob, "alice", "")
+
+	fake.ResetRequests()
+	writeMsg(t, alice, map[string]any{
+		"method":         methodTransferHost,
+		"transaction_id": "tx-ok",
+		"user_id":        "bob",
+	})
+	requireHost(t, nextFrame(t, alice), "bob")
+	requireHost(t, nextFrame(t, bob), "bob")
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("transfer touched the media plane: %+v", reqs)
+	}
+}
+
 func TestTargetLeaveStopsRecording(t *testing.T) {
 	fake, _, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
@@ -437,10 +511,109 @@ func TestTargetLeaveStopsRecording(t *testing.T) {
 		t.Fatalf("target leave stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
 	}
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
+	// Host 离开只在录制进行中被拒。
 	// Host leave is refused only while the recording is active.
 	leaveAndSync(t, alice)
 }
 
+// TestRecordStartRacingTargetLeave：Host 的 startRecord 还停在媒体面里时目标
+// 离开了房间。离开会清掉录制槽，fan-out 的 stopRecord 先落地，随后被放行的
+// startRecord 真的把录制开起来——此刻房间说没有录制、媒体面却在录。落地后
+// 复核槽位发现已不归目标，就必须立即对媒体面停掉这场录制、给 Host 回
+// ZLM_ERROR，而不是广播一场房间里查无此人的录制。
+//
+// TestRecordStartRacingTargetLeave: the Host's startRecord is still sitting
+// inside the media plane when the target leaves the Room. The leave clears the
+// recording slot, the leave fan-out's stopRecord lands first, and the released
+// startRecord then genuinely begins the recording — the Room says there is no
+// recording while the media plane is recording. The re-check once the call
+// lands must find the slot no longer names the target, stop that recording on
+// the media plane at once, and answer the Host with ZLM_ERROR instead of
+// broadcasting a recording the Room no longer declares.
+func TestRecordStartRacingTargetLeave(t *testing.T) {
+	fake, _, alice, bob := readyToRecord(t)
+
+	// 把 Host 的 startRecord 按在媒体面里：请求已记入日志，先不回答。
+	// The Host's startRecord is held inside the media plane: the request is
+	// already logged and not answered yet.
+	hold := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(hold) }) })
+	fake.SetHoldStartRecord(hold)
+
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	waitForRequest(t, fake, "the held startRecord for bob", func(r fakeplane.Request) bool {
+		return r.Method == "POST" && r.Path == recordPathStart && r.Query.Get("stream") == "bob"
+	})
+
+	// 目标在起录飞行期间离开：槽位被清，fan-out 的 stopRecord 先落地。
+	// The target leaves while the start is still in flight: the slot is
+	// cleared and the fan-out's stop lands first.
+	leaveAndSync(t, bob)
+	raw := nextFrame(t, alice)
+	requireHost(t, raw, "alice")
+	if got := recordingID(t, raw); got != "" {
+		t.Fatalf("recording_user_id = %q after the target left mid-start, want the slot cleared", got)
+	}
+
+	// 放行：startRecord 成功落地到一份已经失配的房间状态上。
+	// Released: the startRecord lands successfully onto a Room state that no
+	// longer matches it.
+	release.Do(func() { close(hold) })
+	fake.SetHoldStartRecord(nil)
+
+	// 失配必须以 ZLM_ERROR 回到 Host，而不是一条 record_start 广播。
+	// The mismatch must reach the Host as ZLM_ERROR, not a record_start
+	// broadcast.
+	em := readError(t, alice)
+	if em.Code != protocol.ErrCodeZLMError {
+		t.Fatalf("mid-start target leave got %+v, want %s", em, protocol.ErrCodeZLMError)
+	}
+	if em.TransactionID != "tx-start" {
+		t.Errorf("transaction_id = %q, want tx-start", em.TransactionID)
+	}
+	if msgs := collectUntilPong(t, alice, "after-mismatch"); len(msgs) != 0 {
+		t.Fatalf("mismatched start still broadcast %s", msgs)
+	}
+
+	// 刚开起来的录制被立即停掉：leave 那一次之外还有一次 stopRecord(bob)，
+	// 且它是媒体面最后见到的一路录制调用。
+	// The recording just started is stopped at once: one stopRecord(bob)
+	// beyond the leave's own, and it is the last record call the media plane
+	// sees.
+	stops := recordCalls(fake, recordPathStop)
+	if len(stops) != 2 {
+		t.Fatalf("stopRecord calls = %d, want 2 (the leave's and the revert's): %+v", len(stops), fake.Requests())
+	}
+	for _, stop := range stops {
+		assertMediaTuple(t, stop, recordPathStop, "bob")
+	}
+	if n := len(recordCalls(fake, recordPathStart)); n != 1 {
+		t.Fatalf("startRecord calls = %d, want exactly the original one", n)
+	}
+	reqs := fake.Requests()
+	last := reqs[len(reqs)-1]
+	if last.Method != "POST" || last.Path != recordPathStop {
+		t.Fatalf("last media call = %s %s, want the revert stopRecord", last.Method, last.Path)
+	}
+	// 房间里不再有幽灵录制：Host 现在能正常再起一路录制并停掉它。
+	// No ghost recording is left in the Room: the Host can start another
+	// recording normally and stop it.
+	writeRecord(t, alice, methodRecordStart, "tx-again", "alice")
+	expectRecording(t, alice, "alice", "alice")
+	fake.ResetRequests()
+	writeRecord(t, alice, methodRecordStop, "tx-again-stop", "alice")
+	expectRecording(t, alice, "alice", "")
+	stops = recordCalls(fake, recordPathStop)
+	if len(stops) != 1 {
+		t.Fatalf("second recording stopRecord calls = %d, want 1", len(stops))
+	}
+	assertMediaTuple(t, stops[0], recordPathStop, "alice")
+}
+
+// Host 停录之后，他的 seat_update 点名被录制者并给出同源预览 URL。媒体面用
+// 服务端密钥被列表、被下载。那个密钥、downloadRoot 与文件系统路径都不得出
+// 现在浏览器 URL 里，也不得出现在其他任何 Member 的帧里。
 // After the Host stops, their seat_update names the recorded Member and a
 // same-origin preview URL. The media plane is listed and downloaded with the
 // server secret. That secret, downloadRoot, and the filesystem path stay off
@@ -567,6 +740,9 @@ func TestStopPreviewURLHasNoSecret(t *testing.T) {
 	}
 }
 
+// Host 正录着别人时 socket 断掉：座位释放、Host 移交下去，录制继续跑，下一
+// 位 Host 能停它。显式离开仍被拒；那条路走的是
+// TestHostLeaveRefusedWhileRecording。
 // Closing the Host's socket while they are recording someone else frees the
 // Seat and passes Host on. The recording keeps running, and the next Host can
 // stop it. An explicit leave is still refused; that path is
@@ -606,6 +782,167 @@ func TestHostSocketDropWhileRecordingLeavesNextHostAStop(t *testing.T) {
 		t.Fatalf("next Host stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
 	}
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
+}
+
+// recordPreviewURL 走一遍完整的起录停录，交回 Host 那帧里的预览 URL 和
+// 它的 token。bob 自己那帧不含预览，在这里一并排干，之后在他身上做的
+// 离开同步才不会被这帧挡住。
+// recordPreviewURL drives one full start-and-stop and returns the preview
+// URL from the Host's frame plus its token. Bob's own frame carries no
+// preview and is drained here, so a later leave sync on his connection is
+// not blocked by it.
+func recordPreviewURL(t *testing.T, alice, bob *websocket.Conn) (previewURL, token string) {
+	t.Helper()
+	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
+	expectRecording(t, alice, "alice", "bob")
+	expectRecording(t, bob, "alice", "bob")
+	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
+	aliceRaw := nextFrame(t, alice)
+	requireHost(t, aliceRaw, "alice")
+	if got := recordingID(t, aliceRaw); got != "" {
+		t.Fatalf("recording_user_id = %q after stop, want empty", got)
+	}
+	bobRaw := nextFrame(t, bob)
+	requireHost(t, bobRaw, "alice")
+	user, previewURL, _ := hostPreview(t, aliceRaw)
+	if user != "bob" {
+		t.Fatalf("preview user = %q, want bob", user)
+	}
+	return previewURL, strings.TrimPrefix(previewURL, "/record/")
+}
+
+// getRecord 对预览 URL 做一次 GET，随手登记关 body。
+// getRecord issues one GET against the preview URL and registers the body
+// close.
+func getRecord(t *testing.T, ts *httptest.Server, previewURL string) *http.Response {
+	t.Helper()
+	resp, err := http.Get(ts.URL + previewURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", previewURL, err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+// assertTokenGone 断言这条 token 已从表里删掉：404 之外还得真回收，不能
+// 只是这一次装作不在。
+// assertTokenGone asserts the token has been deleted from the table:
+// beyond the 404, the entry must really be reclaimed, not merely answered
+// as absent this once.
+func assertTokenGone(t *testing.T, srv *server, token string) {
+	t.Helper()
+	srv.recordsMu.Lock()
+	_, present := srv.records[token]
+	srv.recordsMu.Unlock()
+	if present {
+		t.Fatalf("token %s is still in the record table", token)
+	}
+}
+
+// TestRecordTokenReclaimedWhenRoomGone：录制下载 token 不再随进程长生。
+// 房间还活着时它照常下载；房间销毁——最后一人离开，或媒体面重启把整张
+// 房间表清掉——之后，同一条 token 的下一次下载要像不存在一样回 404，
+// 条目同时从表里删掉。
+// TestRecordTokenReclaimedWhenRoomGone: a recording download token no
+// longer lives as long as the process. While the Room is alive it
+// downloads as usual; once the Room is destroyed — the last Member
+// leaves, or a media-plane restart swaps the whole room table out — the
+// same token's next download answers 404 as if it never existed, and its
+// entry is deleted from the table.
+func TestRecordTokenReclaimedWhenRoomGone(t *testing.T) {
+	t.Run("last member leaves", func(t *testing.T) {
+		_, srv, ts, alice, bob := readyToRecordServer(t)
+		previewURL, token := recordPreviewURL(t, alice, bob)
+
+		resp := getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET while the room lives = %d, want 200", resp.StatusCode)
+		}
+
+		// alice 离开时 bob 会先收到一帧 seat_update，排干它再让 bob 走。
+		// Bob receives one seat_update when alice leaves; drain it before
+		// bob's own leave sync.
+		leaveAndSync(t, alice)
+		assertSeatUpdateMethod(t, nextFrame(t, bob))
+		leaveAndSync(t, bob)
+		if n := srv.rooms.Len(); n != 0 {
+			t.Fatalf("rooms left after the last leave = %d, want 0", n)
+		}
+
+		resp = getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET after the last Member left = %d, want 404", resp.StatusCode)
+		}
+		assertTokenGone(t, srv, token)
+	})
+
+	t.Run("media-plane restart clear", func(t *testing.T) {
+		_, srv, ts, alice, bob := readyToRecordServer(t)
+		previewURL, token := recordPreviewURL(t, alice, bob)
+
+		resp := getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET before the restart = %d, want 200", resp.StatusCode)
+		}
+
+		postHook(t, ts, "/hook/on_server_started", "{}")
+		if n := srv.rooms.Len(); n != 0 {
+			t.Fatalf("rooms left after the restart clear = %d, want 0", n)
+		}
+
+		resp = getRecord(t, ts, previewURL)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET after the restart clear = %d, want 404", resp.StatusCode)
+		}
+		assertTokenGone(t, srv, token)
+	})
+}
+
+// TestRecordTokenExpires：token 的存活期一到就作废。过期由读取路径惰性
+// 判定：发出时记下截止时刻，下载时已过就回 404 并把条目删掉。把截止时
+// 刻拨回过去模拟到点，不真等 24 小时；拨回之前同一条 token 照常下载，
+// 证它是死于过期，不是房间出了什么别的事。发出时刻的截止被钉在 24 小
+// 时上下，改这个量测试先红。
+// TestRecordTokenExpires: a token dies at the end of its lifetime. The
+// expiry is judged lazily on the read path: the deadline is written when
+// the preview is issued, and a download past it answers 404 with the
+// entry deleted. The deadline is dialed back to fake arriving at it
+// rather than really waiting 24 hours; before the dial-back the same
+// token downloads fine, proving it died of age and not of something else
+// happening to the Room. The issued deadline is pinned around 24 hours,
+// so changing that amount fails this test first.
+func TestRecordTokenExpires(t *testing.T) {
+	_, srv, ts, alice, bob := readyToRecordServer(t)
+	previewURL, token := recordPreviewURL(t, alice, bob)
+
+	srv.recordsMu.Lock()
+	rec, ok := srv.records[token]
+	srv.recordsMu.Unlock()
+	if !ok {
+		t.Fatalf("token %s is missing from the record table", token)
+	}
+	low := time.Now().Add(24*time.Hour - time.Minute)
+	high := time.Now().Add(24*time.Hour + time.Minute)
+	if rec.expiresAt.Before(low) || rec.expiresAt.After(high) {
+		t.Fatalf("issued deadline = %v, want ~24h from now", rec.expiresAt)
+	}
+
+	resp := getRecord(t, ts, previewURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET before the deadline = %d, want 200", resp.StatusCode)
+	}
+
+	srv.recordsMu.Lock()
+	rec = srv.records[token]
+	rec.expiresAt = time.Now().Add(-time.Minute)
+	srv.records[token] = rec
+	srv.recordsMu.Unlock()
+
+	resp = getRecord(t, ts, previewURL)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET past the deadline = %d, want 404", resp.StatusCode)
+	}
+	assertTokenGone(t, srv, token)
 }
 
 func hostPreview(t *testing.T, raw json.RawMessage) (user, previewURL, name string) {

@@ -96,7 +96,6 @@
           <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
           <span class="meeting-btn-text">链接</span>
         </button>
-        <span id="meeting-fallback" class="meeting-fallback" hidden>只听模式</span>
 
         <!-- 布局切换。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
              取消钉住即网格。点按钮只是把钉住状态改掉。 -->
@@ -122,10 +121,6 @@
         </button>
       </div>
     </header>
-    <div id="host-mute-tip" class="host-mute-tip" role="status" aria-live="polite" hidden>
-      <span id="host-mute-tip-text"></span>
-      <button id="host-mute-tip-close" type="button" aria-label="关闭提示">×</button>
-    </div>
 
     <div class="meeting-stage">
       <!-- 窗格区。坞浮在它自己底下，不压到侧栏；高度链每一层都要确定高度，
@@ -138,10 +133,6 @@
         <!-- Until the first seat_update, do not lay out local-fullscreen, or a late joiner
              briefly sees themselves on the big window. -->
         <p id="meeting-joining" class="meeting-joining" hidden>正在进入会议…</p>
-        <p id="recording-capsule" class="recording-capsule" hidden>
-          <span class="recording-dot" aria-hidden="true"></span>
-          <span id="recording-capsule-text"></span>
-        </p>
         <div id="grid" class="grid"></div>
         <div id="stage-view" class="stage-view" hidden>
           <div id="stage" class="stage"></div>
@@ -200,12 +191,15 @@
           </label>
         </div>
 
-        <!-- 会中提示。切换档位失败必须可见：静默失败会让用户以为已经切到 1080p 而实际还是
-             480p。role="status" 让读屏也能听到。 -->
-        <!-- In-meeting notices. A failed tier switch must be visible: failing silently leaves
-             the user believing they are on 1080p while still on 480p. role="status" also
-             announces it to a screen reader. -->
-        <p id="meeting-toast" class="meeting-toast" role="status" aria-live="polite" hidden></p>
+        <!-- 会中提示只有这一条，浮在窗格正上方，不占高度。新的顶掉旧的。文字单独放在
+             span 里，关闭按钮不进读屏正文。 -->
+        <!-- One in-meeting notice, floating above the tiles and taking no height. A new
+             one replaces the old. The words live in their own span so the close button
+             stays out of the announced text. -->
+        <div id="meeting-toast" class="meeting-toast" hidden>
+          <span id="meeting-toast-text" role="status" aria-live="polite"></span>
+          <button id="meeting-toast-close" type="button" aria-label="关闭提示">×</button>
+        </div>
       </div>
 
       <!-- 右侧常驻栏。不超过 900px 时它收成从右侧滑出的抽屉，窗格区拿回全宽。 -->

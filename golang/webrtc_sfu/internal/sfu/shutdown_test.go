@@ -11,6 +11,9 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/fakeplane"
 )
 
+// 退出（shutdown）关掉所有活着的 WebSocket，让每条会话自己的 cleanup 走急切
+// 离开路径。协商过的 Member 传输被删；从未入会的连接在媒体面上没有可删的。
+// 一个不返回的 delete 到截止时刻被放弃，而不是拖住整个进程。
 // Shutdown closes every live WebSocket so each session's own cleanup runs the
 // eager-leave path. A negotiated Member's transport is deleted; a connection
 // that never joined has nothing on the media plane to delete. A delete that

@@ -12,6 +12,10 @@ The abstract base for anything that can be published to and played from: `class 
 **MediaTuple**
 The `vhost / app / stream` triple (plus optional `params`) that addresses a `MediaSource`; `shortUrl()` returns `vhost/app/stream`. Not the full URL — schema lives on the `MediaSource` itself.
 
+**Sibling source**
+One of the several `MediaSource`s a `MultiMediaSourceMuxer` keeps under one `MediaTuple`, one per schema (rtsp/rtmp/ts/fmp4/hls…). Siblings register and deregister independently of each other — `startRecord`/`stopRecord` toggles exactly one, so a sibling can die while the RTSP source stays registered — and each of those events is a same-tuple `kBroadcastMediaChanged`. A tuple alone therefore cannot tell a sibling's deregistration from the death of the source a Seat reads; reconciliation must compare schema as well.
+_Avoid_: 兄弟流, 同名源当同一颗
+
 **Track**
 A single audio or video stream inside a `MediaSource`, obtained via `TrackSource::getTracks()` / `getTrack(TrackType)`. Distinguished by `TrackType` (`TrackVideo`, `TrackAudio`). One `MediaSource` normally has one video and/or one audio `Track`.
 
@@ -35,6 +39,9 @@ The string on a `MediaTrack` identifying which upstream stream is currently boun
 **RtpSwitchCorrector**
 Maintains a fixed seq/timestamp offset per send-side `MediaTrack` so that swapping the upstream source does not make the receiver's jitter buffer see a jump. Offsets are recomputed only when signalled (`onSourceSwitch`), not inferred from packet discontinuities.
 
+**Mixed batch**（混排批）
+A ring batch (one `PacketCache` flush) that carries packets of both track types. `FlushPolicy` compares each arriving packet's timestamp against *its own type's* last stamp, and the triggering packet joins the *next* batch (`src/Common/MediaSource.cpp`), so batches are normally single-type runs; a mixed batch occurs only when one type's packet interrupts a same-timestamp multi-fragment run of the other, and it always alternates with pure batches.
+
 **WebRtcTransportImp**
 The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send), and `WebRtcTalk`. Owns the SDP pair, the SRTP sessions, and the per-`mid` lookup tables. New transport types are added by subclassing this and registering via `WebRtcPluginManager`.
 
@@ -54,6 +61,10 @@ _Avoid_: room_password, deployment password, ini 口令
 **Seat**
 The downlink slot for one remote participant in a Room: a pair of `m=` sections (one video, one audio) sharing one `seat_id`. A Seat is not owned by anyone; it is rebound from one participant to the next without renegotiation. Which `mid`s carry a Seat varies per Member (they are contiguous in transceiver creation order), so a Seat is identified by `seat_id`, never by a `mid` value.
 _Avoid_: 单条 m-line 当座位, track slot, 固定 mid 对
+
+**Seat ring reader**
+The one ring reader a **Seat** uses to take packets from the occupant's `RtspMediaSource`.
+_Avoid_: video reader, audio reader, 双 reader
 
 **Uplink**
 A Member's own pair of `m=` sections (audio + video) carrying their published stream to the server. The Uplink is not a Seat.
@@ -98,6 +109,10 @@ _Avoid_: 重连, DUPLICATE_USER
 **Signaling Service**
 The Go process that owns Room, Seat, and Layout state, and drives the media plane through HTTP. The media plane holds no Room semantics: it only knows which `MediaSource` a `mid` should read from.
 _Avoid_: 信令层, 服务端 (both too broad — the media plane is also a server)
+
+**Hook secret**
+A shared secret that, once set, lets a caller outside loopback invoke the **Signaling Service**'s media-plane hooks.
+_Avoid_: token, api secret, 房间口令
 
 ## Repository
 

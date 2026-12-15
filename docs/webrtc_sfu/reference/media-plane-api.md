@@ -4,7 +4,7 @@ SFU 专用路由都在 `server/WebApi.cpp`，并且包在 `ENABLE_WEBRTC` 里。
 
 API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数错误是 `-300`。异常是 `-400`。找不到是 `-500`。
 
-入会鉴权是 `on_sfu_join`。座位绑定鉴权是 `CHECK_SECRET`。见 [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。代码里没有 `on_sfu_bind`。
+入会鉴权是 `on_sfu_join`。座位绑定鉴权是 `CHECK_SECRET`。`webrtc_sfu_info` 只认该 transport 的 token，不认全局 api secret。见 [ADR 0010](../../adr/0010-sfu-join-auth-and-bind-secret.md)。代码里没有 `on_sfu_bind`。
 
 ## POST /index/api/webrtc
 
@@ -30,9 +30,11 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 | `sdp` | answer |
 | `id` | 传输标识 |
 | `type` | `"answer"` |
-| `token` | 仅 `type=sfu` 时有。32 字符随机串，留给 `delete_webrtc` |
+| `token` | 仅 `type=sfu` 时有。32 字符随机串，留给 `delete_webrtc` 和 `webrtc_sfu_info` |
 
 失败仍是 HTTP 200，`code` 为 `-400`，`msg` 是异常文本。这包括 hook 拒绝、`already publishing`，以及不认识的 `type`。
+
+`type=sfu` 的 simulcast offer 不在这一步失败。answer 会照基线把 `rtp_rids` / `rtp_ssrc_sim` 镜像回去，`POST /index/api/webrtc` 仍返回 `code` 0。DTLS 完成后，`WebRtcSfuTransport::onStartWebRTC` 在基类调用之后、把 answer 写成上行 SDP 之前处理 simulcast。任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空即算 simulcast。先 `onShutdown`：上行源指针清空、`_ex` 置上、传输从管理器摘掉，之后的 STUN 绑不回这颗传输，`onRecvRtp` 也不再写入。随后 `CHECK(!_answer_sdp->supportSimulcast())` 与 `WebRtcTalk`、`WebRtcPlayerClient` 相同，断言失败再关掉当前套接字。上行 SDP 不会写入。
 
 `/index/api/whip` 和 `/index/api/whep` 走 `push` 和 `play`，不是 `sfu`。
 
@@ -65,17 +67,26 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 参数在改表之前就失败的，回调一个带 `code` 的对象，HTTP 仍是 200，正文就是这个对象。传输已经销毁时 `code` 为 `-500`，`msg` 是 `webrtc sfu transport destroyed`。
 
-`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`WebRtcSfuTransport.h` 里仍有一句「任一座位取源失败则整次调用不生效」。以本路由的注释和 ADR 0003 为准。`webrtc/WebRtcSfuTransport.h:77`，`server/WebApi.cpp:2298`
+`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md)。`webrtc/WebRtcSfuTransport.h:46`，`server/WebApi.cpp:2298`
 
 校验失败（座位号空、两条 mid 相同、mid 不在 answer 里、方向不是可发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`）在改 `_seats` 之前抛出，整次不生效。
 
 ## POST /index/api/webrtc_sfu_info
 
-`server/WebApi.cpp:2340`。同样要求 JSON。只要求 `id`。不调用 `CHECK_SECRET`。
+`server/WebApi.cpp:2347`。同样要求 JSON。不调用 `CHECK_SECRET`。全局 api secret 不是这个接口的凭据，查询串或正文里带上它也不代替 token。
+
+| 字段 | 要求 |
+| --- | --- |
+| `id` | 必填。必须是一个 `WebRtcSfuTransport` |
+| `token` | 必填。该 transport 的 32 字符随机串，来自 `type=sfu` 入会响应，或信令 `answer` 里的同名字段 |
+
+先按 `id` 查找。找不到，或找到的不是 SFU transport，错误形状与 bind 相同：HTTP 200，`code` 为 `-500`，`msg` 是 `webrtc transport not found or not an sfu transport`。传输在异步执行期间销毁时，同样是 HTTP 200，`code` 为 `-500`，`msg` 是 `webrtc sfu transport destroyed`。
+
+`id` 或 `token` 缺失是 `-300`，`Required parameter missed: "id", "token"`。
+
+transport 还在、token 与 `deleteRandStr()` 不一致时，HTTP 401，正文是 `token incorrect`。形状与 `delete_webrtc` 的 401 相同，不是 JSON `code`。
 
 成功时 `seats` 里除了 bind 的五个字段，还有 `video` 和 `audio`。每一侧有 `mid`。DTLS 完成且找得到发送轨时，另有 `ssrc`、`rtp_id`、`bytes`、`packets`。DTLS 之前只有 `mid`。
-
-找不到传输或传输已销毁时的错误形状与 bind 相同。
 
 ## 录制用的既有接口
 
@@ -96,10 +107,12 @@ SFU 不另注册录制路由。信令服务对一路上行调用既有的 MP4 �
 | `hook.on_stream_changed` | `POST /hook/on_stream_changed` | 流注册或注销。信令服务据此翻转 `resolved` 并广播 `seat_update` |
 | `hook.on_server_started` | `POST /hook/on_server_started` | 媒体面起来了。信令服务清空全部房间 |
 
+回环（`127.0.0.1`、`::1`）始终放行。`sigConf.ini` 的 `[hook] secret` 留空时，其他来源 403 且状态不动。配上之后，非回环来源要在 URL 上带查询参数 `hook_secret`，值与这把密钥相同；不对或没带仍是 403。来源闸门的取舍见 [ADR 0013](../../adr/0013-sfu-hook-secret.md)。正文上限 131072 字节，与 `[http] maxReqSize` 同值，超限按无效请求处理（code 0，媒体面不会重试），取舍见 [ADR 0012](../../adr/0012-sfu-hook-loopback-auth.md)。
+
 `on_sfu_join` 的应答是 JSON，整数 `code`。`0` 放行。非 0 拒绝，`getAnswerSdp` 失败。网络错误、非 200、`code` 不是整数时，按 `hook.retry` 重试，然后拒绝入会。
 
 `[hook] enable=0` 或 `on_sfu_join` 为空时，媒体面不发这条 HTTP，入会直接放行。`server/WebHook.cpp` 里 `hook.enable` 为假或 URL 为空就调用允许。座位表的进程内 `kBroadcastMediaChanged` 不受 `hook.enable` 影响。信令服务要收到 `on_stream_changed`，仍然需要 `[hook] enable=1` 且 URL 非空。
 
-样本配置把这三条指到 `http://127.0.0.1:8080/hook/...`，并且 `enable=0`。`conf/config.ini:302`，`conf/config.ini:343`，`conf/config.ini:362`，`conf/config.ini:377`。部署时要打开 enable，见 [部署](../guides/deployment.md)。
+样本 `conf/config.ini` 里这三条留空，并且 `[hook] enable=0`。非会议部署打开 hook 开关时不会向本机 8080 发请求。会议要自己打开 enable 并填上三条 URL，见 [部署](../guides/deployment.md)。
 
 `on_publish` 不参与 SFU 入会。`on_server_keepalive` 信令服务不再消费。

@@ -29,8 +29,9 @@ func main() {
 	if https == "" {
 		https = "off"
 	}
-	/* 启动配置一项一行，键对齐；单行 key=value 在长路径下终端折行更难看。
-	   One field per line with aligned keys; a single key=value line wraps worse on long paths. */
+	// 启动配置一项一行，键对齐；单行 key=value 在长路径下终端折行更难看。
+	// One field per line with aligned keys; a single key=value line wraps worse
+	// on long paths.
 	logger.Infof("signaling started")
 	logger.Infof("  %-14s = %s", "config", cfg.Path)
 	logger.Infof("  %-14s = %s", "http", cfg.Addr)
@@ -43,6 +44,8 @@ func main() {
 	if err != nil {
 		logger.Errorf("serve: %v", err)
 	}
+	// os.Exit 不走 defer，所以文件通道要在这里手动关掉；第二个信号会自己调
+	// os.Exit，到不了这一行。
 	// os.Exit skips defers, so the file channel is closed on the way out.
 	// A second signal calls os.Exit itself and does not reach this line.
 	logger.Close()

@@ -4,11 +4,11 @@
 
 插件名是 `sfu`，工厂在 `webrtc/WebRtcTransport.cpp` 的 `sfu_plugin`。它用参数里的 `app` 和 `stream` 找 RTSP 源。源已存在且所有权已经被拿走时，回调得到 `already publishing`。否则新建 `RtspMediaSourceImp` 并拿走所有权。入会鉴权在造传输之前，走 `kBroadcastSfuJoinAuth`。没有监听者就放行。
 
-传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`，写上行 SDP，再给每个已经声明的座位挂上读环。`close` 走 `onShutdown`，并把上行源指针清空。
+传输登记在 `WebRtcTransportManager` 里，键是 `getIdentifier()`。`onStartWebRTC` 在 DTLS 之后建好 `MediaTrack`。answer 带 simulcast（任一条 m-line 的 `rtp_rids` 或 `rtp_ssrc_sim` 非空）时，随即 `onShutdown`（清上行源、置 `_ex`、从管理器摘掉），再 `CHECK` 关掉当前套接字；不写上行 SDP，也不挂读环。否则写上行 SDP，再给每个已经声明的座位挂上读环。`close` 只把关流交给 `onShutdown`，调用方线程不写上行源指针。指针在 `onShutdown` 确认当前是本传输 poller 之后才置空，因此关流不会和收包、DataChannel 广播并发读写同一颗 `shared_ptr`。这两处使用前都允许指针为空。DTLS close notify 仍在 poller 上先置空，再进入同一条 `onShutdown`。
 
 ## 座位绑定
 
-入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:78`
+入口是 `bindSeatsAsync`。HTTP 层在 [媒体面接口](../reference/media-plane-api.md)。实现只在这条传输的 poller 上改 `_seats`。头文件写明回调也在这条线程上，因为 `ring->attach` 有线程亲和。`webrtc/WebRtcSfuTransport.h:31`
 
 一次调用是整表声明，按差量应用。
 
@@ -20,17 +20,29 @@
 
 参数不合法时在改表之前失败，整次不生效。这包括空的 `seat_id`、两条 mid 相同或对不上 answer、方向不能发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`。
 
-头文件第 77 行仍写「任一座位取源失败则整次调用不生效」。实现和 `server/WebApi.cpp:2298` 的注释相反。以路由注释和 ADR 0003 为准。
+源缺失不失败这次调用，与头文件和 [ADR 0003](../../adr/0003-sfu-seat-source-resolution.md) 一致。参数不合法仍在改表之前失败，整次不生效。
 
-每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 app、vhost 和 `binding.stream`，不比较 schema。注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。
+每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。主持人重声明座位表导致的换源另打 `[seat=<id>] source_switch`，座位空出去不打换源日志。
 
-`[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。
+vhost 的归一化必须与 `MediaSource` 构造同口径：只有**关闭虚拟主机**（`enableVhost=0`）或 vhost 为空时才折叠成默认 vhost。写反的后果是开关两侧都被折叠，过滤整体失效——另一个 vhost 下同名 app+stream 的注销会被当成这颗源之死。归一化与座位源查找（`MediaSource::find`）也必须同源，否则事件能匹配上、查找却落到另一个 vhost。
+
+`[rtsp] directProxy=0` 时，上行写路径不把包送进同一颗环。座位查找仍走全局 RTSP 表。`close_stream` 关的是 muxer 里已注册的那份源。`WebRtcSfuTransport::close` 不在这次调用里拆掉推流对象，而是把 `onShutdown` 排到调用栈返回之后。muxer 才能把各协议那份源的指针清掉，传输随后从管理器摘掉，晚一轮事件循环。
+
+## 下行发送与 flush
+
+每个座位挂一个 reader 到源环上。回调按包类型把视频和音频分到对应的发送轨，缺哪条轨就跳过哪类包。flush 对整批计数，与包类型无关。这一批能发出去的最后一包带 flush；最后一包的发送轨不在时，flush 落在这一批里前一个发出去的包上。语义与 Talk/Player 的批次末包 flush 同源。`webrtc/WebRtcSfuTransport.cpp` 的 `SeatBinding::attachReaders`。
+
+flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被关掉（`setSendFlushFlag(false)`，`webrtc/WebRtcTransport.cpp` 的 `onIceTransportSelectedTuple`），写入只进发送缓冲，真正出网靠 `flushAll`。常态发送路径里随媒体包触发它的只有这条批末 flush；NACK 重传包也带 flush（`onSendRtp(rtp, true, true, …)`），但它以客户端已收到过包为前提，救不了滞留的混排批尾。批末 flush 失效时，兜底只剩 `onSendRtp` 里每 5 秒一次的周期 SR。
+
+批次由源的 `PacketCache` 刷新策略决定：按类型记最后时间戳，时间戳一变就整批交出、触发包自己进下一批，所以常态批次是单类型连续段；另一类型的包插进同戳分片帧的中段时才出现混排批，且必然与纯批交替。批末 flush 落在这一批的最后一包上，不管它是视频还是音频。
 
 ## DataChannel 中继
 
 `ENABLE_SCTP` 下，SFU 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=sfu` 无效。`conf/config.ini:641`
 
-转发前先看是不是一个 JSON 对象。
+没有 usrsctp 的环境也能编过整个 webrtc 目标：宏关闭后接收覆写与中继都不参与编译，datachannel 降级为一条告警日志（`webrtc/WebRtcTransport.cpp:614`）。
+
+转发前先看是不是一个 JSON 对象。解析必须先于类型判断：`Json::Value` 默认构造是 null，先判 `isObject()` 再解析的话判断恒为假、解析永不执行，每一帧都被当成「不是 JSON 对象」丢掉，中继整体不可达。正确顺序是解析先执行，解析返回值与 `isObject()` 各判一次，两者同时成立才继续。
 
 - `kind` 必须是字符串。
 - `chat` 要求 `text` 是非空字符串。送出的对象是 `kind`、`from`、`text`。
@@ -41,11 +53,11 @@
 
 上行环还不存在时，消息也丢掉。日志要求先发布媒体。此时房间里没有人能从 DataChannel 收到它。
 
-订阅一侧只给一个座位的第一个还活着的 reader 装消息回调，避免同一句聊天发两次。RTP 读回调仍装在视频和音频两条上。发出时 PPID 用 51。`_sctp` 还没有时，发送是空操作。
+订阅一侧把消息回调装在这个座位唯一的 reader 上，每条聊天只转发一次。发出时 PPID 用 51。`_sctp` 还没有时，发送是空操作。
 
 SCTP 关联在 DTLS 之后建立。单消息上限是 262144 字节。PPID 50 在 SCTP 层就被丢掉，到不了上面的 JSON 判断。
 
-RTP 往外送之前会丢掉和当前绑定 `rtp_id` 不一致的包。轨上的 `rtp_id` 还空着时，这一包会占上它。扩展头会被清零，但不改扩展 id。
+RTP 往外送之前会丢掉和当前绑定 `rtp_id` 不一致的包。轨上的 `rtp_id` 还空着时，这一包会占上它。扩展区在加密前的私有缓冲上清成填充，不为此克隆环上的包，也不改扩展 id。`webrtc/WebRtcSfuTransport.cpp` 的 `onBeforeEncryptRtp`。
 
 ## RtpSwitchCorrector
 

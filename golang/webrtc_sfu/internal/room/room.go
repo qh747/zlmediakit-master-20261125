@@ -1,3 +1,7 @@
+// Package room 持有会议的全部状态：Room、Member、Seat、发给每个 Member 的
+// Layout，以及媒体面绑定的 Seat 表。
+//
+// 这里只有纯状态，没有任何 I/O：媒体面由调用方拿本包返回的计划与快照去驱动。
 // Package room owns the conference state: Rooms, Members, Seats, the Layout
 // each Member is issued, and the Seat tables the media plane is bound to.
 //
@@ -20,6 +24,7 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/webrtc_sfu/internal/protocol"
 )
 
+// JoinError 是带线上错误码的拒绝。
 // JoinError is a rejection carrying its wire error code.
 type JoinError struct {
 	Code   string
@@ -30,17 +35,27 @@ func (e *JoinError) Error() string {
 	return e.Code + ": " + e.Reason
 }
 
+// Member 是一名参会者：Room 里的一个 user_id，至多占一个 Seat。
 // Member is one conference participant: a user_id in a Room holding at most
 // one Seat.
 type Member struct {
 	UserID string
 	Seat   int
+	// answer 递出后入会事务留下的传输状态：后续的媒体面调用（回滚时的整表
+	// 恢复、离开路径的删除）需要这个 id 与删除 token。
 	// Transport state retained by the join transaction once the answer is
 	// delivered: later media-plane calls (table restoration on rollback, and
 	// the leave path's deletion) need the id and delete token.
 	TransportID string
 	Token       string
-	Resolved    bool // Seat Resolution: true once the Occupant's MediaSource has registered (hook-written; default false)
+	// Seat 解析状态：Occupant 的 MediaSource 注册后为 true（由 hook 写入，
+	// 默认 false）。
+	// Seat Resolution: true once the Occupant's MediaSource has registered
+	// (hook-written; default false).
+	Resolved bool
+	// audioMuted 与 videoMuted 是最近一次 publish_state 自报。nil 表示这个
+	// Member 还没报过。缺报不等于「没静音」：两值都在且都是 false 之前，
+	// 录制拒绝该目标。
 	// audioMuted and videoMuted are the latest publish_state self-report.
 	// nil means this Member has not reported yet. A missing report is not
 	// "unmuted": recording refuses the target until both are present and false.
@@ -48,33 +63,49 @@ type Member struct {
 	videoMuted *bool
 }
 
+// Room 是一场会议：从 1 编号的 MaxPeers 个 Seat。最后一个 Member 离开时
+// Room 被销毁（由 Registry 保证）。
 // Room is one conference: a pool of MaxPeers Seats numbered from 1. The last
 // Member leaving destroys the Room (enforced by Registry).
 type Room struct {
 	id       string
 	maxPeers int
+	// password 是 Room 口令，Room 发布前由建房 Member 的 join token 一次性写
+	// 入。它不是 Member.Token：那个字段是媒体面的删除 token。
 	// password is the Room password, written once from the creating Member's
 	// join token before the Room is published. It is not Member.Token: that
 	// field is the media-plane delete token.
 	password string
 
+	// mu 守着 members、password、joinOrder、hostUserID、recordingUserID 与各
+	// Member 的 publish_state 标志。加锁顺序永远是先 registry mu 后 room mu。
 	// mu guards members, password, joinOrder, hostUserID, recordingUserID, and
 	// each Member's publish_state flags. Lock order is always registry mu,
 	// then room mu.
-	mu      sync.Mutex
-	members map[string]*Member // keyed by user_id
+	mu sync.Mutex
+	// members 按 user_id 索引。
+	// keyed by user_id.
+	members map[string]*Member
+	// joinOrder 是按入会顺序排列的 user_id。Seat 号取最低空闲整数且会被复用，
+	// 所以不是这个顺序。Takeover 不追加：Member 本来就在列表里。
 	// joinOrder is user_ids in the order they joined. Seat numbers are the
 	// lowest free integer and are reused, so they are not this order.
 	// Takeover does not append: the Member is already in the list.
 	joinOrder []string
+	// hostUserID 是 Room 里唯一的 Host。Room 没有 Member 时为空。Takeover 不
+	// 动它，因为 Takeover 不移除 Member。
 	// hostUserID is the Room's one Host. Empty when the Room has no Member.
 	// Takeover keeps it, because Takeover does not remove the Member.
 	hostUserID string
+	// recordingUserID 是正在录的那条上行流（Uplink）的主人，空表示没在录。
+	// Takeover 不清它：Member 还留在 Room 里。
 	// recordingUserID is the one uplink being recorded, or empty. Takeover
 	// does not clear it: the Member stays in the Room.
 	recordingUserID string
 }
 
+// Registry 把 room_id 映到 Room。registry 的锁守映射本身；每个 Room 有自己
+// 的成员锁。Seat 分配与 Layout 生成都在 room 锁下进行。
 // Registry maps room_id to Room. The registry lock guards the map; each Room
 // has its own lock for membership. Seat allocation and Layout generation
 // happen under the room lock.
@@ -84,12 +115,23 @@ type Registry struct {
 	maxPeers int
 }
 
+// NewRegistry 建一个空 registry；它建出的每个 Room 都有 maxPeers 个 Seat。
 // NewRegistry builds an empty registry; every Room it creates holds maxPeers
 // Seats.
 func NewRegistry(maxPeers int) *Registry {
 	return &Registry{rooms: make(map[string]*Room), maxPeers: maxPeers}
 }
 
+// Join 把 userID 加进 Room，Room 不存在就先建。建房 Member 的 token 存为该
+// Room 的口令。之后对同一 room_id 的任何 join——包括 user_id 已是 Member 的
+// 那种——都以恒定时间与该口令比对，不符即拒绝且不碰成员表。同一个新
+// room_id 的两次建房共享这把锁，后来者按先来者写入的口令验证。roomID 为空
+// 表示要一个生成的 id，生成结果随返回值给出。返回的 Layout 是该 Member 的
+// Uplink 加上除自己以外的全部 Seat。
+//
+// userID 已是 Member 且口令相符时，Join 返回 ErrCodeDuplicateUser 且不动
+// Seat，信令路径把它转成接管。口令不符即使 user_id 已被占用也是
+// ErrCodeAuthFailed：乱猜的人区分不出「没这个成员」和「口令不对」。
 // Join adds userID to the Room, creating the Room when it does not exist.
 // The creating Member's token is stored as that Room's password. A later join
 // of the same room_id, including one whose userID is already a Member, is
@@ -157,6 +199,8 @@ func (reg *Registry) Join(roomID, userID, token string) (string, layout.Layout, 
 	defer r.mu.Unlock()
 	seat, err := r.joinLocked(userID)
 	if err != nil {
+		// 全新的 Room 还没有 Member，这个失败只能是容量拒绝，不能把空 Room
+		// 留在注册表里。
 		// A brand-new Room has no Member yet, so this is a capacity refusal
 		// that must not leave an empty Room behind.
 		delete(reg.rooms, id)
@@ -165,6 +209,12 @@ func (reg *Registry) Join(roomID, userID, token string) (string, layout.Layout, 
 	return id, layout.Build(r.maxPeers, seat), nil
 }
 
+// Depose 是 Leave 在接管路径上的对应物：userID 的 Seat 与声明留在 Room 里，
+// 但传输凭据清空并交回调用方去做 DELETE /index/api/delete_webrtc。Seat 与
+// 声明比断线活得久，因为重连的 Member 马上要认领它们——按 leave 处理会把
+// Seat 释放掉，重连就成了最低空闲位上的全新入会，而不是接管。
+//
+// Room 或 Member 已经不在时返回 false：没有可顶替的东西，调用方就此停下。
 // Depose is the takeover counterpart of Leave: it keeps userID's Seat and
 // declaration in the Room but clears the transport credentials, returning them
 // to the caller for DELETE /index/api/delete_webrtc. The Seat and its
@@ -189,26 +239,14 @@ func (reg *Registry) Depose(roomID, userID string) (transportID, token string, o
 	}
 	transportID, token = m.TransportID, m.Token
 	m.TransportID, m.Token = "", ""
+	// 源正在销毁，Seat 重新变回未解析，直到重连 Member 自己的源注册上来。
 	// The source is being destroyed, so the Seat is unresolved again until
 	// the reconnecting Member's own source registers.
 	m.Resolved = false
 	return transportID, token, true
 }
 
-// IsMember reports whether the Room declares userID: the probe that decides
-// whether a join is a takeover or a first entry.
-func (reg *Registry) IsMember(roomID, userID string) bool {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	r := reg.rooms[roomID]
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.members[userID] != nil
-}
-
+// SeatOf 报告 userID 此刻在 roomID 里坐的 Seat。
 // SeatOf reports the Seat userID currently holds in roomID.
 func (reg *Registry) SeatOf(roomID, userID string) (int, bool) {
 	reg.mu.Lock()
@@ -225,6 +263,11 @@ func (reg *Registry) SeatOf(roomID, userID string) (int, bool) {
 	return 0, false
 }
 
+// Leave 把 userID 从 Room 里移除，Seat 立即释放。最后一个 Member 离开时
+// Room 销毁。离开一个不存在的 Room 或不存在的用户是返回 nil 的空操作，
+// 所以重复 leave 不会把 Seat 释放两次、把传输删两次。返回的 LeaveEvent 是
+// 这次离开的扇出计划：被删传输的凭据，加上所有扇出都据此计算的离开后
+// Room 状态。
 // Leave removes userID from their Room, freeing their Seat immediately. The
 // Room is destroyed when its last Member leaves. Leaving a Room or user that
 // is not there is a no-op returning nil, so a repeated leave cannot free a
@@ -250,6 +293,8 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 		Token:       me.Token,
 	}
 	if r.removeMemberLocked(userID) {
+		// 离开的 Member 正是录制目标。调用方要先停那条上行流（Uplink）再删
+		// 传输：stopRecord 要按源查找，先删的话媒体面会说流已经没了。
 		// The departed Member was the recording target. The caller stops
 		// that uplink before deleting the transport: stopRecord looks the
 		// source up, and deleting first can make the media plane say the
@@ -267,31 +312,52 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 	return ev
 }
 
+// TransferHost 把 Host 从 callerID 移交给 targetID。调用方必须是现任 Host，
+// 目标必须是还在 Room 里的另一位 Member。返回的快照随后发给每个客户端。
 // TransferHost moves Host from callerID to targetID. The caller must be the
 // current Host and the target must be a different Member still in the Room.
 // The returned snapshot is what every client is then sent.
 func (reg *Registry) TransferHost(roomID, callerID, targetID string) (*Snapshot, error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
+
 	r := reg.rooms[roomID]
 	if r == nil {
 		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
 	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.requireHostLocked(callerID, "only the Host can transfer Host"); err != nil {
 		return nil, err
 	}
+
+	// 录制进行中不允许转主持。停录和「录制中不能离开」都挂在现任 Host 上：
+	// 转出去之后这两件事变成新 Host 的，原 Host 可以离开。拒绝是为了不在录制
+	// 中途把停录交给另一个人。停录即解锁转让。
+	//
+	// No Host hand-off while a recording is active. Stopping the recording and
+	// the leave block both sit on the current Host: after a hand-off both
+	// belong to the new Host, and the former Host may leave. The refusal keeps
+	// that decision from moving to someone else mid-recording. Stopping the
+	// recording unlocks the transfer.
+	if r.recordingUserID != "" {
+		return nil, &JoinError{Code: protocol.ErrCodeTransferBlocked, Reason: "stop recording before transferring Host"}
+	}
+
 	if targetID == "" || targetID == callerID || r.members[targetID] == nil {
 		return nil, &JoinError{
 			Code:   protocol.ErrCodeInvalidArgument,
 			Reason: "transfer target must be another Member in the Room",
 		}
 	}
+
 	r.hostUserID = targetID
 	return r.snapshotLocked(), nil
 }
 
+// ReportPublishState 存 Member 最新的麦克风/摄像头自报。调用方就是本连接的
+// user id；一帧不能替别人上报。
 // ReportPublishState stores the Member's latest mic/camera self-report. The
 // caller is the session's own user id; a frame cannot report someone else.
 func (reg *Registry) ReportPublishState(roomID, userID string, audioMuted, videoMuted bool) error {
@@ -312,38 +378,50 @@ func (reg *Registry) ReportPublishState(roomID, userID string, audioMuted, video
 	return nil
 }
 
+// BeginRecording 在调用方是 Host 且目标确实可录时，把 Room 唯一的录制槽预
+// 留给 targetID。媒体面调用在返回之后才发生；那次调用失败就用
+// EndRecording 撤销预留。
 // BeginRecording reserves the Room's one recording slot for targetID when the
 // caller is Host and the target can actually be recorded. The media call
 // happens after this returns; Abort it with EndRecording if that call fails.
 func (reg *Registry) BeginRecording(roomID, callerID, targetID string) (*Snapshot, error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
+
 	r := reg.rooms[roomID]
 	if r == nil {
 		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
 	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.requireHostLocked(callerID, "only the Host can record"); err != nil {
 		return nil, err
 	}
+
 	if r.recordingUserID != "" {
 		return nil, &JoinError{Code: protocol.ErrCodeRecordingBusy, Reason: "the Room already has a recording"}
 	}
+
 	target := r.members[targetID]
 	if targetID == "" || target == nil {
 		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "record target must be a Member in the Room"}
 	}
+
 	if !target.Resolved {
 		return nil, &JoinError{Code: protocol.ErrCodeRecordingGate, Reason: "the target Seat is not resolved"}
 	}
+
 	if target.audioMuted == nil || target.videoMuted == nil || *target.audioMuted || *target.videoMuted {
 		return nil, &JoinError{Code: protocol.ErrCodeRecordingGate, Reason: "the target mic and camera must both be unmuted"}
 	}
+
 	r.recordingUserID = targetID
 	return r.snapshotLocked(), nil
 }
 
+// RecordingTarget 报告当前录制目标的 user id。调用方必须是 Host。没在录的
+// Room 是参数错误，不是悄悄成功。
 // RecordingTarget reports the active recording's user id. The caller must be
 // Host. An idle Room is an invalid argument, not a silent success.
 func (reg *Registry) RecordingTarget(roomID, callerID string) (string, error) {
@@ -364,6 +442,8 @@ func (reg *Registry) RecordingTarget(roomID, callerID string) (string, error) {
 	return r.recordingUserID, nil
 }
 
+// EndRecording 在槽位仍记在 targetID 名下时清掉它，返回用于扇出的快照。
+// 快照为 nil 表示 Room 已经不在。
 // EndRecording clears the slot when it still names targetID and returns the
 // snapshot to broadcast. A nil snapshot means the Room is already gone.
 func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
@@ -381,6 +461,34 @@ func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
 	return r.snapshotLocked()
 }
 
+// RecordingStillTarget 报告录制槽此刻是否仍然记在 targetID 名下；Room 已经
+// 不在也算失配。record_start 的媒体调用在两把房间锁之外飞行，期间目标可能
+// 已经离开：离开会清掉槽位、甚至带走整个 Room，而媒体面那边录制却真的开了
+// 起来。调用方在 startRecord 落地后用这个复核，失配就立即停掉刚开的录。这
+// 里只读不改：槽位此刻若已归另一场录制，那是别人的，不能动。
+// RecordingStillTarget reports whether the recording slot still names targetID
+// right now; a Room that is already gone counts as a mismatch too. The
+// record_start media call flies outside both room locks, and the target can
+// leave while it is in flight: the leave clears the slot or even takes the
+// whole Room with it while the media plane has genuinely begun recording. The
+// caller re-checks with this once startRecord lands and stops the recording it
+// just started on a mismatch. Read-only on purpose: if the slot already belongs
+// to another recording by then, that one is not ours to touch.
+func (reg *Registry) RecordingStillTarget(roomID, targetID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.recordingUserID == targetID
+}
+
+// RecordingBlocksLeave 报告 userID 的显式离开是否必须拒绝。只有现任 Host、
+// 且仅当录制进行中才成立。断线不走这个判断：Member 已经不在了，leave 照样
+// 移除他并把 Host 交给下一位。别人身上的录制继续跑，由新 Host 决定停不停。
 // RecordingBlocksLeave reports whether an explicit leave from userID must be
 // refused. That is only the current Host, and only while a recording is active.
 // A dropped socket does not consult this. The Member is already gone, so leave
@@ -398,9 +506,11 @@ func (reg *Registry) RecordingBlocksLeave(roomID, userID string) bool {
 	return r.hostUserID == userID && r.members[userID] != nil && r.recordingUserID != ""
 }
 
+// MaxPeers 报告 registry 里每个 Room 的 Seat 数。
 // MaxPeers reports the Seat count every Room in the registry holds.
 func (reg *Registry) MaxPeers() int { return reg.maxPeers }
 
+// requireHostLocked 拒绝不是现任 Host 的调用方。调用方已持有 r.mu。
 // requireHostLocked rejects a caller who is not the current Host. The caller
 // holds r.mu.
 func (r *Room) requireHostLocked(callerID, reason string) error {
@@ -411,6 +521,8 @@ func (r *Room) requireHostLocked(callerID, reason string) error {
 }
 
 func (r *Room) joinLocked(userID string) (int, error) {
+	// 先查重复再查容量：Member 重连进一个满房是接管，不是拒绝。口令 Join 已
+	// 经查过了。
 	// Duplicate before capacity: a Member reconnecting into a full Room is
 	// takeover, not a refusal. The password was already checked by Join.
 	if _, ok := r.members[userID]; ok {
@@ -426,6 +538,7 @@ func (r *Room) joinLocked(userID string) (int, error) {
 		}
 	}
 	seat := r.lowestFreeSeatLocked()
+	// 空房的第一个 Member 就是 Host。后来者不动它；leave 与转让才动。
 	// The first Member of an empty Room is its Host. A later Member does not
 	// move it; leave and transfer do.
 	if len(r.members) == 0 {
@@ -436,6 +549,11 @@ func (r *Room) joinLocked(userID string) (int, error) {
 	return seat, nil
 }
 
+// removeMemberLocked 把 userID 从成员表和 join 顺序里都删掉。若他原是
+// Host，Host 移交给 joinOrder 里仍在的下一位。空房没有 Host。这里不看
+// Seat 号：复用出来的更小 Seat 属于后入会的人，他不能插队。同时报告该
+// Member 是否正是录制目标：是的话槽位就地清空，调用方据此去 stopRecord
+// 那条上行流（Uplink）。
 // removeMemberLocked drops userID from membership and from the join order.
 // If they were Host, Host passes to the next user_id still in joinOrder.
 // An empty Room has no Host. Seat numbers are not consulted: a reused lower
@@ -470,6 +588,8 @@ func (r *Room) removeMemberLocked(userID string) (wasRecordingTarget bool) {
 	return wasRecordingTarget
 }
 
+// lowestFreeSeatLocked 挑最低的空闲 Seat，让离开者释放的 Seat 先于任何更大
+// 号的被复用。
 // lowestFreeSeatLocked picks the lowest free Seat, so that a Seat released by
 // a departing Member is reused before any higher-numbered one.
 func (r *Room) lowestFreeSeatLocked() int {
@@ -482,10 +602,13 @@ func (r *Room) lowestFreeSeatLocked() int {
 			return seat
 		}
 	}
+	// 走不到这里：joinLocked 在 max_peers 处先拒绝了。
 	// Unreachable: joinLocked rejects at max_peers first.
 	return 0
 }
 
+// occupantsLocked 把每个有人的 Seat 映到其 Occupant 的 user_id。入会事务据此
+// 生成每个 Member 的整表声明。
 // occupantsLocked maps each occupied Seat to its Occupant's user_id. The join
 // transaction turns this into the per-Member whole-table declarations.
 func (r *Room) occupantsLocked() map[int]string {
@@ -496,6 +619,7 @@ func (r *Room) occupantsLocked() map[int]string {
 	return occ
 }
 
+// membersBySeatLocked 按 Seat 顺序列出 Member，整表绑定就按这个确定顺序发出。
 // membersBySeatLocked lists the Members in Seat order, which is the
 // deterministic order the whole-table binds are issued in.
 func (r *Room) membersBySeatLocked() []*Member {
@@ -507,6 +631,8 @@ func (r *Room) membersBySeatLocked() []*Member {
 	return out
 }
 
+// seatStatesLocked 为 seat_update 扇出快照下每个有人的 Seat。释放的 Seat
+// 直接缺席，BuildSeatUpdate 把缺席表达成空座行。
 // seatStatesLocked snapshots every occupied Seat for a seat_update fan-out.
 // A freed Seat is simply absent, which BuildSeatUpdate carries as a vacant
 // row.
@@ -518,6 +644,7 @@ func (r *Room) seatStatesLocked() map[int]SeatState {
 	return out
 }
 
+// memberStatesLocked 按 Seat 顺序列出 Member 的扇出坐标。
 // memberStatesLocked lists the Members' fan-out coordinates in Seat order.
 func (r *Room) memberStatesLocked() []MemberState {
 	ms := r.membersBySeatLocked()
@@ -528,6 +655,7 @@ func (r *Room) memberStatesLocked() []MemberState {
 	return out
 }
 
+// Snapshot 是一次状态迁移后 Room 的状态，所有 seat_update 扇出都拿它当输入。
 // Snapshot is one Room's post-transition state, the input every seat_update
 // fan-out is computed from.
 type Snapshot struct {
@@ -538,6 +666,7 @@ type Snapshot struct {
 	RecordingUserID string
 }
 
+// snapshotLocked 拷贝 Room 的扇出状态。调用方已持有 r.mu。
 // snapshotLocked copies the Room's fan-out state. The caller holds r.mu.
 func (r *Room) snapshotLocked() *Snapshot {
 	return &Snapshot{
@@ -549,6 +678,8 @@ func (r *Room) snapshotLocked() *Snapshot {
 	}
 }
 
+// RoomState 返回 Room 当前的表状态供扇出用；Room 已不存在时返回 nil。快照
+// 在 Room 锁下取，一次扇出不会混到两个状态。
 // RoomState returns the Room's current table state for a fan-out, or nil when
 // the Room no longer exists. The snapshot is taken under the Room lock, so a
 // fan-out never mixes two states.
@@ -564,6 +695,9 @@ func (reg *Registry) RoomState(roomID string) *Snapshot {
 	return r.snapshotLocked()
 }
 
+// SetResolution 翻转一个 Member 的 Seat 解析状态，状态确实变化时返回迁移后
+// 的 Room 快照（事件没匹配到 Member、或没翻动任何东西时返回 nil）。扇出以
+// 返回的快照驱动，推出去的表恰好是这次翻转产生的状态。
 // SetResolution flips one Member's Seat Resolution state and returns the Room's
 // post-transition snapshot when the state actually changed (nil when the
 // event matched no Member, or flipped nothing). The fan-out is driven off the
@@ -586,13 +720,18 @@ func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapsh
 	return r.snapshotLocked()
 }
 
+// PlannedBind 是绑定计划里一个 Member 的整张 Seat 表。
 // PlannedBind is one Member's whole Seat table in the bind plan.
 type PlannedBind struct {
-	UserID      string
-	TransportID string // empty for the newcomer: filled from the negotiation
+	UserID string
+	// 新来者的为空：从协商结果里填。
+	// empty for the newcomer: filled from the negotiation.
+	TransportID string
 	Seats       []media.BindSeat
 }
 
+// JoinPlan 是入会事务从 Room 需要的东西：新来者的 Layout，加上每个可绑定
+// Member 的整表绑定计划。它就是回滚时要还原的入会前快照。
 // JoinPlan is what the join transaction needs from the Room: the newcomer's
 // Layout and the whole-table bind plan for every bindable Member. It is the
 // pre-join snapshot the rollback restores to.
@@ -601,6 +740,9 @@ type JoinPlan struct {
 	Binds  []PlannedBind
 }
 
+// PlanJoin 抓取 userID 入会事务的绑定计划：先新来者自己的表，再按 Seat 顺序
+// 列出每个持有传输的既有 Member。还没协商的 Member 没有传输、不可绑定；他们
+// 的表等自己的事务跑时再推。
 // PlanJoin captures the bind plan for userID's entry transaction: the
 // newcomer's own table first, then every existing Member holding a transport,
 // in Seat order. Members that have not negotiated yet hold no transport and
@@ -639,6 +781,7 @@ func (reg *Registry) PlanJoin(roomID, userID string) (*JoinPlan, error) {
 	return plan, nil
 }
 
+// CommitTransport 在全部绑定成功后，把协商出的传输凭据记到 Member 上。
 // CommitTransport retains the negotiated transport credentials on the Member
 // after every binding has succeeded.
 func (reg *Registry) CommitTransport(roomID, userID, transportID, token string) {
@@ -656,6 +799,10 @@ func (reg *Registry) CommitTransport(roomID, userID, transportID, token string) 
 	}
 }
 
+// RollbackJoin 在入会事务失败后还原入会前快照：新来者的 Seat 释放（若他是
+// 唯一的 Member，Room 一并销毁），被触碰过的 Member 的整表声明按还原后的
+// 状态重算，随时可以重推给媒体面。操作幂等：移除不存在的 Member 是空操作，
+// 声明是整表的，部分生效的表直接被覆盖。
 // RollbackJoin restores the pre-join snapshot after a failed join
 // transaction: the newcomer's Seat is freed (the Room is destroyed if they
 // were its only Member), and the touched Members' whole-table declarations are
@@ -674,6 +821,8 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.members[userID]; ok {
+		// 离开规则与 Leave 相同：被回滚的 Host 移交给 join 顺序里仍在的下
+		// 一位；最后一个 Member 走 Room 销毁、Host 清空。
 		// Same departure rules as Leave: a rolled-back Host passes to the
 		// next Member still in join order, and the last Member clears Host
 		// by destroying the Room.
@@ -704,6 +853,7 @@ func (reg *Registry) generateRoomIDLocked() string {
 	for {
 		var b [4]byte
 		if _, err := rand.Read(b[:]); err != nil {
+			// 受支持的平台上 crypto/rand 从不失败。
 			// crypto/rand never fails on supported platforms.
 			panic(fmt.Sprintf("crypto/rand failed: %v", err))
 		}
@@ -714,6 +864,10 @@ func (reg *Registry) generateRoomIDLocked() string {
 	}
 }
 
+// IDPattern 是 room_id 与 user_id 允许的字符集：字母、数字、'-' 与 '_'，
+// 保证它们始终是合法的 URL 路径段（将来开录制时也是合法目录名）。
+//
+// Room 口令不用这个模式。'-' 与 '_' 在 id 里合法，在口令里被禁止。
 // IDPattern is the permitted character set for room_id and user_id: letters,
 // digits, '-' and '_' only, so they stay valid URL path segments (and valid
 // directory names if recording is ever enabled).
@@ -725,12 +879,16 @@ var IDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 const (
 	minRoomPasswordLen = 4
 	maxRoomPasswordLen = 32
+	// passwordMismatchReason 是与既有 Room 口令不符的 token 能拿到的唯一
+	// reason。写错、缺失、字符越界共用它。
 	// passwordMismatchReason is the only reason a token that does not match an
 	// existing Room gets. Wrong, missing, and out-of-charset tokens share it.
 	passwordMismatchReason = "room password is missing or incorrect"
 	passwordFormatReason   = "room password must be 4-32 letters or digits"
 )
 
+// validateRoomPassword 拒绝不允许存成新 Room 口令的 token。已有 Room 不走
+// 这里：任何不匹配都是 passwordMismatchReason，包括本函数会拒绝的那些。
 // validateRoomPassword rejects a token that must not be stored as a new Room's
 // password. An existing Room does not use this: any non-match is
 // passwordMismatchReason, including tokens this function would reject.
