@@ -766,13 +766,13 @@ func (c *Client) Download(filePath, rangeHeader string) (*http.Response, error) 
 	return resp, nil
 }
 
-// querySecret 匹配查询参数 secret 和 hook_secret。hook_secret 写在前面，避免
-// 被 secret 的规则切成 hook_。键前要有边界，免得 mysecret= 被误伤。等号可以
-// 是原文，也可以是百分号编码。
-// querySecret matches the query parameters secret and hook_secret. hook_secret
-// comes first so the secret rule cannot slice it into hook_. The key needs a
-// boundary, so mysecret= is left alone. The equals sign may be raw or
-// percent-encoded.
+// querySecret 匹配查询参数 secret 和 hook_secret。键前的边界挡住 secret 去配
+// hook_secret 里的那一段，交替项谁在前都一样。同一边界也让 mysecret= 碰不上。
+// 等号可以是原文，也可以是百分号编码。
+// querySecret matches the query parameters secret and hook_secret. The boundary
+// in front of the key stops secret from matching the tail of hook_secret,
+// whichever alternative comes first. The same boundary leaves mysecret= alone.
+// The equals sign may be raw or percent-encoded.
 var querySecret = regexp.MustCompile(`(?i)(^|[?&\s])(hook_secret|secret)(=|%3[Dd])[^&\s]*`)
 
 // RedactQuerySecrets 把文本里 secret 和 hook_secret 的查询值换成 redacted。

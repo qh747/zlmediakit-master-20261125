@@ -26,9 +26,11 @@ type session struct {
 	// sessions 注册表或房间注册表；没有反向拿锁的路径。媒体面的 HTTP 调用
 	// 永远不在这把锁里。
 	//
-	// roomID 与 userID 不相干：它们的唯一写者是这条连接自己的读循环——
-	// acceptJoin 在入会成功时写一次，此后不再变。读循环里锁外的读点（日志、
-	// 协商入参）因此安全；cleanup 读它们时照样拿锁，那只是不依赖这条推理的保险。
+	// roomID 与 userID 不相干：它们的唯一写者是这条连接自己的读循环。
+	// acceptJoin 在入会成功时写入。joined 被清掉之后——入会回滚，或这条连接
+	// 离开——同一次连接可以再入会，acceptJoin 会再写一次，房间和用户都可以
+	// 换成另一对。读循环里锁外的读点（日志、协商入参）仍然安全，因为没有
+	// 别的写者；cleanup 读它们时照样拿锁，那只是不依赖这条推理的保险。
 	//
 	// mu guards only the fields a takeover actually changes from another
 	// connection's goroutine: joined, negotiated, takeover, deposed. Lock
@@ -37,11 +39,13 @@ type session struct {
 	// calls never happen under it.
 	//
 	// roomID and userID are not part of that set: their only writer is this
-	// connection's own read loop — acceptJoin writes them once on a successful
-	// join and they never change again. The read loop's unlocked reads of them
-	// (logging, negotiate arguments) are therefore safe; cleanup still takes the
-	// lock to read them, which is just insurance that does not lean on this
-	// reasoning.
+	// connection's own read loop. acceptJoin writes them on a successful join.
+	// After joined is cleared — a rolled-back join, or this connection leaving —
+	// the same connection may join again, and acceptJoin writes them once more,
+	// possibly for a different room and user. The read loop's unlocked reads
+	// (logging, negotiate arguments) stay safe because there is no other writer;
+	// cleanup still takes the lock to read them, which is just insurance that
+	// does not lean on this reasoning.
 	mu sync.Mutex
 
 	// writeMu 把对连接的写串行化：离开扇出在离开者的 goroutine 里发

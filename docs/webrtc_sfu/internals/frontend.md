@@ -116,7 +116,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 上面凡是写出的提示都在窗格正上方，5 秒后消失。没有音频轨时藏起麦克风设备。入会时就没有视频轨，或列表里已经没有摄像头时，藏起摄像头设备。自己在会里关掉摄像头后，摄像头设备还留着。
 
-档位只有 `480`、`720`、`1080`。升档前先停掉旧视频轨。交付画面的短边不到目标高度的 90% 算失败，并回滚。摄像头已经关着时，换档只记下 `session.tier`。
+档位只有 `480`、`720`、`1080`。升档前先停掉旧视频轨。交付画面的短边不到目标高度的 90% 算失败，并回滚。回滚成功时提示保留原分辨率；回滚再失败则关掉摄像头，提示写明摄像头已关闭。摄像头已经关着时，换档只记下 `session.tier`。
 
 每次麦或摄像头变化，以及入会当时，`sendSelfState` 发两份相同的开关。DataChannel 帧是 `{ "kind": "state", "audio_muted", "video_muted" }`。WebSocket 帧是 `{ "method": "publish_state", "audio_muted", "video_muted" }`，且只在已经 `joined` 之后发。信令进程读不到 DataChannel，录制门闩读的是 WebSocket 这一份。`www/webrtc_sfu/js/client.js:1287`
 

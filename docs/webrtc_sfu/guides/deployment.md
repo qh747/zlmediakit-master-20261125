@@ -22,7 +22,7 @@ gitee 上的子模块不可达时，先按 [验证编译](../../agents/verify-bu
 golang/webrtc_sfu/scripts/build.sh Release
 ```
 
-不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 不改 www、`media.url`、`media.secret`。旁边 `config.ini` 里仍为空的三条会议 hook 会被填上；非回环监听且 `[hook] secret` 仍为空时，只补这一把密钥。
+不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 不改 www、`media.url`、`media.secret`。旁边 `config.ini` 里仍为空的三条会议 hook URL 会被填上，已经写过的 URL 不动。只要这三条里还有空的，`[hook] enable` 写成 `1`，原来的 `0` 也会被盖掉；三条都有值时 `enable` 保持原样。非回环监听且 `[hook] secret` 仍为空时，只补这一把密钥。
 
 启动参数只有 `-c`。见 [ADR 0006](../../adr/0006-signaling-config-file.md)。
 
@@ -79,7 +79,7 @@ golang/webrtc_sfu/scripts/run.sh -c /etc/sigConf.ini
 
 ## hook 来源
 
-`[hook] secret` 留空时，三个 hook 只接受本机回环（`127.0.0.1`、`::1`）。其余来源一律 403，且什么都不发生：房间不清空、`resolved` 不翻转、入会闸门不被咨询。同机部署把三条 URL 写成 `127.0.0.1`，密钥留空。
+`[hook] secret` 留空时，三个 hook 只接受本机回环（`127.0.0.1`、`::1`）。其余来源一律 403，且什么都不发生：房间不清空、`resolved` 不翻转、入会闸门不被咨询。同机部署把三条 URL 写成 `127.0.0.1`，密钥留空。信令服务和反向代理在同一台机器上时，媒体面连到的是代理，请求的 `RemoteAddr` 仍是回环，这些 hook 按回环免密。
 
 分机部署在 `sigConf.ini` 的 `[hook] secret` 写一把 **Hook secret**，三条 URL 带上同一个查询参数 `hook_secret`。非回环来源必须带对；回环仍可不带，带错也放行。同机若把 URL 写成局域网地址，来源不是回环，同样要带这把密钥。它和 `media.secret`、房间口令、传输 token 都分开。媒体面 hook 失败日志会打出完整 URL，密钥会进那份日志。跨不可信网络时 hook URL 用 https。
 
@@ -89,7 +89,7 @@ hook 正文的上限是 131072 字节，与媒体面 `[http] maxReqSize` 同值�
 
 ## 启动顺序
 
-1. 产物目录已有 `config.ini` 时，`build.sh` 会给仍为空的 `on_sfu_join`、`on_stream_changed`、`on_server_started` 填上指向 `sigConf.ini` `http.addr` 的 URL，并把 `[hook] enable` 写成 `1`。已经写过的键不动。样本 `conf/config.ini` 留空，不会代填。非回环监听且 `[hook] secret` 为空时，脚本生成一把并写进这个空键。同时核对 `sigConf.ini` 里手改过的项。
+1. 产物目录已有 `config.ini` 时，`build.sh` 会给仍为空的 `on_sfu_join`、`on_stream_changed`、`on_server_started` 填上指向 `sigConf.ini` `http.addr` 的 URL。这三条里已经写过的 URL 不动。只要还有一条是空的，`[hook] enable` 写成 `1`，包括覆盖原来的 `0`；三条都已有值时，`enable` 保持原样。样本 `conf/config.ini` 留空，不会代填。非回环监听且 `[hook] secret` 为空时，脚本生成一把并写进这个空键。同时核对 `sigConf.ini` 里手改过的项。
 2. 启动 `MediaServer`。
 3. 启动 `webrtc_sfu`。日志里应有 `signaling started`，以及 `http`、`zlm`、`www`、`max_peers`。
 4. 浏览器打开 `http://<signaling addr>/`。模板是 `http://127.0.0.1:8080/`。

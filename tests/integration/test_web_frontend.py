@@ -483,7 +483,7 @@ async def test_no_media_permission_still_joins(page, stack):
         "expected a listen-only notice, got %r" % notice
     assert await page.query_selector("#meeting-fallback") is None, \
         "the top bar must not keep a listen-only badge"
-    print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
+    print("ok joined in listen-only mode with %r" % notice.strip(), flush=True)
 
 
 async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack):
@@ -1999,6 +1999,10 @@ async def test_failed_tier_switch_keeps_the_old_tier(page, stack):
 
     assert "占用" in state["toast"], \
         "the failure must name the reason, got %r" % (state["toast"],)
+    assert "已保留原分辨率" in state["toast"], \
+        "a successful rollback must keep the old-resolution claim, got %r" % (state["toast"],)
+    assert "摄像头已关闭" not in state["toast"], \
+        "a successful rollback must not say the camera is off, got %r" % (state["toast"],)
     assert state["tier"] == "720", \
         "a failed switch must keep the old tier in the select, got %r" % (state,)
     assert state["track_settings"]["height"] == 720, \
@@ -2006,6 +2010,56 @@ async def test_failed_tier_switch_keeps_the_old_tier(page, stack):
     assert state["negotiations"] == 1, \
         "a failed switch must not renegotiate, got %r" % (state,)
     print("ok failed tier switch keeps the old tier and explains why", flush=True)
+
+
+async def test_failed_tier_rollback_turns_the_camera_off(page, stack):
+    """Assertion: a switch whose rollback also fails turns the camera off and says so.
+
+    The success path claims the old resolution was kept. Both acquisitions fail here,
+    so that claim must be gone, the toast must say the camera is off, and the preview
+    must actually be off.
+    """
+    await join_as(page, stack, USER_ID + "-tierdead")
+
+    # Join has already acquired a camera. From here every getUserMedia fails, including
+    # the rollback's re-acquire at the previous tier.
+    await page.evaluate("""() => {
+      navigator.mediaDevices.getUserMedia = function () {
+        return Promise.reject(new DOMException('in use', 'NotReadableError'));
+      };
+    }""")
+
+    await page.select_option("#select-tier", "1080")
+    await page.wait_for_function(
+        """() => {
+             const t = document.querySelector('#meeting-toast');
+             const text = t && !t.hidden ? t.textContent : '';
+             return text.indexOf('摄像头已关闭') !== -1
+                 && document.querySelector('#btn-cam .meeting-btn-text').textContent === '摄像头关';
+           }""",
+        timeout=20000)
+    state = await media_state(page)
+    track = await page.evaluate("""() => {
+      const v = document.querySelector('.tile[data-mid="local"] video');
+      const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+      return tr ? tr.readyState : 'none';
+    }""")
+
+    assert "摄像头已关闭" in state["toast"], \
+        "a failed rollback must say the camera is off, got %r" % (state["toast"],)
+    assert "已保留原分辨率" not in state["toast"], \
+        "a failed rollback must drop the kept-resolution claim, got %r" % (state["toast"],)
+    assert state["cam_text"] == "摄像头关", \
+        "a failed rollback must label the camera off, got %r" % (state,)
+    assert state["local_cam_badge"] == "摄像头关", \
+        "a failed rollback must badge the local tile, got %r" % (state,)
+    assert state["local_video_hidden"] is True, \
+        "a failed rollback must hide the preview, got %r" % (state,)
+    assert track != "live", \
+        "a failed rollback must not leave a live video track, got %r" % (track,)
+    assert state["negotiations"] == 1, \
+        "a failed rollback must not renegotiate, got %r" % (state,)
+    print("ok a failed tier rollback turns the camera off and says so", flush=True)
 
 
 async def test_tier_options_are_pruned_by_capability(page, stack):
@@ -3761,6 +3815,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_camera_off_shows_placeholder,
                         test_tier_switch_delivers_the_tier,
                         test_failed_tier_switch_keeps_the_old_tier,
+                        test_failed_tier_rollback_turns_the_camera_off,
                         test_tier_options_are_pruned_by_capability,
                         test_tier_stack_without_720_starts_at_480,
                         test_listen_only_hides_media_controls,
