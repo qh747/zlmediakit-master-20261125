@@ -531,7 +531,7 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
     await page.wait_for_selector("#join-screen:not([hidden])", timeout=20000)
 
     status = await page.text_content("#join-status")
-    assert "协商报文不合规" in status, \
+    assert "连接参数不正确" in status, \
         "expected the lint rejection on the status line, got %r" % status
     assert await page.is_hidden("#meeting-screen"), \
         "an offer-rejected join must not keep the meeting screen up"
@@ -1166,7 +1166,7 @@ async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, cont
 
         await page.wait_for_function(
             "() => { const t = document.querySelector('#meeting-toast');"
-            "    return !!(t && !t.hidden && t.textContent.includes('对方座位未就绪')); }",
+            "    return !!(t && !t.hidden && t.textContent.includes('对方尚未就绪')); }",
             timeout=10000)
 
         state = await page.evaluate("""() => ({
@@ -1184,7 +1184,7 @@ async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, cont
         # The status line may still carry the stale text from the join submit,
         # but the in-meeting error text must never land there: the join screen
         # is hidden, so writing there hides the reason instead of showing it.
-        assert "对方座位未就绪" not in state["status"], \
+        assert "对方尚未就绪" not in state["status"], \
             "an in-meeting error must not write the hidden join screen: %r" % state
         assert state["negotiations"] == 1, \
             "an in-meeting error must not renegotiate: %r" % state
@@ -2328,6 +2328,25 @@ async def test_the_sidebar_lists_the_members(page, stack):
         "three Members (the local one plus two Seats) must be listed: %r" % (state,)
     assert names[0] == USER_ID + "-sidebar", "the local one comes first: %r" % (state,)
     assert state["rows"][0]["self"] is True, "the local one is marked: %r" % (state,)
+
+    # 远端被标成 Host 之后，那一行到最前，自己退到第二行，其余人的先后不变。
+    # Once a remote Member is named Host, that row moves first and the local one
+    # drops to second. Everyone else keeps their order.
+    await page.evaluate("""() => {
+      const seats = [...document.querySelectorAll('.tile[data-seat-id]')].map(el => ({
+        seat_id: el.dataset.seatId,
+        user_id: (el.querySelector('.tile-name') || {}).textContent || '',
+        resolved: false,
+      }));
+      window.__sfuTestSeatUpdate({ seats: seats, host_user_id: seats[0].user_id });
+    }""")
+    hosted = await page.evaluate("() => window.__sfuTestSidebar()")
+    hosted_names = [row["name"] for row in hosted["rows"]]
+    assert hosted_names[0] == "u801", "the Host row is first: %r" % (hosted,)
+    assert hosted["rows"][0]["host"] is True, hosted
+    assert hosted_names[1] == USER_ID + "-sidebar", \
+        "the local Member stays second: %r" % (hosted,)
+    assert hosted_names[2] == "u802", "the other Member keeps their place: %r" % (hosted,)
     assert state["rows"][0]["muted"] is False, "the local mic is on: %r" % (state,)
     assert "u801" in names and "u802" in names, \
         "both remote Members are listed: %r" % (state,)

@@ -721,11 +721,9 @@
        A short delivery is a failure too: the camera took the constraints and gave less,
        which makes the tier label a lie. */
     if (acquired.track && !tierDelivered(tier, acquired.track)) {
-      var got = acquired.track.getSettings ? acquired.track.getSettings() : {};
       acquired.stream.getTracks().forEach(function (t) { t.stop(); });
       acquired = { track: null, stream: null,
-                   error: '摄像头无法交付 ' + tier.label + '（实际 ' +
-                          (got.width || '?') + '×' + (got.height || '?') + '）' };
+                   error: '切换到 ' + tier.id + 'p 失败，已保留原分辨率' };
     }
 
     if (!acquired.track) {
@@ -993,7 +991,7 @@
     /* session is necessarily alive here: canSendChat passes an empty session through, and
        that case returned above. */
     chatBlocked.textContent = session.chatBlocked
-      ? '未取得麦克风或摄像头（也没有任何媒体在上行），本局无法发送消息。对面的消息仍可正常接收。'
+      ? '您无法发送消息，但可正常接收消息。'
       : '聊天通道尚未建立或已断开，输入与发送已禁用。';
   }
 
@@ -1001,14 +999,14 @@
     if (!session) return;
 
     /* 无上行媒体或通道未开时消息发不出去。输入框已禁用，这里再判一次是因为 Enter 键的
-       keydown 也可能在禁用状态下被合成事件触发；toast 按真实原因给，两种失败用户能
-       做的事不一样。
+       keydown 也可能在禁用状态下被合成事件触发。没有麦和摄像头时只写一句失败；通道没开
+       仍点名通道，两种失败用户能做的事不一样。
        With nothing on the uplink, or the channel not open, the message cannot be delivered.
        The box is already disabled; this guards again because a synthetic keydown can still
-       fire. The toast names the real reason: the two failures leave the user different
-       things to do. */
+       fire. No mic and no camera is one short failure; a closed channel still names the
+       channel. The two failures leave the user different things to do. */
     if (!canSendChat()) {
-      showToast(session.chatBlocked ? '当前没有媒体在上行，消息发不出去'
+      showToast(session.chatBlocked ? '消息发送失败'
                                     : '聊天通道尚未就绪，消息未发送');
       return;
     }
@@ -4348,6 +4346,7 @@
    * 参会者列表。只读。转让不在这里，在 Tile 的悬停轨上。
    *
    * 每一行同一行：Host 徽标、名字、麦克风、摄像头、信号格；本地那个标「你」。
+   * Host 那一行在最前，其余人保持「自己，再按座位」的先后。
    * 徽标只跟着快照里的 host_user_id，不自己猜。没有屏幕共享，不画那个标记。
    *
    * 麦克风来自 state 的 audio_muted，摄像头来自同一帧的 video_muted。表里没有这个人，
@@ -4356,7 +4355,8 @@
    * The participants list. Read-only. Transfer is not here; it is on the Tile hover rail.
    *
    * Each row is one line: Host badge, name, microphone, camera, signal bars; the local
-   * one is marked "you". The badge follows host_user_id from the snapshot and is not
+   * one is marked "you". The Host row is first; everyone else stays in the order
+   * "yourself, then Seats". The badge follows host_user_id from the snapshot and is not
    * guessed. There is no screen sharing, so that marker is not drawn.
    *
    * The microphone comes from audio_muted and the camera from video_muted on the same
@@ -4366,8 +4366,10 @@
   function renderSidebar() {
     if (!session) return;
 
-    var rows = [];
-    rows.push(peopleRow({
+    /* 先按「自己，再按座位」排好，再把 Host 提到第一行。其余人的先后不动。 */
+    /* List yourself first, then Seats. The Host row is then moved to the top.
+       Everyone else keeps that order. */
+    var people = [{
       id: 'local',
       name: session.userID,
       self: true,
@@ -4379,13 +4381,13 @@
       /* The local level comes from the uplink stats (tickQuality writes selfQualityLevel
          every 5 seconds) instead of a hardcoded unknown grey (ticket 04). */
       quality: session.selfQualityLevel || 'unknown',
-    }));
+    }];
 
     Object.keys(session.occupants).forEach(function (seatID) {
       var userID = session.occupants[seatID];
       if (!userID) return;
       var tile = session.tiles[seatID];
-      rows.push(peopleRow({
+      people.push({
         id: seatID,
         name: userID,
         self: false,
@@ -4393,12 +4395,16 @@
         muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
         cameraOff: !!(session.videoMuted && session.videoMuted[userID] === true),
         quality: (tile && qualityLevelOf(tile)) || 'unknown',
-      }));
+      });
+    });
+    people.sort(function (a, b) {
+      if (a.host === b.host) return 0;
+      return a.host ? -1 : 1;
     });
 
     peopleList.textContent = '';
-    rows.forEach(function (row) { peopleList.appendChild(row); });
-    peopleCount.textContent = String(rows.length);
+    people.forEach(function (person) { peopleList.appendChild(peopleRow(person)); });
+    peopleCount.textContent = String(people.length);
   }
 
   /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
@@ -4870,9 +4876,9 @@
       case 'RECORDING_BUSY':
         return '房间里已有一路录制';
       case 'RECORDING_GATE':
-        return '对方座位未就绪，或麦克风和摄像头没有都打开';
+        return '对方尚未就绪';
       case 'RECORDING_DISABLED':
-        return '媒体面未开启录制';
+        return '录制功能未开启';
       case 'LEAVE_BLOCKED':
         return '正在录制，请先停止再离开';
       case 'TRANSFER_BLOCKED':
@@ -4883,11 +4889,11 @@
         return '请求不合法，请检查填写内容';
       case 'BAD_LAYOUT':
       case 'BAD_DIRECTION':
-        return '协商报文不合规';
+        return '连接参数不正确';
       case 'ZLM_ERROR':
-        return '媒体面出错，请稍后重试';
+        return '视频服务出错，请稍后重试';
       case 'SERVER_RESTARTED':
-        return '媒体面已重启，请重新入会';
+        return '视频服务已重启，请重新入会';
       default:
         return '入会失败：' + code;
     }

@@ -95,7 +95,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 点 Tile 时，`SfuLayout.nextPinned` 处理。点中已 Pin 的那格就取消，回到网格。点其他格就把该 `seat_id`（本地是 `local`）记入 `session.pinned`。Pin 不发给服务器，离开房间也不保留。`www/webrtc_sfu/js/layout.js:193`
 
-`#sidebar` 不是胶片条。它放参会名单和聊天。宽屏默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `sfu-sidebar-width`。窄于 900px 时收成抽屉。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。
+`#sidebar` 不是胶片条。它放参会名单和聊天。宽屏默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `sfu-sidebar-width`。窄于 900px 时收成抽屉。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后。
 
 ## 底栏关掉设备，Host 轨换成静音或黑帧
 
@@ -162,7 +162,7 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开」，并且不发 `leave`。`pagehide` 同样不发 `leave`，让套接字断开后下一位 Host 还能停止录制。服务器若回 `LEAVE_BLOCKED`，文案相同。
 
-相关拒绝文案也在 `rejectText` 里。`NOT_HOST` 且原因含 `record` 时是「只有 Host 可以录制」。`RECORDING_BUSY` 是「房间里已有一路录制」。`RECORDING_GATE` 是「对方座位未就绪，或麦克风和摄像头没有都打开」。`RECORDING_DISABLED` 是「媒体面未开启录制」。
+相关拒绝文案也在 `rejectText` 里。`NOT_HOST` 且原因含 `record` 时是「只有 Host 可以录制」。`RECORDING_BUSY` 是「房间里已有一路录制」。`RECORDING_GATE` 是「对方尚未就绪」。`RECORDING_DISABLED` 是「录制功能未开启」。`ZLM_ERROR` 是「视频服务出错，请稍后重试」。`SERVER_RESTARTED` 是「视频服务已重启，请重新入会」。`BAD_LAYOUT` 与 `BAD_DIRECTION` 是「连接参数不正确」。
 
 ## 页面没有的入口
 

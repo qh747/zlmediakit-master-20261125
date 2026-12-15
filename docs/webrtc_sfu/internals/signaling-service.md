@@ -75,7 +75,7 @@ hook 处理本身不调用媒体面，应答也不等任何 WebSocket 对端。�
 
 `internal/media` 的每个 HTTP 请求都带自己的 context 预算：控制面调用（negotiate、bind、delete_webrtc、start/stopRecord、getMP4RecordFile、getServerConfig）10 秒；downloadFile 300 秒，且覆盖从发请求到读完整个文件的全程。预算耗尽时错误写明操作与等待时长，如 `negotiate: media plane did not answer within 10s`。
 
-客户端可见形态：offer 回一帧 `ZLM_ERROR`。帧里的 `reason` 是脱敏后的说明（超时则仍是 `negotiate: media plane did not answer within 10s` 这种句子；查询参数 `secret` 和 `hook_secret` 的值换成 `redacted`）。页面不展示这句，状态行是「媒体面出错，请稍后重试」。`record_start` / `record_stop` 同理，且 start 失败会清掉录制槽；getServerConfig 超时只让 `join_accept` 的 `ice_servers` 为空，入会不失败；`/record/` 下载 300 秒后对浏览器回 502。离开与回滚里的 delete、rebind 失败只打日志，照常继续。
+客户端可见形态：offer 回一帧 `ZLM_ERROR`。帧里的 `reason` 是脱敏后的说明（超时则仍是 `negotiate: media plane did not answer within 10s` 这种句子；查询参数 `secret` 和 `hook_secret` 的值换成 `redacted`）。页面不展示这句，状态行是「视频服务出错，请稍后重试」。`record_start` / `record_stop` 同理，且 start 失败会清掉录制槽；getServerConfig 超时只让 `join_accept` 的 `ice_servers` 为空，入会不失败；`/record/` 下载 300 秒后对浏览器回 502。离开与回滚里的 delete、rebind 失败只打日志，照常继续。
 
 WS 读空闲（默认 75 秒）只管 `ReadMessage` 里等下一帧的连接，管不住阻塞在 HTTP 调用里的 goroutine，预算才是那道界。主动退出的等待仍是 5 秒：控制面预算比它长，到点放弃剩余会话。
 
