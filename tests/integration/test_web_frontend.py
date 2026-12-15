@@ -2021,6 +2021,7 @@ async def test_failed_tier_rollback_turns_the_camera_off(page, stack):
     """
     await join_as(page, stack, USER_ID + "-tierdead")
 
+    # 入会时摄像头已经取到。从这里起每次 getUserMedia 都失败，包括回滚时按原档位的那一次重取。
     # Join has already acquired a camera. From here every getUserMedia fails, including
     # the rollback's re-acquire at the previous tier.
     await page.evaluate("""() => {

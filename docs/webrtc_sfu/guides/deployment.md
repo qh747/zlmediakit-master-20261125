@@ -22,7 +22,7 @@ gitee 上的子模块不可达时，先按 [验证编译](../../agents/verify-bu
 golang/webrtc_sfu/scripts/build.sh Release
 ```
 
-不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 不改 www、`media.url`、`media.secret`。旁边 `config.ini` 里仍为空的三条会议 hook URL 会被填上，已经写过的 URL 不动。只要这三条里还有空的，`[hook] enable` 写成 `1`，原来的 `0` 也会被盖掉；三条都有值时 `enable` 保持原样。非回环监听且 `[hook] secret` 仍为空时，只补这一把密钥。
+不带参数时，脚本跟着较新的那份 `MediaServer` 走。二进制写到 `release/<os>/<type>/webrtc_sfu`。该目录还没有 `sigConf.ini` 时，脚本从 `golang/webrtc_sfu/conf/sigConf.ini` 拷一份，并用旁边 `config.ini` 的 `[http] port` 和 `[api] secret` 填上 `media.url` 与 `media.secret`。已有的 `sigConf.ini` 不改 www、`media.url`、`media.secret`。旁边 `config.ini` 里仍为空的三条会议 hook URL 会被填上，已经写过的 URL 不动。只要这三条里还有空的，并且 `http.addr` 有端口，`[hook] enable` 写成 `1`，原来的 `0` 也会被盖掉。三条都有值，或没有 `config.ini`、没有 `sigConf.ini`、`http.addr` 没有端口时，`enable` 保持原样。非回环监听且 `[hook] secret` 仍为空时，只补这一把密钥。
 
 启动参数只有 `-c`。见 [ADR 0006](../../adr/0006-signaling-config-file.md)。
 
@@ -89,7 +89,7 @@ hook 正文的上限是 131072 字节，与媒体面 `[http] maxReqSize` 同值�
 
 ## 启动顺序
 
-1. 产物目录已有 `config.ini` 时，`build.sh` 会给仍为空的 `on_sfu_join`、`on_stream_changed`、`on_server_started` 填上指向 `sigConf.ini` `http.addr` 的 URL。这三条里已经写过的 URL 不动。只要还有一条是空的，`[hook] enable` 写成 `1`，包括覆盖原来的 `0`；三条都已有值时，`enable` 保持原样。样本 `conf/config.ini` 留空，不会代填。非回环监听且 `[hook] secret` 为空时，脚本生成一把并写进这个空键。同时核对 `sigConf.ini` 里手改过的项。
+1. 产物目录已有 `config.ini` 时，`build.sh` 会给仍为空的 `on_sfu_join`、`on_stream_changed`、`on_server_started` 填上指向 `sigConf.ini` `http.addr` 的 URL。这三条里已经写过的 URL 不动。只要还有一条是空的，并且 `http.addr` 有端口，`[hook] enable` 写成 `1`，包括覆盖原来的 `0`。三条都已有值，或没有 `config.ini`、没有 `sigConf.ini`、`http.addr` 没有端口时，`enable` 保持原样。样本 `conf/config.ini` 留空，不会代填。非回环监听且 `[hook] secret` 为空时，脚本生成一把并写进这个空键。同时核对 `sigConf.ini` 里手改过的项。
 2. 启动 `MediaServer`。
 3. 启动 `webrtc_sfu`。日志里应有 `signaling started`，以及 `http`、`zlm`、`www`、`max_peers`。
 4. 浏览器打开 `http://<signaling addr>/`。模板是 `http://127.0.0.1:8080/`。

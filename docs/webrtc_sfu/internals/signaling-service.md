@@ -65,7 +65,7 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 
 房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。
 
-`session.mu` 保护 `joined`、`negotiated`、`takeover`、`deposed`。接管从另一条连接改的是旧连接上的 `joined`、`negotiated`、`deposed`，不读也不写旧连接的 `roomID` / `userID`。这两个字段只由本连接的读循环在入会成功时写一次，此后不变；读循环里锁外读它们是安全的，cleanup 读它们时仍拿锁。锁序统一为先 `session.mu`、再进 sessions 注册表或 `Registry`，没有反向路径，媒体面 HTTP 也不在 `session.mu` 里发。takeover 的「`Depose` + 字段切换」、leave 的「座位去留」、offer 的「凭据写回 + `negotiated` 置位」各构成一段临界区，两两互斥。会话对自己 Member 的移除（`Leave`、`RollbackJoin`）都在自己的临界区内完成，注册条目活到移除之后——takeover 才总能通过注册表找到旧会话，用它的锁与在飞的移除互斥，不会出现「Member 还在、旧连接已查无此人」的窗口。
+`session.mu` 保护 `joined`、`negotiated`、`takeover`、`deposed`。接管从另一条连接改的是旧连接上的 `joined`、`negotiated`、`deposed`，不读也不写旧连接的 `roomID` / `userID`。这两个字段只由本连接的读循环在入会成功时写入。`joined` 被清掉之后，同一次连接再入会会再写一次，房间和用户都可以换成另一对。读循环里锁外读它们是安全的，因为没有别的写者；cleanup 读它们时仍拿锁。锁序统一为先 `session.mu`、再进 sessions 注册表或 `Registry`，没有反向路径，媒体面 HTTP 也不在 `session.mu` 里发。takeover 的「`Depose` + 字段切换」、leave 的「座位去留」、offer 的「凭据写回 + `negotiated` 置位」各构成一段临界区，两两互斥。会话对自己 Member 的移除（`Leave`、`RollbackJoin`）都在自己的临界区内完成，注册条目活到移除之后——takeover 才总能通过注册表找到旧会话，用它的锁与在飞的移除互斥，不会出现「Member 还在、旧连接已查无此人」的窗口。
 
 每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
 
