@@ -733,8 +733,11 @@
          Only a successful rollback may claim the old resolution was kept. A failed one
          has already turned the camera off and must say so, or the user believes there is
          still a picture. Whether "kept" applies is decided here, not in acquireTierVideo. */
-      var reason = acquired.error.replace('已保留原分辨率', '').replace(/，$/, '');
-      showToast(rolledBack ? reason : reason + '，摄像头已关闭');
+      /* 成功时原文保留「已保留原分辨率」。失败时先拿掉这句，再写摄像头已关闭。 */
+      /* On success the original sentence keeps 「已保留原分辨率」. On failure that
+         claim is removed and the toast says the camera is off. */
+      var stripped = acquired.error.replace('已保留原分辨率', '').replace(/，$/, '');
+      showToast(rolledBack ? acquired.error : stripped + '，摄像头已关闭');
       return false;
     }
 
@@ -969,14 +972,12 @@
     applyChatAvailability();
   }
 
-  /* 把「发不出聊天」这件事变成看得见的状态：输入框与发送按钮禁用，composer 上方写明
-     原因。两种原因分开写，用户能分清是整局发不了（没有上行媒体）还是暂时发不了
-     （通道没开）；无上行媒体的说明优先，它是更长久的那种。可发送时清掉提示并恢复控件。
-     Turn "cannot chat" into a visible state: the input and send button are disabled and the
-     reason sits above the composer. The two reasons are written apart so the user can tell
-     "cannot send the whole meeting" (no uplink media) from "cannot send right now" (the
-     channel is not open); the uplink note wins, being the longer-lived one. When sending
-     is possible the note is cleared and the controls return. */
+  /* 把「发不出聊天」变成看得见的状态：输入框与发送按钮禁用，上方写一句。没有麦和摄像头
+     时是「您无法发送消息，但可正常接收消息。」；通道没开是另一句。前者优先。可发送时清掉。
+     Turn "cannot chat" into a visible state: the input and send button are disabled and one
+     sentence sits above them. No mic and no camera says you cannot send but can still
+     receive. A closed channel has its own sentence. The first wins. When sending is
+     possible the note is cleared and the controls return. */
   function applyChatAvailability() {
     var allowed = canSendChat();
     chatInput.disabled = !allowed;
@@ -4346,7 +4347,7 @@
    * 参会者列表。只读。转让不在这里，在 Tile 的悬停轨上。
    *
    * 每一行同一行：Host 徽标、名字、麦克风、摄像头、信号格；本地那个标「你」。
-   * Host 那一行在最前，其余人保持「自己，再按座位」的先后。
+   * Host 那一行在最前，其余人保持「自己，再按座位号」的先后。
    * 徽标只跟着快照里的 host_user_id，不自己猜。没有屏幕共享，不画那个标记。
    *
    * 麦克风来自 state 的 audio_muted，摄像头来自同一帧的 video_muted。表里没有这个人，
@@ -4356,7 +4357,7 @@
    *
    * Each row is one line: Host badge, name, microphone, camera, signal bars; the local
    * one is marked "you". The Host row is first; everyone else stays in the order
-   * "yourself, then Seats". The badge follows host_user_id from the snapshot and is not
+   * "you, then the others by seat number". The badge follows host_user_id from the snapshot and is not
    * guessed. There is no screen sharing, so that marker is not drawn.
    *
    * The microphone comes from audio_muted and the camera from video_muted on the same
@@ -4366,9 +4367,9 @@
   function renderSidebar() {
     if (!session) return;
 
-    /* 先按「自己，再按座位」排好，再把 Host 提到第一行。其余人的先后不动。 */
-    /* List yourself first, then Seats. The Host row is then moved to the top.
-       Everyone else keeps that order. */
+    /* 先放自己，再按座位号放别人，然后把 Host 提到第一行。其余人的先后不动。 */
+    /* List yourself first, then the others by seat number, then move the Host
+       row to the top. Everyone else keeps that order. */
     var people = [{
       id: 'local',
       name: session.userID,

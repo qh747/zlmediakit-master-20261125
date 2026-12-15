@@ -2329,9 +2329,9 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert names[0] == USER_ID + "-sidebar", "the local one comes first: %r" % (state,)
     assert state["rows"][0]["self"] is True, "the local one is marked: %r" % (state,)
 
-    # 远端被标成 Host 之后，那一行到最前，自己退到第二行，其余人的先后不变。
-    # Once a remote Member is named Host, that row moves first and the local one
-    # drops to second. Everyone else keeps their order.
+    # 另一个人被标成 Host 之后，那一行到最前，自己退到第二行，其余人的先后不变。
+    # Once someone else is named Host, that row moves first and you drop to
+    # second. Everyone else keeps their order.
     await page.evaluate("""() => {
       const seats = [...document.querySelectorAll('.tile[data-seat-id]')].map(el => ({
         seat_id: el.dataset.seatId,
@@ -2345,8 +2345,8 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert hosted_names[0] == "u801", "the Host row is first: %r" % (hosted,)
     assert hosted["rows"][0]["host"] is True, hosted
     assert hosted_names[1] == USER_ID + "-sidebar", \
-        "the local Member stays second: %r" % (hosted,)
-    assert hosted_names[2] == "u802", "the other Member keeps their place: %r" % (hosted,)
+        "you stay second: %r" % (hosted,)
+    assert hosted_names[2] == "u802", "the other person keeps their place: %r" % (hosted,)
     assert state["rows"][0]["muted"] is False, "the local mic is on: %r" % (state,)
     assert "u801" in names and "u802" in names, \
         "both remote Members are listed: %r" % (state,)
