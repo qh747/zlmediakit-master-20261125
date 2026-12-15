@@ -457,7 +457,8 @@ async def test_no_media_permission_still_joins(page, stack):
     """The listen-only branch: with capture blocked the join must still complete.
 
     The ticket requires that a denied camera or microphone still admits the Member
-    and says so, rather than failing the join. The page reports it in the top bar.
+    and says so, rather than failing the join. The page says so in the notice above
+    the tiles.
     """
     await page.context.clear_permissions()
     await page.add_init_script(
@@ -469,9 +470,19 @@ async def test_no_media_permission_still_joins(page, stack):
     await page.click("#join-submit")
 
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    fallback = await page.text_content("#meeting-fallback")
+    await page.wait_for_function(
+        """() => {
+          const toast = document.querySelector('#meeting-toast');
+          const text = document.querySelector('#meeting-toast-text');
+          return toast && !toast.hidden && text &&
+            (text.textContent.indexOf('只听') !== -1 || text.textContent.indexOf('不可用') !== -1);
+        }""",
+        timeout=10000)
+    fallback = await page.text_content("#meeting-toast-text")
     assert "只听" in fallback or "不可用" in fallback, \
         "expected a listen-only notice, got %r" % fallback
+    assert await page.query_selector("#meeting-fallback") is None, \
+        "the top bar must not keep a listen-only badge"
     print("ok joined in listen-only mode with %r" % fallback.strip(), flush=True)
 
 
@@ -2110,7 +2121,13 @@ async def test_listen_only_hides_media_controls(page, stack):
         "no video track means the camera button is disabled, got %r" % (state,)
     assert state["mic_disabled"] is True, \
         "no audio track means the mic button is disabled, got %r" % (state,)
-    print("ok listen-only hides the tier control and disables the device buttons", flush=True)
+    await page.wait_for_function(
+        """() => {
+          const d = window.__sfuTestDevices();
+          return d && d.micHidden === true && d.camHidden === true;
+        }""",
+        timeout=10000)
+    print("ok listen-only hides the tier control and the device pickers", flush=True)
 
 
 async def layout_view(page):

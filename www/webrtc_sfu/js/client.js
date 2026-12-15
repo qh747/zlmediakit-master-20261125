@@ -92,7 +92,6 @@
      reads this and the toast. */
   var lastInviteURL = '';
   var meetingRoomName = document.getElementById('meeting-room-name');
-  var meetingFallback = document.getElementById('meeting-fallback');
   var meetingToast = document.getElementById('meeting-toast');
   var meetingToastText = document.getElementById('meeting-toast-text');
   var meetingToastClose = document.getElementById('meeting-toast-close');
@@ -1647,12 +1646,21 @@
     fillDeviceSelect(selectCam, SfuDevices.ofKind(listed, 'videoinput'),
       remembered.video, '摄像头');
 
-    /* 没有视频设备时整个摄像头下拉隐藏：留一个只有「系统默认」的空下拉会让用户点了
-       没反应。与档位控件的处理一致。 */
-    /* With no video device the whole camera dropdown is hidden: an empty dropdown holding only
-       "system default" does nothing when clicked. The same treatment as the tier control. */
+    /* 没有音频轨就藏起麦克风设备：权限被拒时列表里往往还有设备，不能只看列表。
+       自己静音时轨还在，按钮仍在。摄像头设备在入会时就没有视频轨，或列表里已经
+       没有摄像头时藏起。自己关掉摄像头后按钮还留着。 */
+    /* Hide the mic device when there is no audio track: a denied permission
+       often still lists devices, so the list alone is not enough. Muting keeps
+       the track, so the button stays. Hide the camera device when join had no
+       video track, or when the list has no cameras. Turning the camera off
+       later leaves the button. */
+    var micField = selectMic.closest('.meeting-field');
     var camField = selectCam.closest('.meeting-field');
-    if (camField) camField.hidden = SfuDevices.ofKind(listed, 'videoinput').length === 0;
+    if (micField) micField.hidden = !session.audioTrack;
+    if (camField) {
+      camField.hidden = !!session.joinedWithoutVideo ||
+        SfuDevices.ofKind(listed, 'videoinput').length === 0;
+    }
   }
 
   function fillDeviceSelect(select, devices, rememberedID, kindLabel) {
@@ -2930,8 +2938,10 @@
       dropThisAttempt(media && media.stream);
       return;
     }
-    if (media.reason) meetingFallback.textContent = media.reason;
-    meetingFallback.hidden = !media.reason;
+    /* 取流失败的说明进窗格正上方那条提示，5 秒后自己消失。不写进顶栏，避免一直占着。 */
+    /* A capture failure goes to the notice above the tiles and leaves after 5
+       seconds. It does not stay in the top bar. */
+    if (media.reason) showToast(media.reason);
 
     var audioTrack = null;
     var videoTrack = null;
@@ -2969,6 +2979,12 @@
 
     session.audioTrack = audioTrack;
     session.videoTrack = videoTrack;
+    /* 入会时没有视频轨才藏摄像头设备。自己稍后关掉摄像头也会让 videoTrack 变空，
+       那个不能把设备按钮藏掉。 */
+    /* The camera device is hidden only when join itself had no video track.
+       Turning the camera off later also clears videoTrack, and that must not
+       hide the device button. */
+    session.joinedWithoutVideo = !videoTrack;
     session.audioSender = audioSender;
     session.videoSender = videoSender;
     session.micOn = !!audioTrack;
@@ -4525,6 +4541,7 @@
                    join screen without waiting for local tracks. joined still means the tracks
                    are attached; the state report and the leave on page hide keep reading it. */
                 admitted: false,
+                joinedWithoutVideo: false,
                 pc: null, localStream: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
