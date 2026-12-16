@@ -24,7 +24,7 @@
 | `webrtc/WebRtcTransport.cpp` / `.h` | 注册 `room`→`room_plugin`；`_ssrc_to_track_send` 在 protected；BYE 与上游一致 | 入会专用鉴权；子类 mid 查找；回基线 BYE | ADR-0001、ADR-0010 |
 | `server/WebApi.cpp` | `type=room` 回 token；`/webRoomBinding`（`CHECK_SECRET`）、`/webRoomInfo`（`id` + per-transport token，不认 secret） | 入会可删、座位声明；info 面向持 token 的成员自查与测试 | ADR-0010、ADR-0003 |
 | `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastRoomJoinAuth` / `on_room_join` | 入会闸门 | ADR-0010 |
-| `conf/config.ini` | `maxReqSize=131072`；`on_room_join` 留空 | 满员 offer；入会鉴权默认关闭 | ADR-0010 |
+| `conf/config.ini` | `maxReqSize=131072`；`on_room_join` 留空；`datachannel_echo` 段与基线一致 | 满员 offer；入会鉴权默认关闭 | ADR-0010 |
 | `tests/CMakeLists.txt` | 挂入 `test_webroom` | 编译 webroom 单测 | ADR-0003 |
 
 ### 不属于 webroom 会议主线、单独成节
