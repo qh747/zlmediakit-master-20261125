@@ -4,7 +4,7 @@
 > [ADR-0010](0010-webroom-join-auth-and-bind-secret.md) 取代（入会 `on_room_join`、bind
 > `CHECK_SECRET()`）。**人数上限仍归信令服务**这一条仍然有效。下文保留为历史依据。
 
-`POST /index/api/webRoomBinding` 触发 `kBroadcastRoomBindAuth`，由 `hook.on_room_bind`
+`POST /index/api/webRoomBinding` 当时触发一条 bind 广播，由当时的 bind hook
 判定是否放行。返回体 `err` 非空即拒绝；未配置 hook 地址或无人监听时默认放行，与
 `kBroadcastMediaPublish` / `kBroadcastMediaPlayed` 的语义一致。
 
@@ -49,7 +49,7 @@ transport id 并不保密——`getServerPrefix()` 是 `base64(服务器 IP + rt
 ## 代价与已知限制
 
 - 开启 hook 后，每次绑定多一次 HTTP 往返（超时受 `hook.timeoutSec` 控制，默认 10 秒）。
-- 未配置 `on_room_bind` 就不鉴权。这是刻意的默认：与推拉流一致，避免升级后静默阻断。
+- 未配置当时的 bind hook 就不鉴权。这是刻意的默认：与推拉流一致，避免升级后静默阻断。
   部署时必须显式配置，否则等于没有门禁。
 - `webRoomInfo` 当时只读不鉴权。它回显座位表与发送统计；泄露的是"谁在看谁"，
   与"谁能改"不是同一风险等级，当时不追加 hook。**2026-12-10 作废**：见

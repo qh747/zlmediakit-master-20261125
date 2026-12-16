@@ -4,7 +4,7 @@ webroom 专用路由都在 `server/WebApi.cpp`，并且包在 `ENABLE_WEBRTC` �
 
 API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数错误是 `-300`。异常是 `-400`。找不到是 `-500`。
 
-入会鉴权是 `on_room_join`。座位绑定鉴权是 `CHECK_SECRET`。`webRoomInfo` 只认该 transport 的 token，不认全局 api secret。见 [ADR 0010](../../adr/0010-webroom-join-auth-and-bind-secret.md)。代码里没有 `on_room_bind`。
+入会鉴权是 `on_room_join`。座位绑定鉴权是 `CHECK_SECRET`。`webRoomInfo` 只认该 transport 的 token，不认全局 api secret。见 [ADR 0010](../../adr/0010-webroom-join-auth-and-bind-secret.md)。代码里没有单独的 bind hook。
 
 ## POST /index/api/webrtc
 

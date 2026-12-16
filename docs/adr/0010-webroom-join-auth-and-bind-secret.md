@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（取代 ADR-0002 中「入会靠 `on_publish`、bind 靠 `on_room_bind`」的鉴权方式；人数上限仍归信令服务的结论不变）
+Accepted（取代 ADR-0002 中「入会靠 `on_publish`、bind 靠当时的 bind hook」的鉴权方式；人数上限仍归信令服务的结论不变）
 
 > **修订（2026-12-10）**：后果里「`webRoomInfo` 仍不校验 secret（只读排障）」作废。`POST /index/api/webRoomInfo` 只认该 transport 的 `deleteRandStr()`：先按 `id` 查找，找不到的错误形状不变；token 不匹配回 HTTP 401，正文 `token incorrect`。不接受全局 api secret 代替 token。运维后果：仅凭 api secret 不能再查询他人 transport。这个接口面向持有成员 token 的自查与测试。
 >
@@ -10,7 +10,7 @@ Accepted（取代 ADR-0002 中「入会靠 `on_publish`、bind 靠 `on_room_bind
 
 ## Context
 
-入会入口仍是 `POST /index/api/webrtc?type=room`，该接口不校验 secret。原先借用 `on_publish`（`push_plugin`）做入会闸门，并用 `on_room_bind` 校验「这次 bind 是不是本进程发的」。两套 hook 回包约定并存（`code!=0` vs `code:0` + `err`），且 `on_server_keepalive` / `liveness` 没有任何生产消费者。
+入会入口仍是 `POST /index/api/webrtc?type=room`，该接口不校验 secret。原先借用 `on_publish`（`push_plugin`）做入会闸门，并用当时的 bind hook 校验「这次 bind 是不是本进程发的」。两套 hook 回包约定并存（`code!=0` vs `code:0` + `err`），且 `on_server_keepalive` / `liveness` 没有任何生产消费者。
 
 ## Decision
 

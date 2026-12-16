@@ -690,7 +690,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
                              {'id': answer['id'], 'token': answer['token']})
             return next(s for s in info['seats'] if s['seat_id'] == '1')
 
-        # 基线：兄弟源生命周期开始前，座位必须已解析且开始出包，否则后面的
+        # 基线：另一协议那份源的生命周期开始前，座位必须已解析且开始出包，否则后面的
         # 增长断言什么也证明不了。
         # Baseline: the seat must be resolved and flowing before the sibling
         # lifecycle starts, or the growth assertion below proves nothing.
@@ -733,7 +733,7 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
                                          % (schema, 'registered' if present else 'deregistered'))
                 await asyncio.sleep(0.5)
 
-        # startRecord 建 muxer 内的 HLS 兄弟源；首个切片写出时它 regist。
+        # startRecord 建 muxer 内的 HLS 那份源；首个切片写出时它 regist。
         # startRecord creates the HLS sibling inside the muxer; it registers
         # once the first segment is written.
         started = json.loads(urllib.request.urlopen(
@@ -742,8 +742,8 @@ async def run_sibling_record_stop(http_port, secret, rtsp_port, work, wait_secon
         assert started.get('code') == 0, 'startRecord(hls) failed: %s' % started
         await wait_schema('hls', True, 30)
 
-        # stopRecord 只拆 _hls：HLS 兄弟源注销而 RTSP 源仍注册——
-        # “兄弟先死、RTSP 仍活”的确定路径。
+        # stopRecord 只拆 _hls：HLS 那份源注销而 RTSP 源仍注册——
+        # “HLS 先死、RTSP 仍活”的确定路径。
         # stopRecord drops only _hls: the HLS sibling unregisters while the
         # RTSP source stays registered — the "sibling dies first, RTSP alive"
         # deterministic path.
@@ -798,7 +798,7 @@ async def run_cross_vhost_deregistration(http_port, secret, rtsp_port, work, wai
     归一化条件改成与 MediaSource 构造同口径之后，只有「关闭虚拟主机或 vhost 为
     空」才折叠，`other` 的事件被挡在外面。
 
-    搭法照兄弟源注销场景：先让推流器注册、座位绑上并开始出包，再在另一个 vhost 下
+    搭法照「另一协议那份源注销」的场景：先让推流器注册、座位绑上并开始出包，再在另一个 vhost 下
     起一路同名流并停掉它——确定性的「别人的源死了」事件。判据：座位 resolved 保持
     为真、包继续增长。enableVhost 只在本场景打开，结束时恢复，其余场景仍跑默认配置。
     """

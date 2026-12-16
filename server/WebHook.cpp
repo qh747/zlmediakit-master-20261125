@@ -861,8 +861,8 @@ void installWebHook() {
             return;
         }
 #endif
-        GET_CONFIG(string, hook_sfu_join, Hook::kOnRoomJoin);
-        if (!hook_enable || hook_sfu_join.empty()) {
+        GET_CONFIG(string, hook_room_join, Hook::kOnRoomJoin);
+        if (!hook_enable || hook_room_join.empty()) {
             invoker("");
             return;
         }
@@ -871,7 +871,7 @@ void installWebHook() {
         body["stream"] = user_id;
         body["ip"] = sender.get_peer_ip();
         body["port"] = sender.get_peer_port();
-        do_http_hook(hook_sfu_join, body, [invoker](const Value &obj, const string &err) mutable {
+        do_http_hook(hook_room_join, body, [invoker](const Value &obj, const string &err) mutable {
             invoker(err);
         });
     });

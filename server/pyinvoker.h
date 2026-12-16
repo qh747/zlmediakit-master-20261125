@@ -89,6 +89,7 @@ private:
     // rtp服务收流超时事件
     py::function _on_rtp_server_timeout;
     // webroom 入会鉴权事件
+    // webroom join authentication event
     py::function _on_room_join;
     // 创建Python muxer对象
     py::function _on_create_muxer;

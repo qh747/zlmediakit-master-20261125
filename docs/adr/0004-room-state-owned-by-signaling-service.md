@@ -31,7 +31,7 @@ Room、Seat、Layout 三者的状态全部由一个独立的 Go **Signaling Serv
   ZLMediaKit 不回推座位变化。媒体面因此没有「座位变了要通知谁」这个概念，也就不需要
   回调机制。
 - **每个 hook 事件只能配一个 URL**（`GET_CONFIG(string, ...)` 读单值）。Go 独占
-  `on_publish`、`on_stream_changed`、`on_room_bind`、`on_server_started`、
+  `on_publish`、`on_stream_changed`、当时的 bind hook、`on_server_started`、
   `on_server_keepalive` 五个事件。部署时若已有服务占用其中一个，本方案不能直接叠加，
     40|  而必须由那一方转发——本期不做转发代理，这是已知的部署限制而非缺陷。
 - 状态在 Go 侧，所以**进程崩溃 = 全部会议解散**。媒体面要么被 `on_server_started`
