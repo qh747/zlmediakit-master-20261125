@@ -20,7 +20,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const layout = require('../../www/webrtc_sfu/js/layout.js');
+const layout = require('../../www/webroom/js/layout.js');
 
 /* 磁贴区在两种形态下的典型尺寸。右栏常驻时是视口减 320px 侧栏；侧栏收成抽屉时是全宽。
    尺寸取自票 11 的讨论：1440×900 的窗口，减掉 320px 侧栏、左右各 12px 内边距、
@@ -354,14 +354,14 @@ test('the CSS fallbacks match the constants', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const css = fs.readFileSync(
-    path.join(__dirname, '..', '..', 'www', 'webrtc_sfu', 'css', 'style.css'), 'utf8');
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
 
-  const aspect = css.match(/--sfu-tile-aspect,\s*([0-9]+)\s*\/\s*([0-9]+)/);
+  const aspect = css.match(/--webroom-tile-aspect,\s*([0-9]+)\s*\/\s*([0-9]+)/);
   assert.ok(aspect, 'the CSS must carry a fallback for the tile aspect');
   assert.strictEqual(Number(aspect[1]) / Number(aspect[2]), layout.TILE_ASPECT,
     'the CSS aspect fallback and layout.js disagree');
 
-  const gap = css.match(/--sfu-tile-gap,\s*([0-9]+)px/);
+  const gap = css.match(/--webroom-tile-gap,\s*([0-9]+)px/);
   assert.ok(gap, 'the CSS must carry a fallback for the tile gap');
   assert.strictEqual(Number(gap[1]), layout.TILE_GAP,
     'the CSS gap fallback and layout.js disagree');
@@ -383,7 +383,7 @@ test('the CSS pip size matches the constants', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const css = fs.readFileSync(
-    path.join(__dirname, '..', '..', 'www', 'webrtc_sfu', 'css', 'style.css'), 'utf8');
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
 
   const rule = css.match(/\.stage\s*>\s*\.tile\.pip-float\s*\{([^}]*)\}/);
   assert.ok(rule, 'the CSS must size the floating pip');

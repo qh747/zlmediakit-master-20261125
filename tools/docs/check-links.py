@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check relative links and the README index under docs/webrtc_sfu.
+"""Check relative links and the README index under docs/webroom.
 
 Ignores external URLs, in-page anchors, and links inside fenced or inline code.
 Exits 0 when every relative target exists and README.md links every other
@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DOC_ROOT = ROOT / "docs" / "webrtc_sfu"
+DOC_ROOT = ROOT / "docs" / "webroom"
 README_NAME = "README.md"
 
 _FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})")

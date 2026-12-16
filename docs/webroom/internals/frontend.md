@@ -1,0 +1,171 @@
+# 会议页的渲染、媒体与聊天
+
+会议页是 `www/webroom/` 里的一张静态页。它用一条 WebSocket 完成入会和协商，用 `seat_update` 画 Tile，用一条协商好的 DataChannel 聊天。WebSocket 方法与错误码的完整字段见 [信令协议](../reference/signaling-protocol.md)。一次协商为什么能换座，见 [架构](../overview/architecture.md) 和 [ADR 0001](../../adr/0001-single-transport-webroom.md)。术语以仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md) 为准。
+
+`client.js` 开头的设计约束来自 [架构](../overview/architecture.md)「入会」与 [ADR 0005](../../adr/0005-contiguous-mid-layout.md)。`www/webroom/js/client.js:4`
+
+## 文件各管一块
+
+脚本按 `index.html` 末尾的顺序加载。`www/webroom/index.html:280`
+
+- `index.html` 是入会屏和会议屏的壳。
+- `css/style.css` 是全部视觉规则。
+- `js/layout.js` 只算网格和 Pin，挂在 `window.WebRoomLayout`。
+- `js/chat.js` 解析聊天帧和状态帧，挂在 `window.WebRoomChat`。
+- `js/speech.js` 用本地 RMS 判断谁在说话，挂在 `window.WebRoomSpeech`。它不推动舞台。
+- `js/devices.js` 记住设备并生成 `getUserMedia` 约束，挂在 `window.WebRoomDevices`。
+- `js/quality.js` 把丢包分成档，挂在 `window.WebRoomQuality`。
+- `js/client.js` 是唯一碰 DOM、WebSocket、`getUserMedia` 和 `RTCPeerConnection` 的文件。
+- `assets/logo.png` 与 `assets/logo.ico` 是标记和 favicon。
+
+## 入会只开一条 WebSocket
+
+先看到的是 `#join-screen`。房间名和用户名必须匹配 `/^[A-Za-z0-9_-]+$/`。口令必须匹配 `/^[A-Za-z0-9]+$/`，长度 4 到 32。三项都过，`#join-submit` 才可点。`www/webroom/js/client.js:34`
+
+地址栏只读 `room` 和 `token`，用来预填表单。页面不会因此自动入会。
+
+连接地址是 `ws://<location.host>/ws`，HTTPS 页面用 `wss://`。路径上没有查询串。`www/webroom/js/client.js:4178`
+
+套接字一打开就发送这一帧。
+
+```json
+{"method":"join","room_id":"<room>","user_id":"<user>","token":"<token>"}
+```
+
+`www/webroom/js/client.js:4277`
+
+连接一直没建立，10 秒后提示「连接信令服务超时，请确认服务已启动后重试」，放开加入按钮，并拆掉这次会话。连接一建立就重新计 10 秒；这段里还没有 `join_accept`，同样超时。收到 `join_accept`、`join_reject`，或套接字出错、断开，都拆掉这只闹钟。`CONNECT_TIMEOUT_MS` 是 `10000`。`www/webroom/js/client.js:50`
+
+收到 `join_accept` 之后套接字断开（含还在等设备授权、offer 还没完成）都回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会自动重连。`join_accept` 之前的断开仍是连接错误或超时，不进这条退会。`www/webroom/js/client.js:4593`
+
+`error` 帧按处境分两处去。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，状态行是 `rejectText` 按错误码给出的固定中文，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒），toast 是同一句固定中文，不退会。帧里的 `reason` 只进浏览器控制台，并且 `secret`、`hook_secret` 的查询值已换成 `redacted`。`www/webroom/js/client.js:4684`
+
+`join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webroom/js/client.js:4446`
+
+邀请链接是当前页去掉原有查询串之后，只带 `room` 和 `token`。
+
+## 一次协商定到散会
+
+`startMeeting` 只建一条 `RTCPeerConnection`，`iceServers` 来自 `join_accept.ice_servers`。此后换座、静音、关摄像头、换分辨率都不再产生 SDP。`www/webroom/js/client.js:2676`
+
+顺序固定为下面五步。
+
+1. `createDataChannel('chat', { negotiated: true, id: 0 })`。这条通道必须先建，offer 里的 application m-line 才排在最前。
+2. `captureLocalMedia()` 取本地轨。
+3. 按 `accept.layout.mids` 的数组顺序 `addTransceiver`。浏览器按这个顺序分配连续 `mid`。上行 `sendonly` 带真实轨。下行用 Layout 里的 `direction`，不带轨。上行的 audio sender 和 video sender 在创建时按类型留下，后面不准再搜 transceiver 列表。
+4. `createOffer`，`setLocalDescription`，立刻发送 `{ "method": "offer", "sdp": ... }`。
+5. 收到 `answer` 后 `setRemoteDescription`，然后把 `session.negotiated` 设为 true。失败则离开会议。
+
+`window.__webroomNegotiationCount` 在这次 offer 之后加一。正常开会它停在 1。代码里没有 `onnegotiationneeded`，也不调用 `addIceCandidate`。
+
+静音用 `track.enabled`。换分辨率和重开摄像头用 `replaceTrack`。禁止 `removeTrack` 和 `replaceTrack(null)`，否则那条 m-line 会被标成 inactive。`www/webroom/js/client.js:439`
+
+## seat_update 画 Tile
+
+没有名为 `layout` 的信令帧。`join_accept.layout.mids` 只用来建 transceiver。画面由 `seat_update` 驱动。`www/webroom/js/client.js:4356`
+
+`seat_update` 是除你以外的整房快照，不是增量。处理时做三件事。
+
+- `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
+- `recording_user_id` 缺省表示没在录。
+- `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
+
+Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webroom/js/client.js:3344`
+
+`paintTile` 决定出画面还是占位。视频轨在、且该 Occupant 不在 `session.videoMuted` 里，才出画面。否则出首字母。`resolved` 为 false 且对方没有报告关摄像头时，提示「接入中」。已经 resolved 但还没有画面时，提示「等待画面」。`www/webroom/js/client.js:3211`
+
+`ontrack` 进 `bindRemoteTrack`。每个 `mid` 只保存 `new MediaStream([event.track])`。BUNDLE 下多次 `ontrack` 常常共用同一个 `event.streams[0]`。若把整袋存下来，多个 Tile 会播同一条轨，Host-muted 的黑画布会把旁边的窗一起涂黑。空座位也会 `ontrack`，但不会因此创建 Tile。`www/webroom/js/client.js:3084`
+
+本地预览是 `.tile.mirrored`，`data-mid="local"`，`<video>` 始终 `muted`。名字后缀是「（本地预览）」。
+
+信号格来自 `quality.js`。远端按 `mid` 对 `inbound-rtp`，不按 m-line 下标。本地格读 `RTCRtpSender.getStats()`。不足 20 个包保持「连接未知」，不标成差；`packetsLost` 缺失退 `fractionLost` 比例，比例也缺就「连接未知」，不把字段缺失当零丢包画良好。
+
+说话只给远端 Tile 加 `is-speaking`。你自己不采样。已报告 `audio_muted` 的人不画环。舞台不会跟着说话的人移动。`speech.js` 里的 `highlight` 只挂在 `window.__webroomTestSpeech` 上。
+
+## 视图是本地 Pin
+
+`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js:3850`
+
+可见 Tile 的数量决定视图。
+
+- 1 个。清掉 `session.pinned`，永远是网格。`#view-seg` 隐藏，点击不切换。只藏名字条，静音徽标还在。
+- 2 个，且还没有点过。对方在 `#stage`，你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格。
+- 3 个及以上，且 `pinned` 为空。网格。列数由 `WebRoomLayout.gridFor` 按容器大小计算，宽高比是 `16/9`。`www/webroom/js/layout.js:52`
+- 3 个及以上，且有 Pin。被 Pin 的 Tile 独占 `#stage`，其余进 `#strip`。
+
+点 Tile 时，`WebRoomLayout.nextPinned` 处理。点中已 Pin 的那格就取消，回到网格。点其他格就把该 `seat_id`（本地是 `local`）记入 `session.pinned`。Pin 不发给服务器，离开房间也不保留。`www/webroom/js/layout.js:193`
+
+`#sidebar` 不是胶片条。它放参会名单和聊天。宽屏默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `webroom-sidebar-width`。窄于 900px 时收成抽屉。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后。
+
+## 底栏关掉设备，Host 轨换成静音或黑帧
+
+底栏是你自己把设备关掉。Host 轨是 [Host-muted](../../../GLOSSARY.md)。两套状态不要混。
+
+底栏麦克风走 `setMicEnabled`，改 `audioTrack.enabled`。没有音频轨时按钮不可用。
+
+底栏关摄像头会 `track.stop()`，把 `videoTrack` 置空，sender 仍握着那条已停止的轨。再打开时按当前档位重新 `getUserMedia`，然后 `replaceTrack`。摄像头按钮在承诺结束前是禁用的，避免连点。
+
+入会时的采集顺序在 `captureLocalMedia`。`www/webroom/js/client.js:284`
+
+1. 音频加 720p 约束。成功则无提示。
+2. 失败则只请求音频。提示「摄像头不可用，已关闭视频」。
+3. 再失败则只请求视频。提示「麦克风不可用，已关闭麦克风」。
+4. 仍失败则请求音频加无约束视频。提示「分辨率约束不被支持，已使用默认清晰度」。
+5. 仍失败则没有流。提示「摄像头与麦克风都不可用，以只听模式入会」。
+6. 浏览器没有 `getUserMedia` 时，提示「浏览器不支持媒体采集」。
+
+上面凡是写出的提示都在窗格正上方，5 秒后消失。没有音频轨时藏起麦克风设备。入会时就没有视频轨，或列表里已经没有摄像头时，藏起摄像头设备。自己在会里关掉摄像头后，摄像头设备还留着。
+
+档位只有 `480`、`720`、`1080`。升档前先停掉旧视频轨。交付画面的短边不到目标高度的 90% 算失败，并回滚。回滚成功时提示保留原分辨率；回滚再失败则关掉摄像头，提示写明摄像头已关闭。摄像头已经关着时，换档只记下 `session.tier`。
+
+每次麦或摄像头变化，以及入会当时，`sendSelfState` 发两份相同的开关。DataChannel 帧是 `{ "kind": "state", "audio_muted", "video_muted" }`。WebSocket 帧是 `{ "method": "publish_state", "audio_muted", "video_muted" }`，且只在已经 `joined` 之后发。信令进程读不到 DataChannel，录制门闩读的是 WebSocket 这一份。`www/webroom/js/client.js:1287`
+
+Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webroom/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webroom/js/client.js:4402`
+
+`applyHostMute` 把上行换成静音或黑帧，并关掉对应的底栏状态。音频是增益为 0 的振荡器。视频是 160×90 的画布，每 200ms 重画，`captureStream(5)`。别人发来的禁麦提示「Host 已禁止你的麦克风」或摄像头，和其余会中提示共用窗格正上方的一条，5 秒后消失，也可以点 × 提前关掉。关掉提示不会把设备打开。自己点底栏或自己窗格上的开关时不写这句，只写短句：关麦「已静音」，开麦「麦克风已打开」，关摄像头「摄像头关」，开摄像头「摄像头已打开」。
+
+`applyHostUnmute` 只恢复当前关着的那一路。已经开着的不动。麦克风失败和摄像头失败各自吞掉，一路失败不取消另一路的成功提示。`www/webroom/js/client.js:1985`
+
+你自己那条 Host 轨不发送 `host_mute`。它在本地调用 `applyHostMute`。Host-muted 期间切换设备，不得把真实麦克风或摄像头重新发出去。
+
+`captureLocalMedia` 还没返回时若已收到 `host_mute`，`startMeeting` 在装上轨之后再执行一次 `publishHostMuteTracks`，避免入会把禁止冲掉。`www/webroom/js/client.js:2791`
+
+## 聊天走这条 DataChannel
+
+发送体是 `{ "kind": "chat", "text" }`，没有 `from`。空白丢掉。超过 `MAX_TEXT_LENGTH`（2000）不发送，并 toast。通道不是 `open` 时不发送。`www/webroom/js/chat.js:160`
+
+服务器不把你自己的聊天回显给你。发送端用 `session.userID` 立刻在本地追加一条，CSS 类是 `self`。
+
+收到的帧必须是 JSON，`kind` 为 `chat`，`text` 非空且不超过 2000，并且 `from` 非空。其余丢掉，也不亮未读点。正文按段写入，不用 `innerHTML`：`WebRoomChat.splitLinks`（纯函数，node 单测钉住切分规则）把文本切成文本段与 http/https 链接段，每段都经 `textContent` 建节点。切段只收 ASCII 可见字符，紧贴链接的中文与表情会终止它；链接段收尾时再剥掉句子标点（`.` `,` `;` `:` `!` `?` 和引号），括号只剥不配对的——`wiki/Foo_(bar)` 里配成对的右括号属于地址本身，「见 https://a.dev)」里那个才是句子的。剥完不剩字符就按光杆 scheme 处理，不算链接。链接段画成 `<a>`，点击不跳转——复制到剪贴板并 toast「链接已复制，请在浏览器打开」，把去不去、什么时候去留给用户。只有 http 与 https 被切段，`javascript:` 之类其他 scheme 一律按文本显示。自己发出去的消息走同一条渲染路径，链接同样可点。`www/webroom/js/client.js:846`
+
+「超长即丢」是协议级约定，不是哪一端的实现偷懒：发送端与接收端都按 2000 字截住，超长的发送端 toast 且不发、接收端整帧丢弃不亮未读；服务端只校验 `text` 非空，然后原样转发，不加长度限制。两端一致的上限让超长消息在任何一端都到不了界面，也不会让不同端看到各截各的残文。
+
+入会时若音频轨和视频轨都没有，`session.chatBlocked` 闩上。这样的 Member 仍能收消息，不能发。之后再关掉摄像头不会把这个闩补上。判断的是入会时有没有上行轨，不是现在是否静音。`www/webroom/js/client.js:2898`
+
+通道状态是第二重门：`session.chatChannelOpen` 随 `onopen` 置开、`onclose` 与 `onerror` 置关，没开时输入与发送禁用，composer 上方写「聊天通道尚未建立或已断开」。`join_accept` 一到就刷新这次可用性，不等取流结束。与上面的闩同时满足才可发送；两个原因都在时，无上行媒体的说明优先。发送瞬间的通道 toast 兜底保留，防的是可用性刷新与点击之间的空档。`www/webroom/js/client.js` 的 `applyChatAvailability`
+
+Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
+
+未读点出现在 `#chat-dot` 和 `#chat-tab-dot` 上，标题前加 `●`。聊天页正开着、窗口也有焦点时，消息算已读。窄屏收起抽屉时会强制回到名单页，避免把藏着的聊天当成已读。
+
+同一条通道上的 `kind: state` 不是聊天。`frameKind` 只返回 `chat`、`state` 或空。
+
+## Host 录一路上行
+
+只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id`。已经有一路录制时，其他录制按钮禁用，点击不会改目标。非 Host 的轨保持 `hidden`。`www/webroom/js/client.js:2960`
+
+录制进行中，被录成员的窗格左上角显示红点和「录制中」。顶栏「文字」关掉后只留红点。录制按钮的悬停是「录制」。Host 在录制中点转让：按钮变灰但仍可点，提示「结束录制后才允许转主持」，不发 `transfer_host`。停录后按钮恢复。会中提示永远只有最新一条，浮在窗格正上方，不压缩画面。
+
+自己的窗格左下角：麦关是黄胶囊「已静音」，摄像头关是同一格式的「摄像头关」，两个都关时并排，静音在前。别人的窗格不画这两枚。「文字」关掉后只留划掉的麦克风和划掉的摄像头。
+
+停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」。这个文件是该 Member 的上行，不是混好的会议室画面。界面只写归属者，这句话留在文档里。`www/webroom/js/client.js:3032`
+
+`safeRecordURL` 只接受以 `/record/` 开头的字符串。含有 `?`、`#`、`\`、`..`、`secret`、`file_path` 或 `downloadRoot` 的地址被丢掉，视频和下载链接都不会装上。下载文件名优先用 `file.name`。名字里有斜杠或 `secret` 时，下载名用 `uplink.mp4`。`www/webroom/js/client.js:3017`
+
+Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开」，并且不发 `leave`。`pagehide` 同样不发 `leave`，让套接字断开后下一位 Host 还能停止录制。服务器若回 `LEAVE_BLOCKED`，文案相同。
+
+相关拒绝文案也在 `rejectText` 里。`NOT_HOST` 且原因含 `record` 时是「只有 Host 可以录制」。`RECORDING_BUSY` 是「房间里已有一路录制」。`RECORDING_GATE` 是「对方尚未就绪」。`RECORDING_DISABLED` 是「录制功能未开启」。`ZLM_ERROR` 是「视频服务出错，请稍后重试」。`SERVER_RESTARTED` 是「视频服务已重启，请重新入会」。`BAD_LAYOUT` 与 `BAD_DIRECTION` 是「连接参数不正确」。
+
+## 页面没有的入口
+
+代码里没有 `getDisplayMedia`，名单上也不画屏幕共享标记。Pin 和网格切换都不写入信令。会中套接字断开后不会保留这条 `RTCPeerConnection`。

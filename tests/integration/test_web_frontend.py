@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Browser seam test for the SFU conference front end (docs/webrtc_sfu/guides/testing.md).
+"""Browser seam test for the webroom conference front end (docs/webroom/guides/testing.md).
 
-Drives www/webrtc_sfu/index.html in a real Chromium with fake camera and
+Drives www/webroom/index.html in a real Chromium with fake camera and
 microphone, against a real MediaServer and a real Signaling Service. This is the
 first place the browser meets the whole stack, so it asserts the two things that
 can only be observed there:
@@ -108,7 +108,7 @@ maxReqSize=131072
 [hook]
 enable=1
 timeoutSec=10
-on_sfu_join={hook}/hook/on_sfu_join
+on_room_join={hook}/hook/on_room_join
 on_stream_changed={hook}/hook/on_stream_changed
 on_server_started={hook}/hook/on_server_started
 [general]
@@ -253,8 +253,8 @@ class Stack:
             # Not the join token. The ini key must not gate; the Room password
             # is the token the creating Member sends.
             room_password="not-the-token",
-            www=str(ROOT / "www" / "webrtc_sfu"),
-            log_dir=str(self.work / "log" / "sfu"),
+            www=str(ROOT / "www" / "webroom"),
+            log_dir=str(self.work / "log" / "signaling"),
         ))
         self.signaling = subprocess.Popen(
             [self.signaling_binary, "-c", str(signal_cfg)],
@@ -341,13 +341,13 @@ async def test_host_record_hooks(page, stack):
     """The host-record hooks are part of the browser seam.
 
     Password eye, one-click invite, and the Host-muted tip are observable
-    through __sfuTestJoinForm, __sfuTestInvite, and __sfuTestHostMute.
+    through __webroomTestJoinForm, __webroomTestInvite, and __webroomTestHostMute.
     """
     await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
     await page.goto(stack.page_url)
     await page.wait_for_selector("#join-screen:not([hidden])")
 
-    form = await page.evaluate("() => window.__sfuTestJoinForm()")
+    form = await page.evaluate("() => window.__webroomTestJoinForm()")
     assert form["tokenType"] == "password", form
     assert form["tokenPlaceholder"] == "字母或数字", form
     assert form["tokenShown"] is False, form
@@ -355,7 +355,7 @@ async def test_host_record_hooks(page, stack):
     assert form["submitText"] == "加入会议", form
 
     await page.click("#join-token-eye")
-    shown = await page.evaluate("() => window.__sfuTestJoinForm()")
+    shown = await page.evaluate("() => window.__webroomTestJoinForm()")
     assert shown["tokenShown"] is True, shown
     assert shown["tokenType"] == "text", shown
 
@@ -372,24 +372,24 @@ async def test_host_record_hooks(page, stack):
 
     await page.click("#btn-invite")
     await page.wait_for_function(
-        "() => { const h = window.__sfuTestInvite(); return !!(h && h.url && h.toast); }",
+        "() => { const h = window.__webroomTestInvite(); return !!(h && h.url && h.toast); }",
         timeout=5000)
-    invite = await page.evaluate("() => window.__sfuTestInvite()")
+    invite = await page.evaluate("() => window.__webroomTestInvite()")
     assert invite["popover"] is False, invite
     assert ("room=" + room) in invite["url"], invite
     assert token in invite["url"], invite
     assert "邀请链接已复制" in invite["toast"], invite
 
-    await page.evaluate("() => window.__sfuTestDisconnect()")
+    await page.evaluate("() => window.__webroomTestDisconnect()")
     probe = await page.evaluate(
-        "() => window.__sfuTestHostMute({action:'apply', audio:true, video:false})")
+        "() => window.__webroomTestHostMute({action:'apply', audio:true, video:false})")
     assert probe["tipVisible"] is True, probe
     assert probe["tipText"].startswith("Host 已禁止你的麦克风"), probe
     assert "主持人" not in probe["tipText"], probe
     assert probe["hostMutedAudio"] is True, probe
     assert probe["invitePopover"] is False, probe
 
-    dismissed = await page.evaluate("() => window.__sfuTestHostMute({action:'dismiss'})")
+    dismissed = await page.evaluate("() => window.__webroomTestHostMute({action:'dismiss'})")
     assert dismissed["tipVisible"] is False, dismissed
     assert dismissed["tipText"] == "", dismissed
     print("ok host-record hooks", flush=True)
@@ -432,13 +432,13 @@ async def test_correct_password_enters_with_one_local_preview(page, stack):
     # design rests on: if the page ever renegotiates, a Seat swap stops being a
     # srcObject change and starts being a renegotiation, which the media plane cannot
     # do mid-conference.
-    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    count = await page.evaluate("() => window.__webroomNegotiationCount")
     assert count == 1, "expected exactly 1 negotiation, got %r" % count
 
     # The offer the browser produced must carry the Layout's mids in order plus one
     # application m-line. The server lints this, so asserting it here names the
     # contract at the place it is created rather than at the place it is rejected.
-    info = await page.evaluate("() => window.__sfuTrackInfo")
+    info = await page.evaluate("() => window.__webroomTrackInfo")
     assert info["offerMids"] == ["0", "1", "2", "3"], \
         "unexpected Layout mids: %r" % (info["offerMids"],)
 
@@ -527,7 +527,7 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
           /* Not JSON: it goes out unchanged. */ }
         return original.call(this, data);
       };
-      window.__sfuRestoreSend = () => { WebSocket.prototype.send = original; };
+      window.__webroomRestoreSend = () => { WebSocket.prototype.send = original; };
     }""")
     await fill_join_form(page, room, user, ROOM_PASSWORD)
     await page.click("#join-submit")
@@ -571,7 +571,7 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
         "() => !document.querySelector('#join-submit').disabled")
     assert enabled, "refilling the token must re-enable the join button"
 
-    await page.evaluate("() => window.__sfuRestoreSend()")
+    await page.evaluate("() => window.__webroomRestoreSend()")
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
     # 计数是整页累计的：被拒的那次 offer 也加过一，所以重试成功后停在 2。恰好多一
@@ -579,7 +579,7 @@ async def test_error_frame_before_negotiation_returns_to_join_screen(page, stack
     # The counter is per page: the rejected offer already added one, so a
     # successful retry lands on 2. Exactly one more also proves the retry did
     # not quietly renegotiate twice.
-    await page.wait_for_function("() => window.__sfuNegotiationCount === 2", timeout=30000)
+    await page.wait_for_function("() => window.__webroomNegotiationCount === 2", timeout=30000)
     print("ok an offer-rejected error frame returns to the join screen and a retry joins",
           flush=True)
 
@@ -611,9 +611,9 @@ async def test_error_frame_before_admission_returns_to_join_screen(page, stack):
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
 
-    await page.wait_for_function("() => !!window.__sfuTestSignal", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomTestSignal", timeout=10000)
     await page.evaluate(
-        "() => window.__sfuTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
+        "() => window.__webroomTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
 
     state = await page.evaluate("""() => ({
       meeting: !document.querySelector('#meeting-screen').hidden,
@@ -663,9 +663,9 @@ async def test_late_capture_after_the_join_screen_is_gone_does_not_throw(page, s
     departure, and the test asserts the join screen still shows the real reason.
     """
     await page.add_init_script("""
-      window.__sfuReleaseCapture = null;
+      window.__webroomReleaseCapture = null;
       navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
-        window.__sfuReleaseCapture = resolve;
+        window.__webroomReleaseCapture = resolve;
       });
     """)
     await page.goto(stack.page_url)
@@ -673,16 +673,16 @@ async def test_late_capture_after_the_join_screen_is_gone_does_not_throw(page, s
     await fill_join_form(page, "e2e-late-capture", USER_ID + "-late", ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    await page.wait_for_function("() => !!window.__sfuReleaseCapture", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomReleaseCapture", timeout=10000)
 
-    await page.wait_for_function("() => !!window.__sfuTestSignal", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomTestSignal", timeout=10000)
     await page.evaluate(
-        "() => window.__sfuTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
+        "() => window.__webroomTestSignal({ method: 'error', code: 'AUTH_FAILED', reason: '' })")
     await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
 
     # 现在才让取流完成：这时 session 已经为空。
     # Release the capture only now, when the session is already gone.
-    await page.evaluate("() => window.__sfuReleaseCapture(null)")
+    await page.evaluate("() => window.__webroomReleaseCapture(null)")
 
     state = await page.evaluate("""() => ({
       meeting: !document.querySelector('#meeting-screen').hidden,
@@ -715,9 +715,9 @@ async def test_disconnect_during_capture_keeps_the_disconnect_reason(page, stack
     replace that sentence with "negotiation failed".
     """
     await page.add_init_script("""
-      window.__sfuReleaseCapture = null;
+      window.__webroomReleaseCapture = null;
       navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
-        window.__sfuReleaseCapture = resolve;
+        window.__webroomReleaseCapture = resolve;
       });
     """)
     await page.goto(stack.page_url)
@@ -725,10 +725,10 @@ async def test_disconnect_during_capture_keeps_the_disconnect_reason(page, stack
     await fill_join_form(page, "e2e-drop-capture", USER_ID + "-dropcap", ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    await page.wait_for_function("() => !!window.__sfuReleaseCapture", timeout=10000)
-    await page.wait_for_function("() => !!window.__sfuTestDropSocket", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomReleaseCapture", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomTestDropSocket", timeout=10000)
 
-    dropped = await page.evaluate("() => window.__sfuTestDropSocket()")
+    dropped = await page.evaluate("() => window.__webroomTestDropSocket()")
     assert dropped, "the socket must still be open when capture is pending"
     await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
     await page.wait_for_function(
@@ -738,7 +738,7 @@ async def test_disconnect_during_capture_keeps_the_disconnect_reason(page, stack
 
     # 现在才让取流完成：session 已经为空，原因必须留在状态行上。
     # Release the capture only now, when the session is already gone. The reason stays.
-    await page.evaluate("() => window.__sfuReleaseCapture(null)")
+    await page.evaluate("() => window.__webroomReleaseCapture(null)")
     state = await page.evaluate("""() => ({
       meeting: !document.querySelector('#meeting-screen').hidden,
       join: !document.querySelector('#join-screen').hidden,
@@ -767,9 +767,9 @@ async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
     is already disabled while the second capture is still pending.
     """
     await page.add_init_script("""
-      window.__sfuCaptureResolvers = [];
+      window.__webroomCaptureResolvers = [];
       navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
-        window.__sfuCaptureResolvers.push(resolve);
+        window.__webroomCaptureResolvers.push(resolve);
       });
     """)
     await page.goto(stack.page_url)
@@ -777,10 +777,10 @@ async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
     await fill_join_form(page, "e2e-rejoin-cap", USER_ID + "-rejoin", ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    await page.wait_for_function("() => window.__sfuCaptureResolvers.length === 1", timeout=10000)
-    await page.wait_for_function("() => !!window.__sfuTestDropSocket", timeout=10000)
+    await page.wait_for_function("() => window.__webroomCaptureResolvers.length === 1", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomTestDropSocket", timeout=10000)
 
-    dropped = await page.evaluate("() => window.__sfuTestDropSocket()")
+    dropped = await page.evaluate("() => window.__webroomTestDropSocket()")
     assert dropped, "the socket must still be open when the first capture is pending"
     await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
     await page.wait_for_function(
@@ -791,18 +791,18 @@ async def test_rejoin_during_capture_ignores_the_stale_capture(page, stack):
     await page.fill("#join-token", ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    await page.wait_for_function("() => window.__sfuCaptureResolvers.length === 2", timeout=10000)
+    await page.wait_for_function("() => window.__webroomCaptureResolvers.length === 2", timeout=10000)
 
-    await page.evaluate("() => window.__sfuCaptureResolvers[0](null)")
+    await page.evaluate("() => window.__webroomCaptureResolvers[0](null)")
     await page.wait_for_function(
-        """() => window.__sfuNegotiationCount === 0 && !window.__sfuTestPc()
-               && window.__sfuCaptureResolvers.length === 2""",
+        """() => window.__webroomNegotiationCount === 0 && !window.__webroomTestPc()
+               && window.__webroomCaptureResolvers.length === 2""",
         timeout=3000)
     state = await page.evaluate("""() => ({
       meeting: !document.querySelector('#meeting-screen').hidden,
       join: !document.querySelector('#join-screen').hidden,
-      negs: window.__sfuNegotiationCount,
-      hasPc: !!window.__sfuTestPc(),
+      negs: window.__webroomNegotiationCount,
+      hasPc: !!window.__webroomTestPc(),
     })""")
     assert state["meeting"] is True and state["join"] is False, \
         "the second join must stay on the meeting screen: %r" % state
@@ -831,27 +831,27 @@ async def test_disconnect_during_offer_keeps_the_disconnect_reason(page, stack):
     the disconnect sentence.
     """
     await page.add_init_script("""
-      window.__sfuOfferSettled = false;
-      window.__sfuReleaseOffer = null;
+      window.__webroomOfferSettled = false;
+      window.__webroomReleaseOffer = null;
       var origCreateOffer = RTCPeerConnection.prototype.createOffer;
       RTCPeerConnection.prototype.createOffer = function () {
         var pc = this;
         return new Promise(function (resolve, reject) {
-          window.__sfuReleaseOffer = function () {
-            window.__sfuReleaseOffer = null;
+          window.__webroomReleaseOffer = function () {
+            window.__webroomReleaseOffer = null;
             var pending;
             try {
               pending = origCreateOffer.call(pc);
             } catch (err) {
-              window.__sfuOfferSettled = true;
+              window.__webroomOfferSettled = true;
               reject(err);
               return;
             }
             pending.then(function (offer) {
-              window.__sfuOfferSettled = true;
+              window.__webroomOfferSettled = true;
               resolve(offer);
             }, function (err) {
-              window.__sfuOfferSettled = true;
+              window.__webroomOfferSettled = true;
               reject(err);
             });
           };
@@ -863,18 +863,18 @@ async def test_disconnect_during_offer_keeps_the_disconnect_reason(page, stack):
     await fill_join_form(page, "e2e-drop-offer", USER_ID + "-dropoff", ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    await page.wait_for_function("() => !!window.__sfuReleaseOffer", timeout=30000)
-    await page.wait_for_function("() => !!window.__sfuTestDropSocket", timeout=10000)
+    await page.wait_for_function("() => !!window.__webroomReleaseOffer", timeout=30000)
+    await page.wait_for_function("() => !!window.__webroomTestDropSocket", timeout=10000)
 
-    dropped = await page.evaluate("() => window.__sfuTestDropSocket()")
+    dropped = await page.evaluate("() => window.__webroomTestDropSocket()")
     assert dropped, "the socket must still be open while the offer is pending"
     await page.wait_for_function(
         """() => document.querySelector('#join-status').textContent
                === '与信令服务的连接已断开'""",
         timeout=10000)
 
-    await page.evaluate("() => window.__sfuReleaseOffer()")
-    await page.wait_for_function("() => window.__sfuOfferSettled === true", timeout=10000)
+    await page.evaluate("() => window.__webroomReleaseOffer()")
+    await page.wait_for_function("() => window.__webroomOfferSettled === true", timeout=10000)
     state = await page.evaluate("""() => ({
       meeting: !document.querySelector('#meeting-screen').hidden,
       join: !document.querySelector('#join-screen').hidden,
@@ -977,7 +977,7 @@ async def join_as(page, stack, user_id, room_id=ROOM_ID):
     # The offer is the last thing startMeeting does before waiting for the answer, so
     # the negotiation counter is the readiness signal that does not depend on media
     # flowing.
-    await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
+    await page.wait_for_function("() => window.__webroomNegotiationCount === 1", timeout=30000)
 
 
 async def await_first_layout(page):
@@ -991,7 +991,7 @@ async def await_first_layout(page):
     the "does not depend on media flowing" signal.
     """
     await page.wait_for_function(
-        "() => window.__sfuTestView() && window.__sfuTestView().gridHidden === false",
+        "() => window.__webroomTestView() && window.__webroomTestView().gridHidden === false",
         timeout=10000)
 
 
@@ -1022,7 +1022,7 @@ async def join_without_media(page, stack, user_id, room_id=ROOM_ID):
     await fill_join_form(page, room_id, user_id, ROOM_PASSWORD)
     await page.click("#join-submit")
     await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
-    await page.wait_for_function("() => window.__sfuNegotiationCount === 1", timeout=30000)
+    await page.wait_for_function("() => window.__webroomNegotiationCount === 1", timeout=30000)
 
 
 async def seat_tiles(page):
@@ -1034,7 +1034,7 @@ async def seat_tiles(page):
 
     The lookup is document-wide, not scoped to #grid: with exactly two people the layout
     is one big window plus one corner window, so the remote tile is not in the grid at
-    all. "Where the tile sits" is asserted separately, through __sfuTestView()'s
+    all. "Where the tile sits" is asserted separately, through __webroomTestView()'s
     gridIDs / stageIDs / stripIDs.
     """
     return await page.evaluate("""() => {
@@ -1184,7 +1184,7 @@ async def test_error_frame_after_negotiation_keeps_the_meeting(page, stack, cont
           meeting: !document.querySelector('#meeting-screen').hidden,
           join: !document.querySelector('#join-screen').hidden,
           status: document.querySelector('#join-status').textContent,
-          negotiations: window.__sfuNegotiationCount,
+          negotiations: window.__webroomNegotiationCount,
         })""")
         assert state["meeting"] is True, \
             "a negotiated error must not evict anyone: %r" % state
@@ -1234,7 +1234,7 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
         await join_as(other, stack, member, room)
 
         await page.wait_for_function(
-            "() => window.__sfuTestView() && window.__sfuTestView().transferTargets.length === 1",
+            "() => window.__webroomTestView() && window.__webroomTestView().transferTargets.length === 1",
             timeout=20000)
         before = await layout_view(page)
         assert before["transferTargets"] == [member], \
@@ -1247,8 +1247,8 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
         # The whole snapshot naming the member as recorded is injected in the
         # server's shape; the mark appears on that member's tile.
         await page.evaluate("""(m) => {
-          const seatID = window.__sfuTestFirstDownlinkSeat();
-          window.__sfuTestSeatUpdate({
+          const seatID = window.__webroomTestFirstDownlinkSeat();
+          window.__webroomTestSeatUpdate({
             seats: [{seat_id: seatID, user_id: m, stream: m, resolved: true}],
             recording_user_id: m,
           });
@@ -1272,7 +1272,7 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
           return {
             hidden: !toast || toast.hidden,
             text: text ? text.textContent : '',
-            hostUserID: window.__sfuTestView().hostUserID,
+            hostUserID: window.__webroomTestView().hostUserID,
           };
         }""")
         assert clicked["hidden"] is False, clicked
@@ -1288,8 +1288,8 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
         # 停录的帧省略 recording_user_id；转让入口恢复。
         # The stop frame omits recording_user_id; the transfer entry restores.
         await page.evaluate("""(m) => {
-          const seatID = window.__sfuTestFirstDownlinkSeat();
-          window.__sfuTestSeatUpdate({
+          const seatID = window.__webroomTestFirstDownlinkSeat();
+          window.__webroomTestSeatUpdate({
             seats: [{seat_id: seatID, user_id: m, stream: m, resolved: true}],
           });
         }""", member)
@@ -1316,9 +1316,9 @@ async def test_repeated_seat_update_is_idempotent(page, stack):
 
     count = await page.evaluate("""() => {
       const seats = [{seat_id: '1', user_id: 'ghost', stream: 'ghost', resolved: false}];
-      window.__sfuTestSeatUpdate(seats);
+      window.__webroomTestSeatUpdate(seats);
       const first = document.querySelectorAll('.tile[data-seat-id]').length;
-      window.__sfuTestSeatUpdate(seats);
+      window.__webroomTestSeatUpdate(seats);
       const second = document.querySelectorAll('.tile[data-seat-id]').length;
       /* 同一份快照重放两次之后，占位与名字不应变化。 */
       const name = document.querySelector('.tile[data-seat-id] .tile-name');
@@ -1347,7 +1347,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
     # This test covers rendering only, not signaling. Closing the WebSocket stops the
     # server from pushing real seat_updates over the fabricated table, which otherwise
     # races the assertion (measured: 1 in 3 runs failed).
-    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
 
     result = await page.evaluate("""async () => {
       /* 座位号不能写死：Locale 里只有「除本人外」的座位，本人那一号不存在。写死 1 时
@@ -1358,7 +1358,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
          a hard-coded 1 the bySeat entry is missing and the assertion silently degrades
          into checking an empty tile (the first version did exactly that). Take a real
          downlink Seat from the Layout. */
-      const seatID = window.__sfuTestFirstDownlinkSeat();
+      const seatID = window.__webroomTestFirstDownlinkSeat();
       if (seatID === null) return { error: 'no downlink seat in Layout' };
       const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
       const waitTile = async () => {
@@ -1373,7 +1373,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
          会因为没有窗格而静默返回。
          Tile first, stream second: attaching needs an existing tile, and the reverse
          order makes attachStreamToSeat return silently. */
-      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: true}]);
+      window.__webroomTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: true}]);
       if (!await waitTile()) return { error: 'tile never appeared for seat ' + seatID };
       /* 不能假设此刻还没有流：ontrack 在入会协商时就已触发，空座位的下行 m-line 同样
          会给出 track，所以窗格可能已经有画面。本节只观察「有流时的两种 resolved」，
@@ -1382,7 +1382,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
          every downlink m-line, vacant or not, so the tile may already have a picture.
          This section observes both resolved states with a stream present; the
          no-stream placeholder is covered by the unresolved branch below. */
-      const mid = window.__sfuTestSeatVideoMid(seatID);      /* 用 canvas 造一条一定有 video track 的流。不能指望 getUserMedia：无摄像头的
+      const mid = window.__webroomTestSeatVideoMid(seatID);      /* 用 canvas 造一条一定有 video track 的流。不能指望 getUserMedia：无摄像头的
          环境里它可能返回没有视频轨的流，那样 hasVideo 为假，断言就测不到「有画面」
          这一侧。
          A canvas stream guarantees a video track. getUserMedia cannot be relied on: on a
@@ -1393,7 +1393,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 64, 48);
       const cam = canvas.captureStream(5);
-      window.__sfuTestRemoteStream(mid, cam);
+      window.__webroomTestRemoteStream(mid, cam);
       await new Promise(r => setTimeout(r, 300));
 
       const afterResolved = {
@@ -1402,7 +1402,7 @@ async def test_resolution_flip_toggles_placeholder(page, stack):
         hint: tile().querySelector('.tile-hint').textContent,
       };
 
-      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: false}]);
+      window.__webroomTestSeatUpdate([{seat_id: seatID, user_id: 'dave', stream: 'dave', resolved: false}]);
       await new Promise(r => setTimeout(r, 100));
       const afterUnresolved = {
         video_hidden: tile().querySelector('video').hidden,
@@ -1451,14 +1451,14 @@ async def test_resolved_without_video_keeps_placeholder(page, stack):
     only. Rendering a black rectangle here is the failure mode ticket 05 names.
     """
     await join_as(page, stack, USER_ID + "-g")
-    await page.evaluate("() => window.__sfuTestDisconnect()")
+    await page.evaluate("() => window.__webroomTestDisconnect()")
 
     result = await page.evaluate("""async () => {
-      const seatID = window.__sfuTestFirstDownlinkSeat();
+      const seatID = window.__webroomTestFirstDownlinkSeat();
       if (seatID === null) return { error: 'no downlink seat in Layout' };
       const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
 
-      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'erin', stream: 'erin', resolved: true}]);
+      window.__webroomTestSeatUpdate([{seat_id: seatID, user_id: 'erin', stream: 'erin', resolved: true}]);
       for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
       if (!tile()) return { error: 'tile never appeared' };
 
@@ -1470,7 +1470,7 @@ async def test_resolved_without_video_keeps_placeholder(page, stack):
       const osc = ac.createOscillator();
       osc.connect(dest);
       osc.start();
-      window.__sfuTestRemoteStream(window.__sfuTestSeatVideoMid(seatID), dest.stream);
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seatID), dest.stream);
       await new Promise(r => setTimeout(r, 200));
 
       return {
@@ -1499,14 +1499,14 @@ async def test_video_muted_keeps_placeholder_with_track(page, stack):
     freeze under the hood; the Tile must hide that track and show the avatar.
     """
     await join_as(page, stack, USER_ID + "-vm")
-    await page.evaluate("() => window.__sfuTestDisconnect()")
+    await page.evaluate("() => window.__webroomTestDisconnect()")
 
     result = await page.evaluate("""async () => {
-      const seatID = window.__sfuTestFirstDownlinkSeat();
+      const seatID = window.__webroomTestFirstDownlinkSeat();
       if (seatID === null) return { error: 'no downlink seat in Layout' };
       const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
 
-      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'vera', stream: 'vera', resolved: true}]);
+      window.__webroomTestSeatUpdate([{seat_id: seatID, user_id: 'vera', stream: 'vera', resolved: true}]);
       for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
       if (!tile()) return { error: 'tile never appeared' };
 
@@ -1514,7 +1514,7 @@ async def test_video_muted_keeps_placeholder_with_track(page, stack):
       canvas.width = 64; canvas.height = 48;
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 64, 48);
-      window.__sfuTestRemoteStream(window.__sfuTestSeatVideoMid(seatID), canvas.captureStream(5));
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seatID), canvas.captureStream(5));
       await new Promise(r => setTimeout(r, 300));
 
       const before = {
@@ -1522,7 +1522,7 @@ async def test_video_muted_keeps_placeholder_with_track(page, stack):
         placeholder_hidden: tile().querySelector('.tile-placeholder').hidden,
       };
 
-      window.__sfuTestReceiveState({
+      window.__webroomTestReceiveState({
         kind: 'state', from: 'vera', audio_muted: false, video_muted: true,
       });
       await new Promise(r => setTimeout(r, 50));
@@ -1534,7 +1534,7 @@ async def test_video_muted_keeps_placeholder_with_track(page, stack):
         rail: (tile().querySelector('.tile-mute-video') || {}).getAttribute('aria-label'),
       };
 
-      window.__sfuTestReceiveState({
+      window.__webroomTestReceiveState({
         kind: 'state', from: 'vera', audio_muted: false, video_muted: false,
       });
       await new Promise(r => setTimeout(r, 50));
@@ -1574,13 +1574,13 @@ async def test_media_rail_icons_follow_mute_state(page, stack):
     """Assertion: mute/camera rail icons follow state (slash when off), not the
     click-preview action glyph."""
     await join_as(page, stack, USER_ID + "-ri")
-    await page.evaluate("() => window.__sfuTestDisconnect()")
+    await page.evaluate("() => window.__webroomTestDisconnect()")
 
     result = await page.evaluate("""async () => {
-      const seatID = window.__sfuTestFirstDownlinkSeat();
+      const seatID = window.__webroomTestFirstDownlinkSeat();
       if (seatID === null) return { error: 'no downlink seat in Layout' };
       const tile = () => document.querySelector('.tile[data-seat-id="' + seatID + '"]');
-      window.__sfuTestSeatUpdate([{seat_id: seatID, user_id: 'rita', stream: 'rita', resolved: true}]);
+      window.__webroomTestSeatUpdate([{seat_id: seatID, user_id: 'rita', stream: 'rita', resolved: true}]);
       for (let i = 0; i < 100 && !tile(); i++) await new Promise(r => setTimeout(r, 20));
       if (!tile()) return { error: 'tile never appeared' };
 
@@ -1596,7 +1596,7 @@ async def test_media_rail_icons_follow_mute_state(page, stack):
         videoLabel: video().getAttribute('aria-label'),
       };
 
-      window.__sfuTestReceiveState({
+      window.__webroomTestReceiveState({
         kind: 'state', from: 'rita', audio_muted: true, video_muted: true,
       });
       const offState = {
@@ -1689,7 +1689,7 @@ async def test_host_mute_camera_does_not_blank_other_tiles(page, stack, context,
                   luma: luma,
                 };
               };
-              const people = window.__sfuTestSidebar ? window.__sfuTestSidebar() : null;
+              const people = window.__webroomTestSidebar ? window.__webroomTestSidebar() : null;
               return { t2: read(n2), t3: read(n3), people };
             }""", [name2, name3])
 
@@ -1783,7 +1783,7 @@ async def media_state(page):
         track_settings: track ? track.getSettings() : null,
         toast: (() => { const t = document.querySelector('#meeting-toast');
                         return t && !t.hidden ? t.textContent : ''; })(),
-        negotiations: window.__sfuNegotiationCount,
+        negotiations: window.__webroomNegotiationCount,
       };
     }""")
 
@@ -1885,7 +1885,7 @@ async def test_camera_off_shows_placeholder(page, stack):
     # srcObject is empty once the camera is off anyway. So this inspects the page's session
     # state, not the DOM.
     tracks_off = await page.evaluate("""() => {
-      const s = window.__sfuTestMediaState();
+      const s = window.__webroomTestMediaState();
       return { camOn: s.camOn, videoTrack: s.videoTrack };
     }""")
     assert tracks_off["camOn"] is False, "camera must be off: %r" % (tracks_off,)
@@ -1965,14 +1965,14 @@ async def test_failed_tier_switch_keeps_the_old_tier(page, stack):
     # blanket rejection would also kill the rollback and leave the camera off, which is a
     # different (also correct) outcome that this assertion is not about.
     await page.evaluate("""() => {
-      window.__sfuTestOriginalGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      window.__webroomTestOriginalGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       navigator.mediaDevices.getUserMedia = function (constraints) {
         const wants1080 = constraints && constraints.video &&
                           constraints.video.height && constraints.video.height.ideal >= 1080;
         if (wants1080) {
           return Promise.reject(new DOMException('in use', 'NotReadableError'));
         }
-        return window.__sfuTestOriginalGetUserMedia(constraints);
+        return window.__webroomTestOriginalGetUserMedia(constraints);
       };
     }""")
 
@@ -2178,7 +2178,7 @@ async def test_listen_only_hides_media_controls(page, stack):
         "no audio track means the mic button is disabled, got %r" % (state,)
     await page.wait_for_function(
         """() => {
-          const d = window.__sfuTestDevices();
+          const d = window.__webroomTestDevices();
           return d && d.micHidden === true && d.camHidden === true;
         }""",
         timeout=10000)
@@ -2187,7 +2187,7 @@ async def test_listen_only_hides_media_controls(page, stack):
 
 async def layout_view(page):
     """The view shape the renderer currently has."""
-    return await page.evaluate("() => window.__sfuTestView()")
+    return await page.evaluate("() => window.__webroomTestView()")
 
 
 def grid_column_count(columns_css):
@@ -2212,9 +2212,9 @@ async def seed_seats(page, seat_ids):
     push landing between the fabricate and the assertion silently restores the real (nearly
     empty) room. Measured — without this the pin assertions failed one round-trip later.
     """
-    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
     seats = [{"seat_id": sid, "user_id": "u" + sid, "resolved": False} for sid in seat_ids]
-    await page.evaluate("s => window.__sfuTestSeatUpdate(s)", seats)
+    await page.evaluate("s => window.__webroomTestSeatUpdate(s)", seats)
     await page.wait_for_function(
         "n => document.querySelectorAll('.tile[data-seat-id]').length >= n",
         arg=len(seat_ids), timeout=5000)
@@ -2361,7 +2361,7 @@ async def test_solo_click_never_switches(page, stack):
 
     # 单人点自己的窗格：布局必须纹丝不动，连 pin 的内部状态都不该写。
     # Clicking your own tile while alone: nothing may move, not even the hidden pin.
-    clicked = await page.evaluate("() => window.__sfuTestClickTile('local')")
+    clicked = await page.evaluate("() => window.__webroomTestClickTile('local')")
     assert clicked is True, "the local tile must exist to be clicked"
     after = await layout_view(page)
 
@@ -2390,7 +2390,7 @@ async def test_the_sidebar_lists_the_members(page, stack):
     await join_as(page, stack, USER_ID + "-sidebar")
     await seed_seats(page, ["801", "802"])
 
-    state = await page.evaluate("() => window.__sfuTestSidebar()")
+    state = await page.evaluate("() => window.__webroomTestSidebar()")
     assert state["tab"] == "people", "the participants pane is selected at first: %r" % (state,)
     assert state["narrow"] is False, "a wide window keeps the column docked: %r" % (state,)
     assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
@@ -2410,9 +2410,9 @@ async def test_the_sidebar_lists_the_members(page, stack):
         user_id: (el.querySelector('.tile-name') || {}).textContent || '',
         resolved: false,
       }));
-      window.__sfuTestSeatUpdate({ seats: seats, host_user_id: seats[0].user_id });
+      window.__webroomTestSeatUpdate({ seats: seats, host_user_id: seats[0].user_id });
     }""")
-    hosted = await page.evaluate("() => window.__sfuTestSidebar()")
+    hosted = await page.evaluate("() => window.__webroomTestSidebar()")
     hosted_names = [row["name"] for row in hosted["rows"]]
     assert hosted_names[0] == "u801", "the Host row is first: %r" % (hosted,)
     assert hosted["rows"][0]["host"] is True, hosted
@@ -2466,7 +2466,7 @@ async def test_the_layout_switch_follows_the_pin(page, stack):
         """() => ({
           grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
           focus: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
-          pinned: window.__sfuTestView().pinned,
+          pinned: window.__webroomTestView().pinned,
         })""")
     assert grid_state["grid"] == "true" and grid_state["focus"] == "false", \
         "unpinned means the grid: %r" % (grid_state,)
@@ -2477,7 +2477,7 @@ async def test_the_layout_switch_follows_the_pin(page, stack):
         """() => ({
           grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
           focus: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
-          view: window.__sfuTestView(),
+          view: window.__webroomTestView(),
         })""")
     assert speaker_state["focus"] == "true" and speaker_state["grid"] == "false", \
         "the switch moves to the speaker view: %r" % (speaker_state,)
@@ -2490,7 +2490,7 @@ async def test_the_layout_switch_follows_the_pin(page, stack):
     back_state = await page.evaluate(
         """() => ({
           grid: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
-          view: window.__sfuTestView(),
+          view: window.__webroomTestView(),
         })""")
     assert back_state["grid"] == "true", "the switch moves back to the grid: %r" % (back_state,)
     assert back_state["view"]["gridHidden"] is False, \
@@ -2507,7 +2507,7 @@ async def test_a_narrow_window_turns_the_column_into_a_drawer(page, stack):
     await page.set_viewport_size({"width": 800, "height": 720})
     await page.wait_for_timeout(200)
 
-    state = await page.evaluate("() => window.__sfuTestSidebar()")
+    state = await page.evaluate("() => window.__webroomTestSidebar()")
     assert state["narrow"] is True, "800px is narrow: %r" % (state,)
     assert state["drawerOpen"] is False, "the drawer starts closed: %r" % (state,)
 
@@ -2521,12 +2521,12 @@ async def test_a_narrow_window_turns_the_column_into_a_drawer(page, stack):
 
     await page.click("#btn-people")
     await page.wait_for_timeout(150)
-    opened = await page.evaluate("() => window.__sfuTestSidebar()")
+    opened = await page.evaluate("() => window.__webroomTestSidebar()")
     assert opened["drawerOpen"] is True, "the drawer opens: %r" % (opened,)
 
     await page.click("#btn-sidebar-close")
     await page.wait_for_timeout(150)
-    closed = await page.evaluate("() => window.__sfuTestSidebar()")
+    closed = await page.evaluate("() => window.__webroomTestSidebar()")
     assert closed["drawerOpen"] is False, "the drawer closes: %r" % (closed,)
     print("ok a narrow window turns the column into a drawer", flush=True)
 
@@ -2541,9 +2541,9 @@ async def test_clicking_a_grid_tile_pins_it(page, stack):
     # 入会那一下会发一帧 offer，所以这里比的是「点之前」与「点之后」的差，不是绝对值。
     # Joining sends one offer frame, so what matters is the difference across the click,
     # not the absolute count.
-    frames_before = await page.evaluate("() => window.__sfuTestWsSent()")
+    frames_before = await page.evaluate("() => window.__webroomTestWsSent()")
 
-    clicked = await page.evaluate("() => window.__sfuTestClickTile('201')")
+    clicked = await page.evaluate("() => window.__webroomTestClickTile('201')")
     assert clicked is True, "the tile must exist to be clicked"
     after = await layout_view(page)
 
@@ -2553,7 +2553,7 @@ async def test_clicking_a_grid_tile_pins_it(page, stack):
         "everyone else goes to the strip: %r" % (after,)
     assert after["gridHidden"] is True, "pinned hides the grid: %r" % (after,)
     assert after["stageViewHidden"] is False, "pinned shows the stage view: %r" % (after,)
-    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    count = await page.evaluate("() => window.__webroomNegotiationCount")
     assert count == 1, "pinning must not renegotiate, got %r" % (count,)
 
     # pin 是纯本地状态：不发任何报文。光看协商次数不够——pin 完全可能走一条不碰 SDP 的
@@ -2561,7 +2561,7 @@ async def test_clicking_a_grid_tile_pins_it(page, stack):
     # The pin is local state and sends no message. A steady negotiation count is not
     # enough: a pin could travel in a frame that never touches the SDP, so the frames are
     # counted here.
-    frames_after = await page.evaluate("() => window.__sfuTestWsSent()")
+    frames_after = await page.evaluate("() => window.__webroomTestWsSent()")
     assert frames_after == frames_before, \
         "pinning must not send a frame, got %r before and %r after" % (frames_before, frames_after)
     print("ok clicking a grid tile pins it", flush=True)
@@ -2571,11 +2571,11 @@ async def test_clicking_the_stage_unpins(page, stack):
     """Assertion: clicking the stage returns to the plain grid."""
     await join_as(page, stack, USER_ID + "-unpin")
     await seed_seats(page, ["301", "302"])
-    await page.evaluate("() => window.__sfuTestClickTile('301')")
+    await page.evaluate("() => window.__webroomTestClickTile('301')")
     pinned = await layout_view(page)
     assert pinned["stageIDs"] == ["301"], "precondition: pinned on 301: %r" % (pinned,)
 
-    await page.evaluate("() => window.__sfuTestClickTile('301')")
+    await page.evaluate("() => window.__webroomTestClickTile('301')")
     after = await layout_view(page)
 
     assert after["pinned"] is None, "clicking the stage unpins: %r" % (after,)
@@ -2585,7 +2585,7 @@ async def test_clicking_the_stage_unpins(page, stack):
         "everyone is back in the grid: %r" % (after,)
     assert after["stripIDs"] == [], "no strip when unpinned: %r" % (after,)
 
-    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    count = await page.evaluate("() => window.__webroomNegotiationCount")
     assert count == 1, "unpinning must not renegotiate, got %r" % (count,)
     print("ok clicking the stage unpins back to the grid", flush=True)
 
@@ -2594,11 +2594,11 @@ async def test_clicking_a_strip_tile_swaps_the_stage(page, stack):
     """Assertion: clicking a strip tile swaps the stage; the old stage returns to the strip."""
     await join_as(page, stack, USER_ID + "-swap")
     await seed_seats(page, ["401", "402"])
-    await page.evaluate("() => window.__sfuTestClickTile('401')")
+    await page.evaluate("() => window.__webroomTestClickTile('401')")
     first = await layout_view(page)
     assert first["stageIDs"] == ["401"], "precondition: 401 on the stage: %r" % (first,)
 
-    await page.evaluate("() => window.__sfuTestClickTile('402')")
+    await page.evaluate("() => window.__webroomTestClickTile('402')")
     after = await layout_view(page)
 
     assert after["pinned"] == "402", "the strip tile takes the stage: %r" % (after,)
@@ -2608,7 +2608,7 @@ async def test_clicking_a_strip_tile_swaps_the_stage(page, stack):
     assert sorted(after["stripIDs"]) == ["401", "local"], \
         "the strip keeps everyone but the new stage: %r" % (after,)
 
-    count = await page.evaluate("() => window.__sfuNegotiationCount")
+    count = await page.evaluate("() => window.__webroomNegotiationCount")
     assert count == 1, "swapping must not renegotiate, got %r" % (count,)
     print("ok clicking a strip tile swaps the stage", flush=True)
 
@@ -2625,7 +2625,7 @@ async def test_pinned_member_leaving_restores_the_grid(page, stack):
     """
     await join_as(page, stack, USER_ID + "-leave")
     await seed_seats(page, ["501", "502", "503"])
-    await page.evaluate("() => window.__sfuTestClickTile('501')")
+    await page.evaluate("() => window.__webroomTestClickTile('501')")
     pinned = await layout_view(page)
     assert pinned["stageIDs"] == ["501"], "precondition: 501 on the stage: %r" % (pinned,)
 
@@ -2633,7 +2633,7 @@ async def test_pinned_member_leaving_restores_the_grid(page, stack):
     # Drop 501 from the whole-room snapshot: equivalent to that person leaving.
     await seed_seats(page, ["502", "503"])
     await page.wait_for_function(
-        "() => window.__sfuTestView().pinned === null", timeout=5000)
+        "() => window.__webroomTestView().pinned === null", timeout=5000)
     after = await layout_view(page)
 
     assert after["pinned"] is None, "a departed stage holder cannot stay pinned: %r" % (after,)
@@ -2654,7 +2654,7 @@ async def test_a_departured_pin_leaves_no_stale_state(page, stack):
     """
     await join_as(page, stack, USER_ID + "-stale")
     await seed_seats(page, ["601", "602"])
-    await page.evaluate("() => window.__sfuTestClickTile('601')")
+    await page.evaluate("() => window.__webroomTestClickTile('601')")
     pinned = await layout_view(page)
     assert pinned["pinned"] == "601", "precondition: 601 is pinned: %r" % (pinned,)
 
@@ -2662,7 +2662,7 @@ async def test_a_departured_pin_leaves_no_stale_state(page, stack):
     # 601 left; two people remain.
     await seed_seats(page, ["602"])
     await page.wait_for_function(
-        "() => window.__sfuTestView().pinned === null", timeout=5000)
+        "() => window.__webroomTestView().pinned === null", timeout=5000)
     after = await layout_view(page)
     assert after["pinned"] is None, \
         "a departed pinned member cannot stay in the pin state: %r" % (after,)
@@ -2695,7 +2695,7 @@ async def test_pin_survives_a_resize_without_collapsing(page, stack):
 
         # pin 态
         # Pinned.
-        await page.evaluate("() => window.__sfuTestClickTile('601')")
+        await page.evaluate("() => window.__webroomTestClickTile('601')")
         await page.wait_for_timeout(120)
         pinned = await page.evaluate("""() => {
           const stage = document.querySelector('#stage .tile');
@@ -2711,7 +2711,7 @@ async def test_pin_survives_a_resize_without_collapsing(page, stack):
             assert pinned["strip"]["w"] > 0 and pinned["strip"]["h"] > 0, \
                 "a strip tile collapsed at %dx%d: %r" % (width, height, pinned)
 
-        await page.evaluate("() => window.__sfuTestClickTile('601')")
+        await page.evaluate("() => window.__webroomTestClickTile('601')")
         print("ok no collapse at %dx%d" % (width, height), flush=True)
 
 
@@ -2736,7 +2736,7 @@ async def test_pinning_keeps_the_same_element_and_stream(page, stack):
       el.querySelector('video').dataset.testMarker = 'original-video';
     }""")
 
-    await page.evaluate("() => window.__sfuTestClickTile('701')")
+    await page.evaluate("() => window.__webroomTestClickTile('701')")
     survived = await page.evaluate("""() => {
       const el = document.querySelector('#stage .tile[data-seat-id="701"]');
       if (!el) return { error: 'the pinned tile is not on the stage' };
@@ -2760,7 +2760,7 @@ async def test_pinning_keeps_the_same_element_and_stream(page, stack):
 
 async def chat_state(page):
     """The chat panel as the page currently presents it."""
-    return await page.evaluate("() => window.__sfuTestChat()")
+    return await page.evaluate("() => window.__webroomTestChat()")
 
 
 async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
@@ -2799,7 +2799,7 @@ async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
     with no count."""
     await join_as(page, stack, USER_ID + "-dot")
     await page.evaluate(
-        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'ping'})")
+        "() => window.__webroomTestReceiveChat({kind:'chat', from:'alice', text:'ping'})")
     state = await chat_state(page)
 
     assert state["unread"] is True, "a message on a closed panel is unread: %r" % (state,)
@@ -2814,9 +2814,9 @@ async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
     # 再来两条也只给一个点、一个前缀，不带数字。
     # Two more still yield one dot and one prefix, with no number.
     await page.evaluate(
-        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'ping again'})")
+        "() => window.__webroomTestReceiveChat({kind:'chat', from:'alice', text:'ping again'})")
     await page.evaluate(
-        "() => window.__sfuTestReceiveChat({kind:'chat', from:'bob', text:'third'})")
+        "() => window.__webroomTestReceiveChat({kind:'chat', from:'bob', text:'third'})")
     three = await chat_state(page)
     assert three["title"] == "● e2e-room - 会议", \
         "three unread still show no count: %r" % (three,)
@@ -2828,7 +2828,7 @@ async def test_opening_the_panel_clears_the_dot_and_prefix(page, stack):
     """Assertion: opening a focused panel clears both at once."""
     await join_as(page, stack, USER_ID + "-clear")
     await page.evaluate(
-        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'hi'})")
+        "() => window.__webroomTestReceiveChat({kind:'chat', from:'alice', text:'hi'})")
     before = await chat_state(page)
     assert before["unread"] is True, "precondition: unread: %r" % (before,)
 
@@ -2848,7 +2848,7 @@ async def test_message_text_and_sender_are_rendered(page, stack):
 
     # 带换行与特殊字符的文本必须原样显示，不能被当 HTML 解析。
     # Text with newlines and special characters must appear verbatim, never parsed as HTML.
-    await page.evaluate("""() => window.__sfuTestReceiveChat({
+    await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob', text: 'a\\nb <script>x</script> & done'
     })""")
     await page.click("#btn-chat")
@@ -2879,13 +2879,13 @@ async def test_a_chat_url_is_clickable_and_copies(page, stack):
     # 中文紧贴链接两头：切段的边界规则在 DOM 上也钉一道，不能只在 node 单测里成立。
     # Chinese glued to both ends of the URL: the split's boundary rules are pinned on the
     # DOM too, not only in the node unit tests.
-    await page.evaluate("""() => window.__sfuTestReceiveChat({
+    await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob',
       text: '看这个 https://example.com/meet?a=1 好的'
     })""")
     # 其他 scheme 一律按文本：javascript: 不得画出链接元素。
     # Any other scheme stays text: javascript: must paint no link element.
-    await page.evaluate("""() => window.__sfuTestReceiveChat({
+    await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob', text: 'javascript:alert(1) 不是链接'
     })""")
     await page.click("#btn-chat")
@@ -2929,10 +2929,10 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
     """Assertion: an open panel does not make a message read while the window is unfocused."""
     await join_as(page, stack, USER_ID + "-blur")
     await page.click("#btn-chat")
-    await page.evaluate("() => window.__sfuTestSetFocus(false)")
+    await page.evaluate("() => window.__webroomTestSetFocus(false)")
 
     await page.evaluate(
-        "() => window.__sfuTestReceiveChat({kind:'chat', from:'alice', text:'while away'})")
+        "() => window.__webroomTestReceiveChat({kind:'chat', from:'alice', text:'while away'})")
     state = await chat_state(page)
 
     assert state["tab"] == "chat", "the chat pane is still showing: %r" % (state,)
@@ -2943,7 +2943,7 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
 
     # 切回前台就清掉（票面第 10 条）
     # Coming back to the foreground clears both (ticket item 10).
-    await page.evaluate("() => window.__sfuTestSetFocus(true)")
+    await page.evaluate("() => window.__webroomTestSetFocus(true)")
     after = await chat_state(page)
     assert after["unread"] is False, "regaining focus clears it: %r" % (after,)
     assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
@@ -3019,7 +3019,7 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
     # In production the channel opens within a second or two; the sandbox cannot complete
     # ICE, so the hook places it open, and this case tests "an ordinary member with media
     # can chat" rather than "the channel is not open".
-    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    await page.evaluate("() => window.__webroomTestSetChatChannelOpen(true)")
     state = await chat_state(page)
 
     assert state["inputDisabled"] is False, \
@@ -3041,7 +3041,7 @@ async def test_blank_message_is_not_sent(page, stack):
     # ICE cannot complete in the sandbox, so the channel stays connecting and the gated
     # entry is disabled; put the channel into open first, so this case tests "blank sends
     # nothing" rather than "disabled".
-    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    await page.evaluate("() => window.__webroomTestSetChatChannelOpen(true)")
 
     for text in ("", "   ", "\n\t"):
         await page.fill("#chat-input", text)
@@ -3080,7 +3080,7 @@ async def test_the_chat_entry_follows_the_data_channel_state(page, stack):
 
     # 通道打开：入口恢复，提示清空。
     # The channel opens: the entry recovers and the note clears.
-    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    await page.evaluate("() => window.__webroomTestSetChatChannelOpen(true)")
     opened = await chat_state(page)
     assert opened["inputDisabled"] is False, \
         "an open channel must re-enable the composer: %r" % (opened,)
@@ -3092,7 +3092,7 @@ async def test_the_chat_entry_follows_the_data_channel_state(page, stack):
     # 通道关闭或出错：复禁，原因同样写明。onclose 与 onerror 共用同一条置关路径。
     # The channel closes or errors: disabled again with the reason shown. onclose and
     # onerror share the one path that marks it closed.
-    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(false)")
+    await page.evaluate("() => window.__webroomTestSetChatChannelOpen(false)")
     closed = await chat_state(page)
     assert closed["inputDisabled"] is True, \
         "a closed channel must disable the composer again: %r" % (closed,)
@@ -3121,7 +3121,7 @@ async def test_the_send_button_explains_an_unready_channel(page, stack):
     # The channel is flipped "open" so the entry is usable; the real transport still sits
     # in connecting, so the send-time guard must catch the click itself and toast — exactly
     # the gap the gating cannot close.
-    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    await page.evaluate("() => window.__webroomTestSetChatChannelOpen(true)")
     await page.fill("#chat-input", "does this go anywhere")
 
     state = await chat_state(page)
@@ -3161,12 +3161,12 @@ async def test_a_malformed_frame_is_dropped_without_breaking_the_ui(page, stack)
         '{"kind":"chat","text":"no sender"}',
     ]
     for frame in frames:
-        await page.evaluate("f => window.__sfuTestReceiveChat(f)", frame)
+        await page.evaluate("f => window.__webroomTestReceiveChat(f)", frame)
 
     # 超长消息单独一条：票面要求它被丢弃且界面不崩。
     # The oversized one separately: the ticket requires it dropped without breaking the UI.
     huge = "x" * 5000
-    await page.evaluate("t => window.__sfuTestReceiveChat({kind:'chat', from:'a', text:t})", huge)
+    await page.evaluate("t => window.__webroomTestReceiveChat({kind:'chat', from:'a', text:t})", huge)
 
     after = await chat_state(page)
     assert after["messages"] == [], "every bad frame must be dropped: %r" % (after,)
@@ -3185,7 +3185,7 @@ async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
     # 同 test_blank_message_is_not_sent：通道摆到已开，输入框才是可编辑的。
     # As in test_blank_message_is_not_sent: the channel goes open first, or the box is not
     # editable at all.
-    await page.evaluate("() => window.__sfuTestSetChatChannelOpen(true)")
+    await page.evaluate("() => window.__webroomTestSetChatChannelOpen(true)")
     await page.fill("#chat-input", "")
     await page.focus("#chat-input")
 
@@ -3227,11 +3227,11 @@ async def test_a_muted_participant_is_not_highlighted(page, stack):
     it takes in production, so it is injected in that frame shape rather than set directly.
     """
     await join_as(page, stack, USER_ID + "-speech")
-    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    seat = await page.evaluate("() => window.__webroomTestFirstDownlinkSeat()")
     assert seat is not None, "precondition: a downlink Seat exists"
 
     await page.evaluate(
-        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
+        """s => window.__webroomTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
         seat)
 
     # 断开信令：服务器随时可能推一份「那个座位其实是空的」的快照，把 occupants 里的 bob
@@ -3241,29 +3241,29 @@ async def test_a_muted_participant_is_not_highlighted(page, stack):
     # moment, wiping bob from occupants, so the mute table cannot find the person and the
     # assertion fails at random (measured: 1 in 2). State frames take the data channel's function
     # path rather than the WebSocket, so disconnecting does not affect what is under test.
-    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
     await asyncio.sleep(0.2)
 
     # 先确认没静音时高亮是成立的，否则「静音后不高亮」可能只是因为高亮本来就不work。
     # First confirm the highlight works when unmuted, or "not highlighted when muted" could just
     # mean the highlight never works.
     unmuted = await page.evaluate(
-        """s => window.__sfuTestFeedSpeechFiltered([{id: s, rms: 0.5}], 1000)""", seat)
+        """s => window.__webroomTestFeedSpeechFiltered([{id: s, rms: 0.5}], 1000)""", seat)
     assert unmuted["speaking"] == [seat], \
         "precondition: a loud unmuted participant is highlighted: %r" % (unmuted,)
 
     # 收到 bob 的静音自报（生产路径：datachannel 的 state 帧）。
     # Receive bob's mute report (the production path: a state frame on the data channel).
     await page.evaluate(
-        """() => window.__sfuTestReceiveState(
+        """() => window.__webroomTestReceiveState(
           {kind:'state', from:'bob', audio_muted:true, video_muted:false})""")
-    assert await page.evaluate("() => window.__sfuTestMutedUser('bob')") is True, \
+    assert await page.evaluate("() => window.__webroomTestMutedUser('bob')") is True, \
         "the state report must land in the mute table"
 
     # 同一份响度再喂一次，这次必须不高亮。
     # Feed the same loudness again; this time it must not highlight.
     muted = await page.evaluate(
-        """s => window.__sfuTestFeedSpeechFiltered([{id: s, rms: 0.5}], 2000)""", seat)
+        """s => window.__webroomTestFeedSpeechFiltered([{id: s, rms: 0.5}], 2000)""", seat)
     assert muted["speaking"] == [], \
         "a muted participant must not be highlighted: %r" % (muted,)
 
@@ -3284,18 +3284,18 @@ async def test_the_quality_dot_is_unknown_before_the_stream(page, stack):
     been counted.
     """
     await join_as(page, stack, USER_ID + "-quality")
-    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    seat = await page.evaluate("() => window.__webroomTestFirstDownlinkSeat()")
     await page.evaluate(
-        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: false}])""",
+        """s => window.__webroomTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: false}])""",
         seat)
     # 同 test_a_muted_participant_is_not_highlighted：先断开信令，免得服务器快照把注入的
     # 座位抹掉。
     # As in test_a_muted_participant_is_not_highlighted: disconnect first so a server snapshot
     # cannot wipe the injected Seat.
-    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
     await asyncio.sleep(0.2)
 
-    dots = await page.evaluate("() => window.__sfuTestQuality()")
+    dots = await page.evaluate("() => window.__webroomTestQuality()")
     dot = dots[str(seat)]
 
     assert "unknown" in dot["className"], \
@@ -3309,8 +3309,8 @@ async def test_the_quality_dot_is_unknown_before_the_stream(page, stack):
     # The three levels reach their own class names and labels; the wording does not share "poor".
     expect = {"good": "连接良好", "fair": "连接一般", "poor": "连接较差"}
     for level, label in expect.items():
-        await page.evaluate("a => window.__sfuTestPaintQuality(a[0], a[1])", [seat, level])
-        painted = (await page.evaluate("() => window.__sfuTestQuality()"))[str(seat)]
+        await page.evaluate("a => window.__webroomTestPaintQuality(a[0], a[1])", [seat, level])
+        painted = (await page.evaluate("() => window.__webroomTestQuality()"))[str(seat)]
         assert level in painted["className"], \
             "%s must reach its class: %r" % (level, painted,)
         assert painted["label"] == label, \
@@ -3328,17 +3328,17 @@ async def test_each_tile_has_a_hidden_playable_audio_element(page, stack):
     The audio track is injected explicitly rather than waited for: whether a real onttrack
     arrives before this assertion reads the DOM is a race (measured — one run had the stream,
     the next did not), and an assertion that depends on that race passes for the wrong reason.
-    Injecting the stream is exactly what __sfuTestRemoteStream exists for, and what is under
+    Injecting the stream is exactly what __webroomTestRemoteStream exists for, and what is under
     test is the attach decision, not where the packets come from.
     """
     await join_as(page, stack, USER_ID + "-audio")
-    seat = await page.evaluate("() => window.__sfuTestFirstDownlinkSeat()")
+    seat = await page.evaluate("() => window.__webroomTestFirstDownlinkSeat()")
     await page.evaluate(
-        """s => window.__sfuTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
+        """s => window.__webroomTestSeatUpdate([{seat_id: s, user_id: 'bob', resolved: true}])""",
         seat)
     # 同上：先断开信令，保持注入的座位不被服务器快照覆盖。
     # Same as above: disconnect so a server snapshot cannot overwrite the injected Seat.
-    await page.evaluate("() => { if (window.__sfuTestDisconnect) window.__sfuTestDisconnect(); }")
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
     await asyncio.sleep(0.2)
 
     # 造一条同时含视频轨与音频轨的流，挂到该座位的 video mid 上。生产路径已按 mid
@@ -3347,7 +3347,7 @@ async def test_each_tile_has_a_hidden_playable_audio_element(page, stack):
     # mid. Production stores only event.track per mid; the test hook may still inject a
     # multi-track bag, and attach takes the video track from it.
     injected = await page.evaluate("""s => {
-      const mid = window.__sfuTestSeatVideoMid(s);
+      const mid = window.__webroomTestSeatVideoMid(s);
       if (!mid) return null;
       const canvas = document.createElement('canvas');
       canvas.width = 16; canvas.height = 16;
@@ -3364,7 +3364,7 @@ async def test_each_tile_has_a_hidden_playable_audio_element(page, stack):
         ...videoStream.getVideoTracks(),
         ...dest.stream.getAudioTracks(),
       ]);
-      window.__sfuTestRemoteStream(mid, stream);
+      window.__webroomTestRemoteStream(mid, stream);
       return { mid: mid, video: videoStream.getVideoTracks().length,
                audio: dest.stream.getAudioTracks().length };
     }""", seat)
@@ -3406,10 +3406,10 @@ async def test_device_switching_does_not_renegotiate(page, stack):
     implementation that recreated the peer connection would show up here as 2.
     """
     await join_as(page, stack, USER_ID + "-devswitch")
-    before = await page.evaluate("() => window.__sfuNegotiationCount")
+    before = await page.evaluate("() => window.__webroomNegotiationCount")
     assert before == 1, "precondition: one negotiation: %r" % (before,)
 
-    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    devices_state = await page.evaluate("() => window.__webroomTestDevices()")
     # 至少要有两个麦克风选项（系统默认 + 一颗真实设备）才谈得上切换。
     # At least two microphone options (the default plus one real device) are needed to switch.
     assert len(devices_state["micOptions"]) >= 2, \
@@ -3431,7 +3431,7 @@ async def test_device_switching_does_not_renegotiate(page, stack):
         "() => { const s = document.querySelector('#select-mic'); return s && !s.disabled; }",
         timeout=30000)
 
-    after = await page.evaluate("() => window.__sfuNegotiationCount")
+    after = await page.evaluate("() => window.__webroomNegotiationCount")
     assert after == 1, \
         "switching a device must not renegotiate, got %r" % (after,)
     print("ok device switching does not renegotiate", flush=True)
@@ -3446,10 +3446,10 @@ async def test_failed_mic_switch_stops_the_new_device_and_says_so(page, stack):
     path must not renegotiate either.
     """
     await join_as(page, stack, USER_ID + "-micfail")
-    before = await page.evaluate("() => window.__sfuNegotiationCount")
+    before = await page.evaluate("() => window.__webroomNegotiationCount")
     assert before == 1, "precondition: one negotiation: %r" % (before,)
 
-    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    devices_state = await page.evaluate("() => window.__webroomTestDevices()")
     # 与上一条用例同一个前提：至少两颗麦克风（默认 + 一颗真实设备）才谈得上切换。
     # Same precondition as the case above: at least two microphones.
     assert len(devices_state["micOptions"]) >= 2, \
@@ -3469,7 +3469,7 @@ async def test_failed_mic_switch_stops_the_new_device_and_says_so(page, stack):
     # stream this switch just opened — whether it gets stopped is exactly the leak
     # to assert, and no other page hook exposes it.
     await page.evaluate("""() => {
-      const pc = window.__sfuTestPc();
+      const pc = window.__webroomTestPc();
       const audio = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
       if (!audio) throw new Error('no audio sender on the pc');
       audio.replaceTrack = function () {
@@ -3506,7 +3506,7 @@ async def test_failed_mic_switch_stops_the_new_device_and_says_so(page, stack):
         "the freshly acquired microphone must be stopped after the failed switch, " \
         "got %r" % (states,)
 
-    after = await page.evaluate("() => window.__sfuNegotiationCount")
+    after = await page.evaluate("() => window.__webroomNegotiationCount")
     assert after == 1, \
         "a failed switch must not renegotiate, got %r" % (after,)
     print("ok a failed mic switch stops the new device and says so", flush=True)
@@ -3524,10 +3524,10 @@ async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, sta
     # Remember a device that does not exist and let the UI refresh against it: exactly "the device
     # picked last time was unplugged".
     await page.evaluate("""() => {
-      window.localStorage.setItem('sfu.devices',
+      window.localStorage.setItem('webroom.devices',
         JSON.stringify({ audio: 'ghost-mic-id', video: null }));
     }""")
-    await page.evaluate("() => window.__sfuTestRefreshDevices()")
+    await page.evaluate("() => window.__webroomTestRefreshDevices()")
     await page.wait_for_function(
         """() => {
           const t = document.querySelector('#meeting-toast');
@@ -3535,7 +3535,7 @@ async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, sta
         }""",
         timeout=10000)
 
-    devices_state = await page.evaluate("() => window.__sfuTestDevices()")
+    devices_state = await page.evaluate("() => window.__webroomTestDevices()")
     assert devices_state["micValue"] == "", \
         "the dropdown must move to the system default: %r" % (devices_state,)
 
@@ -3543,7 +3543,7 @@ async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, sta
     # The memory must update too, or the next join points at the vanished device again and
     # repeats the notice.
     remembered = await page.evaluate(
-        "() => JSON.parse(window.localStorage.getItem('sfu.devices') || '{}').audio")
+        "() => JSON.parse(window.localStorage.getItem('webroom.devices') || '{}').audio")
     assert remembered in (None, ""), \
         "the stale memory must be cleared: %r" % (remembered,)
     print("ok the device fallback is visible and reaches the dropdown", flush=True)
@@ -3567,7 +3567,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
     total = 9
-    work = Path(tempfile.mkdtemp(prefix="sfu-full-"))
+    work = Path(tempfile.mkdtemp(prefix="webroom-full-"))
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=total) as stack:
@@ -3575,7 +3575,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
-                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
                     args=CHROME_ARGS)
                 contexts = []
                 try:
@@ -3601,9 +3601,9 @@ async def full_room_case(media_binary, signaling_binary, headless):
                         counts = await page.evaluate("""() => ({
                           remote: document.querySelectorAll('.tile[data-seat-id]').length,
                           local: document.querySelectorAll('.tile[data-mid="local"]').length,
-                          negs: window.__sfuNegotiationCount,
-                          columns: window.__sfuTestView().columns,
-                          rows: window.__sfuTestView().rows,
+                          negs: window.__webroomNegotiationCount,
+                          columns: window.__webroomTestView().columns,
+                          rows: window.__webroomTestView().rows,
                         })""")
                         who = index + 1
                         assert counts["remote"] == total - 1, \
@@ -3638,7 +3638,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     # 满员下聊天仍可用，且不串台。
                     #
                     # 真实的隔离由服务端的中继做，而它走 datachannel；沙箱里 datachannel 停在
-                    # connecting（ICE 建不起来，见 docs/webrtc_sfu/guides/testing.md 浏览器套件），广播这条路走不通。
+                    # connecting（ICE 建不起来，见 docs/webroom/guides/testing.md 浏览器套件），广播这条路走不通。
                     # 所以这里给每个浏览器注入**不同**的一条，验的是「各自只看到自己那条、
                     # 署名取自信封、没有别人的内容漏进来」。串台的表现正是某人的窗格里出现
                     # 了别人的文本。
@@ -3647,19 +3647,19 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     #
                     # The real isolation is the server relay's job, and it runs over the data
                     # channel; in the sandbox the channel sits at connecting (ICE cannot complete,
-                    # see docs/webrtc_sfu/guides/testing.md browser suite), so a broadcast cannot be exercised. Each
+                    # see docs/webroom/guides/testing.md browser suite), so a broadcast cannot be exercised. Each
                     # browser is therefore injected a **different** message, which verifies "each
                     # sees only its own, the sender comes from the envelope, and nobody else's text
                     # leaks in". A crossed wire is precisely another person's text appearing in
                     # your tile.
                     for index, context in enumerate(contexts):
                         page = context.pages[0]
-                        await page.evaluate("""i => window.__sfuTestReceiveChat(
+                        await page.evaluate("""i => window.__webroomTestReceiveChat(
                           {kind:'chat', from:'sender-' + i, text:'whisper to ' + i})""", index + 1)
 
                     for index, context in enumerate(contexts):
                         page = context.pages[0]
-                        state = await page.evaluate("() => window.__sfuTestChat()")
+                        state = await page.evaluate("() => window.__webroomTestChat()")
                         who = index + 1
                         assert len(state["messages"]) == 1, \
                             "browser %d must hold exactly its own message, got %r" % (who, state)
@@ -3682,7 +3682,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
                             timeout=30000)
                         counts = await page.evaluate("""() => ({
                           tiles: document.querySelectorAll('.tile[data-seat-id]').length,
-                          negs: window.__sfuNegotiationCount,
+                          negs: window.__webroomNegotiationCount,
                         })""")
                         assert counts["tiles"] == total - 2, \
                             "browser %d must drop to 7 remote tiles, got %r" % (index + 2, counts)
@@ -3702,13 +3702,13 @@ async def full_room_case(media_binary, signaling_binary, headless):
                         await page.wait_for_function(
                             """() => document.querySelectorAll('.tile[data-seat-id]').length === 8""",
                             timeout=30000)
-                        negs = await page.evaluate("() => window.__sfuNegotiationCount")
+                        negs = await page.evaluate("() => window.__webroomNegotiationCount")
                         assert negs == 1, \
                             "a replacement must not renegotiate, got %r" % (negs,)
 
                     filler_counts = await filler.evaluate("""() => ({
                       tiles: document.querySelectorAll('.tile[data-seat-id]').length,
-                      negs: window.__sfuNegotiationCount,
+                      negs: window.__webroomNegotiationCount,
                     })""")
                     assert filler_counts["tiles"] == total - 1, \
                         "the replacement must see 8 remote tiles, got %r" % (filler_counts,)
@@ -3723,10 +3723,10 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     # ICE gathers no candidates in the sandbox and the byte count is smaller than
                     # on a real machine: "why is this not 48KB" has to be answerable from the log.
                     offer = await filler.evaluate("""() => {
-                      const pc = window.__sfuTestPc();
+                      const pc = window.__webroomTestPc();
                       const sdp = pc && pc.localDescription ? pc.localDescription.sdp : '';
                       return {
-                        bytes: window.__sfuTestOfferBytes(),
+                        bytes: window.__webroomTestOfferBytes(),
                         mlines: (sdp.match(/^m=/gm) || []).length,
                         candidates: (sdp.match(/^a=candidate:/gm) || []).length,
                         gathering: pc ? pc.iceGatheringState : null,
@@ -3776,7 +3776,7 @@ async def full_room_case(media_binary, signaling_binary, headless):
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
-    work = Path(tempfile.mkdtemp(prefix="sfu-web-"))
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-"))
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work) as stack:
@@ -3784,7 +3784,7 @@ async def run(media_binary, signaling_binary, headless):
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
-                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
                     args=CHROME_ARGS)
                 try:
                     # Each entry takes (page, stack) or (page, stack, context, browser).
@@ -3908,7 +3908,7 @@ async def host_mute_isolation_case(media_binary, signaling_binary, headless):
     """Three-Member Host-mute camera isolation, in its own Stack (max_peers 3)."""
     from playwright.async_api import async_playwright
 
-    work = Path(tempfile.mkdtemp(prefix="sfu-web-iso-"))
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-iso-"))
     failures = []
     try:
         with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
@@ -3916,7 +3916,7 @@ async def host_mute_isolation_case(media_binary, signaling_binary, headless):
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
-                    executable_path=os.environ.get("SFU_CHROME") or None,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
                     args=CHROME_ARGS)
                 try:
                     context = await browser.new_context()

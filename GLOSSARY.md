@@ -43,7 +43,11 @@ Maintains a fixed seq/timestamp offset per send-side `MediaTrack` so that swappi
 A ring batch (one `PacketCache` flush) that carries packets of both track types. `FlushPolicy` compares each arriving packet's timestamp against *its own type's* last stamp, and the triggering packet joins the *next* batch (`src/Common/MediaSource.cpp`), so batches are normally single-type runs; a mixed batch occurs only when one type's packet interrupts a same-timestamp multi-fragment run of the other, and it always alternates with pure batches.
 
 **WebRtcTransportImp**
-The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send), and `WebRtcTalk`. Owns the SDP pair, the SRTP sessions, and the per-`mid` lookup tables. New transport types are added by subclassing this and registering via `WebRtcPluginManager`.
+The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send), `WebRtcTalk`, and `WebRtcRoomPeer`. Owns the SDP pair, the SRTP sessions, and the per-`mid` lookup tables. New transport types are added by subclassing this and registering via `WebRtcPluginManager`.
+
+**WebRtcRoomPeer**
+The media-plane peer connection of one **Member**: one **Uplink** plus that connection's **Seat** table. It is not a **Member**, and it is not a **Room**.
+_Avoid_: SFU, WebRtcSfuTransport, calling a Member a Peer
 
 **WebRtcPluginManager**
 The registry mapping a `type` query parameter (e.g. `play`, `push`) to a transport factory. Registration is additive: a new type can be added without touching existing transport code.

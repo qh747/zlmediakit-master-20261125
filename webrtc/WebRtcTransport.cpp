@@ -28,7 +28,7 @@
 #include "WebRtcEchoTest.h"
 #include "WebRtcPlayer.h"
 #include "WebRtcPusher.h"
-#include "WebRtcSfuTransport.h"
+#include "WebRtcRoomPeer.h"
 #include "WebRtcTalk.h"
 #include "Rtsp/RtspMediaSourceImp.h"
 
@@ -2130,7 +2130,7 @@ void push_plugin(SocketHelper& sender, const std::string &type, const WebRtcArgs
 }
 
 template<typename Type>
-void sfu_plugin(SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const onCreateWebRtc &cb) {
+void room_plugin(SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const onCreateWebRtc &cb) {
     MediaInfo info(args["url"]);
     Broadcast::AuthInvoker invoker = [cb, info](const string &err) mutable {
         if (!err.empty()) {
@@ -2180,9 +2180,9 @@ void sfu_plugin(SocketHelper &sender, const std::string &type, const WebRtcArgs 
         cb(*rtc);
     };
 
-    // SFU入会需要鉴权
-    // SFU join requires authentication
-    auto flag = NOTICE_EMIT(BroadcastSfuJoinAuthArgs, Broadcast::kBroadcastSfuJoinAuth, info.app, info.stream, sender, invoker);
+    // webroom入会需要鉴权
+    // webroom join requires authentication
+    auto flag = NOTICE_EMIT(BroadcastRoomJoinAuthArgs, Broadcast::kBroadcastRoomJoinAuth, info.app, info.stream, sender, invoker);
     if (!flag) {
         // 该事件无人监听,默认不鉴权  [AUTO-TRANSLATED:e1fbc6ae]
         // No one is listening to this event, authentication is not enabled by default
@@ -2307,7 +2307,7 @@ static void registerWebrtcPluginOnce() {
         WebRtcPluginManager::Instance().registerPlugin("push", push_plugin<WebRtcPusher>);
         WebRtcPluginManager::Instance().registerPlugin("play", play_plugin<WebRtcPlayer>);
         WebRtcPluginManager::Instance().registerPlugin("talk", play_plugin<WebRtcTalk>);
-        WebRtcPluginManager::Instance().registerPlugin("sfu", sfu_plugin<WebRtcSfuTransport>);
+        WebRtcPluginManager::Instance().registerPlugin("room", room_plugin<WebRtcRoomPeer>);
 
         WebRtcPluginManager::Instance().setListener([](SocketHelper &sender, const std::string &type, const WebRtcArgs &args, const WebRtcInterface &rtc) {
             setWebRtcArgs(args, const_cast<WebRtcInterface &>(rtc));
