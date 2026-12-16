@@ -300,6 +300,20 @@ extern uint64_t getThisThreadMemBlockByType(int type) ;
 
 static void *web_api_tag = nullptr;
 
+// 调试日志里请求体和应答体的上限。9 座会议室的 SDP 大约 62KB，128KiB 装得下。
+// 再大的正文，例如录像下载，只记长度，避免整文件进日志。
+// Cap for a request or response body in the debug log. A 9-seat room SDP is
+// about 62KB, so 128KiB holds it. A larger body, such as a recording download,
+// is logged by length only so the file itself stays out of the log.
+static constexpr size_t kApiDebugBodyLimit = 128 * 1024;
+
+static std::string apiDebugBody(const std::string &body) {
+    if (body.size() <= kApiDebugBodyLimit) {
+        return body;
+    }
+    return body.substr(0, kApiDebugBodyLimit) + "\r\n# truncated, total " + std::to_string(body.size()) + " bytes";
+}
+
 static inline void addHttpListener(){
     GET_CONFIG(bool, api_debug, API::kApiDebug);
     // 注册监听kBroadcastHttpRequest事件  [AUTO-TRANSLATED:4af22c90]
@@ -333,14 +347,18 @@ static inline void addHttpListener(){
                 }
 
                 auto &content = parser.content();
-                log << "# content:\r\n" << (content.size() > 4 * 1024 ? content.substr(0, 4 * 1024) : content) << "\r\n";
+                log << "# content:\r\n" << apiDebugBody(content) << "\r\n";
 
-                if (size > 0 && size < 4 * 1024) {
+                if (size > 0 && static_cast<size_t>(size) <= kApiDebugBodyLimit) {
                     auto response = body->readData(size);
                     log << "# response:\r\n" << response->data() << "\r\n";
                     invoker(code, headerOut, response);
                 } else {
-                    log << "# response size:" << size << "\r\n";
+                    if (size > static_cast<ssize_t>(kApiDebugBodyLimit)) {
+                        log << "# response truncated, total " << size << " bytes\r\n";
+                    } else {
+                        log << "# response size:" << size << "\r\n";
+                    }
                     invoker(code, headerOut, body);
                 }
             };

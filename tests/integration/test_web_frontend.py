@@ -337,6 +337,27 @@ async def test_wrong_password_stays_on_join_screen(page, stack, context, _browse
     print("ok wrong password stays on the join screen with %r" % status, flush=True)
 
 
+async def test_invite_link_prefills_random_user(page, stack):
+    """打开只带 room 和 token 的邀请链接时，用户名称是一条可改的随机 userId，且不自动入会。
+
+    Opening an invite that carries only room and token fills 用户名称 with an
+    editable random userId and does not join by itself.
+    """
+    await page.goto(stack.page_url + "?room=e2e-inv&token=invite1")
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    filled = await page.evaluate("""() => ({
+      room: document.querySelector('#join-room').value,
+      user: document.querySelector('#join-user').value,
+      token: document.querySelector('#join-token').value,
+      meetingHidden: document.querySelector('#meeting-screen').hidden,
+    })""")
+    assert filled["room"] == "e2e-inv", filled
+    assert filled["token"] == "invite1", filled
+    assert filled["meetingHidden"] is True, filled
+    assert re.fullmatch(r"[a-z]{3}-\d{4}", filled["user"]), filled
+    print("ok invite link prefills a random user id", flush=True)
+
+
 async def test_host_record_hooks(page, stack):
     """The host-record hooks are part of the browser seam.
 
@@ -378,6 +399,7 @@ async def test_host_record_hooks(page, stack):
     assert invite["popover"] is False, invite
     assert ("room=" + room) in invite["url"], invite
     assert token in invite["url"], invite
+    assert "user=" not in invite["url"], invite
     assert "邀请链接已复制" in invite["toast"], invite
 
     await page.evaluate("() => window.__webroomTestDisconnect()")
@@ -1257,6 +1279,19 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
         assert during["recordingUserID"] == member, during
         assert during["recordingCapsule"] == "录制中", during
         assert during["recordingTile"] == member, during
+
+        # 同一帧灌进被录成员的页面：他不是 Host，窗格上不出现录制标记。
+        # The same frame fed to the recorded member's page: they are not the
+        # Host, so no recording mark is painted on a tile.
+        await other.evaluate("""(m) => {
+          window.__webroomTestSeatUpdate({
+            seats: [],
+            recording_user_id: m,
+          });
+        }""", member)
+        recorded = await layout_view(other)
+        assert recorded["recordingCapsule"] == "", recorded
+        assert recorded["recordingTile"] == "", recorded
         assert during["transferControls"][0]["disabled"] is False, \
             "the transfer entry must stay clickable while recording: %r" % (during,)
         assert during["transferControls"][0]["blocked"] is True, \
@@ -3793,6 +3828,7 @@ async def run(media_binary, signaling_binary, headless):
                     # every single-page test to accept arguments it never uses.
                     for test in (
                         test_wrong_password_stays_on_join_screen,
+                        test_invite_link_prefills_random_user,
                         test_host_record_hooks,
                         test_correct_password_enters_with_one_local_preview,
                         test_no_media_permission_still_joins,

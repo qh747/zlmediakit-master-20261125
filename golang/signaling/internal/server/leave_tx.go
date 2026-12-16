@@ -91,7 +91,13 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 		if err := s.media.StopRecord(roomID, ev.StopRecordUserID); err != nil {
 			logger.Errorf("leave %s/%s: stopRecord failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
 		}
-		note = s.previewNote(roomID, ev.StopRecordUserID)
+		// Host 自己离开时不给下一位预览。被录的人离开、Host 还在时才给。
+		// No preview for the next Host when the Host themselves left. The
+		// preview is sent only when the recorded Member left and the Host
+		// is still here.
+		if ev.DeliverRecordPreview {
+			note = s.previewNote(roomID, ev.StopRecordUserID)
+		}
 	}
 	if ev.TransportID != "" {
 		if err := s.media.DeleteTransport(ev.TransportID, ev.Token); err != nil {

@@ -97,22 +97,32 @@ func buildSeatUpdate(maxPeers, ownSeat int, seats map[int]room.SeatState) []seat
 
 // sendSeatUpdate 把一条 seat_update 帧排进 Member 的有界 outbox。帧由会话的
 // drain goroutine 写，绝不由调用方写，扇出因此不会被慢节点拖住。队列满了就
-// 是这个 Member 跟不上：断开会话，走急切离开路径。file 是只给 Host 的预览，
-// 其他接收者一律 nil。
+// 是这个 Member 跟不上：断开会话，走急切离开路径。recording_user_id 和 file
+// 都只给现任 Host，其他接收者这两项为空。
 // sendSeatUpdate queues one seat_update frame on the Member's bounded outbox.
 // The frame is written by the session's drain goroutine, never by the caller,
 // so fan-out cannot block on a slow peer. A full queue means the Member is not
 // keeping up: the session is disconnected, which runs the eager-leave path.
-// file is the Host-only preview; every other recipient gets nil.
+// recording_user_id and file go only to the current Host; every other
+// recipient gets both empty.
 func (s *session) sendSeatUpdate(snap *room.Snapshot, ownSeat int, file *recordFileNote) {
 	if snap == nil {
 		return
 	}
 
+	// 录制只告诉现任 Host。其他人的座位表照常到，但不带 recording_user_id，
+	// 被录的人和其他成员都看不到正在录谁。
+	// Only the current Host is told about a recording. Everyone else still
+	// gets the seat table, without recording_user_id, so neither the recorded
+	// Member nor anyone else can see who is being recorded.
+	recordingUserID := snap.RecordingUserID
+	if s.userID != snap.HostUserID {
+		recordingUserID = ""
+	}
 	msg := seatUpdateMessage{
 		Header:          protocol.Header{Method: protocol.MethodSeatUpdate},
 		HostUserID:      snap.HostUserID,
-		RecordingUserID: snap.RecordingUserID,
+		RecordingUserID: recordingUserID,
 		Seats:           buildSeatUpdate(snap.MaxPeers, ownSeat, snap.Seats),
 		RecordFile:      file,
 	}

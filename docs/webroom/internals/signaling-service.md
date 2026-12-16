@@ -38,13 +38,13 @@
 
 显式 `leave` 先问 `RecordingBlocksLeave`。只有「调用者是当前 Host 且 `recordingUserID` 非空」才拒绝，码是 `LEAVE_BLOCKED`。`signaling.go:204`
 
-套接字读失败或对端关掉时不经过 `handleLeave`，直接 `leave`。所以 Host 的浏览器被关掉时，录制槽还在，Host 传给下一位，下一位还能 `record_stop`。
+套接字读失败或对端关掉时不经过 `handleLeave`，直接 `leave`。Host 的浏览器被关掉时，进行中的录制由信令停掉，槽清空，Host 传给下一位。下一位看不到这路录制，也不能靠 `record_stop` 接管它。
 
-`Leave` 在两把锁里做。房间或 Member 已经不在就返回，重复离开不会把座位放两次。`removeMemberLocked` 把这个人移出 `members` 和 `joinOrder`。若他是录制目标，清掉录制槽。若他是 Host，Host 变成 `joinOrder` 的第一位。这个顺序是加入顺序，不是座位号。
+`Leave` 在两把锁里做。房间或 Member 已经不在就返回，重复离开不会把座位放两次。`removeMemberLocked` 把这个人移出 `members` 和 `joinOrder`。离开者是录制目标，或是正在录制的 Host 时，清掉录制槽。若他是 Host，Host 变成 `joinOrder` 的第一位。这个顺序是加入顺序，不是座位号。Takeover 不走这条离开，录制槽留在同一位 Host 身上。
 
 锁放开之后，离开仍会尽力做完下面几步。某一步 HTTP 失败只打日志。
 
-1. 若他是录制目标，先 `stopRecord`，再准备预览。先停再删传输，避免源看起来已经没了。
+1. 若他是录制目标，或他是正在录制的 Host，先 `stopRecord`。被录的人离开且 Host 还在时才准备预览。Host 自己离开时不准备预览。先停再删传输，避免源看起来已经没了。
 2. 有 transport id 就 `delete_webrtc`。
 3. 给每个还有传输的剩余 Member 再 bind，空出的座位是空的。
 4. 发 `seat_update`。若有预览且还有 Host，Host 那一帧多一个 `record_file`，其他人没有。

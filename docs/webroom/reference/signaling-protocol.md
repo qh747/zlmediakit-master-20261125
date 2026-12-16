@@ -135,7 +135,7 @@ m-line 条数是 `2 * max_peers`。自己的座位是 `1..max_peers` 里没有�
 | 字段 | 含义 |
 | --- | --- |
 | `host_user_id` | 总是在 |
-| `recording_user_id` | 正在录的 `user_id`。没在录就省略 |
+| `recording_user_id` | 正在录的 `user_id`。只出现在 Host 的这一帧上。没在录，或接收者不是 Host，就省略 |
 | `seats` | 上表 |
 | `record_file` | 只有 Host 在停止之后的那一帧里才有。含 `user_id`、`url`、`name`。`url` 形如 `/record/<token>`，没有查询串 |
 

@@ -98,9 +98,10 @@ type Room struct {
 	// Takeover keeps it, because Takeover does not remove the Member.
 	hostUserID string
 	// recordingUserID 是正在录的那条上行流（Uplink）的主人，空表示没在录。
-	// Takeover 不清它：Member 还留在 Room 里。
+	// Takeover 不清它：Member 还留在 Room 里。Host 离开会清掉它，录制不交给下一位。
 	// recordingUserID is the one uplink being recorded, or empty. Takeover
-	// does not clear it: the Member stays in the Room.
+	// does not clear it: the Member stays in the Room. The Host leaving clears
+	// it, and the recording is not handed to the next Host.
 	recordingUserID string
 }
 
@@ -292,15 +293,13 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 		TransportID: me.TransportID,
 		Token:       me.Token,
 	}
-	if r.removeMemberLocked(userID) {
-		// 离开的 Member 正是录制目标。调用方要先停那条上行流（Uplink）再删
-		// 传输：stopRecord 要按源查找，先删的话媒体面会说流已经没了。
-		// The departed Member was the recording target. The caller stops
-		// that uplink before deleting the transport: stopRecord looks the
-		// source up, and deleting first can make the media plane say the
-		// stream is already gone.
-		ev.StopRecordUserID = userID
-	}
+	// 离开的人是被录的人，或是正在录制的 Host。调用方要先停那条上行再删传输：
+	// stopRecord 要按源查找，先删的话媒体面会说流已经没了。
+	// The leaver is the recorded Member, or the Host of an active recording.
+	// The caller stops that uplink before deleting the transport: stopRecord
+	// looks the source up, and deleting first can make the media plane say
+	// the stream is already gone.
+	ev.StopRecordUserID, ev.DeliverRecordPreview = r.removeMemberLocked(userID)
 	snap := r.snapshotLocked()
 	if len(r.members) == 0 {
 		delete(reg.rooms, roomID)
@@ -488,12 +487,12 @@ func (reg *Registry) RecordingStillTarget(roomID, targetID string) bool {
 
 // RecordingBlocksLeave 报告 userID 的显式离开是否必须拒绝。只有现任 Host、
 // 且仅当录制进行中才成立。断线不走这个判断：Member 已经不在了，leave 照样
-// 移除他并把 Host 交给下一位。别人身上的录制继续跑，由新 Host 决定停不停。
+// 移除他、停掉进行中的录制，再把 Host 交给下一位。录制不跟着走。
 // RecordingBlocksLeave reports whether an explicit leave from userID must be
 // refused. That is only the current Host, and only while a recording is active.
 // A dropped socket does not consult this. The Member is already gone, so leave
-// still removes them and passes Host to the next Member. The recording of
-// someone else keeps running, and that next Host is the one who can stop it.
+// still removes them, stops the recording in progress, and passes Host to the
+// next Member. The recording does not go with it.
 func (reg *Registry) RecordingBlocksLeave(roomID, userID string) bool {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
@@ -551,19 +550,21 @@ func (r *Room) joinLocked(userID string) (int, error) {
 
 // removeMemberLocked 把 userID 从成员表和 join 顺序里都删掉。若他原是
 // Host，Host 移交给 joinOrder 里仍在的下一位。空房没有 Host。这里不看
-// Seat 号：复用出来的更小 Seat 属于后入会的人，他不能插队。同时报告该
-// Member 是否正是录制目标：是的话槽位就地清空，调用方据此去 stopRecord
-// 那条上行流（Uplink）。
+// Seat 号：复用出来的更小 Seat 属于后入会的人，他不能插队。离开者是被录的
+// 人，或是正在录制的 Host 时，槽位就地清空，并返回要 stopRecord 的 user id。
+// 预览只在 Host 还在时交给他。
 // removeMemberLocked drops userID from membership and from the join order.
 // If they were Host, Host passes to the next user_id still in joinOrder.
 // An empty Room has no Host. Seat numbers are not consulted: a reused lower
 // Seat belongs to whoever joined later, and that person does not jump the queue.
-// It also reports whether that Member was the recording target. The slot is
-// cleared when they were, so the caller can stopRecord that uplink.
-func (r *Room) removeMemberLocked(userID string) (wasRecordingTarget bool) {
-	if r.recordingUserID != "" && r.recordingUserID == userID {
+// When the leaver is the recorded Member, or the Host of an active recording,
+// the slot is cleared and the returned user id is the one to stopRecord.
+// The preview is delivered only while the Host is still here.
+func (r *Room) removeMemberLocked(userID string) (stopRecordUserID string, deliverPreview bool) {
+	if r.recordingUserID != "" && (r.hostUserID == userID || r.recordingUserID == userID) {
+		stopRecordUserID = r.recordingUserID
 		r.recordingUserID = ""
-		wasRecordingTarget = true
+		deliverPreview = r.hostUserID != userID
 	}
 	delete(r.members, userID)
 	kept := make([]string, 0, len(r.joinOrder))
@@ -576,16 +577,16 @@ func (r *Room) removeMemberLocked(userID string) (wasRecordingTarget bool) {
 	if len(r.members) == 0 {
 		r.hostUserID = ""
 		r.recordingUserID = ""
-		return wasRecordingTarget
+		return stopRecordUserID, deliverPreview
 	}
 	if _, still := r.members[r.hostUserID]; !still {
 		if len(r.joinOrder) == 0 {
 			r.hostUserID = ""
-			return wasRecordingTarget
+			return stopRecordUserID, deliverPreview
 		}
 		r.hostUserID = r.joinOrder[0]
 	}
-	return wasRecordingTarget
+	return stopRecordUserID, deliverPreview
 }
 
 // lowestFreeSeatLocked 挑最低的空闲 Seat，让离开者释放的 Seat 先于任何更大
@@ -826,7 +827,7 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 		// Same departure rules as Leave: a rolled-back Host passes to the
 		// next Member still in join order, and the last Member clears Host
 		// by destroying the Room.
-		r.removeMemberLocked(userID)
+		_, _ = r.removeMemberLocked(userID)
 		if len(r.members) == 0 {
 			delete(reg.rooms, roomID)
 			return nil

@@ -231,15 +231,34 @@
     joinTokenEye.setAttribute('aria-label', reveal ? '隐藏口令' : '显示口令');
   });
 
-  /* ?room=&token= 预填房间和口令，用户名留空。没有这两个参数时不动表单。 */
-  /* ?room=&token= prefills room and password and leaves the username empty.
-     Without those params the form is left alone. */
+  /* 三位小写字母、连字符、四位数字，例如 kqm-4821。这就是入会用的 userId。 */
+  /* Three lowercase letters, a hyphen, and four digits, for example kqm-4821.
+     This string is the userId used to join. */
+  function randomInviteUserID() {
+    var bytes = new Uint8Array(5);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    var letters = '';
+    for (var j = 0; j < 3; j++) letters += String.fromCharCode(97 + (bytes[j] % 26));
+    var n = ((bytes[3] << 8) | bytes[4]) % 10000;
+    var digits = String(n);
+    while (digits.length < 4) digits = '0' + digits;
+    return letters + '-' + digits;
+  }
+
+  /* ?room=&token= 预填房间和口令，用户名称填一条随机 userId，可以改。没有这两个参数时不动表单。页面不自动入会。 */
+  /* ?room=&token= prefills room and password and a random userId, which can
+     be edited. Without those params the form is left alone. The page does
+     not join by itself. */
   function prefillJoinFromQuery() {
     var params = new URLSearchParams(window.location.search);
     if (!params.has('room') && !params.has('token')) return;
     if (params.has('room')) joinRoom.value = params.get('room') || '';
     if (params.has('token')) joinToken.value = params.get('token') || '';
-    joinUser.value = '';
+    joinUser.value = randomInviteUserID();
     revalidate();
   }
   prefillJoinFromQuery();
@@ -3279,12 +3298,12 @@
     return null;
   }
 
-  /* 红点加「录制中」，贴在被录的那个人的窗格左上角。全场只有这一枚。 */
-  /* A red dot plus 「录制中」, on the recorded person's tile, top left.
-     The whole room has only this one. */
+  /* 红点加「录制中」，只画在当前 Host 的页面上，贴在被录的那个人的窗格左上角。 */
+  /* A red dot plus 「录制中」, drawn only on the current Host's page, on the
+     recorded person's tile, top left. */
   function paintRecordingMark() {
     document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
-    if (!session || !session.recordingUserID) return;
+    if (!session || !session.recordingUserID || !isSessionHost()) return;
     var tile = tileElementForUser(session.recordingUserID);
     if (!tile) return;
     var mark = document.createElement('span');
@@ -3302,11 +3321,11 @@
   }
 
   /* 有一路进行时，别的录制按钮禁用，转让按钮变灰但仍可点。停录后一起恢复。
-     非 Host 的轨保持隐藏。录制标记画在被录的那个人的窗格左上角，文案是「录制中」。 */
+     非 Host 的轨保持隐藏。录制标记只出现在 Host 的页面上，文案是「录制中」。 */
   /* While one recording is active, the other record buttons disable and the
      transfer buttons go grey but stay clickable. Stopping restores them
-     together. A non-Host's rail stays hidden. The recording mark is drawn on
-     the recorded person's tile, top left, and reads 「录制中」. */
+     together. A non-Host's rail stays hidden. The recording mark appears only
+     on the Host's page, and reads 「录制中」. */
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
@@ -5562,12 +5581,12 @@
   });
 
   /* 页面被关掉时主动 leave，让服务端立刻释放座位，而不是等读超时。
-     Host 正在录别人时不发这条：按钮路径会被拒绝，真正的离开是套接字断开，
-     Host 传给下一位，下一位还能停止这路录制。 */
+     Host 正在录别人时不发这条：按钮路径会被拒绝。套接字断开后信令自己停录，
+     不把录制交给下一位。 */
   /* Leaving on unload releases the Seat immediately instead of waiting for the
      read timeout. A Host who is recording someone else does not send it: the
-     button path would be refused. The socket drop is the departure, Host
-     passes on, and the next Host can still stop that recording. */
+     button path would be refused. After the socket drops, signaling stops the
+     recording itself and does not hand it to the next Host. */
   window.addEventListener('pagehide', function () {
     if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN || !session.joined) return;
     if (session.recordingUserID && isSessionHost()) return;

@@ -190,7 +190,9 @@ func TestRecordStartStopUsesTargetTuple(t *testing.T) {
 
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	// 被录的人不是 Host，他的快照不带 recording_user_id。
+	// The recorded Member is not the Host, so their snapshot omits recording_user_id.
+	expectRecording(t, bob, "alice", "")
 	starts := recordCalls(fake, recordPathStart)
 	if len(starts) != 1 {
 		t.Fatalf("startRecord calls = %d, want 1: %+v", len(starts), fake.Requests())
@@ -326,7 +328,7 @@ func TestRecordGatesReject(t *testing.T) {
 		fake, _, alice, bob := readyToRecord(t)
 		writeRecord(t, alice, methodRecordStart, "tx-first", "bob")
 		expectRecording(t, alice, "alice", "bob")
-		expectRecording(t, bob, "alice", "bob")
+		expectRecording(t, bob, "alice", "")
 		fake.ResetRequests()
 		expectRecordError(t, alice, "tx-second", methodRecordStart, "alice", codeRecordingBusy)
 		if n := len(recordCalls(fake, recordPathStart)); n != 0 {
@@ -338,7 +340,7 @@ func TestRecordGatesReject(t *testing.T) {
 		fake, _, alice, bob := readyToRecord(t)
 		writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 		expectRecording(t, alice, "alice", "bob")
-		expectRecording(t, bob, "alice", "bob")
+		expectRecording(t, bob, "alice", "")
 		fake.ResetRequests()
 		expectRecordError(t, bob, "tx-bob-stop", methodRecordStop, "bob", protocol.ErrCodeNotHost)
 		if n := len(recordCalls(fake, recordPathStop)); n != 0 {
@@ -393,7 +395,7 @@ func TestHostLeaveRefusedWhileRecording(t *testing.T) {
 	fake, _, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	expectRecording(t, bob, "alice", "")
 
 	writeMsg(t, alice, map[string]any{"method": protocol.MethodLeave, "transaction_id": "tx-leave"})
 	em := readError(t, alice)
@@ -445,7 +447,7 @@ func TestTransferHostRefusedWhileRecording(t *testing.T) {
 	fake, _, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	expectRecording(t, bob, "alice", "")
 
 	fake.ResetRequests()
 	em := readTransferError(t, alice, "tx-transfer", "bob")
@@ -486,7 +488,7 @@ func TestTargetLeaveStopsRecording(t *testing.T) {
 	fake, _, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	expectRecording(t, bob, "alice", "")
 
 	fake.ResetRequests()
 	leaveAndSync(t, bob)
@@ -623,7 +625,7 @@ func TestStopPreviewURLHasNoSecret(t *testing.T) {
 	fake, ts, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	expectRecording(t, bob, "alice", "")
 
 	fake.ResetRequests()
 	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
@@ -740,46 +742,33 @@ func TestStopPreviewURLHasNoSecret(t *testing.T) {
 	}
 }
 
-// Host 正录着别人时 socket 断掉：座位释放、Host 移交下去，录制继续跑，下一
-// 位 Host 能停它。显式离开仍被拒；那条路走的是
+// Host 正录着别人时 socket 断掉：座位释放、Host 移交下去，信令把这路录制停掉。
+// 下一位的快照里录制槽是空的，也没有预览。显式离开仍被拒；那条路走的是
 // TestHostLeaveRefusedWhileRecording。
 // Closing the Host's socket while they are recording someone else frees the
-// Seat and passes Host on. The recording keeps running, and the next Host can
-// stop it. An explicit leave is still refused; that path is
-// TestHostLeaveRefusedWhileRecording.
-func TestHostSocketDropWhileRecordingLeavesNextHostAStop(t *testing.T) {
+// Seat and passes Host on. Signaling stops that recording. The next Host's
+// snapshot has an empty recording slot and no preview. An explicit leave is
+// still refused; that path is TestHostLeaveRefusedWhileRecording.
+func TestHostSocketDropWhileRecordingStopsIt(t *testing.T) {
 	fake, _, alice, bob := readyToRecord(t)
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	expectRecording(t, bob, "alice", "")
 
 	fake.ResetRequests()
 	alice.Close()
 
 	raw := nextFrame(t, bob)
 	requireHost(t, raw, "bob")
-	if got := recordingID(t, raw); got != "bob" {
-		t.Fatalf("recording_user_id = %q after the Host socket dropped, want bob", got)
+	if got := recordingID(t, raw); got != "" {
+		t.Fatalf("recording_user_id = %q after the Host socket dropped, want empty", got)
 	}
-	if n := len(recordCalls(fake, recordPathStop)); n != 0 {
-		t.Fatalf("socket drop called stopRecord %d times", n)
+	if strings.Contains(string(raw), "record_file") || strings.Contains(string(raw), "/record/") {
+		t.Fatalf("next Host received a preview: %s", raw)
 	}
-
-	fake.ResetRequests()
-	writeRecord(t, bob, methodRecordStop, "tx-stop", "bob")
-	stopped := nextFrame(t, bob)
-	requireHost(t, stopped, "bob")
-	if got := recordingID(t, stopped); got != "" {
-		t.Fatalf("recording_user_id = %q after the next Host stopped, want empty", got)
-	}
-	user, previewURL, _ := hostPreview(t, stopped)
-	if user != "bob" {
-		t.Fatalf("preview user = %q, want bob", user)
-	}
-	assertSafeBrowserURL(t, previewURL)
 	stops := recordCalls(fake, recordPathStop)
 	if len(stops) != 1 {
-		t.Fatalf("next Host stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
+		t.Fatalf("socket drop stopRecord calls = %d, want 1: %+v", len(stops), fake.Requests())
 	}
 	assertMediaTuple(t, stops[0], recordPathStop, "bob")
 }
@@ -795,7 +784,7 @@ func recordPreviewURL(t *testing.T, alice, bob *websocket.Conn) (previewURL, tok
 	t.Helper()
 	writeRecord(t, alice, methodRecordStart, "tx-start", "bob")
 	expectRecording(t, alice, "alice", "bob")
-	expectRecording(t, bob, "alice", "bob")
+	expectRecording(t, bob, "alice", "")
 	writeRecord(t, alice, methodRecordStop, "tx-stop", "bob")
 	aliceRaw := nextFrame(t, alice)
 	requireHost(t, aliceRaw, "alice")

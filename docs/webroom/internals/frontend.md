@@ -22,7 +22,7 @@
 
 先看到的是 `#join-screen`。房间名和用户名必须匹配 `/^[A-Za-z0-9_-]+$/`。口令必须匹配 `/^[A-Za-z0-9]+$/`，长度 4 到 32。三项都过，`#join-submit` 才可点。`www/webroom/js/client.js:34`
 
-地址栏只读 `room` 和 `token`，用来预填表单。页面不会因此自动入会。
+地址栏只读 `room` 和 `token`，用来预填房间和口令。有这两个参数时，「用户名称」填入形如 `kqm-4821` 的随机 `userId`（三位小写字母、`-`、四位数字），可以改。页面不会因此自动入会。
 
 连接地址是 `ws://<location.host>/ws`，HTTPS 页面用 `wss://`。路径上没有查询串。`www/webroom/js/client.js:4178`
 
@@ -42,7 +42,7 @@
 
 `join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webroom/js/client.js:4446`
 
-邀请链接是当前页去掉原有查询串之后，只带 `room` 和 `token`。
+邀请链接是当前页去掉原有查询串之后，只带 `room` 和 `token`。打开后「用户名称」是一条随机 `userId`，可以改，不自动入会。
 
 ## 一次协商定到散会
 
@@ -67,7 +67,7 @@
 `seat_update` 是除你以外的整房快照，不是增量。处理时做三件事。
 
 - `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
-- `recording_user_id` 缺省表示没在录。
+- `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。非 Host 的帧没有这个字段。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
 Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webroom/js/client.js:3344`
@@ -154,7 +154,7 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id`。已经有一路录制时，其他录制按钮禁用，点击不会改目标。非 Host 的轨保持 `hidden`。`www/webroom/js/client.js:2960`
 
-录制进行中，被录成员的窗格左上角显示红点和「录制中」。顶栏「文字」关掉后只留红点。录制按钮的悬停是「录制」。Host 在录制中点转让：按钮变灰但仍可点，提示「结束录制后才允许转主持」，不发 `transfer_host`。停录后按钮恢复。会中提示永远只有最新一条，浮在窗格正上方，不压缩画面。
+录制进行中，只有 Host 的页面在被录成员的窗格左上角显示红点和「录制中」。被录的人和其他成员的页面不画这枚标识。顶栏「文字」关掉后，Host 的页面只留红点。录制按钮的悬停是「录制」。Host 在录制中点转让：按钮变灰但仍可点，提示「结束录制后才允许转主持」，不发 `transfer_host`。停录后按钮恢复。会中提示永远只有最新一条，浮在窗格正上方，不压缩画面。
 
 自己的窗格左下角：麦关是黄胶囊「已静音」，摄像头关是同一格式的「摄像头关」，两个都关时并排，静音在前。别人的窗格不画这两枚。「文字」关掉后只留划掉的麦克风和划掉的摄像头。
 
@@ -162,7 +162,7 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 `safeRecordURL` 只接受以 `/record/` 开头的字符串。含有 `?`、`#`、`\`、`..`、`secret`、`file_path` 或 `downloadRoot` 的地址被丢掉，视频和下载链接都不会装上。下载文件名优先用 `file.name`。名字里有斜杠或 `secret` 时，下载名用 `uplink.mp4`。`www/webroom/js/client.js:3017`
 
-Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开」，并且不发 `leave`。`pagehide` 同样不发 `leave`，让套接字断开后下一位 Host 还能停止录制。服务器若回 `LEAVE_BLOCKED`，文案相同。
+Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开」，并且不发 `leave`。`pagehide` 同样不发 `leave`。套接字断开后信令停止这路录制，不交给下一位 Host，也不把预览交给下一位。服务器若回 `LEAVE_BLOCKED`，文案相同。
 
 相关拒绝文案也在 `rejectText` 里。`NOT_HOST` 且原因含 `record` 时是「只有 Host 可以录制」。`RECORDING_BUSY` 是「房间里已有一路录制」。`RECORDING_GATE` 是「对方尚未就绪」。`RECORDING_DISABLED` 是「录制功能未开启」。`ZLM_ERROR` 是「视频服务出错，请稍后重试」。`SERVER_RESTARTED` 是「视频服务已重启，请重新入会」。`BAD_LAYOUT` 与 `BAD_DIRECTION` 是「连接参数不正确」。
 

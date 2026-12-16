@@ -98,6 +98,10 @@ _Avoid_: 参会者对象, peer
 The single **Member** an occupied **Room** holds responsible for recording and for **Host-muted**. The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
 _Avoid_: 主持人, moderator, owner
 
+**Recording**
+The **Host**'s capture of one **Member**'s **Uplink**. Only the **Host** is told it is happening. It ends when the **Host** stops it, when the recorded **Member** leaves, or when the **Host** leaves; it does not pass to the next **Host**.
+_Avoid_: 录制标识, 混流
+
 **Host-muted**
 A collaborative silence of a **Member**'s microphone, camera, or both, asked for by the **Host**, which that Member may lift. The **Uplink** carries a silent audio track and/or black video frames; remote **Tile**s show the avatar placeholder rather than those black frames.
 _Avoid_: 关掉, 禁用, force-mute, 强制禁麦
