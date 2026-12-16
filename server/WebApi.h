@@ -383,4 +383,26 @@ private:
 };
 #endif
 
+namespace mediakit {
+
+// 调试日志里一段正文的上限。9 座会议室的 SDP 大约 62KB，128KiB 装得下。
+// 再大的正文只记总字节数，避免整文件进日志。
+// Cap for one body in the debug log. A 9-seat room SDP is about 62KB, so
+// 128KiB holds it. A larger body is logged as its byte count only, so the
+// file itself stays out of the log.
+constexpr size_t kApiDebugBodyLimit = 128 * 1024;
+
+inline std::string apiDebugTruncatedNote(size_t bytes) {
+    return "# truncated, total " + std::to_string(bytes) + " bytes";
+}
+
+inline std::string apiDebugBody(const std::string &body) {
+    if (body.size() <= kApiDebugBodyLimit) {
+        return body;
+    }
+    return apiDebugTruncatedNote(body.size());
+}
+
+} // namespace mediakit
+
 #endif //ZLMEDIAKIT_WEBAPI_H

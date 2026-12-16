@@ -106,19 +106,6 @@ mINI to_native(const py::dict &opt) {
     return ret;
 }
 
-// 调试日志里请求体和应答体的上限。一份会议室 SDP 大约几十 KB，128KiB 装得下。
-// 再大的正文只记长度。
-// Cap for a request or response body in the debug log. A room SDP is a few
-// dozen KB, so 128KiB holds it. A larger body is logged by length only.
-static constexpr size_t kApiDebugBodyLimit = 128 * 1024;
-
-static std::string apiDebugBody(const std::string &body) {
-    if (body.size() <= kApiDebugBodyLimit) {
-        return body;
-    }
-    return "# truncated, total " + std::to_string(body.size()) + " bytes";
-}
-
 void python_api_debug(const Parser &parser, const std::string &body) {
     GET_CONFIG(bool, api_debug, API::kApiDebug);
     if (!api_debug) {
@@ -139,7 +126,7 @@ void python_api_debug(const Parser &parser, const std::string &body) {
     if (size > 0 && static_cast<size_t>(size) <= kApiDebugBodyLimit) {
         log << "# response:\r\n" << body << "\r\n";
     } else if (size > static_cast<ssize_t>(kApiDebugBodyLimit)) {
-        log << "# response truncated, total " << size << " bytes\r\n";
+        log << apiDebugTruncatedNote(static_cast<size_t>(size)) << "\r\n";
     } else {
         log << "# response size:" << size << "\r\n";
     }

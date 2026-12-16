@@ -22,8 +22,8 @@
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|
 | `webrtc/WebRtcTransport.cpp` / `.h` | 注册 `room`→`room_plugin`；`_ssrc_to_track_send` 在 protected；BYE 与上游一致 | 入会专用鉴权；子类 mid 查找；回基线 BYE | ADR-0001、ADR-0010 |
-| `server/WebApi.cpp` | `type=room` 回 token；`/webRoomBinding`（`CHECK_SECRET`）、`/webRoomInfo`（`id` + per-transport token，不认 secret）；`apiDebug` 的请求体和应答体全文上限 128KiB，超出只记总字节数 | 入会可删、座位声明；info 面向持 token 的成员自查与测试；满员会议室 SDP 不再在 4KB 处被截断 | ADR-0010、ADR-0003 |
-| `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastRoomJoinAuth` / `on_room_join`；`python_api_debug` 的正文上限同样是 128KiB | 入会闸门；Python 调试日志与 C++ 一样能放下整份 SDP | ADR-0010 |
+| `server/WebApi.h` / `.cpp` | `type=room` 回 token；`/webRoomBinding`（`CHECK_SECRET`）、`/webRoomInfo`（`id` + per-transport token，不认 secret）；`apiDebug` 正文上限 128KiB 只定义在 `WebApi.h`，超出只记总字节数 | 入会可删、座位声明；info 面向持 token 的成员自查与测试；满员会议室 SDP 不再在 4KB 处被截断，上限不会在两处各写一份 | ADR-0010、ADR-0003 |
+| `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastRoomJoinAuth` / `on_room_join`；`python_api_debug` 使用 `WebApi.h` 里的同一上限 | 入会闸门；Python 调试日志与 C++ 一样能放下整份 SDP | ADR-0010 |
 | `conf/config.ini` | `maxReqSize=131072`；`on_room_join` 留空；`datachannel_echo` 段与基线一致 | 满员 offer；入会鉴权默认关闭 | ADR-0010 |
 | `tests/CMakeLists.txt` | 挂入 `test_webroom` | 编译 webroom 单测 | ADR-0003 |
 
