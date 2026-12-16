@@ -43,7 +43,11 @@ Maintains a fixed seq/timestamp offset per send-side `MediaTrack` so that swappi
 A ring batch (one `PacketCache` flush) that carries packets of both track types. `FlushPolicy` compares each arriving packet's timestamp against *its own type's* last stamp, and the triggering packet joins the *next* batch (`src/Common/MediaSource.cpp`), so batches are normally single-type runs; a mixed batch occurs only when one type's packet interrupts a same-timestamp multi-fragment run of the other, and it always alternates with pure batches.
 
 **WebRtcTransportImp**
-The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send), and `WebRtcTalk`. Owns the SDP pair, the SRTP sessions, and the per-`mid` lookup tables. New transport types are added by subclassing this and registering via `WebRtcPluginManager`.
+The shared implementation base for `WebRtcPusher` (recv), `WebRtcPlayer` (send), `WebRtcTalk`, and `WebRtcRoomPeer`. Owns the SDP pair, the SRTP sessions, and the per-`mid` lookup tables. New transport types are added by subclassing this and registering via `WebRtcPluginManager`.
+
+**WebRtcRoomPeer**
+The media-plane peer connection of one **Member**: one **Uplink** plus that connection's **Seat** table. It is not a **Member**, and it is not a **Room**.
+_Avoid_: SFU, WebRtcSfuTransport, calling a Member a Peer
 
 **WebRtcPluginManager**
 The registry mapping a `type` query parameter (e.g. `play`, `push`) to a transport factory. Registration is additive: a new type can be added without touching existing transport code.
@@ -93,6 +97,10 @@ _Avoid_: 参会者对象, peer
 **Host**
 The single **Member** an occupied **Room** holds responsible for recording and for **Host-muted**. The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
 _Avoid_: 主持人, moderator, owner
+
+**Recording**
+The **Host**'s capture of one **Member**'s **Uplink**. Only the **Host** is told it is happening. It ends when the **Host** stops it, when the recorded **Member** leaves, or when the **Host** leaves; it does not pass to the next **Host**.
+_Avoid_: 录制标识, 混流
 
 **Host-muted**
 A collaborative silence of a **Member**'s microphone, camera, or both, asked for by the **Host**, which that Member may lift. The **Uplink** carries a silent audio track and/or black video frames; remote **Tile**s show the avatar placeholder rather than those black frames.

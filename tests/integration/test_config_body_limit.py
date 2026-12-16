@@ -135,7 +135,7 @@ def check_conference_hooks_are_present_and_empty():
     a non-conference enable=1 POST to that port and stall on retry.
     """
     values = hook_section(CONFIG.read_text(encoding="utf-8"))
-    for key in ("on_sfu_join", "on_stream_changed", "on_server_started"):
+    for key in ("on_room_join", "on_stream_changed", "on_server_started"):
         assert key in values, (
             "[hook] %s must be present in conf/config.ini. Conference deploys set it from "
             "the deployment guide. Values: %r" % (key, values))

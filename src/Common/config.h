@@ -108,10 +108,10 @@ using AuthInvoker = std::function<void(const std::string &err)>;
 extern const std::string kBroadcastMediaPlayed;
 #define BroadcastMediaPlayedArgs const MediaInfo &args, const Broadcast::AuthInvoker &invoker, toolkit::SockInfo &sender
 
-// SFU入会鉴权事件广播，通过该事件控制入会鉴权
-// Broadcast for SFU join authentication. Control join authentication through this event.
-extern const std::string kBroadcastSfuJoinAuth;
-#define BroadcastSfuJoinAuthArgs const std::string &room_id, const std::string &user_id, toolkit::SockInfo &sender, const Broadcast::AuthInvoker &invoker
+// webroom入会鉴权事件广播，通过该事件控制入会鉴权
+// Broadcast for webroom join authentication. Control join authentication through this event.
+extern const std::string kBroadcastRoomJoinAuth;
+#define BroadcastRoomJoinAuthArgs const std::string &room_id, const std::string &user_id, toolkit::SockInfo &sender, const Broadcast::AuthInvoker &invoker
 
 // shell登录鉴权  [AUTO-TRANSLATED:26b135d4]
 // Shell login authentication

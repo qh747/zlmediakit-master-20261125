@@ -2,7 +2,7 @@
 
 基线：`upstream/master` @ `44c2b033`（与当前 `feature/develop` merge-base 相同）。
 范围：`src/`、`server/`、`webrtc/`、`conf/config.ini`、媒体面测试与 CI。
-不含：`golang/webrtc_sfu/`、`www/webrtc_sfu/`、`tests/js/`。
+不含：`golang/signaling/`、`www/webroom/`、`tests/js/`。
 
 口径：每条记「文件 / 改了什么 / 为什么 / 来源」。细节见对应 ADR（本地票不进仓，台账不链 `.scratch`）。
 
@@ -12,22 +12,22 @@
 
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|
-| `webrtc/WebRtcSfuTransport.h` / `.cpp` | SFU 会议 transport：整表座位绑定、源解析、单 reader 分发（一个座位一个 ring reader，回调按包类型分到视频和音频；批末 flush 对整批计数；按 tuple+schema 认源，同名的其它协议那份注销不拆 reader；vhost 归一化与 `MediaSource` 构造同口径，只在关闭虚拟主机或 vhost 为空时折叠；DataChannel 先解析再判对象，非对象帧才丢弃；换源日志按调用方分开记，bind 打 `source_switch`、源重新注册打 `reconcile source_switch`、拆座位不打；onShutdown 幂等，三个入口只执行一次；DTLS 完成后先 onShutdown 再 CHECK 拒绝 simulcast answer；关流把 onShutdown 排到调用栈返回之后，muxer 才能清掉各协议源指针；扩展区在加密前的私有缓冲上清成填充） | 单 transport SFU 会议 | ADR-0001、ADR-0003、ADR-0011 |
-| `tests/test_webrtc_sfu.cpp` | 媒体面 SFU 单元测 | 锁座位绑定与解析行为 | ADR-0003 |
-| `tests/integration/test_webrtc_sfu.py` 等 | SFU / DTLS / 前端 / body limit 集成测。DTLS `close_stream` 等待媒体注册时让出事件循环，demux 下纯音频上行才能喂满 `wait_track_ready_ms` 并注册；DTLS 套件覆盖 simulcast offer 在握手后被拒绝且进程存活；浏览器套件覆盖 error 帧两处境处置（协商完成前一律回入会屏并重试，含未入会那一帧；协商完成后会中失败 toast）、麦克风切换失败停掉新取的流并弹兜底提示、{480,1080} 能力栈的初始档位（缺默认档时落兜底档 480）、聊天入口随数据通道状态门控（未开禁用、开即恢复、关后复禁）、聊天消息里的 http/https URL 渲染为可点链接（点击复制并 toast，javascript: 等其他 scheme 不切不点）、录制进行中 Host 的转让入口变灰仍可点，点击给出「结束录制后才允许转主持」且不发帧，停录后恢复（服务端 TRANSFER_BLOCKED 互斥的浏览器面）、每个栈开测前等过媒体面 on_server_started 钩子的启动重试（重试落在用例中途会清房断线，基线复现）、收到 join_accept 之后断线（含取流尚未结束）回入会屏且断线原因不被随后的协商拒绝盖掉；取流挂起期间断线再入会，旧取流兑现不得改写新会话或发出 offer，且第二次取流还挂着时聊天入口已禁用；套接字打开后若 10 秒内没有 join_accept，入会表单写「连接信令服务超时」且加入按钮可再点（入站帧被丢掉、套接字保持打开）；切档失败且回滚成功时提示保留原分辨率，回滚再失败时提示摄像头已关闭且摄像头关掉 | 闸门与浏览器套件；demux 套件不再被阻塞轮询卡死；锁住上行多层 rid 拒收；锁住协商完成前任何 error 都自动回入会屏（未入会那一路不再只写状态行留下灰按钮）；锁住切换失败时新取的设备被停掉不泄漏；锁住缺默认档时初始档位落 480；锁住通道未开时聊天入口不再只靠发送瞬间的 toast 兜底；锁住 URL 点击复制到剪贴板、其余 scheme 仍是纯文本；锁住录制态把转让入口变灰可点、点击只本地拒绝，停录后恢复；锁住参会者名单把 Host 放在第一行、其余人先后不变；锁住只听入会的提示在窗格上方、两路设备按钮都藏起；启动重试落在空房间表，用例不再被启动竞态打断；锁住收到 join_accept 之后断线回入会屏，且断线原因不被随后的协商拒绝盖掉；锁住取流挂起期间断线再入会不会被旧取流改写；锁住打开后干等 join_accept 也会在 10 秒后超时，加入按钮可再点；锁住切档回滚成功时保留「已保留原分辨率」，回滚失败时摄像头关掉并写明已关闭 | ADR-0001 |
+| `webrtc/WebRtcRoomPeer.h` / `.cpp` | webroom 会议 transport：整表座位绑定、源解析、单 reader 分发（一个座位一个 ring reader，回调按包类型分到视频和音频；批末 flush 对整批计数；按 tuple+schema 认源，同名的其它协议那份注销不拆 reader；vhost 归一化与 `MediaSource` 构造同口径，只在关闭虚拟主机或 vhost 为空时折叠；DataChannel 先解析再判对象，非对象帧才丢弃；换源日志按调用方分开记，bind 打 `source_switch`、源重新注册打 `reconcile source_switch`、拆座位不打；onShutdown 幂等，三个入口只执行一次；DTLS 完成后先 onShutdown 再 CHECK 拒绝 simulcast answer；关流把 onShutdown 排到调用栈返回之后，muxer 才能清掉各协议源指针；扩展区在加密前的私有缓冲上清成填充） | 单 transport webroom 会议 | ADR-0001、ADR-0003、ADR-0011 |
+| `tests/test_webroom.cpp` | 媒体面 webroom 单元测 | 锁座位绑定与解析行为 | ADR-0003 |
+| `tests/integration/test_webroom.py` 等 | webroom / DTLS / 前端 / body limit 集成测。录制标记只在 Host 页面出现；邀请链接打开后预填随机 userId。DTLS `close_stream` 等待媒体注册时让出事件循环，demux 下纯音频上行才能喂满 `wait_track_ready_ms` 并注册；DTLS 套件覆盖 simulcast offer 在握手后被拒绝且进程存活；浏览器套件覆盖 error 帧两处境处置（协商完成前一律回入会屏并重试，含未入会那一帧；协商完成后会中失败 toast）、麦克风切换失败停掉新取的流并弹兜底提示、{480,1080} 能力栈的初始档位（缺默认档时落兜底档 480）、聊天入口随数据通道状态门控（未开禁用、开即恢复、关后复禁）、聊天消息里的 http/https URL 渲染为可点链接（点击复制并 toast，javascript: 等其他 scheme 不切不点）、录制进行中 Host 的转让入口变灰仍可点，点击给出「结束录制后才允许转主持」且不发帧，停录后恢复（服务端 TRANSFER_BLOCKED 互斥的浏览器面）、每个栈开测前等过媒体面 on_server_started 钩子的启动重试（重试落在用例中途会清房断线，基线复现）、收到 join_accept 之后断线（含取流尚未结束）回入会屏且断线原因不被随后的协商拒绝盖掉；取流挂起期间断线再入会，旧取流兑现不得改写新会话或发出 offer，且第二次取流还挂着时聊天入口已禁用；套接字打开后若 10 秒内没有 join_accept，入会表单写「连接信令服务超时」且加入按钮可再点（入站帧被丢掉、套接字保持打开）；切档失败且回滚成功时提示保留原分辨率，回滚再失败时提示摄像头已关闭且摄像头关掉 | 闸门与浏览器套件；demux 套件不再被阻塞轮询卡死；锁住上行多层 rid 拒收；锁住协商完成前任何 error 都自动回入会屏（未入会那一路不再只写状态行留下灰按钮）；锁住切换失败时新取的设备被停掉不泄漏；锁住缺默认档时初始档位落 480；锁住通道未开时聊天入口不再只靠发送瞬间的 toast 兜底；锁住 URL 点击复制到剪贴板、其余 scheme 仍是纯文本；锁住录制态把转让入口变灰可点、点击只本地拒绝，停录后恢复；锁住参会者名单把 Host 放在第一行、其余人先后不变；锁住只听入会的提示在窗格上方、两路设备按钮都藏起；启动重试落在空房间表，用例不再被启动竞态打断；锁住收到 join_accept 之后断线回入会屏，且断线原因不被随后的协商拒绝盖掉；锁住取流挂起期间断线再入会不会被旧取流改写；锁住打开后干等 join_accept 也会在 10 秒后超时，加入按钮可再点；锁住切档回滚成功时保留「已保留原分辨率」，回滚失败时摄像头关掉并写明已关闭 | ADR-0001 |
 | `tests/integration/requirements.txt` | 集成测依赖 | 同上 | — |
 
 ### 修改（基线文件上的叠加）
 
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|
-| `webrtc/WebRtcTransport.cpp` / `.h` | 注册 `sfu`→`sfu_plugin`；`_ssrc_to_track_send` 在 protected；BYE 与上游一致 | 入会专用鉴权；子类 mid 查找；回基线 BYE | ADR-0001、ADR-0010 |
-| `server/WebApi.cpp` | `type=sfu` 回 token；`/webrtc_sfu_bind`（`CHECK_SECRET`）、`/webrtc_sfu_info`（`id` + per-transport token，不认 secret） | 入会可删、座位声明；info 面向持 token 的成员自查与测试 | ADR-0010、ADR-0003 |
-| `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastSfuJoinAuth` / `on_sfu_join` | 入会闸门 | ADR-0010 |
-| `conf/config.ini` | `maxReqSize=131072`；`on_sfu_join` 留空 | 满员 offer；入会鉴权默认关闭 | ADR-0010 |
-| `tests/CMakeLists.txt` | 挂入 `test_webrtc_sfu` | 编译 SFU 单测 | ADR-0003 |
+| `webrtc/WebRtcTransport.cpp` / `.h` | 注册 `room`→`room_plugin`；`_ssrc_to_track_send` 在 protected；BYE 与上游一致 | 入会专用鉴权；子类 mid 查找；回基线 BYE | ADR-0001、ADR-0010 |
+| `server/WebApi.h` / `.cpp` | `type=room` 回 token；`/webRoomBinding`（`CHECK_SECRET`）、`/webRoomInfo`（`id` + per-transport token，不认 secret）；`apiDebug` 正文上限 128KiB 只定义在 `WebApi.h`，超出只记总字节数 | 入会可删、座位声明；info 面向持 token 的成员自查与测试；满员会议室 SDP 不再在 4KB 处被截断，上限不会在两处各写一份 | ADR-0010、ADR-0003 |
+| `server/WebHook.cpp`、`src/Common/config.h` / `.cpp`、`server/pyinvoker.*` | `kBroadcastRoomJoinAuth` / `on_room_join`；`python_api_debug` 使用 `WebApi.h` 里的同一上限 | 入会闸门；Python 调试日志与 C++ 一样能放下整份 SDP | ADR-0010 |
+| `conf/config.ini` | `maxReqSize=131072`；`on_room_join` 留空；`datachannel_echo` 段与基线一致 | 满员 offer；入会鉴权默认关闭 | ADR-0010 |
+| `tests/CMakeLists.txt` | 挂入 `test_webroom` | 编译 webroom 单测 | ADR-0003 |
 
-### 不属于 SFU 会议主线、单独成节
+### 不属于 webroom 会议主线、单独成节
 
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|

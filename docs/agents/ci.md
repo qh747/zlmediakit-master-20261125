@@ -24,5 +24,5 @@ GitHub 设置页的 Disabled 与代码里的 `on:` 两层独立；可传播的�
 
 `style` 只在 `pull_request` 上跑。PR 是所有平台的完整门禁。
 
-SFU 的 Go 测试、Python 集成脚本、浏览器套件与文档相对链接检查都没有 CI
-workflow，只能本地执行。命令见 `docs/webrtc_sfu/guides/testing.md`。
+webroom 的 Go 测试、Python 集成脚本、浏览器套件与文档相对链接检查都没有 CI
+workflow，只能本地执行。命令见 `docs/webroom/guides/testing.md`。

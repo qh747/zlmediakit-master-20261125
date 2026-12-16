@@ -1,7 +1,7 @@
 # 房间语义归信令服务，媒体面不知道房间存在
 
 Room、Seat、Layout 三者的状态全部由一个独立的 Go **Signaling Service** 进程持有，进程内
-存在、进程内销毁。ZLMediaKit 侧不记录任何房间信息：`WebRtcSfuTransport` 只知道「这条
+存在、进程内销毁。ZLMediaKit 侧不记录任何房间信息：`WebRtcRoomPeer` 只知道「这条
 `mid` 该从哪颗 `MediaSource` 取流」，不知道自己在会议室里。两侧之间只有三条 HTTP 接口和
 五个 hook。
 ## 为什么不是「让 ZLMediaKit 也懂房间」
@@ -27,17 +27,17 @@ Room、Seat、Layout 三者的状态全部由一个独立的 Go **Signaling Serv
 
 ## Consequences
 
-- 绑定、解绑、接管都是 Go **推**给 ZLMediaKit 的整表声明（`webrtc_sfu_bind`），
+- 绑定、解绑、接管都是 Go **推**给 ZLMediaKit 的整表声明（`webRoomBinding`），
   ZLMediaKit 不回推座位变化。媒体面因此没有「座位变了要通知谁」这个概念，也就不需要
   回调机制。
 - **每个 hook 事件只能配一个 URL**（`GET_CONFIG(string, ...)` 读单值）。Go 独占
-  `on_publish`、`on_stream_changed`、`on_sfu_bind`、`on_server_started`、
+  `on_publish`、`on_stream_changed`、当时的 bind hook、`on_server_started`、
   `on_server_keepalive` 五个事件。部署时若已有服务占用其中一个，本方案不能直接叠加，
     40|  而必须由那一方转发——本期不做转发代理，这是已知的部署限制而非缺陷。
 - 状态在 Go 侧，所以**进程崩溃 = 全部会议解散**。媒体面要么被 `on_server_started`
   清空，要么带着无人认领的 transport 运行。后者在 Go 重启后由
   `on_server_keepalive` 与房间表为空共同收敛：新进程的房间表本来就是空的，旧
-  transport 会因为无人再发 `webrtc_sfu_bind` 而停在最后一次声明的源上，直到成员重连
+  transport 会因为无人再发 `webRoomBinding` 而停在最后一次声明的源上，直到成员重连
   触发 takeover 删掉它。
 - 「Go 侧崩溃后旧 transport 仍占着 `MediaSource` 的所有权」有个直接后果：同一个
   `userId` 立刻重连会拿到 `already publishing`（ADR-0003 里 `push_plugin` 的 `_owned`

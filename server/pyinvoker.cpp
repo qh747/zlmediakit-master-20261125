@@ -121,10 +121,12 @@ void python_api_debug(const Parser &parser, const std::string &body) {
     }
 
     auto &content = parser.content();
-    log << "# content:\r\n" << (content.size() > 4 * 1024 ? content.substr(0, 4 * 1024) : content) << "\r\n";
+    log << "# content:\r\n" << apiDebugBody(content) << "\r\n";
 
-    if (size > 0 && size < 4 * 1024) {
+    if (size > 0 && static_cast<size_t>(size) <= kApiDebugBodyLimit) {
         log << "# response:\r\n" << body << "\r\n";
+    } else if (size > static_cast<ssize_t>(kApiDebugBodyLimit)) {
+        log << apiDebugTruncatedNote(static_cast<size_t>(size)) << "\r\n";
     } else {
         log << "# response size:" << size << "\r\n";
     }
@@ -647,7 +649,7 @@ PythonInvoker::~PythonInvoker() {
         _on_send_rtp_stopped = py::function();
         _on_http_access = py::function();
         _on_rtp_server_timeout = py::function();
-        _on_sfu_join = py::function();
+        _on_room_join = py::function();
         _on_create_muxer = py::function();
         _module = py::module();
     }
@@ -680,7 +682,7 @@ void PythonInvoker::load(const std::string &module_name) {
         GET_FUNC(_module, on_send_rtp_stopped);
         GET_FUNC(_module, on_http_access);
         GET_FUNC(_module, on_rtp_server_timeout);
-        GET_FUNC(_module, on_sfu_join);
+        GET_FUNC(_module, on_room_join);
         GET_FUNC(_module, on_create_muxer);
 
         if (hasattr(_module, "on_start")) {
@@ -806,12 +808,12 @@ bool PythonInvoker::on_rtp_server_timeout(BroadcastRtpServerTimeoutArgs) const {
     return _on_rtp_server_timeout(local_port, to_python_ref(tuple), tcp_mode, re_use_port, ssrc).cast<bool>();
 }
 
-bool PythonInvoker::on_sfu_join(BroadcastSfuJoinAuthArgs) const {
+bool PythonInvoker::on_room_join(BroadcastRoomJoinAuthArgs) const {
     py::gil_scoped_acquire gil; // 确保在 Python 调用期间持有 GIL
-    if (!_on_sfu_join) {
+    if (!_on_room_join) {
         return false;
     }
-    return _on_sfu_join(room_id, user_id, to_python(sender), to_python(invoker)).cast<bool>();
+    return _on_room_join(room_id, user_id, to_python(sender), to_python(invoker)).cast<bool>();
 }
 
 } // namespace mediakit

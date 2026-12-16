@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /*
- * 自己这一路的质量判定单测：remote-inbound（SFU 经 RTCP RR 报回来的收包计数）→ 档位，
+ * 自己这一路的质量判定单测：remote-inbound（webroom 经 RTCP RR 报回来的收包计数）→ 档位，
  * 以及从一次统计里挑出对应报告的匹配器。
  *
  *     node tests/js/quality.test.js
  *
- * Unit tests for the self stream's quality judgement: remote-inbound (the counters the SFU
+ * Unit tests for the self stream's quality judgement: remote-inbound (the counters the webroom
  * reports back via RTCP RR) to a level, plus the matcher that picks the right report out of a
  * stats snapshot.
  *
@@ -16,7 +16,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const quality = require('../../www/webrtc_sfu/js/quality.js');
+const quality = require('../../www/webroom/js/quality.js');
 
 /* ---------------- 自己这一路的判档 ---------------- */
 

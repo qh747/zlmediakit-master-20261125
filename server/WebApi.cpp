@@ -61,7 +61,7 @@
 #include "../webrtc/WebRtcSignalingSession.h"
 #include "../webrtc/WebRtcProxyPlayer.h"
 #include "../webrtc/WebRtcProxyPlayerImp.h"
-#include "../webrtc/WebRtcSfuTransport.h"
+#include "../webrtc/WebRtcRoomPeer.h"
 #endif
 
 #if defined(ENABLE_VERSION)
@@ -333,14 +333,18 @@ static inline void addHttpListener(){
                 }
 
                 auto &content = parser.content();
-                log << "# content:\r\n" << (content.size() > 4 * 1024 ? content.substr(0, 4 * 1024) : content) << "\r\n";
+                log << "# content:\r\n" << apiDebugBody(content) << "\r\n";
 
-                if (size > 0 && size < 4 * 1024) {
+                if (size > 0 && static_cast<size_t>(size) <= kApiDebugBodyLimit) {
                     auto response = body->readData(size);
                     log << "# response:\r\n" << response->data() << "\r\n";
                     invoker(code, headerOut, response);
                 } else {
-                    log << "# response size:" << size << "\r\n";
+                    if (size > static_cast<ssize_t>(kApiDebugBodyLimit)) {
+                        log << apiDebugTruncatedNote(static_cast<size_t>(size)) << "\r\n";
+                    } else {
+                        log << "# response size:" << size << "\r\n";
+                    }
                     invoker(code, headerOut, body);
                 }
             };
@@ -2222,9 +2226,9 @@ void installWebApi() {
                 val["sdp"] = handler.getAnswerSdp(offer);
                 val["id"] = exchanger.getIdentifier();
                 val["type"] = "answer";
-                if (type == "sfu") {
+                if (type == "room") {
                     // 会议成员离开时需要 DELETE /index/api/delete_webrtc 的 id+token。
-                    // 仅 sfu 暴露 token：不改动既有 push/play 的删除防护强度。
+                    // 仅 room 暴露 token：不改动既有 push/play 的删除防护强度。
                     val["token"] = exchanger.deleteRandStr();
                 }
                 invoker(200, headerOut, val.toStyledString());
@@ -2282,28 +2286,28 @@ void installWebApi() {
         invoker(200, headerOut, "");
     });
 
-    // SFU 异步回调结果的错误判定。异步路径正常成功时回数组（座位表），只有错误才是带
+    // webroom 异步回调结果的错误判定。异步路径正常成功时回数组（座位表），只有错误才是带
     // code 的对象；据此把 code/msg 原样透传给调用方，不塞进 seats 回假成功。
-    // Error predicate for the SFU async callbacks. A success returns an array (the seat
+    // Error predicate for the webroom async callbacks. A success returns an array (the seat
     // table); only an error is an object carrying a code. When it is one, propagate the
     // code/msg to the caller as-is instead of stuffing the error into seats and echoing
     // a fake success.
-    static auto isSfuAsyncError = [](const Json::Value &result) {
+    static auto isRoomAsyncError = [](const Json::Value &result) {
         return result.isObject() && result.isMember("code");
     };
 
     // 整表声明座位绑定。未出现在 seats 里的已绑定座位视为空置。
     // 绑定必须在 transport 线程执行（ring->attach 有线程亲和要求），故用异步接口回调。
-    // 入会已由 on_sfu_join 把关，这里换成 secret（CHECK_SECRET）。
+    // 入会已由 on_room_join 把关，这里换成 secret（CHECK_SECRET）。
     // 回显里 bound 表示声明生效、resolved 表示声明已解析到实际存在的源，二者正交，
     // 取源失败不会让整次调用报错。
     // Bind the seat table declared wholesale. Bound seats absent from seats become vacant.
     // Binding must run on the transport thread (ring->attach requires thread affinity), hence the async callback.
-    // Joining is already gated by on_sfu_join; this endpoint uses CHECK_SECRET instead of a hook.
+    // Joining is already gated by on_room_join; this endpoint uses CHECK_SECRET instead of a hook.
     // In the echo, bound reports the declaration being in effect and resolved reports it
     // having been resolved to a source that exists; they are orthogonal, and failing to
     // resolve a source never fails the call.
-    api_regist("/index/api/webrtc_sfu_bind", [](API_ARGS_JSON_ASYNC) {
+    api_regist("/index/api/webRoomBinding", [](API_ARGS_JSON_ASYNC) {
         CHECK_SECRET();
         CHECK_ARGS("id");
         // 整表声明语义下，漏传或拼错 seats 会把座位表当空表静默清空后返回成功；
@@ -2318,14 +2322,14 @@ void installWebApi() {
             throw InvalidArgsException("seats array is required");
         }
         auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
-        auto sfu = dynamic_pointer_cast<WebRtcSfuTransport>(transport);
-        if (!sfu) {
-            throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
+        auto peer = dynamic_pointer_cast<WebRtcRoomPeer>(transport);
+        if (!peer) {
+            throw ApiRetException("webrtc transport not found or not a WebRtcRoomPeer", API::NotFound);
         }
         auto val_ptr = std::make_shared<Json::Value>(val);
         auto seats = std::make_shared<Json::Value>(allArgs.args["seats"]);
-        sfu->bindSeatsAsync(*seats, [invoker, headerOut, val_ptr](Json::Value result) mutable {
-            if (isSfuAsyncError(result)) {
+        peer->bindSeatsAsync(*seats, [invoker, headerOut, val_ptr](Json::Value result) mutable {
+            if (isRoomAsyncError(result)) {
                 // 绑定过程抛出的参数错误，保留其 code/msg
                 invoker(200, headerOut, result.toStyledString());
                 return;
@@ -2343,19 +2347,19 @@ void installWebApi() {
     // keeps the bind error shape (a post-destroy poll stays JSON code != 0,
     // not HTTP 401). Compare the token only after that; a mismatch is HTTP 401.
     // The global api secret is not a substitute credential.
-    api_regist("/index/api/webrtc_sfu_info", [](API_ARGS_JSON_ASYNC) {
+    api_regist("/index/api/webRoomInfo", [](API_ARGS_JSON_ASYNC) {
         CHECK_ARGS("id", "token");
         auto transport = WebRtcTransportManager::Instance().getItem(allArgs["id"]);
-        auto sfu = dynamic_pointer_cast<WebRtcSfuTransport>(transport);
-        if (!sfu) {
-            throw ApiRetException("webrtc transport not found or not an sfu transport", API::NotFound);
+        auto peer = dynamic_pointer_cast<WebRtcRoomPeer>(transport);
+        if (!peer) {
+            throw ApiRetException("webrtc transport not found or not a WebRtcRoomPeer", API::NotFound);
         }
-        if (sfu->deleteRandStr() != allArgs["token"]) {
+        if (peer->deleteRandStr() != allArgs["token"]) {
             invoker(401, headerOut, "token incorrect");
             return;
         }
         auto val_ptr = std::make_shared<Json::Value>(val);
-        sfu->getSeatInfoListAsync([invoker, headerOut, val_ptr](Json::Value seats) mutable {
+        peer->getSeatInfoListAsync([invoker, headerOut, val_ptr](Json::Value seats) mutable {
             // 与 bind 路径同一口径：getSeatInfoListAsync 正常成功回数组，错误才是带 code
             // 的对象。transport 在异步执行期间析构时，不再把错误对象塞进 seats 回假成功，
             // 而是把 code/msg 原样透传给调用方。
@@ -2363,7 +2367,7 @@ void installWebApi() {
             // an array; only an error is an object carrying a code. When the transport is
             // destroyed while the async work is in flight, propagate the code/msg to the
             // caller instead of stuffing the error object into seats and echoing success.
-            if (isSfuAsyncError(seats)) {
+            if (isRoomAsyncError(seats)) {
                 invoker(200, headerOut, seats.toStyledString());
                 return;
             }

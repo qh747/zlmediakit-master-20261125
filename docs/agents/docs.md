@@ -1,15 +1,15 @@
-# Docs: webrtc_sfu
+# Docs: webroom
 
-`docs/webrtc_sfu/` 是 SFU 会议的长期文档。本文件规定什么改动必须更新哪些文档。
+`docs/webroom/` 是 webroom 会议的长期文档。本文件规定什么改动必须更新哪些文档。
 
 ## 触发范围
 
 - `webrtc/**`
-- `golang/webrtc_sfu/**`
-- `www/webrtc_sfu/**`
-- `server/WebApi.cpp` / `server/WebApi.h` 的 SFU 端点
-- `conf/config.ini` 的 SFU hook、`maxReqSize`
-- `tests/**` 的 SFU 测试
+- `golang/signaling/**`
+- `www/webroom/**`
+- `server/WebApi.cpp` / `server/WebApi.h` 的 webroom 端点
+- `conf/config.ini` 的 webroom hook、`maxReqSize`
+- `tests/**` 的 webroom 测试
 - 以及任何会改变上述文档所述行为的改动
 
 ## 改动类型 → 必更文档
@@ -17,7 +17,7 @@
 | 改动 | 文档 |
 | --- | --- |
 | WebSocket 方法、错误码、Layout、seat_update | `reference/signaling-protocol.md` |
-| ZLM HTTP 接口、`on_sfu_join`、`on_stream_changed`、`on_server_started` | `reference/media-plane-api.md` |
+| ZLM HTTP 接口、`on_room_join`、`on_stream_changed`、`on_server_started` | `reference/media-plane-api.md` |
 | 编译、配置项、部署拓扑、启动 | `guides/deployment.md` |
 | 用户可见行为、边界、非目标 | `overview/features.md` |
 | 组件、时序、并发、生命周期 | `overview/architecture.md` |
@@ -37,5 +37,5 @@
 ## 完成前
 
 - 相对链接全部有效。
-- 每篇 `docs/webrtc_sfu/**/*.md`（根 README 除外）都在 `README.md` 索引里。
+- 每篇 `docs/webroom/**/*.md`（根 README 除外）都在 `README.md` 索引里。
 - `python3 tools/docs/check-links.py` 通过（无 CI 门禁，本地执行）。
