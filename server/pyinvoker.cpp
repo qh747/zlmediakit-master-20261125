@@ -116,7 +116,7 @@ static std::string apiDebugBody(const std::string &body) {
     if (body.size() <= kApiDebugBodyLimit) {
         return body;
     }
-    return body.substr(0, kApiDebugBodyLimit) + "\r\n# truncated, total " + std::to_string(body.size()) + " bytes";
+    return "# truncated, total " + std::to_string(body.size()) + " bytes";
 }
 
 void python_api_debug(const Parser &parser, const std::string &body) {
