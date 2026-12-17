@@ -68,18 +68,30 @@ type LeaveEvent struct {
 
 // BuildSeatTable 把 Member 的 Layout 加 Room 的占用表变成整表绑定声明：
 // Layout 的每个下行 Seat（除 Member 自己的座位）一行，Occupant 的 user id
-// 同时作 rtp_id 与 stream，空座位给一条空声明。本服务没有途径写出错误的
+// 同时作 rtp_id 与 stream，空座位给一条空声明；末尾另加一行保留的
+// seat_id:"share"，对应 Layout 尾部的 Share Slot。本服务没有途径写出错误的
 // 流名：stream 永远是 user id。
 // BuildSeatTable turns a Member's Layout plus the Room's occupancy into the
 // whole-table bind declaration: one row per downlink Seat of the Layout (every
 // Seat but the Member's own), with the Occupant's user id as both rtp_id and
-// stream, and an empty declaration for a vacant Seat. The service has no way
-// to produce a wrong stream name: stream is always the user id.
+// stream, and an empty declaration for a vacant Seat. A reserved row with
+// seat_id "share" is appended for the Layout's tail Share Slot. The service
+// has no way to produce a wrong stream name: stream is always the user id.
 func BuildSeatTable(l layout.Layout, occupants map[int]string) []media.BindSeat {
 	rows := make(map[int]*media.BindSeat)
 	order := make([]int, 0, len(l.Mids)/2)
+	shareVideoMid := ""
+	shareAudioMid := ""
 	for _, m := range l.Mids {
 		if m.SeatID == nil {
+			if m.Kind == layout.KindShare {
+				switch m.Type {
+				case layout.TypeVideo:
+					shareVideoMid = m.Mid
+				case layout.TypeAudio:
+					shareAudioMid = m.Mid
+				}
+			}
 			continue
 		}
 		seat, err := strconv.Atoi(*m.SeatID)
@@ -105,10 +117,25 @@ func BuildSeatTable(l layout.Layout, occupants map[int]string) []media.BindSeat 
 			row.AudioMid = m.Mid
 		}
 	}
-	out := make([]media.BindSeat, 0, len(order))
+	out := make([]media.BindSeat, 0, len(order)+1)
 	for _, seat := range order {
 		out = append(out, *rows[seat])
 	}
+	// Layout 尾部有一对 Share Slot，它不属于任何 Seat 却也要占一行绑定声明，
+	// 所以这里保留 seat_id:"share" 的行；它不是 Seat，不进座位名单。没有共享
+	// 时这一行是空声明（rtp_id 与 stream 为 null），媒体面拿到一条不接源的
+	// 声明，整张表的形状保持不变。
+	// The Layout ends with a Share Slot pair that belongs to no Seat yet still
+	// needs a row in the bind declaration, so a reserved row with seat_id
+	// "share" is kept here; it is not a Seat and never enters the seat list.
+	// While no share is active the row is an empty declaration (rtp_id and
+	// stream are null), so the media plane receives a declaration that binds no
+	// source and the table shape stays fixed.
+	out = append(out, media.BindSeat{
+		SeatID:   "share",
+		VideoMid: shareVideoMid,
+		AudioMid: shareAudioMid,
+	})
 	return out
 }
 

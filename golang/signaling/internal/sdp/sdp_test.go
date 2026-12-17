@@ -43,8 +43,10 @@ func sectionsOf(text string) []testkit.Section {
 }
 
 func TestLint(t *testing.T) {
-	// 3 座房间坐 2 号座位的 Member：mids 0,1 之后是 2,3,6,7。
-	// A Member holding Seat 2 in a 3-Seat Room: mids 0,1 then 2,3,6,7.
+	// 3 座房间坐 2 号座位的 Member：Uplink 占 0,1，Seat 1 占 2,3，Seat 3 占
+	// 4,5，尾部 Share Slot 占 6,7。
+	// A Member holding Seat 2 in a 3-Seat Room: Uplink takes 0,1, Seat 1 takes
+	// 2,3, Seat 3 takes 4,5, and the tail Share Slot takes 6,7.
 	l := layout.Build(3, 2)
 	base := testkit.OfferFor(l)
 
@@ -95,6 +97,7 @@ func TestLint(t *testing.T) {
 		{name: "mid set differs (duplicated mid)", mutate: duplicateMid, wantCode: protocol.ErrCodeBadLayout},
 		{name: "uplink direction differs", mutate: setDirection("0", "recvonly"), wantCode: protocol.ErrCodeBadDirection},
 		{name: "downlink direction differs", mutate: setDirection("2", "sendonly"), wantCode: protocol.ErrCodeBadDirection},
+		{name: "share slot direction differs", mutate: setDirection("6", "sendonly"), wantCode: protocol.ErrCodeBadDirection},
 		{name: "missing direction attribute", mutate: noDirection, wantCode: protocol.ErrCodeBadDirection},
 	}
 	for _, c := range cases {
@@ -141,12 +144,12 @@ func TestLintRejectsWrongCountBeforeDirection(t *testing.T) {
 // own when the page opens a data channel, and it picks the mid and the position
 // itself. Lint must accept it without letting it collide with a Seat.
 func TestLintToleratesOneApplication(t *testing.T) {
-	// mids 0..5，自己的座位是 2。
-	// mids 0..5, own Seat 2.
+	// mids 0..7，自己的座位是 2，尾部 6,7 是 Share Slot。
+	// mids 0..7, own Seat 2, with the tail Share Slot at 6,7.
 	l := layout.Build(3, 2)
 	// Layout 最后一个 mid 的下一个。
 	// one past the Layout's last mid.
-	const freeMid = "6"
+	const freeMid = "8"
 
 	appendSection := func(kind, mid, dir string) func([]testkit.Section) []testkit.Section {
 		return func(sections []testkit.Section) []testkit.Section {
@@ -187,7 +190,7 @@ func TestLintToleratesOneApplication(t *testing.T) {
 			mutate: func(sections []testkit.Section) []testkit.Section {
 				return append(sections,
 					testkit.Section{Kind: testkit.KindApplication, Mid: freeMid, Direction: "sendrecv"},
-					testkit.Section{Kind: testkit.KindApplication, Mid: "7", Direction: "sendrecv"},
+					testkit.Section{Kind: testkit.KindApplication, Mid: "9", Direction: "sendrecv"},
 				)
 			},
 			wantCode: protocol.ErrCodeBadLayout,
@@ -200,6 +203,11 @@ func TestLintToleratesOneApplication(t *testing.T) {
 		{
 			name:     "application section steals the uplink mid",
 			mutate:   appendSection("application", "0", "sendrecv"),
+			wantCode: protocol.ErrCodeBadLayout,
+		},
+		{
+			name:     "application section steals the share slot mid",
+			mutate:   appendSection("application", "6", "sendrecv"),
 			wantCode: protocol.ErrCodeBadLayout,
 		},
 	}

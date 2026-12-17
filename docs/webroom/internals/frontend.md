@@ -52,7 +52,7 @@
 
 1. `createDataChannel('chat', { negotiated: true, id: 0 })`。这条通道必须先建，offer 里的 application m-line 才排在最前。
 2. `captureLocalMedia()` 取本地轨。
-3. 按 `accept.layout.mids` 的数组顺序 `addTransceiver`。浏览器按这个顺序分配连续 `mid`。上行 `sendonly` 带真实轨。下行用 Layout 里的 `direction`，不带轨。上行的 audio sender 和 video sender 在创建时按类型留下，后面不准再搜 transceiver 列表。
+3. 按 `accept.layout.mids` 的数组顺序 `addTransceiver`。浏览器按这个顺序分配连续 `mid`。上行 `sendonly` 带真实轨。下行用 Layout 里的 `direction`，不带轨。尾部 Share Slot 也按 `recvonly` 建两条 transceiver；它的 `seat_id` 是 `null`，不会出现在 `seat_update.seats` 里，也不会建 Tile。上行的 audio sender 和 video sender 在创建时按类型留下，后面不准再搜 transceiver 列表。
 4. `createOffer`，`setLocalDescription`，立刻发送 `{ "method": "offer", "sdp": ... }`。
 5. 收到 `answer` 后 `setRemoteDescription`，然后把 `session.negotiated` 设为 true。失败则离开会议。
 

@@ -61,7 +61,9 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 | `id` | 必填。必须是一个 `WebRtcRoomPeer`。否则 `-500`，`webrtc transport not found or not a WebRtcRoomPeer` |
 | `seats` | 必须是 JSON 数组。缺了或不是数组则 `-300`，`seats array is required`。显式 `[]` 是清空，合法 |
 
-`seats` 的每一项含 `seat_id`、`video_mid`、`audio_mid`、`rtp_id`、`stream`。`rtp_id` 为空表示该座位空置，此时 `stream` 也被清掉。这次数组里没有、但传输上还有的 `seat_id` 会被拆掉。
+`seats` 的每一项含 `seat_id`、`video_mid`、`audio_mid`、`rtp_id`、`stream`。`seat_id` 不要求是数字，只需非空且同一次请求里不重复。`rtp_id` 为空表示该座位空置，此时 `stream` 也被清掉。这次数组里没有、但传输上还有的 `seat_id` 会被拆掉。
+
+信令服务的整表另有一行保留的 `seat_id:"share"`，对应 Layout 尾部的 Share Slot。它不是 Seat，不计入人数；没有共享时这一行是空声明，`rtp_id` 与 `stream` 都是 `null`。
 
 成功是 HTTP 200，`{"code":0,"seats":[...]}`。每一项含 `seat_id`、`rtp_id`、`bound`、`resolved`、`stream`。
 
@@ -86,7 +88,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 transport 还在、token 与 `deleteRandStr()` 不一致时，HTTP 401，正文是 `token incorrect`。形状与 `delete_webrtc` 的 401 相同，不是 JSON `code`。
 
-成功时 `seats` 里除了 bind 的五个字段，还有 `video` 和 `audio`。每一侧有 `mid`。DTLS 完成且找得到发送轨时，另有 `ssrc`、`rtp_id`、`bytes`、`packets`。DTLS 之前只有 `mid`。
+成功时 `seats` 里除了 bind 的五个字段，还有 `video` 和 `audio`。每一侧有 `mid`。DTLS 完成且找得到发送轨时，另有 `ssrc`、`rtp_id`、`bytes`、`packets`。DTLS 之前只有 `mid`。整表里 bind 过的保留行 `share` 也会原样回显。
 
 ## 录制用的既有接口
 

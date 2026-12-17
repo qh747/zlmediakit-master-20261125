@@ -17,6 +17,7 @@
 - 变了的行先拆掉旧座位，再写入新的 `SeatBinding`，然后按 `(vhost, app, stream)` 查找 RTSP 源。查找失败不失败这次调用。`bound` 仍可以是 true，`resolved` 是 false。见 [ADR 0003](../../adr/0003-webroom-seat-source-resolution.md)。
 - 表里有、这次数组里没有的 `seat_id` 被拆掉。
 - `rtp_id` 为空表示空座，`stream` 一并清空。
+- `seat_id` 是任意非空字符串，不要求数字。信令服务整表里的保留行 `seat_id:"share"` 与其它行一样按字符串键处理；没有共享时 `rtp_id` 为空，按空座同样处理，两条 mid 对应 Layout 尾部的 recvonly 一对。
 
 参数不合法时在改表之前失败，整次不生效。这包括空的 `seat_id`、两条 mid 相同或对不上 answer、方向不能发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`。
 

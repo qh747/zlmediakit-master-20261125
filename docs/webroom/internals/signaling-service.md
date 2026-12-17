@@ -5,7 +5,7 @@
 | 路径 | 做什么 |
 | --- | --- |
 | `internal/protocol` | 方法名、信封、错误码。没有行为 |
-| `internal/layout` | 入会时发出的那份 m-line 清单 |
+| `internal/layout` | 入会时发出的那份 m-line 清单，含尾部 Share Slot |
 | `internal/sdp` | 解析 m-line，并在调用媒体面之前 lint |
 | `internal/room` | Room、Member、Seat、口令、Host、录制槽。不做 I/O |
 | `internal/media` | 对媒体面的 HTTP 客户端。控制面 10 秒、下载 300 秒预算，超时按失败返回 |
@@ -25,11 +25,11 @@
 `handleOffer` 再做这些事。
 
 1. 还没入会，或这条连接已经协商过，就拒绝。
-2. 在两把房间锁里做出座位表计划。新来的人排第一张。其他已经有 transport id 的 Member 按座位号跟在后面。还没有传输的人跳过。
+2. 在两把房间锁里做出座位表计划。新来的人排第一张。其他已经有 transport id 的 Member 按座位号跟在后面。还没有传输的人跳过。计划里的 Layout 尾部带 Share Slot 一对，每张整表末尾含保留的 `share` 行。
 3. `sdp.Lint`。失败则回 `error`，不调用媒体面，座位留着，可以再发一次 offer。
 4. `POST /index/api/webrtc?type=room`。`app` 是房间 id，`stream` 是 `user_id`。
 5. answer 的 m-line 条数必须和 offer 相同，application 也算。
-6. 按计划逐张 bind。`resolved=false` 不是失败。
+6. 按计划逐张 bind；没有共享时保留的 `share` 行是空声明。`resolved=false` 不是失败。
 7. 全部成功后才 `CommitTransport`，置 `negotiated`，写 `answer`，再 `publishSeatTables`。进入的人先拿到自己的表，并且不进随后那一轮广播。
 
 任一步媒体调用失败，`failJoin` 尽量删掉刚得到的传输，把新 Member 移出房间。若这是最后一人，房间删除。其余仍有传输的人按回滚后的表再 bind 一次。然后清掉这条连接的 `joined` 和 `negotiated`，让它还能再 `join`。调用者收到 `ZLM_ERROR`。

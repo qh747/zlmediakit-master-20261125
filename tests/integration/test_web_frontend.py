@@ -97,11 +97,11 @@ secret=e2e
 [http]
 port={http_port}
 sslport=0
-# 满员用例的实测值（chromium 159，沙箱无 ICE 候选）是 ~52.8KB，默认 40960 直接拒收
-# （Http body size is too huge: 52861 > 40960），九个 offer 全灭、bind/seat_update 全无。
+# 满员用例的实测值（chromium 159，沙箱无 ICE 候选）是 ~57.4KB（58778 字节），默认 40960 直接拒收
+# （Http body size is too huge），九个 offer 全灭、bind/seat_update 全无。
 # 断言本来就是按 128KB 余量设计的（offer*2 < 131072），这里把余量真正配上。
-# The full-room offer measures ~52.8KB (chromium 159, no ICE candidates in the sandbox),
-# and the default 40960 rejects it outright ("Http body size is too huge: 52861 > 40960"):
+# The full-room offer measures ~57.4KB (58778 bytes, chromium 159, no ICE candidates in the sandbox),
+# and the default 40960 rejects it outright ("Http body size is too huge"):
 # all nine offers die, no bind, no seat_update. The assert was already designed around
 # 128KB headroom (offer*2 < 131072); this is where that headroom gets configured.
 maxReqSize=131072
@@ -457,11 +457,15 @@ async def test_correct_password_enters_with_one_local_preview(page, stack):
     count = await page.evaluate("() => window.__webroomNegotiationCount")
     assert count == 1, "expected exactly 1 negotiation, got %r" % count
 
-    # The offer the browser produced must carry the Layout's mids in order plus one
-    # application m-line. The server lints this, so asserting it here names the
-    # contract at the place it is created rather than at the place it is rejected.
+    # 浏览器产出的 offer 必须按顺序带上 Layout 的所有 mid（Uplink、远端 Seat、
+    # Share Slot），再加一条 application m-line。服务端会 lint 这份 offer，所以
+    # 在这里断言的是创建处的契约，而不是被拒绝处的表现。
+    # The offer the browser produced must carry the Layout's mids in order
+    # (Uplink, remote Seat, Share Slot) plus one application m-line. The server
+    # lints this, so asserting it here names the contract at the place it is
+    # created rather than at the place it is rejected.
     info = await page.evaluate("() => window.__webroomTrackInfo")
-    assert info["offerMids"] == ["0", "1", "2", "3"], \
+    assert info["offerMids"] == ["0", "1", "2", "3", "4", "5"], \
         "unexpected Layout mids: %r" % (info["offerMids"],)
 
     # A vacant Seat must not produce a tile at all. Seat tiles are keyed by seat_id,
@@ -3587,8 +3591,12 @@ async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, sta
 async def full_room_case(media_binary, signaling_binary, headless):
     """The 9-seat full-room check, in its own Stack because it needs max_peers 9.
 
-    Nine browser contexts that all negotiate a 20-m-line offer is the one case that stresses the
-    request-body limit: a full-room offer is roughly 48KB against the 40960 default. Running it
+    九个浏览器上下文各自协商 21 条 m-line 的 offer，是唯一会压到请求体上限的
+    用例：满员 offer 约 57KB，超过默认的 40960。运行在共享 Stack 里会让所有
+    其他用例都面对九个 Seat。
+
+    Nine browser contexts that all negotiate a 21-m-line offer is the one case that stresses the
+    request-body limit: a full-room offer is roughly 57KB against the 40960 default. Running it
     in the shared Stack would give every other case nine Seats to reason about.
 
     A separate function rather than an entry in run()'s list because the Stack differs, not just
@@ -3769,9 +3777,9 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     }""")
                     print("offer bytes: %r (9 seats; %r m-lines, %r candidates gathered)"
                           % (offer["bytes"], offer["mlines"], offer["candidates"]), flush=True)
-                    assert offer["mlines"] == 2 * total + 1, \
-                        "a full room's offer must carry two m-lines per Seat plus one data " \
-                        "channel, got %r" % (offer,)
+                    assert offer["mlines"] == 2 * total + 2 + 1, \
+                        "a full room's offer must carry two m-lines per Seat, one Share Slot " \
+                        "pair, and one data channel, got %r" % (offer,)
                     # 请求体上限必须显著大于实测值。40960 的余量只剩几 KB，而真机的 ICE 候选
                     # 与更多 codec 参数会把 SDP 推高，没有余量就等于下次满员才崩。
                     # The body cap must be well above the measured size. 40960 leaves only a few

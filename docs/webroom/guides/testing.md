@@ -6,7 +6,7 @@ C++ 单测不建 DTLS，盖不住真实媒体通路。那部分在 Python 集成
 
 ## C++
 
-`tests/test_webroom.cpp` 注册为 ctest 名 `test_webroom`。它构造一份 9 人 offer，检查 m-line 数量、音频和视频条数、`sendonly` 与 `recvonly` 的条数，以及 `createAnswer` 是否按 mid 镜像并翻转方向。
+`tests/test_webroom.cpp` 注册为 ctest 名 `test_webroom`。它构造一份 9 人满员 offer（含尾部 Share Slot 一对，共 20 条音视频 m-line，即 `2 * max_peers + 2`），检查 m-line 数量、音频和视频条数、`sendonly` 与 `recvonly` 的条数，以及 `createAnswer` 是否按 mid 镜像并翻转方向。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -24,7 +24,7 @@ ctest --test-dir build --output-on-failure -R '^test_webroom$'
 go test -race -timeout 300s ./...
 ```
 
-这覆盖配置、日志、媒体面 HTTP 客户端、房间、Layout、SDP lint，以及信令事务。事务测试使用进程内的假媒体面，不需要 `MediaServer`。
+这覆盖配置、日志、媒体面 HTTP 客户端、房间、Layout、SDP lint，以及信令事务。事务测试使用进程内的假媒体面，不需要 `MediaServer`。绑定表 JSON 断言与 Layout 测试钉住保留的 `share` 空声明行和 `2 * max_peers + 2` 条 m-line。
 
 端到端测试在没有 `ZLM_webroom_BINARY` 时跳过。指到一个真实的 `MediaServer` 才会跑。
 
@@ -47,7 +47,7 @@ python3 tests/integration/test_webroom_dtls.py --server release/linux/Release/Me
 python3 tests/integration/test_config_body_limit.py
 ```
 
-`test_webroom.py` 不建 DTLS。它检查 answer 镜像、bind 和 info 的声明语义、`resolved=false` 在发布前是成功、坏 offer 不会留下无法再入会的流，以及 `on_room_join` 拒绝时不创建 `MediaSource`。
+`test_webroom.py` 不建 DTLS。它的满员 offer 含尾部 Share Slot 一对（`2 * max_peers + 2` 条 m-line）；它检查 answer 镜像、bind 和 info 的声明语义、`resolved=false` 在发布前是成功、坏 offer 不会留下无法再入会的流，以及 `on_room_join` 拒绝时不创建 `MediaSource`。
 
 `test_webroom_dtls.py` 需要 `aiortc` 和 `av`。它检查 DTLS 之后座位上的包在增加、绑定完成后 ≤2 秒客户端真的收到首个下行 RTP（服务端 info 的 packets 计数先于 flush 决策、分辨不了发送时延，断言锚在 aiortc 入站统计上）、`close_stream` 清空座位且进程还在、迟到发布者跨线程挂上、换源时出现一句 `reconcile source_switch`，`startRecord(hls)`→`stopRecord(hls)` 触发兄弟源注销后座位 `resolved` 保持 true 且包继续增长，以及上行 video 带 `a=rid`/`a=simulcast` 的 offer 在 negotiate 仍成功后于 DTLS 完成被拒绝（`webRoomInfo` 查不到该 transport、MediaServer 进程仍存活）。可选参数有 `--rtsp-direct-proxy`、`--dtls-timeout` 和 `--wait-seconds`。
 
