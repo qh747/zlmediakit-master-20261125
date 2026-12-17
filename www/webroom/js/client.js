@@ -3455,7 +3455,10 @@
     session.shareUserID = '';
     session.shareResolved = false;
     session.shareViewOwner = '';
-    if (session.pinned === 'share') session.pinned = null;
+    /* 共享结束清掉 Pinned：共享者即使刚才把某位 Member 钉在大窗，也回到无共享视图。 */
+    /* Ending a share clears Pinned: even if the sharer had pinned a Member on stage, the
+       view returns to its no-share shape. */
+    session.pinned = null;
     detachShareTileMedia();
     syncShareVisuals();
     if (session.seatsReady) renderLayout();

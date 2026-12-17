@@ -15,7 +15,7 @@
 - `delete_webrtc failed`、`rebind ... failed`。离开和回滚会继续，座位仍会放开。
 - `did not answer within` 表示媒体面在这次调用的预算内没有回包（控制面 10 秒、下载 300 秒），调用已按失败处理。
 - `seat_update` 行里带有 reason、host、recording 和当前 share 的 user_id/就绪标志。
-- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share rollback ...`、`share start ... failed` 记录收窄回滚，失败后会议不受影响。
+- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share start ... failed` 记录失败的共享开始；回滚时删除共享传输或重绑失败还记 `share rollback ...`（继续跑），会议不受影响。
 - `recording disabled` 表示媒体面没开录制。
 - `shutdown: deadline exceeded` 表示 5 秒内还有会话没删完，进程放弃剩余会话并退出等待。
 

@@ -4581,6 +4581,25 @@ async def share_case(media_binary, signaling_binary, headless):
                     assert refused["localActive"] is False and refused["owner"] == "alice-sc", refused
                     assert refused["meetingVisible"] is True and refused["count"] == 1, refused
 
+                    # 共享期间共享者把一位成员钉上大窗；停止共享仍要清掉 Pinned，回到
+                    # 三人网格，而不是留在这个人身上。
+                    # While sharing the sharer pins a Member on stage; stopping the share
+                    # still clears Pinned and returns to the three-person grid rather than
+                    # staying on that Member.
+                    alice_remote = await page_a.evaluate("""() => {
+                      const tile = document.querySelector('.tile[data-seat-id]');
+                      return tile ? tile.dataset.seatId : '';
+                    }""")
+                    assert alice_remote, "alice should have a remote member tile"
+                    assert await page_a.evaluate(
+                        "id => window.__webroomTestClickTile(id)", alice_remote) is True
+                    await page_a.wait_for_function(
+                        """id => {
+                          const v = window.__webroomTestView();
+                          return v.stageIDs.length === 1 && v.stageIDs[0] === id;
+                        }""",
+                        arg=alice_remote, timeout=5000)
+
                     # 共享者停止：三个人都回到网格，徽标/节点/标签消失。
                     # The sharer stops: all three return to the grid and badges/nodes/labels
                     # disappear.
