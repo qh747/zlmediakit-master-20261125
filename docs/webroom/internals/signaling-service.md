@@ -6,10 +6,10 @@
 | --- | --- |
 | `internal/protocol` | 方法名、信封、错误码。没有行为 |
 | `internal/layout` | 入会时发出的那份 m-line 清单，含尾部 Share Slot |
-| `internal/sdp` | 解析 m-line，并在调用媒体面之前 lint |
-| `internal/room` | Room、Member、Seat、口令、Host、录制槽。不做 I/O |
+| `internal/sdp` | 解析 m-line，并在调用媒体面之前 lint 会议 offer 与共享 offer |
+| `internal/room` | Room、Member、Seat、共享槽、口令、Host、录制槽。不做 I/O |
 | `internal/media` | 对媒体面的 HTTP 客户端。控制面 10 秒、下载 300 秒预算，超时按失败返回 |
-| `internal/server` | WebSocket、事务、hook、静态文件、`/record/` |
+| `internal/server` | WebSocket、事务（含共享事务）、hook、静态文件、`/record/` |
 | `internal/config` | 只从 `-c` 指向的 ini 读配置 |
 | `internal/logger` | 标准错误和 `log/signaling` 下的按日切片 |
 | `internal/fakeplane`、`internal/testkit`、`test/e2e` | 测试。生产代码不引用 `testkit` |
@@ -25,7 +25,7 @@
 `handleOffer` 再做这些事。
 
 1. 还没入会，或这条连接已经协商过，就拒绝。
-2. 在两把房间锁里做出座位表计划。新来的人排第一张。其他已经有 transport id 的 Member 按座位号跟在后面。还没有传输的人跳过。计划里的 Layout 尾部带 Share Slot 一对，每张整表末尾含保留的 `share` 行。
+2. 在两把房间锁里做出座位表计划。新来的人排第一张。其他已经有 transport id 的 Member 按座位号跟在后面。还没有传输的人跳过。计划里的 Layout 尾部带 Share Slot 一对，每张整表末尾含保留的 `share` 行；有共享时非共享者的这一行指向当前共享者的 `<user_id>.share`，共享者自己仍是空声明。
 3. `sdp.Lint`。失败则回 `error`，不调用媒体面，座位留着，可以再发一次 offer。
 4. `POST /index/api/webrtc?type=room`。`app` 是房间 id，`stream` 是 `user_id`。
 5. answer 的 m-line 条数必须和 offer 相同，application 也算。
@@ -33,6 +33,27 @@
 7. 全部成功后才 `CommitTransport`，置 `negotiated`，写 `answer`，再 `publishSeatTables`。进入的人先拿到自己的表，并且不进随后那一轮广播。
 
 任一步媒体调用失败，`failJoin` 尽量删掉刚得到的传输，把新 Member 移出房间。若这是最后一人，房间删除。其余仍有传输的人按回滚后的表再 bind 一次。然后清掉这条连接的 `joined` 和 `negotiated`，让它还能再 `join`。调用者收到 `ZLM_ERROR`。
+
+## share
+
+共享状态在 `Room` 锁下：`shareUserID`、`shareResolved`、`shareGen`；`Member` 在会议传输凭据之外另存 `ShareTransportID` / `ShareToken`；`Snapshot` 带 `ShareUserID` 与 `ShareResolved`。`shareGen` 在共享槽每次变化时递增，用来识别锁外飞行的旧开始请求。
+
+`handleShareStart`：
+
+1. 要求这条连接已经 `joined` 且 `negotiated`，否则 `INVALID_ARGUMENT`。
+2. `ClaimShare` 在 Room 锁下占槽并返回本轮代数；已有共享（包括调用者自己重复开始）是 `SHARE_BUSY`。槽先占再协商，因此 `PublishGate` 只放行占槽者的 `.share`，后到者在槽上就被拒。
+3. `sdp.LintShare`：恰好一条视频 sendonly、零或一条音频 sendonly、最多一条 application，非 application 的 mid 从 `"0"` 连续；形状错 `BAD_LAYOUT`，方向错 `BAD_DIRECTION`。失败只 `ReleaseShareClaim` 放回仍归本轮代数的槽，不调用媒体面。
+4. `media.Negotiate(roomID, userID+".share", offer)`。失败收窄回滚：`RollbackShareStart` 清掉仍归本轮代数的槽与凭据，回 `ZLM_ERROR`，不重绑已无人改过的表。
+5. 复核 answer 与 offer 的 m-line 条数相等，不等同样回滚并删掉这时新建的共享传输。
+6. 在 `session.mu` 临界区里复核连接未被接管或离开，再 `CommitShare` 复核共享槽仍归本轮代数，记下共享凭据并生成每个有传输 Member 的整表绑定；槽已易主或连接已死就只删自己刚建的传输。
+7. 逐张 bind 整表。任一失败（媒体面可能已写进部分传输）走 `failShareStart(restore=true)`：删共享传输、`RollbackShareStart` 清槽和凭据、把恢复后的空共享行整表重绑、回 `ZLM_ERROR`，并把回滚快照推给除请求者之外的人。
+8. 全部 bind 成功后再复核一次会话与槽归属，写 `share_answer`（回显 `share_start` 的 `transaction_id`），再 `broadcastSeatUpdate`。
+
+`handleShareStop` 要求已入会，Room 锁下 `StopShare` 只接受当前共享者，否则 `NOT_SHARING`。清槽、就绪标志与该 Member 的共享凭据后，释放锁删除共享传输（失败只记日志），把所有有传输的 Member 重绑回空共享行并广播 `seat_update`；成功没有直接应答帧。共享停止尝试进行期间收到自己的旧 `share_user_id` 快照由前端忽略，服务端不保存共享代数到线上帧。
+
+`PublishGate` 只放行 Room 已声明的 `user_id` 与当前 `shareUserID` 的 `<userID>.share`；`user_id` 字符集不含点。`on_stream_changed` 传入的流名以 `.share` 结尾时，`SetResolution` 只翻转 `shareResolved` 且只看当前共享者的 `<userID>.share`，不碰 `Member.Resolved`；翻转时返回快照，由 hook 广播 `seat_update`。普通流仍走原 Seat Resolution 路径。
+
+共享状态只在 Room 锁下改，媒体面的协商、删除、绑定都在锁外；锁序仍是 `Registry.mu -> Room.mu`、`session.mu -> Registry`。
 
 ## leave
 

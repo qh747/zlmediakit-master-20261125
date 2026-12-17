@@ -14,7 +14,8 @@
 - `join rejected` 后面是 WebSocket 的 `reason`。
 - `delete_webrtc failed`、`rebind ... failed`。离开和回滚会继续，座位仍会放开。
 - `did not answer within` 表示媒体面在这次调用的预算内没有回包（控制面 10 秒、下载 300 秒），调用已按失败处理。
-- `seat_update` 行里带有 reason、host 和 recording。
+- `seat_update` 行里带有 reason、host、recording 和当前 share 的 user_id/就绪标志。
+- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share rollback ...`、`share start ... failed` 记录收窄回滚，失败后会议不受影响。
 - `recording disabled` 表示媒体面没开录制。
 - `shutdown: deadline exceeded` 表示 5 秒内还有会话没删完，进程放弃剩余会话并退出等待。
 
@@ -36,7 +37,17 @@ offer 发出去连接直接断了，没有 JSON 错误。多半是 `[http] maxRe
 
 `resolved` 一直是 false，Tile 停在「接入中」。`on_stream_changed` 没指到信令服务，或 `[hook] enable` 仍是 0。座位声明可以是 `bound=true`。源登记是另一件事。
 
-`on_room_join` 返回拒绝，协商 `code` 为 `-400`。`PublishGate` 不认识这个 `app` / `stream`。流名必须是已经入会的 `user_id`。
+`on_room_join` 返回拒绝，协商 `code` 为 `-400`。`PublishGate` 不认识这个 `app` / `stream`。流名必须是已经入会的 `user_id`，或者当前共享者的 `<user_id>.share`。共享协商也会问 `on_room_join`；槽被占之前别人的 `.share` 一律被拒，所以共享开始失败不会在媒体面留下第二条流。`user_id` 不含点，`<user_id>.share` 冒充不了别人。
+
+共享开始返回 `SHARE_BUSY`，提示「已经有人在共享」。房间已经有一路共享，或者共享者自己重复开始。会议不受影响。非当前共享者发 `share_stop` 返回 `NOT_SHARING`，提示「对方没有在共享」。
+
+共享 offer 被回 `BAD_LAYOUT` / `BAD_DIRECTION`。共享连接必须恰好一条视频 `sendonly`、零或一条音频 `sendonly`、最多一条 application，媒体 mid 从 0 连续（视频 0、可选音频 1）。这类拒绝不调用媒体面，槽放回。
+
+共享开始 `ZLM_ERROR`：媒体面协商失败、answer m-line 数与 offer 不同、或复用整张座位表 bind 失败。信令只删这次新建的共享传输、放回槽并（绑定失败时）把已经写过的整表重绑回空共享行，会议连接与其传输不动；请求者看到共享失败提示并留在会议里。共享连接自己的 10 秒计时到了或 ICE 报 `failed` / `disconnected` 时，页面只结束这一路；ICE 断开时提示「共享中断」。
+
+共享源 `resolved` 一直是 false（占位「正在接入共享…」）：`on_stream_changed` 没指到信令、`[hook] enable=0`、或流名不是当前共享者的 `<user_id>.share`。`.share` 流**只翻 `share_resolved`，不翻该 Member 的 Seat `resolved`**；不要把 Tile 的「接入中」与共享占位混为一谈。只有当前共享者的 `.share` 事件能翻转共享就绪。
+
+共享者自己的观看连接看不到自己的 Share Source 是预期：整表里 `seat_id:"share"` 行对共享者是空声明。停止共享会删掉该共享传输并把每个人的这一行重绑回空声明；客户端停止后按钮恢复「共享屏幕」、视图回到网格或两人小窗。
 
 bind 回 `-100`。`media.secret` 和媒体面 `[api] secret` 不一致。
 
@@ -56,6 +67,8 @@ Host 之前拿到的录制下载链接打不开了，回 404。链接发出起 2
 | --- | --- | --- |
 | 每间房 Seat | `max_peers`，闭区间 2 到 9，默认 9 | `sigConf.ini` 与 `internal/config/config.go:69` |
 | Layout 的 m-line | `2 * max_peers + 2`（含尾部 Share Slot 一对）。offer 可以再加 1 条 application | `internal/layout/layout.go:62` |
+| 同时共享 | 每间房 1 路；先占槽再协商，占用时后续开始回 `SHARE_BUSY` | `internal/room/share.go`、`internal/server/share_tx.go` |
+| 共享连接 | 同一条信令上按需第二条短命传输：1 条视频 sendonly + 0/1 条音频 sendonly，无 DataChannel；开始/停止不重协商会议连接 | `www/webroom/js/client.js` |
 | offer 正文 | `[http] maxReqSize=131072`。代码默认 `40960` | `conf/config.ini:445` |
 | `seat_update` 队列 | 每个 Member 64 帧。再满就断开这个人并离开 | `internal/server/outbox.go:24` |
 | 口令 | 创建时 4 到 32 位字母或数字 | `internal/room/room.go` |
