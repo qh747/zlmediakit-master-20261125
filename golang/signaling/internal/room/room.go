@@ -61,6 +61,13 @@ type Member struct {
 	// "unmuted": recording refuses the target until both are present and false.
 	audioMuted *bool
 	videoMuted *bool
+	// ShareTransportID 与 ShareToken 是共享连接协商后留下的凭据：共享传输
+	// 与会议传输分开，停止共享时按它们删除。
+	// ShareTransportID and ShareToken are the credentials retained after the
+	// share connection negotiates: the share transport is separate from the
+	// meeting transport and stopped shares are deleted with them.
+	ShareTransportID string
+	ShareToken       string
 }
 
 // Room 是一场会议：从 1 编号的 MaxPeers 个 Seat。最后一个 Member 离开时
@@ -103,6 +110,17 @@ type Room struct {
 	// does not clear it: the Member stays in the Room. The Host leaving clears
 	// it, and the recording is not handed to the next Host.
 	recordingUserID string
+	// shareUserID 是当前占着唯一共享槽的 Member，空表示没有共享。
+	// shareResolved 是 Share Source 是否已登记（流事件驱动）。shareGen 在共享
+	// 槽每次变化时递增，用来让锁外飞行的协商与绑定识别过期的那一次开始。
+	// shareUserID is the Member currently occupying the single share slot,
+	// empty when no share is active. shareResolved is whether the Share Source
+	// has registered (driven by stream events). shareGen increments on every
+	// share-slot change so in-flight negotiation and binding outside the locks
+	// can recognize a stale start.
+	shareUserID   string
+	shareResolved bool
+	shareGen      uint64
 }
 
 // Registry 把 room_id 映到 Room。registry 的锁守映射本身；每个 Room 有自己
@@ -665,6 +683,8 @@ type Snapshot struct {
 	Members         []MemberState
 	HostUserID      string
 	RecordingUserID string
+	ShareUserID     string
+	ShareResolved   bool
 }
 
 // snapshotLocked 拷贝 Room 的扇出状态。调用方已持有 r.mu。
@@ -676,6 +696,8 @@ func (r *Room) snapshotLocked() *Snapshot {
 		Members:         r.memberStatesLocked(),
 		HostUserID:      r.hostUserID,
 		RecordingUserID: r.recordingUserID,
+		ShareUserID:     r.shareUserID,
+		ShareResolved:   r.shareResolved,
 	}
 }
 
@@ -713,6 +735,22 @@ func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapsh
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 流名以 .share 结尾时，这是 Share Source 的注册/注销事件：只翻共享
+	// 就绪标志，不碰该 Member 的 Seat 解析状态。只有当前共享者的 .share
+	// 能翻，旧共享迟到的注销事件不会污染新共享。
+	// When the stream name ends in .share this is a Share Source
+	// register/deregister event: only the share-ready flag flips and the
+	// Member's Seat Resolution is untouched. Only the current sharer's .share
+	// can flip it, so a late deregistration from an old share cannot pollute a
+	// new one.
+	if IsShareStream(userID) {
+		sharer := strings.TrimSuffix(userID, ".share")
+		if r.shareUserID == "" || r.shareUserID != sharer || r.shareResolved == resolved {
+			return nil
+		}
+		r.shareResolved = resolved
+		return r.snapshotLocked()
+	}
 	m := r.members[userID]
 	if m == nil || m.Resolved == resolved {
 		return nil
@@ -767,7 +805,7 @@ func (reg *Registry) PlanJoin(roomID, userID string) (*JoinPlan, error) {
 	plan := &JoinPlan{Layout: layout.Build(r.maxPeers, me.Seat)}
 	plan.Binds = append(plan.Binds, PlannedBind{
 		UserID: userID,
-		Seats:  BuildSeatTable(plan.Layout, occupants),
+		Seats:  BuildSeatTable(plan.Layout, occupants, r.shareUserID, userID),
 	})
 	for _, m := range r.membersBySeatLocked() {
 		if m.UserID == userID || m.TransportID == "" {
@@ -776,7 +814,7 @@ func (reg *Registry) PlanJoin(roomID, userID string) (*JoinPlan, error) {
 		plan.Binds = append(plan.Binds, PlannedBind{
 			UserID:      m.UserID,
 			TransportID: m.TransportID,
-			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants),
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants, r.shareUserID, m.UserID),
 		})
 	}
 	return plan, nil
@@ -844,7 +882,7 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 		out = append(out, PlannedBind{
 			UserID:      m.UserID,
 			TransportID: m.TransportID,
-			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants),
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants, r.shareUserID, m.UserID),
 		})
 	}
 	return out

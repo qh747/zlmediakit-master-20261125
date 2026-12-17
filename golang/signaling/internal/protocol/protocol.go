@@ -41,13 +41,22 @@ const (
 	// report is what the rest of the Room sees. It exists so a Host-initiated
 	// mute is reversible from the same rail that started it.
 	MethodHostUnmute = "host_unmute"
-	MethodPing       = "ping"
-	MethodJoinAccept = "join_accept"
-	MethodJoinReject = "join_reject"
-	MethodAnswer     = "answer"
-	MethodSeatUpdate = "seat_update"
-	MethodError      = "error"
-	MethodPong       = "pong"
+	// MethodShareStart 是共享者发起的共享连接 offer。MethodShareAnswer 把
+	// 共享连接的应答交回共享者，形状与 answer 相同；MethodShareStop 是共享
+	// 者自己结束这次共享。
+	// MethodShareStart carries the sharer's share-connection offer.
+	// MethodShareAnswer hands the share-connection answer back to the sharer in
+	// the same shape as answer; MethodShareStop ends the share from its owner.
+	MethodShareStart  = "share_start"
+	MethodShareAnswer = "share_answer"
+	MethodShareStop   = "share_stop"
+	MethodPing        = "ping"
+	MethodJoinAccept  = "join_accept"
+	MethodJoinReject  = "join_reject"
+	MethodAnswer      = "answer"
+	MethodSeatUpdate  = "seat_update"
+	MethodError       = "error"
+	MethodPong        = "pong"
 )
 
 // join_reject 与 error 帧携带的错误码。字符串本身就是线上契约：一旦对外发出
@@ -149,6 +158,16 @@ const (
 	// is expected back on the join screen, not stranded on a connection
 	// whose offers and joins are all refused.
 	ErrCodeServerRestarted = "SERVER_RESTARTED"
+	// ErrCodeShareBusy 拒绝房间已经有人共享时（包括当前共享者自己重复开始
+	// 的）第二次 share_start。房间状态不变，会议继续。
+	// ErrCodeShareBusy rejects a second share_start while the Room already
+	// has a share, including a repeat by the current sharer. The Room is
+	// unchanged and the conference goes on.
+	ErrCodeShareBusy = "SHARE_BUSY"
+	// ErrCodeNotSharing 拒绝停止一个并没有在共享的人（包括房间里没人共享）。
+	// ErrCodeNotSharing rejects a share stop from someone who is not the
+	// current sharer, including when the Room has no share at all.
+	ErrCodeNotSharing = "NOT_SHARING"
 )
 
 // ClientMessage 是入站信封：各方法专用的字段都摊在这一个结构上（join 带

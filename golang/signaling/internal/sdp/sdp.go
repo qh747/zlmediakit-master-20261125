@@ -6,6 +6,7 @@ package sdp
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/layout"
@@ -165,6 +166,83 @@ func Lint(offerSDP string, l layout.Layout) *LintError {
 			return &LintError{
 				Code:   protocol.ErrCodeBadDirection,
 				Reason: fmt.Sprintf("mid %s has direction %q, the layout wants %q", want.Mid, got.Direction, want.Direction),
+			}
+		}
+	}
+	return nil
+}
+
+// LintShare 在共享连接的 offer 进入媒体面之前检查它的形状：恰好一条视频
+// sendonly，零条或一条音频 sendonly，最多一条 application，非 application
+// 的 mid 按出现顺序从 0 连续。形状不对是 BAD_LAYOUT，方向不对是
+// BAD_DIRECTION。共享连接与会议 Layout 无关，所以这里只检查这一种固定形状。
+// LintShare checks a share-connection offer's shape before it reaches the
+// media plane: exactly one sendonly video, zero or one sendonly audio, at
+// most one application, and non-application mids contiguous from 0 in order
+// of appearance. A wrong shape is BAD_LAYOUT and a wrong direction is
+// BAD_DIRECTION. A share connection is unrelated to the meeting Layout, so
+// only this fixed shape is checked here.
+func LintShare(offerSDP string) *LintError {
+	medias := Parse(offerSDP)
+	application := make([]Media, 0, 1)
+	media := make([]Media, 0, len(medias))
+	for _, m := range medias {
+		if m.Kind == kindApplication {
+			application = append(application, m)
+			continue
+		}
+		media = append(media, m)
+	}
+	if len(application) > 1 {
+		return &LintError{
+			Code:   protocol.ErrCodeBadLayout,
+			Reason: fmt.Sprintf("share offer has %d application m-lines, at most 1 is allowed", len(application)),
+		}
+	}
+	video, audio := 0, 0
+	for _, m := range media {
+		switch m.Kind {
+		case "video":
+			video++
+		case "audio":
+			audio++
+		default:
+			return &LintError{
+				Code:   protocol.ErrCodeBadLayout,
+				Reason: fmt.Sprintf("share offer has an unexpected %q m-line", m.Kind),
+			}
+		}
+	}
+	if video != 1 || audio > 1 {
+		return &LintError{
+			Code:   protocol.ErrCodeBadLayout,
+			Reason: fmt.Sprintf("share offer has %d video and %d audio m-lines, want 1 video and 0 or 1 audio", video, audio),
+		}
+	}
+	for i, m := range media {
+		want := strconv.Itoa(i)
+		if m.Mid != want {
+			return &LintError{
+				Code:   protocol.ErrCodeBadLayout,
+				Reason: fmt.Sprintf("share offer mid at section %d is %q, want %q (contiguous from 0)", i, m.Mid, want),
+			}
+		}
+	}
+	for _, a := range application {
+		for _, m := range media {
+			if a.Mid == m.Mid {
+				return &LintError{
+					Code:   protocol.ErrCodeBadLayout,
+					Reason: fmt.Sprintf("share offer application m-line reuses mid %s", a.Mid),
+				}
+			}
+		}
+	}
+	for _, m := range media {
+		if m.Direction != layout.DirectionSendonly {
+			return &LintError{
+				Code:   protocol.ErrCodeBadDirection,
+				Reason: fmt.Sprintf("share offer mid %s has direction %q, want %q", m.Mid, m.Direction, layout.DirectionSendonly),
 			}
 		}
 	}

@@ -110,7 +110,7 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 			// joined but never negotiated: no transport to bind.
 			continue
 		}
-		seats := room.BuildSeatTable(layout.Build(ev.MaxPeers, m.Seat), room.OccupantsOf(ev.Seats))
+		seats := room.BuildSeatTable(layout.Build(ev.MaxPeers, m.Seat), room.OccupantsOf(ev.Seats), ev.ShareUserID, m.UserID)
 		err := s.media.Bind(m.TransportID, seats)
 		if err != nil {
 			logger.Errorf("leave %s/%s: rebind for %s failed (continuing): %s", roomID, userID, m.UserID, media.RedactQuerySecrets(err.Error()))

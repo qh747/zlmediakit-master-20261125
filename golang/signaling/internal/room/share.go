@@ -1,0 +1,237 @@
+package room
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/layout"
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/protocol"
+)
+
+// ShareSeatID 是整表绑定里保留的共享槽行标识。它不属于任何 Seat，也不进
+// 座位名单；它只是在媒体面绑定表里给 Share Slot 那一对 m-line 一个名字。
+// ShareSeatID is the reserved share-slot row id in the whole-table bind. It
+// belongs to no Seat and never enters the seat list; it merely gives the
+// Share Slot m-line pair a name in the media plane's bind table.
+const ShareSeatID = "share"
+
+// ShareStream 是一位 Member 的 Share Source 流名：user_id 加 .share。
+// ShareStream is a Member's Share Source stream name: user_id plus .share.
+func ShareStream(userID string) string { return userID + ".share" }
+
+// IsShareStream 报告流名是否以 .share 结尾。user_id 的字符集不含点，所以
+// 这个后缀不会与成员自己的上行流撞名。
+// IsShareStream reports whether a stream name ends in .share. The user_id
+// character set has no dot, so this suffix never collides with a Member's own
+// uplink stream.
+func IsShareStream(stream string) bool { return strings.HasSuffix(stream, ".share") }
+
+// ShareTransition 是一次共享状态迁移的扇出计划：迁移后的 Room 快照，加上
+// 每个持有传输的 Member 的整表绑定。调用方在锁外把绑定推到媒体面，再把快照
+// 经 seat_update 推给客户端。
+// ShareTransition is one share state transition's fan-out plan: the Room
+// snapshot after the transition plus every Member holding a transport's
+// whole-table bind. The caller pushes the binds to the media plane outside the
+// locks and then delivers the snapshot via seat_update.
+type ShareTransition struct {
+	Snapshot *Snapshot
+	Binds    []PlannedBind
+}
+
+// shareTransitionLocked 在当前共享状态下为每个持有传输的 Member 构建整表
+// 绑定。调用方已持有 r.mu。
+// shareTransitionLocked builds every transport-holding Member's whole-table
+// bind under the current share state. The caller holds r.mu.
+func (r *Room) shareTransitionLocked() *ShareTransition {
+	occupants := r.occupantsLocked()
+	snap := r.snapshotLocked()
+	binds := make([]PlannedBind, 0, len(r.members))
+	for _, m := range r.membersBySeatLocked() {
+		if m.TransportID == "" {
+			continue
+		}
+		binds = append(binds, PlannedBind{
+			UserID:      m.UserID,
+			TransportID: m.TransportID,
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants, r.shareUserID, m.UserID),
+		})
+	}
+	return &ShareTransition{Snapshot: snap, Binds: binds}
+}
+
+// ClaimShare 在 Room 锁下先占住唯一的共享槽并返回这一轮的代数。槽已被占
+// （包括调用方自己重复开始）返回 SHARE_BUSY；Room 或 Member 不在返回
+// INVALID_ARGUMENT。占槽在协商之前，所以后到的开始请求在槽上就被拒绝，
+// 媒体面钩子也只放行占槽者的 .share 流。
+// ClaimShare occupies the Room's single share slot under the Room lock and
+// returns this claim's generation. A taken slot — including a repeat by the
+// caller — answers SHARE_BUSY; a missing Room or Member answers
+// INVALID_ARGUMENT. The slot is taken before negotiation, so a later start is
+// refused on the slot and the media-plane hook lets only the claimer's .share
+// stream publish.
+func (reg *Registry) ClaimShare(roomID, userID string) (uint64, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return 0, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.members[userID] == nil {
+		return 0, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("user %q is not in room %q", userID, roomID)}
+	}
+	if r.shareUserID != "" {
+		return 0, &JoinError{Code: protocol.ErrCodeShareBusy, Reason: "the room already has a share"}
+	}
+	r.shareUserID = userID
+	r.shareResolved = false
+	r.shareGen++
+	return r.shareGen, nil
+}
+
+// ReleaseShareClaim 把一次失败前占的槽放回，只有槽仍属于这一轮代数的调用
+// 方时才生效：期间别人建立的共享不会被清掉。
+// ReleaseShareClaim puts back a slot claimed by a failed start, only when the
+// slot still belongs to this generation's caller: a share someone else
+// established in the meantime is never cleared.
+func (reg *Registry) ReleaseShareClaim(roomID, userID string, gen uint64) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.shareUserID != userID || r.shareGen != gen {
+		return
+	}
+	r.shareUserID = ""
+	r.shareResolved = false
+	r.shareGen++
+}
+
+// ShareOwned 报告这一轮占槽是否仍归 userID 所有。协商与绑定都在锁外飞行，
+// 落地前用它复核，避免把已被停掉的共享重新写成成功。
+// ShareOwned reports whether this claim's slot still belongs to userID.
+// Negotiation and binding fly outside the lock, so a landing checks this to
+// avoid writing a stopped share back as a success.
+func (reg *Registry) ShareOwned(roomID, userID string, gen uint64) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.shareUserID == userID && r.shareGen == gen && r.members[userID] != nil
+}
+
+// ShareOwner 报告当前共享者与就绪标志；Room 不在时返回空与 false。
+// ShareOwner reports the current sharer and resolved flag; an absent Room
+// answers empty and false.
+func (reg *Registry) ShareOwner(roomID string) (userID string, resolved bool, ok bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return "", false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.shareUserID, r.shareResolved, true
+}
+
+// CommitShare 在共享协商成功后把共享传输凭据记到 Member 上，并为每个持有
+// 传输的 Member 生成带当前共享状态的整表绑定。槽已不归这次占槽者时返回
+// false，不写任何东西。共享者自己的行保持空声明。
+// CommitShare records the share transport credentials on the Member after a
+// successful share negotiation and builds every transport-holding Member's
+// whole-table bind under the active share state. When the slot no longer
+// belongs to this claim it answers false and writes nothing. The sharer's own
+// row stays an empty declaration.
+func (reg *Registry) CommitShare(roomID, userID string, gen uint64, transportID, token string) (*ShareTransition, bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[userID]
+	if m == nil || r.shareUserID != userID || r.shareGen != gen {
+		return nil, false
+	}
+	m.ShareTransportID = transportID
+	m.ShareToken = token
+	return r.shareTransitionLocked(), true
+}
+
+// RollbackShareStart 把一次已经协商过的开始窄回滚到占槽之前：仍归这次占槽
+// 者时清掉槽、就绪标志与该 Member 的共享传输凭据，并返回空共享行的整表
+// 重绑计划；拓扑与会议传输不动。已经不属于这次占槽者时返回 nil，不碰并发
+// 期间别人建立的共享。
+// RollbackShareStart narrows an already-negotiated start back to the
+// pre-claim state: while the slot still belongs to this claim it clears the
+// slot, the resolved flag, and that Member's share transport credentials, and
+// returns the restore binds with an empty share row; membership and meeting
+// transports stay untouched. Once the claim no longer owns the slot it
+// answers nil and never touches a share someone else established meanwhile.
+func (reg *Registry) RollbackShareStart(roomID, userID string, gen uint64) *ShareTransition {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.shareUserID != userID || r.shareGen != gen {
+		return nil
+	}
+	if m := r.members[userID]; m != nil {
+		m.ShareTransportID = ""
+		m.ShareToken = ""
+	}
+	r.shareUserID = ""
+	r.shareResolved = false
+	r.shareGen++
+	return r.shareTransitionLocked()
+}
+
+// StopShare 结束 userID 自己发起的共享：清掉共享槽、就绪标志与该 Member 的
+// 共享传输凭据，返回停后快照和空共享行的整表重绑计划，以及要删除的共享
+// 传输凭据。不是当前共享者（包括没人共享）返回 NOT_SHARING，Room 或 Member
+// 不在返回 INVALID_ARGUMENT。
+// StopShare ends the share started by userID itself: clears the share slot,
+// the resolved flag, and that Member's share transport credentials, and returns
+// the post-stop snapshot with restore binds carrying an empty share row plus
+// the share transport credentials to delete. A non-sharer, including a Room
+// with no share, answers NOT_SHARING; a missing Room or Member answers
+// INVALID_ARGUMENT.
+func (reg *Registry) StopShare(roomID, userID string) (*ShareTransition, string, string, error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, "", "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.members[userID]
+	if m == nil {
+		return nil, "", "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("user %q is not in room %q", userID, roomID)}
+	}
+	if r.shareUserID == "" || r.shareUserID != userID {
+		return nil, "", "", &JoinError{Code: protocol.ErrCodeNotSharing, Reason: "user is not sharing"}
+	}
+	transportID, token := m.ShareTransportID, m.ShareToken
+	m.ShareTransportID, m.ShareToken = "", ""
+	r.shareUserID = ""
+	r.shareResolved = false
+	r.shareGen++
+	return r.shareTransitionLocked(), transportID, token, nil
+}

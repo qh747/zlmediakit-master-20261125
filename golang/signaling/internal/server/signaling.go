@@ -166,6 +166,10 @@ func (s *session) handle(payload []byte) {
 		s.handleHostMute(msg)
 	case protocol.MethodHostUnmute:
 		s.handleHostUnmute(msg)
+	case protocol.MethodShareStart:
+		s.handleShareStart(msg)
+	case protocol.MethodShareStop:
+		s.handleShareStop(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:

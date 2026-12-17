@@ -1,0 +1,202 @@
+package server
+
+import (
+	"fmt"
+
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/logger"
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/media"
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/protocol"
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/room"
+	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/sdp"
+)
+
+// 共享事务：一位已入会且已协商的 Member 在唯一的共享槽上开始一路 Share。
+// 共享连接是媒体面上的第二条传输，流名是 <user_id>.share；会议连接不重新
+// 协商。槽先占再协商，失败时窄回滚：删这次新建的共享传输、放回槽、按当前
+// 状态重绑受影响的整表，不动会议传输。
+// The share transaction: one joined and negotiated Member starts a Share on
+// the Room's single share slot. The share connection is a second transport on
+// the media plane whose stream name is <user_id>.share; the meeting connection
+// never renegotiates. The slot is claimed before negotiation, and a failure
+// rolls back narrowly: delete the freshly created share transport, release
+// the slot, and rebind affected whole tables to the restored state without
+// touching meeting transports.
+
+// bindShareTransition 把一次共享迁移的整表绑定推到媒体面，失败只记日志：
+// 绑定是整表且幂等的，后续扇出会治好。
+// bindShareTransition pushes a share transition's whole-table binds to the
+// media plane, logging failures only: binds are whole-table and idempotent,
+// and a later fan-out heals them.
+func (s *server) bindShareTransition(roomID, reason string, tr *room.ShareTransition) {
+	if tr == nil {
+		return
+	}
+	for _, b := range tr.Binds {
+		if err := s.media.Bind(b.TransportID, b.Seats); err != nil {
+			logger.Errorf("%s %s: rebind for %s failed (continuing): %s", reason, roomID, b.UserID, media.RedactQuerySecrets(err.Error()))
+		}
+	}
+}
+
+// failShareStart 收尾一次失败的开始：删共享传输（若有），在锁内放回仍归
+// 这次占槽的槽并清凭据，需要时把整表重绑回空共享行，给请求者发 ZLM_ERROR
+// 并把回滚后的快照推给其他人。请求者只拿错误帧，不拿自己刚撤销的广播。
+// failShareStart finishes a failed start: delete the share transport when one
+// was negotiated, release the slot and credentials under the lock when the
+// slot still belongs to this claim, rebind whole tables back to empty share
+// rows when needed, send ZLM_ERROR to the requester, and push the rolled-back
+// snapshot to everyone else. The requester gets the error frame only, not a
+// broadcast of the share it just withdrew.
+func (s *session) failShareStart(roomID, userID string, gen uint64, neg *media.NegotiateResult, txn string, cause error, restore bool) {
+	reason := media.RedactQuerySecrets(cause.Error())
+	logger.Errorf("share start %s/%s failed: %s", roomID, userID, reason)
+	if neg != nil {
+		if err := s.srv.media.DeleteTransport(neg.TransportID, neg.Token); err != nil {
+			logger.Errorf("share rollback %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
+		}
+	}
+	_, wasResolved, _ := s.srv.rooms.ShareOwner(roomID)
+	tr := s.srv.rooms.RollbackShareStart(roomID, userID, gen)
+	needRestore := tr != nil && (restore || wasResolved)
+	if needRestore {
+		s.srv.bindShareTransition(roomID, "share rollback", tr)
+	}
+	s.sendError(txn, protocol.ErrCodeZLMError, reason)
+	if needRestore {
+		logSeatUpdate(roomID, "share_rollback", tr.Snapshot)
+		s.srv.broadcastSeatUpdateExcept(roomID, tr.Snapshot, userID)
+	}
+}
+
+// handleShareStart 为已入会且已协商的连接跑共享开始事务。槽忙与 offer 形状
+// 检查都发生在任何媒体面调用之前；协商后的应答条数复核仍失败时只删这次
+// 新建的共享传输并放槽。
+// handleShareStart runs the share start transaction for a joined, negotiated
+// connection. The busy-slot and offer-shape checks happen before any
+// media-plane call; a post-negotiation answer-count mismatch also only deletes
+// the freshly created share transport and releases the slot.
+func (s *session) handleShareStart(msg protocol.ClientMessage) {
+	s.mu.Lock()
+	joined, negotiated := s.joined, s.negotiated
+	roomID, userID := s.roomID, s.userID
+	s.mu.Unlock()
+	if !joined || !negotiated {
+		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "share_start requires a joined, negotiated connection")
+		return
+	}
+
+	// 先占槽再协商：后到的开始请求在槽上就被拒绝，媒体面钩子也只放行占槽
+	// 者的 .share 流。
+	// Claim the slot before negotiating: a later start is refused on the slot
+	// and the media-plane hook lets only the claimer's .share stream publish.
+	gen, err := s.srv.rooms.ClaimShare(roomID, userID)
+	if err != nil {
+		s.sendRoomError(msg.TransactionID, err)
+		return
+	}
+	if lerr := sdp.LintShare(msg.SDP); lerr != nil {
+		s.srv.rooms.ReleaseShareClaim(roomID, userID, gen)
+		s.sendError(msg.TransactionID, lerr.Code, lerr.Reason)
+		return
+	}
+
+	neg, err := s.srv.media.Negotiate(roomID, room.ShareStream(userID), msg.SDP)
+	if err != nil {
+		s.failShareStart(roomID, userID, gen, nil, msg.TransactionID, err, false)
+		return
+	}
+
+	// 与入会协商同样的复核：编解码不匹配会让媒体面悄悄少回一条 m-line，
+	// answer 条数对不上 offer 就是失败。
+	// The same post-negotiation check as a join: a codec mismatch silently
+	// drops an m-line, so an answer whose count differs from the offer fails.
+	if answerMLines, offerMLines := len(sdp.Parse(neg.SDP)), len(sdp.Parse(msg.SDP)); answerMLines != offerMLines {
+		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID,
+			fmt.Errorf("share answer has %d m-lines, the offer has %d", answerMLines, offerMLines), false)
+		return
+	}
+
+	// 记下共享传输凭据并生成全员整表绑定；槽在协商期间被停掉或易主、
+	// 或这条连接已被接管/离开时不写任何东西，只删这次自己协商出的传输。
+	// 提交与接管在同一临界区里复核，已死的连接不能把共享写回 Member。
+	// Retain the share transport credentials and build every Member's
+	// whole-table bind; when the slot was stopped or changed hands while
+	// negotiating, or this connection was displaced or left, write nothing
+	// and only delete this call's own transport. The commit re-checks against
+	// takeover in the same critical section, so a dead connection cannot write
+	// a share back onto the Member.
+	s.mu.Lock()
+	if s.deposed || !s.joined {
+		s.mu.Unlock()
+		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("connection was displaced while starting share"), false)
+		return
+	}
+	tr, ok := s.srv.rooms.CommitShare(roomID, userID, gen, neg.TransportID, neg.Token)
+	s.mu.Unlock()
+	if !ok {
+		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("share was stopped while starting"), false)
+		return
+	}
+	for _, b := range tr.Binds {
+		if err := s.srv.media.Bind(b.TransportID, b.Seats); err != nil {
+			s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, err, true)
+			return
+		}
+	}
+	s.mu.Lock()
+	stillHere := !s.deposed && s.joined
+	s.mu.Unlock()
+	if !stillHere || !s.srv.rooms.ShareOwned(roomID, userID, gen) {
+		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("share was stopped while starting"), false)
+		return
+	}
+
+	logger.Infof("share start %s/%s transport %s", roomID, userID, neg.TransportID)
+	s.writeJSON(protocol.Answer{
+		Header: protocol.Header{
+			Method:        protocol.MethodShareAnswer,
+			TransactionID: msg.TransactionID,
+		},
+		SDP:         neg.SDP,
+		TransportID: neg.TransportID,
+		Token:       neg.Token,
+	})
+	if snap := s.srv.rooms.RoomState(roomID); snap != nil {
+		s.srv.broadcastSeatUpdate(roomID, snap, "share_start")
+	}
+}
+
+// handleShareStop 结束调用方自己的共享。成功后删除共享传输（尽力而为）、
+// 把所有持有传输的 Member 重绑回空共享行并广播 seat_update；成功没有直接
+// 应答帧。不是当前共享者返回 NOT_SHARING。
+// handleShareStop ends the caller's own share. On success it deletes the
+// share transport (best effort), rebinds every transport-holding Member back
+// to an empty share row, and broadcasts seat_update; success has no direct
+// reply frame. A non-sharer answers NOT_SHARING.
+func (s *session) handleShareStop(msg protocol.ClientMessage) {
+	s.mu.Lock()
+	joined := s.joined
+	roomID, userID := s.roomID, s.userID
+	s.mu.Unlock()
+	if !joined {
+		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
+		return
+	}
+
+	tr, transportID, token, err := s.srv.rooms.StopShare(roomID, userID)
+	if err != nil {
+		s.sendRoomError(msg.TransactionID, err)
+		return
+	}
+	if transportID != "" {
+		if err := s.srv.media.DeleteTransport(transportID, token); err != nil {
+			logger.Errorf("share stop %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
+		}
+	}
+	s.srv.bindShareTransition(roomID, "share stop", tr)
+	logger.Infof("share stop %s/%s", roomID, userID)
+	if tr != nil {
+		logSeatUpdate(roomID, "share_stop", tr.Snapshot)
+		s.srv.broadcastSeatUpdateExcept(roomID, tr.Snapshot, "")
+	}
+}
