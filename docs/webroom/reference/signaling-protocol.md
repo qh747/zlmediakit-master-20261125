@@ -88,25 +88,26 @@
 
 ## Layout
 
-`join_accept.layout` 在入会时给出，之后不变。`golang/signaling/internal/layout/layout.go:13`。
+`join_accept.layout` 在入会时给出，之后不变。`golang/signaling/internal/layout/layout.go:19`。
 
 `layout` 含 `mids` 和 `max_peers`。每个 mid 含：
 
 | 字段 | 值 |
 | --- | --- |
 | `mid` | 从 `"0"` 连续的十进制字符串 |
-| `kind` | `uplink` 或 `downlink` |
-| `seat_id` | 上行是 JSON `null`。下行是座位号的十进制字符串 |
+| `kind` | `uplink`、`downlink` 或 `share` |
+| `seat_id` | 上行与 Share Slot 是 JSON `null`。下行是座位号的十进制字符串 |
 | `type` | `audio` 或 `video` |
-| `direction` | 上行 `sendonly`，下行 `recvonly` |
+| `direction` | 上行 `sendonly`，下行与 Share Slot `recvonly` |
 
-生成顺序固定。`layout.go:58`
+生成顺序固定。`layout.go:62`
 
 1. mid `"0"`，上行，音频，`sendonly`。
 2. mid `"1"`，上行，视频，`sendonly`。
 3. 座位 `1..max_peers` 里跳过自己的座位，按座位号升序。每个座位先视频后音频，都是 `recvonly`。
+4. 尾部 Share Slot：先视频后音频，都是 `recvonly`，`seat_id` 为 `null`。
 
-m-line 条数是 `2 * max_peers`。自己的座位是 `1..max_peers` 里没有任何 m-line 点名的那个 `seat_id`。
+m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没有任何 m-line 点名的那个 `seat_id`；Share Slot 的 `seat_id` 是 `null`，不是 Seat，也不出现在 `seat_update.seats` 里。
 
 `sdp.Lint` 在调用媒体面之前执行。`sdp.go:72`
 

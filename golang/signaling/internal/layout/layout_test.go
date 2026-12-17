@@ -7,11 +7,13 @@ import (
 )
 
 func TestBuildLayoutGolden(t *testing.T) {
-	// 3 座房间坐 2 号座位的 Member 拿到 mids 0..5：Uplink 占 0 与 1，Seat 1
-	// 占 2 与 3，Seat 3 占 4 与 5。Seat 2 是他自己的座位，一条 m-line 都不出。
-	// A Member holding Seat 2 in a 3-Seat Room gets mids 0..5: Uplink takes 0
-	// and 1, then Seat 1 takes 2 and 3, Seat 3 takes 4 and 5. Seat 2 is the
-	// Member's own, so it contributes no m-line at all.
+	// 3 座房间坐 2 号座位的 Member 拿到 mids 0..7：Uplink 占 0 与 1，Seat 1
+	// 占 2 与 3，Seat 3 占 4 与 5，尾部 Share Slot 占 6 与 7。Seat 2 是他自己
+	// 的座位，一条 m-line 都不出。
+	// A Member holding Seat 2 in a 3-Seat Room gets mids 0..7: Uplink takes 0
+	// and 1, then Seat 1 takes 2 and 3, Seat 3 takes 4 and 5, and the tail
+	// Share Slot takes 6 and 7. Seat 2 is the Member's own, so it contributes
+	// no m-line at all.
 	type golden struct {
 		name     string
 		maxPeers int
@@ -31,6 +33,8 @@ func TestBuildLayoutGolden(t *testing.T) {
 				{Mid: "3", Kind: "downlink", SeatID: str("1"), Type: "audio", Direction: "recvonly"},
 				{Mid: "4", Kind: "downlink", SeatID: str("3"), Type: "video", Direction: "recvonly"},
 				{Mid: "5", Kind: "downlink", SeatID: str("3"), Type: "audio", Direction: "recvonly"},
+				{Mid: "6", Kind: "share", SeatID: nil, Type: "video", Direction: "recvonly"},
+				{Mid: "7", Kind: "share", SeatID: nil, Type: "audio", Direction: "recvonly"},
 			},
 		},
 		{
@@ -42,6 +46,8 @@ func TestBuildLayoutGolden(t *testing.T) {
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
 				{Mid: "2", Kind: "downlink", SeatID: str("1"), Type: "video", Direction: "recvonly"},
 				{Mid: "3", Kind: "downlink", SeatID: str("1"), Type: "audio", Direction: "recvonly"},
+				{Mid: "4", Kind: "share", SeatID: nil, Type: "video", Direction: "recvonly"},
+				{Mid: "5", Kind: "share", SeatID: nil, Type: "audio", Direction: "recvonly"},
 			},
 		},
 		{
@@ -53,6 +59,8 @@ func TestBuildLayoutGolden(t *testing.T) {
 				{Mid: "1", Kind: "uplink", SeatID: nil, Type: "video", Direction: "sendonly"},
 				{Mid: "2", Kind: "downlink", SeatID: str("2"), Type: "video", Direction: "recvonly"},
 				{Mid: "3", Kind: "downlink", SeatID: str("2"), Type: "audio", Direction: "recvonly"},
+				{Mid: "4", Kind: "share", SeatID: nil, Type: "video", Direction: "recvonly"},
+				{Mid: "5", Kind: "share", SeatID: nil, Type: "audio", Direction: "recvonly"},
 			},
 		},
 	}
@@ -94,12 +102,12 @@ func TestBuildLayoutInvariants(t *testing.T) {
 			t.Run(fmt.Sprintf("max_peers=%d seat=%d", maxPeers, seat), func(t *testing.T) {
 				l := Build(maxPeers, seat)
 
-				// m-line 总数是 2 * max_peers：两条 Uplink 加每个远端 Seat
-				// 一对。
-				// Total m-line count is 2 * max_peers: two Uplink plus one
-				// pair per remote Seat.
-				if len(l.Mids) != 2*maxPeers {
-					t.Fatalf("got %d mids, want %d", len(l.Mids), 2*maxPeers)
+				// m-line 总数是 2 * max_peers + 2：两条 Uplink、每个远端 Seat
+				// 一对，再加尾部的 Share Slot 一对。
+				// Total m-line count is 2 * max_peers + 2: two Uplink, one pair
+				// per remote Seat, plus one Share Slot pair at the tail.
+				if len(l.Mids) != 2*maxPeers+2 {
+					t.Fatalf("got %d mids, want %d", len(l.Mids), 2*maxPeers+2)
 				}
 				if l.MaxPeers != maxPeers {
 					t.Errorf("MaxPeers = %d, want %d", l.MaxPeers, maxPeers)
@@ -142,6 +150,22 @@ func TestBuildLayoutInvariants(t *testing.T) {
 					if perSeat[id] != 2 {
 						t.Errorf("seat %d appears %d times, want 2 (video + audio)", k, perSeat[id])
 					}
+				}
+
+				// 尾部 Share Slot 是一对收流 m-line：先视频后音频，seat_id 留空。
+				// 它不属于任何 Seat，所以不进上面的座位统计，也不影响本人座位。
+				// The tail Share Slot is a receive pair: video then audio, with
+				// an empty seat_id. It belongs to no Seat, so it stays out of the
+				// per-seat tally above and does not affect the own Seat.
+				shareVideo := l.Mids[2*maxPeers]
+				if shareVideo.Mid != strconv.Itoa(2*maxPeers) || shareVideo.Kind != KindShare ||
+					shareVideo.SeatID != nil || shareVideo.Type != TypeVideo || shareVideo.Direction != DirectionRecvonly {
+					t.Errorf("tail share video mid = %+v, want share video recvonly at mid %d with null seat_id", shareVideo, 2*maxPeers)
+				}
+				shareAudio := l.Mids[2*maxPeers+1]
+				if shareAudio.Mid != strconv.Itoa(2*maxPeers+1) || shareAudio.Kind != KindShare ||
+					shareAudio.SeatID != nil || shareAudio.Type != TypeAudio || shareAudio.Direction != DirectionRecvonly {
+					t.Errorf("tail share audio mid = %+v, want share audio recvonly at mid %d with null seat_id", shareAudio, 2*maxPeers+1)
 				}
 
 				// 整个改动为之存在的那条性质：从 0 起连续且升序，任何座位都

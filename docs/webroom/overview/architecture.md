@@ -28,16 +28,16 @@ flowchart LR
 | offer 换成 answer、座位声明绑到传输、删传输、录 MP4 | MediaServer |
 | 一个 Seat 的 `bound` 和 `resolved` | 媒体面计算，信令服务只保存 `resolved` 并广播 |
 
-`mid` 从 0 连续编号，不表示座位。座位只看 `seat_id`。见 [ADR 0005](../../adr/0005-contiguous-mid-layout.md)。
+`mid` 从 0 连续编号，不表示座位。座位只看 `seat_id`。Layout 尾部有一对不属于任何 Seat 的 Share Slot（`seat_id` 为 `null`，先视频后音频，都是 `recvonly`）。见 [ADR 0005](../../adr/0005-contiguous-mid-layout.md)。
 
 ## 入会
 
 1. 客户端发 `join`。信令服务先校验 id，再对上 Room password，再分配 Seat，然后回 `join_accept` 和 Layout。同一 `user_id` 且口令正确时走 Takeover，不占新 Seat。
-2. 客户端按 Layout 的数组顺序建 transceiver，DataChannel 放在最前，只发一次 `offer`。
+2. 客户端按 Layout 的数组顺序建 transceiver（包括尾部 Share Slot 的 `recvonly` 两条），DataChannel 放在最前，只发一次 `offer`。
 3. 信令服务用 `sdp.Lint` 检查 offer。不合格直接 `BAD_LAYOUT` 或 `BAD_DIRECTION`，不碰媒体面。
 4. 合格则 `POST /index/api/webrtc?type=room`。媒体面在 `room_plugin` 里发 `on_room_join`。信令服务的 `PublishGate` 只放行本房间已经登记的 `user_id`。
-5. answer 的 m-line 数量必须和 offer 一致。然后按整表 `webRoomBinding`。`resolved=false` 仍算成功。
-6. 全部 bind 成功后才发 `answer`，接着发整份 `seat_update`。
+5. answer 的 m-line 数量必须和 offer 一致。然后按整表 `webRoomBinding`。整表末尾有保留的 `seat_id:"share"` 行，没有共享时是空声明。`resolved=false` 仍算成功。
+6. 全部 bind 成功后才发 `answer`，接着发整份 `seat_update`。Share Slot 不是 Seat，不出现在 `seat_update.seats` 里。
 
 失败时信令服务删掉刚协商出的传输，把新 Member 移出房间，并给还在的人一份 `seat_update`。同一条连接可以再 `join`。
 

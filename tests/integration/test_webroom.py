@@ -4,7 +4,9 @@
 Starts a local MediaServer on loopback with a temporary config, then checks the
 `type=room` negotiation path end to end:
 
-  - a full-occupancy offer (2 * max_peers m-lines) gets an answer without
+  - 满员 offer（2 * max_peers + 2 条 m-line）能拿到 answer 且连接不断开
+    （offer 必须通过 [http] maxReqSize）；
+  - a full-occupancy offer (2 * max_peers + 2 m-lines) gets an answer without
     the connection dropping (the offer must pass [http] maxReqSize);
   - the answer mirrors the offer m-line by m-line (mid, type, direction);
   - a=group:BUNDLE contains every mid;
@@ -75,10 +77,14 @@ def make_video_mline(mid, direction):
 
 
 def make_room_offer():
-    """Layout: uplink first (audio, video), then one recvonly pair per downlink
-    seat (video first). mid values are contiguous from 0 because that is all a
-    browser can build — a hole would require munging the SDP text."""
-    mids = range(2 * MAX_PEERS)
+    """Layout：先是上行（音频、视频），接着每个下行座位一对 recvonly（先视频），
+    尾部再有一对 Share Slot（先视频后音频）。mid 从 0 连续编号，因为浏览器只能
+    写出连续的 mid，造洞必须改 SDP 原文。
+    Layout: uplink first (audio, video), then one recvonly pair per downlink
+    seat (video first), then the tail Share Slot pair (video first, audio
+    second). mid values are contiguous from 0 because that is all a browser can
+    build — a hole would require munging the SDP text."""
+    mids = range(2 * MAX_PEERS + 2)
     next_mid = 0
     sdp = (
         'v=0\r\n'
@@ -98,6 +104,12 @@ def make_room_offer():
         next_mid += 1
         sdp += make_audio_mline(next_mid, 'recvonly')
         next_mid += 1
+    # 尾部 Share Slot 一对：先视频后音频，都是 recvonly。
+    # Tail Share Slot pair: video first, then audio, both recvonly.
+    sdp += make_video_mline(next_mid, 'recvonly')
+    next_mid += 1
+    sdp += make_audio_mline(next_mid, 'recvonly')
+    next_mid += 1
     return sdp
 
 

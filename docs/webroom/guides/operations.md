@@ -55,7 +55,7 @@ Host 之前拿到的录制下载链接打不开了，回 404。链接发出起 2
 | 项 | 值 | 出处 |
 | --- | --- | --- |
 | 每间房 Seat | `max_peers`，闭区间 2 到 9，默认 9 | `sigConf.ini` 与 `internal/config/config.go:69` |
-| Layout 的 m-line | `2 * max_peers`。offer 可以再加 1 条 application | `internal/layout/layout.go:45` |
+| Layout 的 m-line | `2 * max_peers + 2`（含尾部 Share Slot 一对）。offer 可以再加 1 条 application | `internal/layout/layout.go:62` |
 | offer 正文 | `[http] maxReqSize=131072`。代码默认 `40960` | `conf/config.ini:445` |
 | `seat_update` 队列 | 每个 Member 64 帧。再满就断开这个人并离开 | `internal/server/outbox.go:24` |
 | 口令 | 创建时 4 到 32 位字母或数字 | `internal/room/room.go` |
