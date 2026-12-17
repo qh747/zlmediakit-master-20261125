@@ -17,6 +17,8 @@
 | `record_stop` | `seat_update`。预览只出现在停止者那一帧的 `record_file` | `error` |
 | `host_mute` | 给目标连接一帧 `host_mute`。不给调用者回执，也不广播 | `error` 只回给调用者 |
 | `host_unmute` | 给目标连接一帧 `host_unmute`。同样不回执、不广播 | `error` 只回给调用者 |
+| `share_start` | `share_answer`，然后给全房间 `seat_update`。开始共享连接，失败只收窄到这一路 | `error`：未入会或未协商 `INVALID_ARGUMENT`，槽已占 `SHARE_BUSY`，共享 offer 形状 `BAD_LAYOUT`/`BAD_DIRECTION`，媒体面失败 `ZLM_ERROR` |
+| `share_stop` | 无应答；删除共享传输、重绑整表并广播 `seat_update` | `error`：不是当前共享者 `NOT_SHARING`，未入会 `INVALID_ARGUMENT` |
 | `ping` | `pong`。不要求已经入会 | 未知方法走 `error` |
 
 未知 `method` 是 `INVALID_ARGUMENT`。不是合法 JSON 的帧也是 `INVALID_ARGUMENT`，`transaction_id` 为空，原因是 `message is not valid JSON`。
@@ -28,11 +30,11 @@
 | 字段 | 谁读 |
 | --- | --- |
 | `method` | 分发 |
-| `transaction_id` | 原样回到带这个头的应答。`leave` 不读它 |
+| `transaction_id` | 原样回到带这个头的应答。`leave` 不读它。`share_start`、`share_stop` 的失败按它回显；共享事务的错误帧靠它与主连接错误区分 |
 | `room_id` | 只有 `join` |
 | `user_id` | `join` 表示自己。`transfer_host`、`host_mute`、`host_unmute`、`record_start`、`record_stop` 表示目标 |
 | `token` | 只有 `join`。这是 Room password，不是媒体面 secret |
-| `sdp` | 只有 `offer` |
+| `sdp` | `offer` 是会议连接 offer；`share_start` 是共享连接 offer |
 | `audio_muted`、`video_muted` | 只有 `publish_state`。缺任何一个都不是「未静音」 |
 | `audio`、`video` | 只有 `host_mute` 和 `host_unmute`。两路都是 false 时拒绝，不当成清除 |
 
@@ -47,6 +49,7 @@
 | `join_accept` | `room_id`、`user_id`、`layout`、`ice_servers`。ICE 关闭时 `ice_servers` 是空数组 |
 | `join_reject` | `code`、`reason` |
 | `answer` | `sdp`、`transport_id`、`token`。`token` 是该 transport 的媒体面随机串，取自入会事务里已经保存的值，供 `webRoomInfo` 使用。它不是 `join` 上的房间口令。前端可以忽略。每张座位表都 bind 成功之后才发 |
+| `share_answer` | `sdp`、`transport_id`、`token`，形状与 `answer` 相同，回显 `share_start` 的 `transaction_id`。只在共享传输协商成功、凭据记下且全员整表 bind 完成后发。随后发 `seat_update` |
 | `error` | `code`、`reason` |
 | `pong` | 只有头 |
 | `host_mute`、`host_unmute` | `user_id`、`audio`、`video`。`false` 也会出现 |
@@ -58,11 +61,13 @@
 | --- | --- |
 | `ROOM_FULL` | 人数已经达到 `max_peers` |
 | `DUPLICATE_USER` | `Join` 发现 `user_id` 已在。`handleJoin` 把它转成 Takeover，不作为这次 `join_reject` 送出。`protocol.go:46` |
-| `INVALID_ARGUMENT` | id 不合法、创建房间时口令格式不对、同一连接第二次 `join`、未知方法、已经协商过再 `offer` |
+| `INVALID_ARGUMENT` | id 不合法、创建房间时口令格式不对、同一连接第二次 `join`、未知方法、已经协商过再 `offer`、`share_start` 时还没入会或会议连接还没协商完、`share_stop` 时还没入会 |
 | `AUTH_FAILED` | 房间已存在，token 缺失、错误或字符不合法。这三种共用原因 `room password is missing or incorrect` |
-| `BAD_LAYOUT` | m-line 数量或 mid 集合与 Layout 不一致，或 application m-line 超过一条，或 application 的 mid 撞上 Layout |
-| `BAD_DIRECTION` | 某条 Layout mid 的方向不一致。没有方向属性时按 `sendrecv` 解析，因而落在这个码上 |
-| `ZLM_ERROR` | 协商、bind 或 answer 条数不对。Takeover 的重试预算用尽也是这个码 |
+| `BAD_LAYOUT` | 会议 offer 的 m-line 数量或 mid 集合与 Layout 不一致，或 application m-line 超过一条，或 application 的 mid 撞上 Layout；共享 offer 不是恰好一条视频加零或一条音频、出现其他类型、application 超过一条、mid 不从 0 连续或 application 的 mid 撞上媒体 mid |
+| `BAD_DIRECTION` | 某条 Layout mid 的方向与会议 offer 不一致，或共享 offer 的媒体 m-line 不是 `sendonly`。没有方向属性时按 `sendrecv` 解析，因而落在这个码上 |
+| `ZLM_ERROR` | 会议或共享的协商、bind、answer 条数不对，或 Takeover 的重试预算用尽 |
+| `SHARE_BUSY` | 房间已有一路共享，又收到一次 `share_start`；包括当前共享者自己重复开始 |
+| `NOT_SHARING` | 当前共享者之外的人发 `share_stop`，或房间里没有共享 |
 | `NOT_HOST` | 非 Host 做转让、禁止、恢复或录制 |
 | `RECORDING_BUSY` | 房间里已经有一路录制 |
 | `RECORDING_GATE` | 目标 Seat 尚未 `resolved`，或最近一次自报里麦和摄像头没有都开着 |
@@ -84,7 +89,7 @@
 5. 口令通过后，先看 `user_id` 是否已在，再看人数，再取 `1..max_peers` 里最小的空 Seat。第一位成为 Host。
 6. 房间不存在时，先检查口令格式，再创建。创建者的 token 写成这间房的口令。
 
-协商开始后，媒体面会再打一次 `on_room_join`。这一次不看口令，只看 `PublishGate`。未知房间、未登记的 `user_id`、人或已满，都拒绝。已经占着 Seat 的 Member 在满员时仍放行。hook 的 HTTP `code` 为 0 表示允许，业务拒绝是 `-400`。这不是 WebSocket 错误码。
+协商开始后，媒体面会再打一次 `on_room_join`。这一次不看口令，只看 `PublishGate`。放行的流名只有两种：已声明 Member 自己的 `user_id`，以及当前占着共享槽的 Member 的 `<user_id>.share`。未知房间、未登记的 `user_id`、不是当前共享者的 `.share`，以及已满且没有空位的房间，都拒绝。已经占着 Seat 的 Member 在满员时仍放行。`user_id` 的合法字符集不含点，所以 `.share` 冒充不了任何 Member。hook 的 HTTP `code` 为 0 表示允许，业务拒绝是 `-400`。这不是 WebSocket 错误码。
 
 ## Layout
 
@@ -118,6 +123,27 @@ m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没�
 
 协商之后，answer 的 m-line 条数（含 application）必须等于 offer。少了是 `ZLM_ERROR`，不是 `BAD_LAYOUT`。不合格的 offer 不收回座位。这条连接的 `joined` 仍为真，可以再发一次 `offer`。已经拿到 `answer` 之后再发 `offer`，是 `INVALID_ARGUMENT`，原因 `connection has already negotiated`。
 
+### 共享 offer 的 lint 与协商
+
+`share_start.sdp` 与会议 Layout 无关，走单独一条 lint（`sdp.LintShare`），也在调用媒体面之前执行：
+
+- 恰好一条 `video` 和零条或一条 `audio`，都必须是 `sendonly`。
+- 最多一条 `m=application`；它的方向不检查，mid 不得与媒体 section 撞。
+- 非 application 的媒体 section 按出现顺序 mid 从 `"0"` 连续（`video` 是 `"0"`，有 `audio` 时是 `"1"`）；出现其他媒体类型、数量不对或 mid 有洞/重复都是 `BAD_LAYOUT`。
+- 方向不对是 `BAD_DIRECTION`。
+
+形状检查不过时不碰媒体面，刚占的槽放回。通过后向媒体面协商 `stream=<user_id>.share`；answer 的 m-line 总条数必须和 offer 相同，不等按 `ZLM_ERROR` 处理：删掉这次新建的共享传输、放回槽、会议传输不动。共享连接没有 DataChannel，客户端仍不会为它新建第二条 WebSocket。
+
+## Share
+
+一个 Room 同时至多一路共享。开始顺序是：确认调用者已经入会且会议连接已经协商完成，在 Room 锁下占住共享槽（占槽前已有共享，包括自己重复开始，返回 `SHARE_BUSY`），做共享 offer lint，再向媒体面协商 `<user_id>.share`，成功才保存共享传输凭据、给每个有传输的 Member 重绑整表、回 `share_answer`，最后广播带 `share_user_id` 的 `seat_update`。占槽在协商之前，所以后到的开始请求在槽上就被拒绝，媒体面的 `on_room_join` 也只放行占槽者的 `.share`。共享开始/停止都不产生会议连接的新 offer/answer。
+
+整表绑定末尾的 `seat_id:"share"` 行：无共享或接收者是共享者本人时为空声明；有共享时其他 Member 的 `row.rtp_id` 和 `row.stream` 都是 `<共享者 user_id>.share`。共享者自己的观看连接因此不订阅自己的 Share Source。共享开始后才入会的人，PlanJoin 的整表已经带当前共享行，无需再协商。
+
+成功后 Room 记住当前共享者、Share 是否就绪和该 Member 的共享传输凭据。`share_stop` 只有当前共享者能发；不是当前共享者（含没人共享）返回 `NOT_SHARING`。成功无直接应答：尽力删共享传输、把每个有传输的 Member 重绑回空共享行、广播 `seat_update`。
+
+失败收窄：lint 失败只放回槽；协商失败、answer 条数不符或绑定失败删除这次新建的共享传输、放回槽并（绑定失败时）把已经写过的整表重绑回空共享行；回报 `ZLM_ERROR` 给请求者，其他人收到回滚后的表。会议传输不受影响。共享槽用代数标识每一次占槽，旧请求的回滚不会清掉并发期间别人建立的共享。
+
 ## seat_update
 
 整份快照，不是增量。座位范围是 `1..max_peers`，不含接收者自己，按座位号升序。`seat_update_tx.go:25`
@@ -137,10 +163,14 @@ m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没�
 | --- | --- |
 | `host_user_id` | 总是在 |
 | `recording_user_id` | 正在录的 `user_id`。只出现在 Host 的这一帧上。没在录，或接收者不是 Host，就省略 |
+| `share_user_id` | 当前共享者的 `user_id`。所有接收者都能看到；没有共享时省略 |
+| `share_resolved` | Share Source 是否已经登记。总是出现 |
 | `seats` | 上表 |
 | `record_file` | 只有 Host 在停止之后的那一帧里才有。含 `user_id`、`url`、`name`。`url` 形如 `/record/<token>`，没有查询串 |
 
-发出时机是入会或 Takeover 的 bind 完成、`resolved` 翻转、离开、转让 Host、开始录制、停止录制。
+Share Slot 不是 Seat，不出现在 `seats` 里。`share_resolved` 只由以 `.share` 结尾的流事件翻转，而且只有当前共享者的 `<user_id>.share` 能翻转它；它不改该 Member 的 `resolved`（Seat Resolution）。旧共享迟到的 `.share` 注销事件不会改新共享的标志。
+
+发出时机是入会或 Takeover 的 bind 完成、`resolved` 翻转、离开、转让 Host、开始录制、停止录制、共享开始、共享停止，以及 Share Source 的 `.share` 流注册或注销导致 `share_resolved` 翻转。
 
 ## ping 与读超时
 

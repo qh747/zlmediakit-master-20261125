@@ -1,6 +1,6 @@
 # 一次协商，房间状态不进媒体面
 
-每个 Member 只建一条 `RTCPeerConnection`。自己的 Uplink 和全部下行 Seat 走同一条 BUNDLE。入会时协商一次，换座不再协商。理由见 [ADR 0001](../../adr/0001-single-transport-webroom.md)。
+每个 Member 有一条会议 `RTCPeerConnection`：自己的 Uplink 和全部下行 Seat 走同一条 BUNDLE，入会时协商一次，换座不再协商。理由见 [ADR 0001](../../adr/0001-single-transport-webroom.md)。屏幕共享是**同一条信令上按需另建的一条短命第二连接**：一条视频 sendonly、零条或一条音频 sendonly，无 DataChannel；开始或停止共享都不重新协商会议连接。Share 的设计见 [ADR 0015](../../adr/0015-webroom-screen-share.md)。
 
 Room、Seat、Layout 和 Host 由 Signaling Service 持有。媒体面只知道某个 `mid` 该读哪一个 `MediaSource`。理由见 [ADR 0004](../../adr/0004-room-state-owned-by-signaling-service.md)。术语见 [GLOSSARY.md](../../../GLOSSARY.md)。
 
@@ -12,7 +12,7 @@ flowchart LR
   sig[Signaling Service]
   zlm[MediaServer]
   page -->|WebSocket /ws| sig
-  page -->|一条 RTCPeerConnection| zlm
+  page -->|会议 RTCPeerConnection + 共享时第二条短命连接| zlm
   sig -->|webrtc、bind、delete、startRecord| zlm
   zlm -->|on_room_join 等 hook| sig
 ```
@@ -23,10 +23,12 @@ flowchart LR
 
 | 问题 | 谁回答 |
 | --- | --- |
-| 这间 Room 的口令、人数、Host、谁坐哪个 Seat | Signaling Service |
+| 这间 Room 的口令、人数、Host、谁坐哪个 Seat、当前共享者与共享就绪标志 | Signaling Service |
 | 这份 offer 的 m-line 数量、mid 集合、方向是否等于 Layout | Signaling Service，在调用媒体面之前 |
+| 共享 offer 是否恰好 1 视频 + 0/1 音频 sendonly、mid 从 0 连续 | Signaling Service，在调用媒体面之前 |
+| 共享能否发布 `<user_id>.share` | Signaling Service 的 `PublishGate`，在 `on_room_join` 里 |
 | offer 换成 answer、座位声明绑到传输、删传输、录 MP4 | MediaServer |
-| 一个 Seat 的 `bound` 和 `resolved` | 媒体面计算，信令服务只保存 `resolved` 并广播 |
+| 一个 Seat 或 Share 行的 `bound` 和 `resolved` / 共享就绪 | 媒体面计算，信令服务保存并广播 |
 
 `mid` 从 0 连续编号，不表示座位。座位只看 `seat_id`。Layout 尾部有一对不属于任何 Seat 的 Share Slot（`seat_id` 为 `null`，先视频后音频，都是 `recvonly`）。见 [ADR 0005](../../adr/0005-contiguous-mid-layout.md)。
 
@@ -35,11 +37,21 @@ flowchart LR
 1. 客户端发 `join`。信令服务先校验 id，再对上 Room password，再分配 Seat，然后回 `join_accept` 和 Layout。同一 `user_id` 且口令正确时走 Takeover，不占新 Seat。
 2. 客户端按 Layout 的数组顺序建 transceiver（包括尾部 Share Slot 的 `recvonly` 两条），DataChannel 放在最前，只发一次 `offer`。
 3. 信令服务用 `sdp.Lint` 检查 offer。不合格直接 `BAD_LAYOUT` 或 `BAD_DIRECTION`，不碰媒体面。
-4. 合格则 `POST /index/api/webrtc?type=room`。媒体面在 `room_plugin` 里发 `on_room_join`。信令服务的 `PublishGate` 只放行本房间已经登记的 `user_id`。
-5. answer 的 m-line 数量必须和 offer 一致。然后按整表 `webRoomBinding`。整表末尾有保留的 `seat_id:"share"` 行，没有共享时是空声明。`resolved=false` 仍算成功。
-6. 全部 bind 成功后才发 `answer`，接着发整份 `seat_update`。Share Slot 不是 Seat，不出现在 `seat_update.seats` 里。
+4. 合格则 `POST /index/api/webrtc?type=room`。媒体面在 `room_plugin` 里发 `on_room_join`。信令服务的 `PublishGate` 放行本房间已声明 Member 自己的 `user_id`，以及当前共享者的 `<user_id>.share`；其他流一律拒绝。
+5. answer 的 m-line 数量必须和 offer 一致。然后按整表 `webRoomBinding`。整表末尾有保留的 `seat_id:"share"` 行：没有共享或接收者是共享者本人时是空声明；有共享时其他 Member 的 `rtp_id` 与 `stream` 都是 `<共享者 user_id>.share`。`resolved=false` 仍算成功。
+6. 全部 bind 成功后才发 `answer`，接着发整份 `seat_update`。Share Slot 不是 Seat，不出现在 `seat_update.seats` 里；共享状态用 `share_user_id` 和 `share_resolved` 带到每个 Member。
 
 失败时信令服务删掉刚协商出的传输，把新 Member 移出房间，并给还在的人一份 `seat_update`。同一条连接可以再 `join`。
+
+## Share
+
+共享者必须已经入会且会议连接协商完成。信令服务先在 Room 锁下占住唯一的共享槽：槽已被占（含共享者自己重复开始）是 `SHARE_BUSY`。占槽发生在媒体面协商之前，所以后到的开始请求在槽上就被拒绝，媒体面的 `on_room_join` 也只放行占槽者的 `.share`。
+
+占槽后做共享 offer 的专用 lint，再向媒体面协商 `stream=<user_id>.share`。成功后 Member 记下共享传输凭据，每个有传输的 Member 的整表重绑一次（共享者自己的 share 行保持空声明，所以共享者的观看连接不订阅自己的 Share Source），回 `share_answer`，再广播 `seat_update`。共享开始后才入会的人，`PlanJoin` 算出的整表已带当前共享行，不需要再协商。`.share` 流的注册/注销只翻转 `share_resolved`，不改该 Member 的 Seat `resolved`。
+
+共享者停共享时删除共享传输（尽力而为）、清掉共享槽与凭据、全员重绑为空共享行并广播 `seat_update`。共享协商失败、answer 条数不符或绑定失败时只收窄回滚这一次开始：删除这次新建的共享传输、放回仍属于这次占槽的槽、需要时重绑空共享行；会议传输不动。`share_start` / `share_stop` 都不产生会议连接的新 offer/answer。
+
+共享状态和 Room 一起只活在信令进程里；`on_server_started` 清房时随 Room 消失。
 
 ## 离开
 
@@ -55,7 +67,7 @@ Takeover 是同一 `user_id` 带着正确口令再入会。旧传输被删，Sea
 
 ## 并发与生命周期
 
-房间表的锁序是先 `Registry`，再 `Room`。对媒体面的 HTTP 调用发生在这两把锁放开之后。
+房间表的锁序是先 `Registry`，再 `Room`。对媒体面的 HTTP 调用发生在这两把锁放开之后。共享槽的每次变化递增一个代数；协商与绑定都在锁外，落地时用代数加会话状态复核，窄回滚只清仍属于这一次占槽的状态，不会清掉并发期间另一个人建立的共享。
 
 每个连接有一个读循环，另有一个 goroutine 按顺序写出 `seat_update`。这条队列每个 Member 最多 64 帧。满了就关掉这个套接字，并走离开路径。
 

@@ -331,6 +331,35 @@ test('orderStrip does not mutate its inputs', () => {
   assert.deepStrictEqual(front, ['bob']);
 });
 
+test('a share tile behaves like any pinned id in the pure view', () => {
+  // 共享格的身份就是 'share'，与座位号 / 'local' 不撞。有共享且没有 Pinned Member
+  // 时大窗是 Share；钉住某个人时 Share 回到条里；网格里它也只是一个均等窗格。
+  // The share tile's identity is 'share', distinct from seat ids and 'local'. With a
+  // share and no pinned Member the stage is Share; pinning a person sends Share to the
+  // strip; in the grid it is a plain equal tile.
+  const ids = ['local', 'alice', 'share'];
+  const pinnedShare = layout.viewFor(ids, 'share');
+  assert.strictEqual(pinnedShare.stage, 'share');
+  assert.deepStrictEqual(pinnedShare.strip, ['local', 'alice']);
+  assert.strictEqual(pinnedShare.grid, false);
+
+  const pinnedMember = layout.viewFor(ids, 'alice');
+  assert.strictEqual(pinnedMember.stage, 'alice');
+  assert.deepStrictEqual(pinnedMember.strip, ['local', 'share']);
+
+  const grid = layout.viewFor(ids, null);
+  assert.strictEqual(grid.grid, true);
+  assert.deepStrictEqual(grid.strip, ['local', 'alice', 'share']);
+
+  const soloShare = layout.viewFor(['local', 'share'], 'share');
+  assert.strictEqual(soloShare.stage, 'share');
+  assert.deepStrictEqual(soloShare.strip, ['local']);
+
+  // 网格把 Share 算进总数：与其他人一样大、不跨列。
+  const g = layout.gridFor(ids.length, WIDE.width, WIDE.height);
+  assert.ok(g.columns * g.rows >= ids.length);
+});
+
 test('viewFor does not mutate its input', () => {
   // 输入是渲染层持有的数组；改动它会让下一次重排基于被污染的数据。
   // The input is the array the renderer holds; mutating it would poison the next relayout.

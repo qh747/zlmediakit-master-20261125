@@ -75,8 +75,20 @@ A Member's own pair of `m=` sections (audio + video) carrying their published st
 _Avoid_: 上行座位
 
 **Layout**
-The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
+The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink, the Room's downlink Seats, and a tail **Share Slot** pair that belongs to no Seat. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
 _Avoid_: offer 模板, Layout Slot, 视觉布局（屏幕上的排布叫「视图」；前端 `client.js` 里那个 `renderLayout()` 是旧名遗留）
+
+**Share**
+A presentation that at most one **Member** in a **Room** shows to everyone at a time: a screen, window, or tab they pick for the moment. It travels over an on-demand second transport beside the meeting transport and does not renegotiate the meeting connection. Any joined, negotiated Member can start one; a second start while the slot is occupied is refused. See ADR 0015.
+_Avoid_: 投屏, 屏幕共享流
+
+**Share Slot**
+The pair of `recvonly` m-line sections at the tail of every Member's **Layout**, reserved for whichever Member is sharing: video first, then audio, with `seat_id` empty (JSON `null`). It belongs to no **Seat**, is not listed in a seat roster, and stays fixed for the whole meeting.
+_Avoid_: 共享座位, 屏幕座位
+
+**Share Source**
+The `MediaSource` one active **Share** publishes, named `<userId>.share` (the sharer's `user_id` plus `.share`). Viewing Members read it through the **Share Slot**; the sharer's own viewing connection never subscribes to their own Share Source. A Share Source registering or deregistering flips only the Share-ready flag, never the sharer's **Seat Resolution**.
+_Avoid_: 共享流座位, 屏幕源
 
 **Occupant**
 The Member currently bound to a Seat.
@@ -91,7 +103,7 @@ _Avoid_: bound, 绑定成功 (both conflate declaration with resolution)
 A Seat Declaration and its Resolution are orthogonal: `bound` reports the former, `resolved` the latter.
 
 **Member**
-A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
+A conference participant: a `userId` in a Room, with a meeting transport and, while sharing, one additional short-lived share transport; holds at most one occupied Seat.
 _Avoid_: 参会者对象, peer
 
 **Host**

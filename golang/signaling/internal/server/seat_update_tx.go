@@ -57,6 +57,8 @@ type seatUpdateMessage struct {
 	protocol.Header
 	HostUserID      string            `json:"host_user_id"`
 	RecordingUserID string            `json:"recording_user_id,omitempty"`
+	ShareUserID     string            `json:"share_user_id,omitempty"`
+	ShareResolved   bool              `json:"share_resolved"`
 	Seats           []seatUpdateEntry `json:"seats"`
 	RecordFile      *recordFileNote   `json:"record_file,omitempty"`
 }
@@ -123,6 +125,8 @@ func (s *session) sendSeatUpdate(snap *room.Snapshot, ownSeat int, file *recordF
 		Header:          protocol.Header{Method: protocol.MethodSeatUpdate},
 		HostUserID:      snap.HostUserID,
 		RecordingUserID: recordingUserID,
+		ShareUserID:     snap.ShareUserID,
+		ShareResolved:   snap.ShareResolved,
 		Seats:           buildSeatUpdate(snap.MaxPeers, ownSeat, snap.Seats),
 		RecordFile:      file,
 	}
@@ -237,7 +241,11 @@ func logSeatUpdate(roomID, reason string, snap *room.Snapshot) {
 	if recording == "" {
 		recording = "-"
 	}
-	logger.Infof("seat_update %s reason %s host %s recording %s%s", roomID, reason, snap.HostUserID, recording, b.String())
+	share := snap.ShareUserID
+	if share == "" {
+		share = "-"
+	}
+	logger.Infof("seat_update %s reason %s host %s recording %s share %s/%t%s", roomID, reason, snap.HostUserID, recording, share, snap.ShareResolved, b.String())
 }
 
 // sessionKey 是一个 Member 已注册会话在表里的键。

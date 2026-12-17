@@ -1380,3 +1380,65 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   opacity: .4;
   cursor: not-allowed;
 }
+
+/* ---------------- 屏幕共享 ---------------- */
+
+/* 共享画面独立于座位窗格：内容按比例留白，不被裁切也不镜像；本地预览和远端画面
+   共用这一个节点。左下角只有一行低对比标签，没有别的控件。 */
+/* The share picture is independent of Seat tiles: fit inside the frame, never cropped
+   or mirrored, shared by local preview and remote picture. Only one low-contrast line
+   sits bottom-left, with no other controls. */
+.tile.share-tile {
+  background: #05070b;
+}
+
+.tile.share-tile video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #05070b;
+  transform: none;
+}
+
+.share-tile .share-label {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(10, 13, 19, .55);
+  color: #93a2b9;
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.share-tile .share-hint {
+  position: absolute;
+  inset: 0;
+  bottom: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px;
+  font-size: 14px;
+  color: #93a2b9;
+}
+
+/* 「共享中」徽标与名单行标签跟 Host 徽标同一套视觉语言，颜色用强调色区分状态。 */
+/* The 「共享中」 badge on the share tile and the participant row use the Host badge's
+   language, with the accent colour naming the state. */
+.tile-badge.sharing,
+.people-share-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(91, 157, 255, .18);
+  color: #8fbaff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
