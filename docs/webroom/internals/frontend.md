@@ -68,7 +68,7 @@
 
 - `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
 - `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。录 Share 时它仍是共享者的 `user_id`。`recording_share` 也只在 Host 帧为 true 时出现，表示录制槽指向当前 Share Source；非 Host 的帧这两个字段与 `record_file` 都没有。
-- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Member Pin，把大窗交给 Share（`session.pinned = 'share'`，不指向任何 Member）；同一个共享者后续快照不改当前 Pin；共享结束（`share_user_id` 变空，包括共享者离开或 Takeover）清掉 Pin、移除共享画面节点与隐藏 audio、清掉徽标，并摘除缓存里的共享远端流。`pinnedOnShareChange` 算这几种转移。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
+- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Member Pin，把大窗交给 Share（`session.pinned = 'share'`，不指向任何 Member）；同一个共享者后续快照不改当前 Pin；共享结束（`share_user_id` 变空，包括共享者离开或 Takeover）清掉 Pin、移除共享画面节点与隐藏 audio、清掉徽标；共享 `video` 与隐藏 `audio` 的 `srcObject` 摘掉，Share Slot 接收轨仍留在 `session.remoteStreams`。`pinnedOnShareChange` 算这几种转移。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
 Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webroom/js/client.js` 的 `renderSeats`

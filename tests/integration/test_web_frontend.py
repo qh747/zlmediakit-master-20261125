@@ -5776,10 +5776,16 @@ async def test_share_panel_narrow_drawer_has_no_third_stop_entry(page, stack):
 
 
 async def await_remote_camera_picture(page):
-    """Wait until a remote Seat tile has decoded a camera frame.
+    """等到远端座位窗格已经解出一帧摄像头画面。
 
-    Two Members must already see each other before Share starts. Sharing in the
-    same instant as join can race the Share Slot ontrack and hide the attach bug.
+    两人必须先互相看见，再开始共享。入会当下立刻共享，可能赶在共享接收轨
+    的 ontrack 之前，把挂画缺陷藏过去。
+
+    Wait until a remote seat tile has decoded a camera frame.
+
+    Two members must already see each other before sharing starts. Sharing in
+    the same instant as join can race the share receive-track ontrack and hide
+    the attach bug.
     """
     await page.wait_for_function(
         """() => {
@@ -5793,11 +5799,16 @@ async def await_remote_camera_picture(page):
         timeout=15000)
 
 
-async def test_share_viewer_sees_real_share_picture(page, stack, context, browser):
-    """A viewing Member sees the Share picture from the real media plane.
+async def test_share_viewer_sees_real_share_picture(page, stack, _context, browser):
+    """观看的人能从真实媒体面看到共享画面。
 
-    Both Members join and wait until the remote camera is visible, then one
-    starts a Share. The viewer does not inject a fake Share stream. The Share
+    两人入会并等到对方摄像头可见，然后一方开始共享。观看端不注入假的共享流。
+    共享窗格必须解出真实帧。
+
+    A viewing member sees the share picture from the real media plane.
+
+    Both members join and wait until the remote camera is visible, then one
+    starts sharing. The viewer does not inject a fake share stream. The share
     tile must decode a real frame.
     """
     room = ROOM_ID + "-share-real"
@@ -5851,9 +5862,13 @@ async def test_share_viewer_sees_real_share_picture(page, stack, context, browse
 
 
 async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
-    """Viewer-side cleanup when a share disappears in seat_update: share tile, hidden
-    audio, badges and Pinned go away. The Share Slot receive tracks stay cached, so
-    the next sharer can attach them again once the source is ready."""
+    """seat_update 里共享消失时，观看端清掉共享窗格、隐藏音频、徽标和钉住的人。
+    共享那对接收轨仍留在缓存里，下一位共享者源就绪后还能再挂上。
+
+    Viewer-side cleanup when a share disappears in seat_update: share tile, hidden
+    audio, badges and the pinned member go away. The two receive tracks reserved
+    for sharing stay cached, so the next sharer can attach them again once the
+    source is ready."""
     await join_as(page, stack, USER_ID + "-sh-clean", room_id=ROOM_ID + "-share-clean")
     await await_first_layout(page)
     await page.evaluate("() => { window.__webroomTestDisconnect(); }")
@@ -5950,7 +5965,7 @@ async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
     await page.wait_for_function(
         "() => { const s = window.__webroomTestShare(); return !!document.querySelector('.tile[data-mid=\"share\"]') && s.owner === 'sharer-y'; }",
         timeout=5000)
-    nxt = await page.evaluate("""() => {
+    next_share = await page.evaluate("""() => {
       const tile = document.querySelector('.tile[data-mid="share"]');
       const audio = document.querySelector('audio[data-share-audio]');
       return {
@@ -5962,9 +5977,9 @@ async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
         audioHasStream: !!(audio && audio.srcObject),
       };
     }""")
-    assert nxt["videoHidden"] is False and nxt["videoTracks"] >= 1, nxt
-    assert nxt["hintHidden"] is True, nxt
-    assert nxt["audioExists"] is True and nxt["audioHasStream"] is True, nxt
+    assert next_share["videoHidden"] is False and next_share["videoTracks"] >= 1, next_share
+    assert next_share["hintHidden"] is True, next_share
+    assert next_share["audioExists"] is True and next_share["audioHasStream"] is True, next_share
 
     # 测试钩子换上另一组流后仍能正常显示。
     # After the test hook installs another pair of streams, display still works.
@@ -5983,7 +5998,7 @@ async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
     await page.wait_for_function(
         "() => { const t = document.querySelector('.tile[data-mid=\"share\"]'); const a = document.querySelector('audio[data-share-audio]'); return t && !t.querySelector('video').hidden && a && !!a.srcObject; }",
         timeout=5000)
-    print("ok viewer share cleanup and next-share isolation", flush=True)
+    print("ok viewer share cleanup and next-share reattach", flush=True)
 
 
 async def test_share_explicit_leave_cleans_local_capture_and_pc(page, stack):

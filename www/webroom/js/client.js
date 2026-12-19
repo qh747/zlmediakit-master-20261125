@@ -3310,16 +3310,16 @@
       try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
       session.shareAudio.srcObject = null;
     }
-    /* 结束或换人时只摘掉节点上的画面和声音。Share Slot 的接收轨还留在
+    /* 结束或换人时只摘掉节点上的画面和声音。共享那对接收轨还留在
        remoteStreams 里：会议连接不会为同一条 transceiver 再发一次 ontrack，
        删掉缓存之后下一路共享就挂不回去。上一路的画面已经从节点上拿掉，
        不会继续显示。 */
-    /* When a Share ends or changes hands, only the picture and sound leave the
-       nodes. The Share Slot receive tracks stay in remoteStreams: the meeting
-       connection does not fire ontrack again for the same transceiver, so
-       dropping the cache would leave the next Share unable to attach. The
-       previous picture is already gone from the nodes, so it cannot keep
-       showing. */
+    /* When a share ends or changes hands, only the picture and sound leave the
+       nodes. The two receive tracks reserved for sharing stay in remoteStreams:
+       the meeting connection does not fire ontrack again for the same
+       transceiver, so dropping the cache would leave the next share unable to
+       attach. The previous picture is already gone from the nodes, so it cannot
+       keep showing. */
   }
 
   function removeShareElements() {
