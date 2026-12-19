@@ -1,6 +1,6 @@
 # Layout 用连续 mid，放弃「每座位固定 Slot」
 
-> **修订（2026-12-18）**：Layout 尾部追加一对 Share Slot（先视频后音频、`recvonly`、`seat_id` 为 JSON `null`），不属于任何 Seat。连续 `mid` 继续成立，m-line 总数由 `2 * max_peers` 变为 `2 * max_peers + 2`。
+> **修订（2026-12-18）**：Layout 尾部追加一对 Share Slot（先视频后音频、`recvonly`、`seat_id` 为 JSON `null`），不属于任何 Seat。连续 `mid` 继续成立，m-line 总数由 `2 * max_peers` 变为 `2 * max_peers + 2`；正文中「总数仍是 `2 * max_peers`」等旧计数表述以本修订为准，不再适用。
 
 成员 Layout 里的 `mid` 改为从 0 连续编号，座位身份只由 `seat_id` 表达。放弃原设计的
 「Seat k 固定占 `(2k, 2k+1)`」，也就放弃了靠「缺失的 mid 对」反推本人座位。

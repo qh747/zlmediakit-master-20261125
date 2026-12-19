@@ -236,41 +236,27 @@ func (reg *Registry) Join(roomID, userID, token string) (string, layout.Layout, 
 	return id, layout.Build(r.maxPeers, seat), nil
 }
 
-// Depose 是 Leave 在接管路径上的对应物：userID 的 Seat 与声明留在 Room 里，
-// 但传输凭据清空并交回调用方去做 DELETE /index/api/delete_webrtc。若离开者正
-// 占着共享槽，共享槽、就绪标志与共享传输凭据也一起清空，交回调用方删除上一条
-// 共享传输；旧代数随槽清空作废。Seat 与声明比断线活得久，因为重连的 Member
-// 马上要认领它们——按 leave 处理会把 Seat 释放掉，重连就成了最低空闲位上的
-// 全新入会，而不是接管。
-//
-// Room 或 Member 已经不在时返回 false：没有可顶替的东西，调用方就此停下。
-// Depose is the takeover counterpart of Leave: it keeps userID's Seat and
-// declaration in the Room but clears the transport credentials, returning them
-// to the caller for DELETE /index/api/delete_webrtc. If the Member holds the
-// share slot, the slot, the share-ready flag, and the share transport
-// credentials are cleared too, returning the previous share transport for the
-// caller to delete; clearing the slot retires the old share generation. The Seat
-// and its declaration outlive the disconnect because the reconnecting Member is
-// about to claim them again — a leave would free the Seat and the reconnect
-// would become a new entry at the lowest free Seat instead of a takeover.
-//
-// It reports false when the Room or Member is gone, in which case there is
-// nothing to depose and the caller stops.
-func (reg *Registry) Depose(roomID, userID string) (transportID, token string, ok bool) {
-	res, ok := reg.DeposeWithShare(roomID, userID)
-	return res.TransportID, res.Token, ok
-}
-
 // DeposeResult 是接管没收的凭据：会议传输，加上（若被接管者当时占着共享槽）
-// 共享传输的 id 与删除 token。任何一项为空都表示没有那条传输可删。
+// 共享传输的 id 与删除 token、清空后的整表重绑计划与需要停掉的共享录制。
+// 任何一项为空都表示没有那条传输可删。
 // DeposeResult is the credentials a takeover takes: the meeting transport plus,
 // when the deposed Member held the share slot, the share transport's id and
-// delete token. An empty pair means that transport does not exist.
+// delete token, the whole-table rebind plan for the cleared state, and the
+// share recording that must stop. An empty pair means that transport does not
+// exist.
 type DeposeResult struct {
 	TransportID      string
 	Token            string
 	ShareTransportID string
 	ShareToken       string
+	// ShareCleared 表示被接管者原先占着共享槽，槽与录制槽已在这里清掉；
+	// ShareTransition 是清空后的快照与剩余有传输 Member 的空共享整表重绑计划。
+	// ShareCleared reports the deposed Member held the share slot and the slot
+	// and recording slot were cleared here; ShareTransition carries the cleared
+	// snapshot and the empty-share whole-table rebind plan for the remaining
+	// Members holding transports.
+	ShareCleared    bool
+	ShareTransition *ShareTransition
 	// StoppedRecording 非 nil 表示被接管者占着共享槽且录制槽正指向这路 Share：
 	// 槽与录制一起清掉了，调用方要先停录，并在 Host 还在时把预览交给他（Host
 	// 自身被接管也算 Host 还在，由新连接收下）。
@@ -282,9 +268,27 @@ type DeposeResult struct {
 	StoppedRecording *StoppedRecording
 }
 
-// DeposeWithShare 与 Depose 做同一件事，并把共享传输凭据也交回调用方。
-// DeposeWithShare does the same as Depose and hands the share transport
-// credentials back to the caller as well.
+// DeposeWithShare 是 Leave 在接管路径上的对应物：userID 的 Seat 与声明留在
+// Room 里，但传输凭据清空并交回调用方去做 DELETE /index/api/delete_webrtc。
+// 若被接管者正占着共享槽，共享槽、就绪标志与共享传输凭据也一起清空，交回调用
+// 方删除上一条共享传输，并带出空共享整表重绑计划；旧代数随槽清空作废。Seat
+// 与声明比断线活得久，因为重连的 Member 马上要认领它们——按 leave 处理会把
+// Seat 释放掉，重连就成了最低空闲位上的全新入会，而不是接管。
+//
+// Room 或 Member 已经不在时返回 false：没有可顶替的东西，调用方就此停下。
+// DeposeWithShare is the takeover counterpart of Leave: it keeps userID's Seat
+// and declaration in the Room but clears the transport credentials, returning
+// them to the caller for DELETE /index/api/delete_webrtc. If the deposed Member
+// holds the share slot, the slot, the share-ready flag, and the share transport
+// credentials are cleared too, returning the previous share transport for the
+// caller to delete along with the empty-share whole-table rebind plan;
+// clearing the slot retires the old share generation. The Seat and its
+// declaration outlive the disconnect because the reconnecting Member is about
+// to claim them again — a leave would free the Seat and the reconnect would
+// become a new entry at the lowest free Seat instead of a takeover.
+//
+// It reports false when the Room or Member is gone, in which case there is
+// nothing to depose and the caller stops.
 func (reg *Registry) DeposeWithShare(roomID, userID string) (DeposeResult, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
@@ -311,15 +315,17 @@ func (reg *Registry) DeposeWithShare(roomID, userID string) (DeposeResult, bool)
 	// the reconnecting Member's own source registers.
 	m.Resolved = false
 	// 共享槽随被接管者一起消失，旧代数作废：上一条连接迟到的开始或停止不能
-	// 清掉新连接之后建立的新共享。
+	// 清掉新连接之后建立的新共享。清空后立刻生成本轮剩余成员的整表重绑计划。
 	// The share slot goes with the deposed Member and the old generation is
 	// retired, so a late start or stop from the previous connection cannot
-	// clear a share the new connection establishes later.
+	// clear a share the new connection establishes later. The cleared state's
+	// rebind plan for the remaining Members is built immediately.
 	if r.shareUserID == userID {
-		res.StoppedRecording = r.stopRecordingForShareEndLocked(userID)
-		r.shareUserID = ""
-		r.shareResolved = false
-		r.shareGen++
+		res.StoppedRecording = r.clearShareSlotLocked(userID)
+		res.ShareCleared = true
+		tr := r.shareTransitionLocked()
+		tr.StoppedRecording = res.StoppedRecording
+		res.ShareTransition = tr
 	}
 	return res, true
 }
@@ -374,17 +380,16 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 		ev.ShareTransportID = me.ShareTransportID
 		ev.ShareToken = me.ShareToken
 	}
-	// 离开的人是被录的人，或是正在录制的 Host。调用方要先停那条上行再删传输：
-	// stopRecord 要按源查找，先删的话媒体面会说流已经没了。将来若录制可以指向
-	// 共享源，也应在同一处先停录、再删会议与共享两条传输；这里把两条凭据都
-	// 带出去，让调用方按同一顺序收尾。
-	// The leaver is the recorded Member, or the Host of an active recording.
-	// The caller stops that uplink before deleting the transport: stopRecord
-	// looks the source up, and deleting first can make the media plane say
-	// the stream is already gone. If recording later targets a Share Source,
-	// it must stop there too before either transport is deleted; both
-	// credential pairs are carried out so the caller can finish in that
-	// order.
+	// 离开的人是被录的人，或是正在录制的 Host；录制槽也可以正指向 Share
+	// Source。调用方要先停那条流再删传输：stopRecord 要按源查找，先删的话
+	// 媒体面会说流已经没了。这里把会议与共享两条凭据都带出去，让调用方按
+	// 同一顺序先停录、再删传输。
+	// The leaver is the recorded Member, or the Host of an active recording;
+	// the recording slot may also point at a Share Source. The caller stops
+	// that stream before deleting the transport: stopRecord looks the source
+	// up, and deleting first can make the media plane say the stream is
+	// already gone. Both credential pairs are carried out so the caller can
+	// finish in that order: stop recording first, then delete the transports.
 	ev.StopRecordUserID, ev.StopRecordShare, ev.DeliverRecordPreview = r.removeMemberLocked(userID)
 	snap := r.snapshotLocked()
 	if len(r.members) == 0 {
@@ -681,13 +686,7 @@ func (r *Room) removeMemberLocked(userID string) (stopRecordUserID string, stopR
 		deliverPreview = r.hostUserID != userID
 	}
 	if r.shareUserID == userID {
-		if m := r.members[userID]; m != nil {
-			m.ShareTransportID = ""
-			m.ShareToken = ""
-		}
-		r.shareUserID = ""
-		r.shareResolved = false
-		r.shareGen++
+		_ = r.clearShareSlotLocked(userID)
 	}
 	delete(r.members, userID)
 	kept := make([]string, 0, len(r.joinOrder))
@@ -1015,12 +1014,12 @@ func (reg *Registry) generateRoomIDLocked() string {
 }
 
 // IDPattern 是 room_id 与 user_id 允许的字符集：字母、数字、'-' 与 '_'，
-// 保证它们始终是合法的 URL 路径段（将来开录制时也是合法目录名）。
+// 保证它们始终是合法的 URL 路径段，也是录制目录名使用的字符集。
 //
 // Room 口令不用这个模式。'-' 与 '_' 在 id 里合法，在口令里被禁止。
 // IDPattern is the permitted character set for room_id and user_id: letters,
-// digits, '-' and '_' only, so they stay valid URL path segments (and valid
-// directory names if recording is ever enabled).
+// digits, '-' and '_' only, so they stay valid URL path segments and the
+// character set recording directory names use.
 //
 // The Room password does not use this pattern. '-' and '_' are legal in ids
 // and forbidden in passwords.

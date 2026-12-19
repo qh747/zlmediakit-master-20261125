@@ -38,8 +38,8 @@ flowchart LR
 2. 客户端按 Layout 的数组顺序建 transceiver（包括尾部 Share Slot 的 `recvonly` 两条），DataChannel 放在最前，只发一次 `offer`。
 3. 信令服务用 `sdp.Lint` 检查 offer。不合格直接 `BAD_LAYOUT` 或 `BAD_DIRECTION`，不碰媒体面。
 4. 合格则 `POST /index/api/webrtc?type=room`。媒体面在 `room_plugin` 里发 `on_room_join`。信令服务的 `PublishGate` 放行本房间已声明 Member 自己的 `user_id`，以及当前共享者的 `<user_id>.share`；其他流一律拒绝。
-5. answer 的 m-line 数量必须和 offer 一致。然后按整表 `webRoomBinding`。整表末尾有保留的 `seat_id:"share"` 行：没有共享或接收者是共享者本人时是空声明；有共享时其他 Member 的 `rtp_id` 与 `stream` 都是 `<共享者 user_id>.share`。`resolved=false` 仍算成功。
-6. 全部 bind 成功后才发 `answer`，接着发整份 `seat_update`。Share Slot 不是 Seat，不出现在 `seat_update.seats` 里；共享状态用 `share_user_id` 和 `share_resolved` 带到每个 Member。
+5. answer 的 m-line 数量必须和 offer 一致。然后拿到该 Room 的共享迁移锁，在锁内按当前 Room 状态重算整表并 `webRoomBinding`：共享开始/停止/回滚与入会 offer 的整表绑定、提交和失败回滚在同一个串行域里，协商前抓到的过期共享行不会写回。整表末尾有保留的 `seat_id:"share"` 行：没有共享或接收者是共享者本人时是空声明；有共享时其他 Member 的 `rtp_id` 与 `stream` 都是 `<共享者 user_id>.share`。`resolved=false` 仍算成功。
+6. 全部 bind 成功后才提交凭据并发 `answer`，接着发整份 `seat_update`。Share Slot 不是 Seat，不出现在 `seat_update.seats` 里；共享状态用 `share_user_id` 和 `share_resolved` 带到每个 Member。失败回滚在同一把共享迁移锁内把 touched Member 的整表恢复。
 
 失败时信令服务删掉刚协商出的传输，把新 Member 移出房间，并给还在的人一份 `seat_update`。同一条连接可以再 `join`。
 
@@ -51,7 +51,7 @@ flowchart LR
 
 共享者停共享时删除共享传输（尽力而为）、清掉共享槽与凭据、全员重绑为空共享行并广播 `seat_update`。共享协商失败、answer 条数不符或绑定失败时只收窄回滚这一次开始：删除这次新建的共享传输、放回仍属于这次占槽的槽、需要时重绑空共享行；会议传输不动。`share_start` / `share_stop` 都不产生会议连接的新 offer/answer。Host 可用 `record_start {share:true}` 把房间唯一的录制槽指向当前 Share Source（流名 `<user_id>.share`），不要求共享者的摄像头和麦克风开着；槽已被任何录制占用时回 `RECORDING_BUSY`，不换目标。Share 以任何方式结束且槽正指向它时，信令先停录再把文件预览交给仍在的 Host；Host 自己离开不交给下一位。
 
-共享状态和 Room 一起只活在信令进程里；`on_server_started` 清房时随 Room 消失，旧连接收到 `SERVER_RESTARTED` 后被关闭，页面的本地捕获与共享连接随退会清理。
+共享状态和 Room 一起只活在信令进程里；`on_server_started` 清房时随 Room 消失，旧连接收到 `SERVER_RESTARTED` 后被关闭，页面的本地捕获与共享连接随退会清理。共享迁移锁也覆盖接管清掉共享槽的那一步：实际清掉活动 Share 时，不等新连接 offer 就在锁内把剩余有传输 Member 的整表重绑为空 `share` 行并广播清空快照。
 
 ## 离开
 
@@ -63,11 +63,11 @@ flowchart LR
 
 Seat 不被某个人占有。下一位 Occupant 绑到同一对 `mid` 上，不重新协商。媒体面用 `RtpSwitchCorrector` 把 seq 和 timestamp 接上。见 [媒体面内部](../internals/media-plane.md)。
 
-Takeover 是同一 `user_id` 带着正确口令再入会。旧的会议传输与共享传输都被删，Seat、Host 和加入顺序保留。若被接管者正共享，共享槽、共享就绪标志与共享传输凭据同时清空；录制槽正指向这路 Share 时一并停录，预览交给仍在的 Host（Host 自身被接管由新连接收下）。启动时的旧连接迟到的 `leave`、`share_stop` 或 `share_start` 不能停掉或占走新连接之后的共享。新连接重新协商时从空共享行开始，其他 Member 重绑并收到不带 `share_user_id` 的 `seat_update`；新页面不会自动恢复旧捕获或开始共享。媒体面若仍报 `already publishing`，信令服务在 2 秒内每隔 100 毫秒重试一次协商。预算用尽则回 `ZLM_ERROR`，房间里的 Member 还在。细节见 [信令服务内部](../internals/signaling-service.md)。
+Takeover 是同一 `user_id` 带着正确口令再入会。旧的会议传输与共享传输都被删，Seat、Host 和加入顺序保留。若被接管者正共享，共享槽、共享就绪标志与共享传输凭据同时清空；录制槽正指向这路 Share 时一并停录。接管实际清掉活动 Share 时立即重绑剩余有传输成员的整表为空 `share` 行，并向剩余成员广播不带 `share_user_id` 的 `seat_update`，不等新连接 offer：被接管者不是 Host 时停录预览立即随广播交给仍在线的 Host；被接管者就是 Host 时预览留给新连接，在它 offer 成功后的初始表里收下。启动时的旧连接迟到的 `leave`、`share_stop` 或 `share_start` 不能停掉或占走新连接之后的共享。新连接重新协商时从空共享行开始；若接管时已经广播过，新连接 offer 成功后只发它自己的初始表，不重复广播或预览；没有被接管 Share 时保持原有的一次通知。新页面不会自动恢复旧捕获或开始共享。媒体面若仍报 `already publishing`，信令服务在 2 秒内每隔 100 毫秒重试一次协商。预算用尽则回 `ZLM_ERROR`，房间里的 Member 还在。细节见 [信令服务内部](../internals/signaling-service.md)。
 
 ## 并发与生命周期
 
-房间表的锁序是先 `Registry`，再 `Room`。对媒体面的 HTTP 调用发生在这两把锁放开之后。共享槽的每次变化递增一个代数；协商在共享迁移锁之外，落地时用代数加会话状态复核，窄回滚只清仍属于这一次占槽的状态，不会清掉并发期间另一个人建立的共享。同一 Room 的共享开始/停止/回滚与整表重绑在按 Room 分片的共享迁移锁内串行，停止或回滚的旧绑定不会盖过后来开始的共享新绑定，整表已经写过而被接管打断的旧开始会把空共享行重绑回去。
+房间表的锁序是先 `Registry`，再 `Room`。对媒体面的 HTTP 调用发生在这两把锁放开之后。共享槽的每次变化递增一个代数；协商在共享迁移锁之外，落地时用代数加会话状态复核，窄回滚只清仍属于这一次占槽的状态，不会清掉并发期间另一个人建立的共享。同一 Room 的共享开始/停止/回滚、离开或接管时的清槽重绑广播，以及入会 offer 的整表绑定/提交/失败回滚，都在按 Room 分片的共享迁移锁内串行：入会 offer 绑定前在锁内按当前 Room 状态重算，停止或回滚的旧绑定不会盖过后来开始的共享新绑定，整表已经写过而被接管打断的旧开始会把空共享行重绑回去。锁序是共享迁移锁先于会话锁、注册表和房间锁。
 
 每个连接有一个读循环，另有一个 goroutine 按顺序写出 `seat_update`。这条队列每个 Member 最多 64 帧。满了就关掉这个套接字，并走离开路径。
 

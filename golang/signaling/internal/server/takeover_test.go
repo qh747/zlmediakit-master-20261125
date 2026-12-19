@@ -99,8 +99,8 @@ func TestTakeoverSharerDeletesBothTransportsClearsShareAndNewConnectionNotSharin
 	}
 
 	reqs := fake.Requests()
-	if len(reqs) != 5 {
-		t.Fatalf("takeover media plane got %d requests, want 5 (2 deletes + negotiate + 2 binds): %+v", len(reqs), reqs)
+	if len(reqs) != 6 {
+		t.Fatalf("takeover media plane got %d requests, want 6 (2 deletes + immediate clear bind + negotiate + 2 offer binds): %+v", len(reqs), reqs)
 	}
 	assertDeletesBefore(t, reqs, [][2]string{
 		{"transport-2", "token-2"},
@@ -115,19 +115,27 @@ func TestTakeoverSharerDeletesBothTransportsClearsShareAndNewConnectionNotSharin
 		t.Errorf("takeover negotiate query = %v, want app=room-a&stream=bob", q)
 	}
 	binds := fakeplane.Filter(reqs, "POST", "/index/api/webRoomBinding")
-	if len(binds) != 2 {
-		t.Fatalf("got %d binds, want 2: %+v", len(binds), binds)
+	if len(binds) != 3 {
+		t.Fatalf("got %d binds, want 3 (immediate clear + newcomer + remaining alice): %+v", len(binds), binds)
 	}
-	// 新连接先绑自己的表，再绑留下的 alice；两边的 share 行都是空声明，
-	// 不再出现 bob.share。
-	// The new connection binds its own table first, then remaining alice's;
-	// both share rows are empty declarations and no bob.share remains.
-	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-4","seats":[
+	// 接管清共享时先立即把留下的 alice 的 share 行重绑为空；新连接入会后再
+	// 绑自己的表，再绑留下的 alice，三张表的 share 行都是空声明，不再出现
+	// bob.share。
+	// Clearing the share first immediately rebinds remaining alice's share row
+	// empty; after the new connection enters it binds its own table then
+	// remaining alice's. All three share rows are empty declarations and no
+	// bob.share remains.
+	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-1","seats":[
+		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+	]}`)
+	fakeplane.BodyIsJSON(t, binds[1], `{"id":"transport-4","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"alice","stream":"alice"},
 		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
 		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
-	fakeplane.BodyIsJSON(t, binds[1], `{"id":"transport-1","seats":[
+	fakeplane.BodyIsJSON(t, binds[2], `{"id":"transport-1","seats":[
 		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
 		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
 		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}

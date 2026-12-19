@@ -564,7 +564,7 @@ func TestShareStopAndNewStartBindsAreOrdered(t *testing.T) {
 	}
 }
 
-func TestShareDisplacedDuringBindRestoresEmptyShareRows(t *testing.T) {
+func TestTakeoverWaitsForShareBindWaveThenClearsEmptyRows(t *testing.T) {
 	fake := fakeplane.New(t)
 	srv, ts := newTestServerWith(t, func(c *config.Config) {
 		c.MaxPeers = 3
@@ -587,50 +587,55 @@ func TestShareDisplacedDuringBindRestoresEmptyShareRows(t *testing.T) {
 	// Alice's share start finishes negotiate and the first bind, then parks on
 	// the second bind for bob.
 	waitForMedia(t, fake, "POST", "/index/api/webRoomBinding", 2)
-	// 第二张 bind 已经记录在案，但请求处理器还卡在闸门上。
-	// The second bind is recorded, while its handler is held at the gate.
-
-	// 新的 alice 连接接管：旧连接被标 deposed 并关闭；新连接完成入会与会议
-	// 协商，并按当前（尚未回滚的）共享状态绑定整表。
-	// A new alice connection takes over: the old one is marked deposed and
-	// closed; the new one completes join and meeting negotiation and binds its
-	// whole table against the current (not-yet-rolled-back) share state.
+	// 第二张 bind 已经记录在案，但请求处理器还卡在闸门上。共享绑定波与接管
+	// 共享清空在同一把共享迁移锁内串行：接管要等旧绑定波完成，再立即重绑
+	// 空共享行并广播，最后才让新连接入会。
+	// The second bind is recorded, while its handler is held at the gate. The
+	// share bind wave and the takeover's share clear serialize on the same
+	// share-transition lock: the takeover waits for the old bind wave, then
+	// immediately rebinds empty share rows and broadcasts, and only then admits
+	// the new connection.
 	again := dialWS(t, ts)
 	writeMsg(t, again, joinMsg("tx-takeover", "room-a", "alice"))
+	releaseBind()
 	var againAcc protocol.JoinAccept
 	readMsg(t, again, &againAcc)
+	if againAcc.Method != protocol.MethodJoinAccept {
+		t.Fatalf("takeover join got %+v, want join_accept", againAcc)
+	}
+
+	// 接管已在入会时立即清空共享并重绑了 bob 的空共享行；随后新连接 offer
+	// 按空共享状态绑定自己的整表，不会把旧 alice.share 行写回去。
+	// The takeover cleared the share on admission and rebound bob's empty share
+	// row right away; the new connection's offer then binds its own whole table
+	// against the cleared state and never writes the old alice.share row back.
 	writeMsg(t, again, offerMsg("tx-offer", testkit.OfferFor(againAcc.Layout)))
 	var againAns protocol.Answer
 	readMsg(t, again, &againAns)
 	if againAns.Method != protocol.MethodAnswer {
 		t.Fatalf("takeover answer = %+v, want answer", againAns)
 	}
-
-	releaseBind()
-	waitForCondition(t, "old displaced start to roll back", func() bool {
-		user, _, _ := srv.rooms.ShareOwner("room-a")
-		return user == ""
-	})
-	waitForCondition(t, "restore binds after displaced start", func() bool {
-		return fakeplane.Count(fake.Requests(), "POST", "/index/api/webRoomBinding") >= 6
-	})
+	own := readShareSeatUpdate(t, firstMessage(t, again))
+	if own.ShareUserID != "" || own.ShareResolved {
+		t.Errorf("new alice initial table share = %q/%v, want cleared", own.ShareUserID, own.ShareResolved)
+	}
 	if user, resolved, ok := srv.rooms.ShareOwner("room-a"); !ok || user != "" || resolved {
-		t.Fatalf("share owner after displaced rollback = %q/%v/%v, want empty/false/true", user, resolved, ok)
+		t.Fatalf("share owner after takeover = %q/%v/%v, want empty/false/true", user, resolved, ok)
 	}
 	if verdict := srv.rooms.PublishGate("room-a", "alice.share"); verdict == "" {
-		t.Error("alice.share publishable after displaced rollback")
+		t.Error("alice.share publishable after takeover")
 	}
 	if verdict := srv.rooms.PublishGate("room-a", "alice"); verdict != "" {
-		t.Errorf("alice own stream denied after displaced rollback: %s", verdict)
+		t.Errorf("alice own stream denied after takeover: %s", verdict)
 	}
 
 	reqs := fake.Requests()
 	deletes := fakeplane.Filter(reqs, "DELETE", "/index/api/delete_webrtc")
-	// 一条是接管删旧会议传输 transport-1；一条是旧共享回滚删它新建的
+	// 一条是接管删旧会议传输 transport-1；一条是接管清共享槽删旧共享传输
 	// transport-3。不能删到新连接的 transport-4。
-	// One is the takeover deleting the old meeting transport-1; one is the old
-	// share rollback deleting its fresh transport-3. It must not delete the new
-	// connection's transport-4.
+	// One is the takeover deleting the old meeting transport-1; one is the
+	// takeover clearing the share slot and deleting the old share transport-3.
+	// It must not delete the new connection's transport-4.
 	deleteIDs := map[string]bool{}
 	for _, d := range deletes {
 		deleteIDs[d.Query.Get("id")] = true
@@ -639,42 +644,38 @@ func TestShareDisplacedDuringBindRestoresEmptyShareRows(t *testing.T) {
 		t.Errorf("delete ids = %v, want transport-1 and transport-3 but not transport-4", deleteIDs)
 	}
 
+	// 最后一张绑定必须是新连接入会后按空共享状态写下的整表：bob 自己的新
+	// transport-4 与 alice 的 transport-4 共享行都为空。旧共享绑定波写的
+	// alice.share 行不能成为最终状态。
+	// The last binds must be the new connection's post-entry tables in the
+	// cleared share state: bob's transport-2 and alice's transport-4 share rows
+	// are both empty. The old share bind wave's alice.share row cannot survive
+	// as the final state.
 	binds := fakeplane.Filter(reqs, "POST", "/index/api/webRoomBinding")
-	if len(binds) != 6 {
-		t.Fatalf("got %d binds, want 6 (old 2 + takeover 2 + restore 2): %+v", len(binds), binds)
+	if len(binds) < 5 {
+		t.Fatalf("got %d binds, want at least 5 (old 2 + takeover clear 1 + new offer 2): %+v", len(binds), binds)
 	}
-	for _, b := range binds[len(binds)-2:] {
+	lastRow := map[string]shareRow{}
+	for _, b := range binds {
 		var in struct {
 			ID string `json:"id"`
 		}
 		_ = json.Unmarshal([]byte(b.Body), &in)
-		row := shareRowOf(t, b.Body)
-		if row.SeatID != "share" || row.RTPID != nil || row.Stream != nil {
-			t.Errorf("restore bind %s share row = %+v, want empty declaration", in.ID, row)
+		lastRow[in.ID] = shareRowOf(t, b.Body)
+	}
+	for _, id := range []string{"transport-2", "transport-4"} {
+		row, ok := lastRow[id]
+		if !ok {
+			t.Fatalf("no bind for %s: %+v", id, binds)
 		}
-		if in.ID != "transport-2" && in.ID != "transport-4" {
-			t.Errorf("restore bind id = %q, want transport-2 or transport-4", in.ID)
+		if row.SeatID != "share" || row.RTPID != nil || row.Stream != nil {
+			t.Errorf("final bind %s share row = %+v, want empty declaration", id, row)
 		}
 	}
 
-	// 新 alice 也必须收到回滚后的空共享快照：旧连接的回滚广播不能按
-	// user_id 把同名的接管连接排除掉。
-	// The new alice must also receive the rolled-back empty-share snapshot:
-	// the old connection's rollback broadcast cannot exclude the same user_id's
-	// takeover connection.
-	againMsgs := collectUntilPong(t, again, "sync-again")
-	sawEmptyShare := false
-	for _, raw := range againMsgs {
-		var upd shareSeatUpdate
-		if err := json.Unmarshal(raw, &upd); err == nil && upd.Method == protocol.MethodSeatUpdate {
-			if upd.ShareUserID == "" && !upd.ShareResolved {
-				sawEmptyShare = true
-			}
-		}
-	}
-	if !sawEmptyShare {
-		t.Errorf("new alice frames %s never got an empty-share seat_update", againMsgs)
-	}
+	// 新 alice 也必须收到空共享快照。bob 收到接管清空后的空共享更新。
+	// The new alice must also receive an empty-share snapshot, and bob receives
+	// the cleared update from the takeover.
 	bobMsgs := collectUntilPong(t, bob, "sync-bob")
 	sawBobEmptyShare := false
 	for _, raw := range bobMsgs {

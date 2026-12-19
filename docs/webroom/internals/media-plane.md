@@ -41,7 +41,7 @@ flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被�
 
 ## DataChannel 中继
 
-`ENABLE_SCTP` 下，webroom 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=room` 无效。`conf/config.ini:641`
+`ENABLE_SCTP` 下，webroom 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=room` 无效。`conf/config.ini:625`
 
 没有 usrsctp 的环境也能编过整个 webrtc 目标：宏关闭后接收覆写与中继都不参与编译，datachannel 降级为一条告警日志（`webrtc/WebRtcTransport.cpp:614`）。
 

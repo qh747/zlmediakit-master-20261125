@@ -12,20 +12,10 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/protocol"
 )
 
-// methodHostShareStop 是 Host 停别人共享的线上方法名。服务端校验后只把
-// 同一方法的一帧转给目标连接，不保存也不广播；目标端收到后自己停止并
-// 发 share_stop，服务端到那时才清槽并广播快照。
-// methodHostShareStop is the wire name of the Host stopping another Member's
-// share. The server validates and relays one frame of the same method to the
-// target connection only; it stores nothing and broadcasts nothing. The target
-// stops on its own and sends share_stop, which is when the server clears the
-// slot and broadcasts the snapshot.
-const methodHostShareStop = "host_share_stop"
-
 func writeHostShareStop(t *testing.T, conn *websocket.Conn, txn, target string) {
 	t.Helper()
 	writeMsg(t, conn, map[string]any{
-		"method":         methodHostShareStop,
+		"method":         protocol.MethodHostShareStop,
 		"transaction_id": txn,
 		"user_id":        target,
 	})
@@ -55,8 +45,8 @@ func requireHostShareStopRelay(t *testing.T, raw json.RawMessage, txn, userID st
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		t.Fatalf("frame %s is not JSON: %v", raw, err)
 	}
-	if msg.Method != methodHostShareStop {
-		t.Fatalf("frame %s method = %q, want %s", raw, msg.Method, methodHostShareStop)
+	if msg.Method != protocol.MethodHostShareStop {
+		t.Fatalf("frame %s method = %q, want %s", raw, msg.Method, protocol.MethodHostShareStop)
 	}
 	if msg.TransactionID != txn {
 		t.Errorf("transaction_id = %q, want %s", msg.TransactionID, txn)
@@ -253,7 +243,7 @@ func TestHostShareStopRejectsUnjoinedNonHostAndNonSharing(t *testing.T) {
 	}
 }
 
-func TestHostShareStopSelfTargetOnlyRelaysWhileHostIsTheSharer(t *testing.T) {
+func TestHostShareStopRejectsTargetingSelf(t *testing.T) {
 	fake := fakeplane.New(t)
 	srv, ts := newTestServerWith(t, func(c *config.Config) {
 		c.MaxPeers = 2
@@ -273,19 +263,29 @@ func TestHostShareStopSelfTargetOnlyRelaysWhileHostIsTheSharer(t *testing.T) {
 
 	startShareFor(t, conns, "alice", "tx-alice-share")
 	fake.ResetRequests()
-	writeHostShareStop(t, alice, "tx-self-share", "alice")
-	requireHostShareStopRelay(t, nextFrame(t, alice), "tx-self-share", "alice")
-	if msgs := collectUntilPong(t, alice, "alice-after-self-relay"); len(msgs) != 0 {
+	// Host 指向自己且自己正在共享：服务端明确拒绝，中继自己的连接会把
+	// 「主持人已停止你的共享」误发给自己；自己的共享只走 share_stop。
+	// The Host targeting themselves while sharing is explicitly refused; relaying
+	// to their own connection would toast "主持人已停止你的共享" at themselves.
+	// A Host's own share is stopped only through share_stop.
+	em = readHostShareStopError(t, alice, "tx-self-share", "alice")
+	if em.Code != protocol.ErrCodeInvalidArgument {
+		t.Fatalf("self-target host_share_stop got %+v, want %s", em, protocol.ErrCodeInvalidArgument)
+	}
+	if !strings.Contains(em.Reason, "share") {
+		t.Errorf("self-target host_share_stop reason = %q, want it to mention share", em.Reason)
+	}
+	if msgs := collectUntilPong(t, alice, "alice-after-self-reject"); len(msgs) != 0 {
 		t.Fatalf("self-target host_share_stop sent extra frames to alice: %s", msgs)
 	}
-	if msgs := collectUntilPong(t, bob, "bob-untouched-self-relay"); len(msgs) != 0 {
+	if msgs := collectUntilPong(t, bob, "bob-untouched-self-reject"); len(msgs) != 0 {
 		t.Fatalf("self-target host_share_stop reached bob: %s", msgs)
 	}
 	if reqs := fake.Requests(); len(reqs) != 0 {
 		t.Fatalf("self-target host_share_stop touched the media plane, want no request: %+v", reqs)
 	}
 	if user, _, _ := srv.rooms.ShareOwner("room-a"); user != "alice" {
-		t.Fatalf("share owner after self-target relay = %q, want alice", user)
+		t.Fatalf("share owner after self-target rejection = %q, want alice", user)
 	}
 }
 

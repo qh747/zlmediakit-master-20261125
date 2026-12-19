@@ -8,7 +8,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 ## POST /index/api/webrtc
 
-`server/WebApi.cpp:2211`。请求体是原始 offer SDP，不是 JSON。
+`server/WebApi.cpp:2215`（`/index/api/webrtc` 路由）。请求体是原始 offer SDP，不是 JSON。
 
 查询参数：
 
@@ -20,7 +20,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 媒体面的 `room_plugin` 不校验 `stream` 的字符；带点的 `.share` 与普通流名走同一路径查找或创建 `RtspMediaSourceImp`。
 
-`type=room` 不调用 `CHECK_SECRET`。信令客户端仍会在查询串里带上 `secret`，媒体面的这条路由不读它做鉴权。`golang/signaling/internal/media/media.go:97`
+`type=room` 不调用 `CHECK_SECRET`。信令客户端仍会在查询串里带上 `secret`，媒体面的这条路由不读它做鉴权。`golang/signaling/internal/media/media.go` 的 `Negotiate`
 
 插件 `room_plugin` 在造传输之前广播 `kBroadcastRoomJoinAuth`，参数是 `app` 和 `stream`。没有监听者就放行。监听者按下一节的 hook 决定。
 
@@ -42,7 +42,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 ## DELETE /index/api/delete_webrtc
 
-`server/WebApi.cpp:2269`。不专属于 webroom，但 webroom 的删除只用这条。
+`server/WebApi.cpp:2273`（`/index/api/delete_webrtc` 路由）。不专属于 webroom，但 webroom 的删除只用这条。
 
 查询参数是 `id` 和 `token`。方法必须是 `DELETE`。不检查 secret。
 
@@ -54,7 +54,7 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 ## POST /index/api/webRoomBinding
 
-`server/WebApi.cpp:2307`。`Content-Type` 必须包含 `application/json`，否则 `-300`，并关闭连接。
+`server/WebApi.cpp:2310`（`/index/api/webRoomBinding` 路由）。`Content-Type` 必须包含 `application/json`，否则 `-300`，并关闭连接。
 
 先 `CHECK_SECRET()`。查询串、正文或头里的 `secret` 必须等于 `[api] secret`。失败是 `-100`，并关闭连接。
 
@@ -71,13 +71,13 @@ API 码在 `server/WebApi.h`。成功是 `0`。鉴权失败是 `-100`。参数�
 
 参数在改表之前就失败的，回调一个带 `code` 的对象，HTTP 仍是 200，正文就是这个对象。传输已经销毁时 `code` 为 `-500`，`msg` 是 `WebRtcRoomPeer destroyed`。
 
-`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-webroom-seat-source-resolution.md)。`webrtc/WebRtcRoomPeer.h:46`，`server/WebApi.cpp:2298`
+`bound` 表示声明已经生效（`rtp_id` 非空）。`resolved` 表示这个声明已经对上一个还活着的 RTSP 源。两者无关。源暂时不存在不会让这次调用失败。见 [ADR 0003](../../adr/0003-webroom-seat-source-resolution.md)。`webrtc/WebRtcRoomPeer.h` 的 `onCreate`，`server/WebApi.cpp:2302`
 
 校验失败（座位号空、两条 mid 相同、mid 不在 answer 里、方向不是可发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`）在改 `_seats` 之前抛出，整次不生效。
 
 ## POST /index/api/webRoomInfo
 
-`server/WebApi.cpp:2347`。同样要求 JSON。不调用 `CHECK_SECRET`。全局 api secret 不是这个接口的凭据，查询串或正文里带上它也不代替 token。
+`server/WebApi.cpp:2350`（`/index/api/webRoomInfo` 路由）。同样要求 JSON。不调用 `CHECK_SECRET`。全局 api secret 不是这个接口的凭据，查询串或正文里带上它也不代替 token。
 
 | 字段 | 要求 |
 | --- | --- |
@@ -94,7 +94,7 @@ transport 还在、token 与 `deleteRandStr()` 不一致时，HTTP 401，正文�
 
 ## 录制用的既有接口
 
-webroom 不另注册录制路由。信令服务对一路目标流调用既有的 MP4 接口，目标是 Member 的 Uplink（`stream=<user>`）或当前 Share Source（`stream=<user>.share`），两者共用同一组端点。`media.go:353`
+webroom 不另注册录制路由。信令服务对一路目标流调用既有的 MP4 接口，目标是 Member 的 Uplink（`stream=<user>`）或当前 Share Source（`stream=<user>.share`），两者共用同一组端点。`internal/media/media.go` 的 `StartRecord` / `StopRecord` / `ListMP4`
 
 - `POST /index/api/startRecord?type=1&vhost=__defaultVhost__&app=<room>&stream=<user 或 user.share>&secret=<secret>`
 - `POST /index/api/stopRecord`，查询参数相同
@@ -104,7 +104,7 @@ webroom 不另注册录制路由。信令服务对一路目标流调用既有的
 
 ## 三个 hook
 
-信令服务接这三条，别的 `/hook/` 路径回 404。`golang/signaling/internal/server/server.go:73`
+信令服务接这三条，别的 `/hook/` 路径回 404。`golang/signaling/internal/server/server.go` 的 `handler` 路由表
 
 | 配置键 | 信令路径 | 作用 |
 | --- | --- | --- |
