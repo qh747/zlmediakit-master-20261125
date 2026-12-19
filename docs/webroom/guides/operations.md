@@ -15,7 +15,7 @@
 - `delete_webrtc failed`、`rebind ... failed`。离开和回滚会继续，座位仍会放开。
 - `did not answer within` 表示媒体面在这次调用的预算内没有回包（控制面 10 秒、下载 300 秒），调用已按失败处理。
 - `seat_update` 行里带有 reason、host、recording 和当前 share 的 user_id/就绪标志。
-- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share start ... failed` 记录失败的共享开始；回滚时删除共享传输或重绑失败还记 `share rollback ...`（继续跑），会议不受影响。
+- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share start ... failed` 记录失败的共享开始；回滚时删除共享传输或重绑失败还记 `share rollback ...`（继续跑），会议不受影响。录制 Share 的日志同样记 `record start/stop <room>/<host> target <sharer>.share`；共享结束连带停录失败记 `share end stop record`。
 - `recording disabled` 表示媒体面没开录制。
 - `shutdown: deadline exceeded` 表示 5 秒内还有会话没删完，进程放弃剩余会话并退出等待。
 
@@ -57,7 +57,11 @@ bind 回 `-500`。`id` 不是 webroom 传输，或传输已经销毁。媒体面
 
 媒体面进程假死——端口还在、请求收下、不回包。控制面调用 10 秒超时：offer 回一帧 `ZLM_ERROR`，帧里的 reason 形如 `negotiate: media plane did not answer within 10s`，页面只显示「视频服务出错，请稍后重试」，这句 reason 在信令日志和浏览器控制台里。查询参数 `secret`、`hook_secret` 的值在日志和控制台里都是 `redacted`。`record_start` / `record_stop` 同理，start 失败会清掉录制槽。入会本身不失败，`join_accept` 的 `ice_servers` 是空数组。录制文件下载 300 秒后对浏览器回 502。日志里同一句 reason 出现在 `join failed`、`record start`、`record file` 这些行里。
 
-Host 点录制得到「录制功能未开启」。这是 `RECORDING_DISABLED`，不是静默成功。「对方尚未就绪」是 `RECORDING_GATE`。
+Host 点录制得到「录制功能未开启」。这是 `RECORDING_DISABLED`，不是静默成功。Uplink 录制的「对方尚未就绪」是 `RECORDING_GATE`；录当前 Share 时，房间没有共享或 Share Source 尚未就绪也是 `RECORDING_GATE`，页面提示「共享尚未就绪，请稍后再试」。录 Share 不检查共享者麦、摄像头或 Seat 解析。纯画面 Share 录出的 MP4 可能带一条静音音轨，是媒体面现有补静音音轨配置的结果。
+
+「房间里已有一路录制」是 `RECORDING_BUSY`。一间房只有一路录制，槽上已有 Uplink 或 Share 录制时再开始（无论 `record_start` 是否带 `share`）都不自动换目标，必须先停止当前录制。录制进行中 Host 显式离开被拦为 `LEAVE_BLOCKED`，转让主持被拦为 `TRANSFER_BLOCKED`，录的是 Uplink 还是 Share 都一样；停录后恢复。
+
+录 Share 的媒体调用流名是 `<共享者 user_id>.share`，开始、停止和列文件都用这个流名。Share 以任何方式结束——共享者 `share_stop`、Host `host_share_stop` 后目标返回 `share_stop`、共享者显式离开或断线、Takeover，以及共享开始窄回滚——只要录制槽正指向这路 Share，服务端都先 `stopRecord(<sharer>.share)` 再删共享传输，清槽并把停止后的预览交给仍在的 Host；Host 自己离开时不把文件交给下一位 Host，Host 自身被 Takeover 时由新连接收下。排障时检查日志里的 `record start/stop ... target <sharer>.share`、共享结束那一路的 `record list`，以及离开/接管里 `stopRecord` 在删除共享传输之前。
 
 Host 之前拿到的录制下载链接打不开了，回 404。链接发出起 24 小时过期；房间销毁——最后一人离开，或媒体面重启清房——后也随之回收。条目在下一次请求时删除，日志没有对应一行。
 
@@ -79,7 +83,7 @@ Host 之前拿到的录制下载链接打不开了，回 404。链接发出起 2
 | 媒体面调用 | 控制面 10 秒，下载 300 秒 | `internal/media/media.go` |
 | Takeover 重试 | 只针对 `already publishing`。间隔 100 毫秒，预算 2 秒 | `internal/server/takeover_tx.go` |
 | 关闭等待 | 5 秒 | `internal/server/server.go` |
-| 同时录制 | 每间房 1 路 | `internal/room` |
+| 同时录制 | 每间房 1 路，目标是某位 Member 的 Uplink 或当前 Share Source | `internal/room` |
 | 录制下载 token | 发出起 24 小时过期；房间销毁后回收，失效请求回 404 | `internal/server/record_tx.go` |
 | DataChannel | SCTP 单消息上限 262144 字节。聊天文本的 2000 字上限在页面里 | `webrtc/WebRtcTransport.cpp` 创建 SCTP 处 |
 | WebSocket 帧长 | 信令服务不设上限 | `internal/server/server.go` 的 Upgrader |

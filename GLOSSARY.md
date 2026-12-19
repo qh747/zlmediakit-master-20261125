@@ -107,11 +107,11 @@ A conference participant: a `userId` in a Room, with a meeting transport and, wh
 _Avoid_: 参会者对象, peer
 
 **Host**
-The single **Member** an occupied **Room** holds responsible for recording, for **Host-muted**, and for stopping another Member's **Share** (the stop request is relayed to the target connection only; the target ends the Share itself). The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
+The single **Member** an occupied **Room** holds responsible for recording one **Member**'s **Uplink** or the current **Share Source**, for **Host-muted**, and for stopping another Member's **Share** (the stop request is relayed to the target connection only; the target ends the Share itself). The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
 _Avoid_: 主持人, moderator, owner
 
 **Recording**
-The **Host**'s capture of one **Member**'s **Uplink**. Only the **Host** is told it is happening. It ends when the **Host** stops it, when the recorded **Member** leaves, or when the **Host** leaves; it does not pass to the next **Host**.
+The **Host**'s capture of either one **Member**'s **Uplink** or the current **Share Source**. Only the **Host** is told it is happening. A **Room** has one Recording at a time; a second start is refused and does not switch targets. It ends when the **Host** stops it, when the recorded target ends (the Member leaves, or the **Share** ends), or when the **Host** leaves; it does not pass to the next **Host**. When a **Share** ends while the Recording points at it, the file goes to the **Host** still present.
 _Avoid_: 录制标识, 混流
 
 **Host-muted**

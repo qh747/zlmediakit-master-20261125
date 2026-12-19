@@ -94,12 +94,13 @@ transport 还在、token 与 `deleteRandStr()` 不一致时，HTTP 401，正文�
 
 ## 录制用的既有接口
 
-webroom 不另注册录制路由。信令服务对一路上行调用既有的 MP4 接口。`media.go:353`
+webroom 不另注册录制路由。信令服务对一路目标流调用既有的 MP4 接口，目标是 Member 的 Uplink（`stream=<user>`）或当前 Share Source（`stream=<user>.share`），两者共用同一组端点。`media.go:353`
 
-- `POST /index/api/startRecord?type=1&vhost=__defaultVhost__&app=<room>&stream=<user>&secret=<secret>`
+- `POST /index/api/startRecord?type=1&vhost=__defaultVhost__&app=<room>&stream=<user 或 user.share>&secret=<secret>`
 - `POST /index/api/stopRecord`，查询参数相同
+- `GET /index/api/getMP4RecordFile`，停止后用同一个流名列出文件；信令按 `app`、`stream` 列日期再取文件名
 
-`type=1` 表示 MP4。secret 留在这一跳，不进浏览器。停止后的预览由信令服务自己的 `GET /record/<token>` 提供，见 [信令协议](signaling-protocol.md)。
+`type=1` 表示 MP4。secret 留在这一跳，不进浏览器。停止后的预览由信令服务自己的 `GET /record/<token>` 提供，见 [信令协议](signaling-protocol.md)。纯视频的 Share 录成文件时可能带一条静音音轨，这是媒体面现有 `add_mute_audio` 配置的结果，本服务不改这项配置。
 
 ## 三个 hook
 

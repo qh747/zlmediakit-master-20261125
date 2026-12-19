@@ -13,8 +13,8 @@
 | `leave` | 无应答。若离开者是当前共享者，同时删除会议传输与共享传输、清空共享槽并给其他人发不带 `share_user_id` 的 `seat_update` | Host 正在录制时 `error` / `LEAVE_BLOCKED` |
 | `transfer_host` | 给所有人 `seat_update` | `error` 只回给调用者。录制进行中是 `TRANSFER_BLOCKED`，其余照旧 |
 | `publish_state` | 记下该 Member 的麦和摄像头开关，无应答，也不发 `seat_update` | `error` |
-| `record_start` | `seat_update` | `error` |
-| `record_stop` | `seat_update`。预览只出现在停止者那一帧的 `record_file` | `error` |
+| `record_start` | `seat_update`。可选 `share: true` 把唯一的录制槽指向当前 Share Source；否则指向 `user_id` 那个 Member 的上行 | `error`。非 Host `NOT_HOST`；槽已占用（无论录 Uplink 还是 Share）`RECORDING_BUSY`；录 Uplink 时目标未解析、未上报或麦/摄像头未全开，录 Share 时房间没有 Share 或 `share_resolved` 不为 true，都是 `RECORDING_GATE`；媒体面拒绝 `RECORDING_DISABLED` / `ZLM_ERROR` |
+| `record_stop` | `seat_update`。按槽里的目标种类停掉 `user_id` 的 Uplink 或 `<user_id>.share` 那一路 Share 录制，预览只出现在 Host 那一帧的 `record_file` | `error` |
 | `host_mute` | 给目标连接一帧 `host_mute`。不给调用者回执，也不广播 | `error` 只回给调用者 |
 | `host_unmute` | 给目标连接一帧 `host_unmute`。同样不回执、不广播 | `error` 只回给调用者 |
 | `host_share_stop` | 给当前共享者的连接一帧 `host_share_stop`。不保存、不广播、不改 Room 槽位、不调用媒体面；目标端自己结束后发 `share_stop` 才清槽并广播 | `error` 只回给调用者：未入会或目标连接找不到 `INVALID_ARGUMENT`，不是 Host `NOT_HOST`，没人共享或目标不是当前共享者 `NOT_SHARING` |
@@ -33,9 +33,10 @@
 | `method` | 分发 |
 | `transaction_id` | 原样回到带这个头的应答。`leave` 不读它。`share_start`、`share_stop` 的失败按它回显；共享事务的错误帧靠它与主连接错误区分 |
 | `room_id` | 只有 `join` |
-| `user_id` | `join` 表示自己。`transfer_host`、`host_mute`、`host_unmute`、`host_share_stop`、`record_start`、`record_stop` 表示目标 |
+| `user_id` | `join` 表示自己。`transfer_host`、`host_mute`、`host_unmute`、`host_share_stop`、`record_start`、`record_stop` 表示目标；`record_start` 带 `share: true` 时被忽略，目标固定为当前共享者 |
 | `token` | 只有 `join`。这是 Room password，不是媒体面 secret |
 | `sdp` | `offer` 是会议连接 offer；`share_start` 是共享连接 offer |
+| `share` | 只有 `record_start`。`true` 表示录当前 Share Source；省略或 `false` 表示录 `user_id` 的 Uplink。其他方法忽略它 |
 | `audio_muted`、`video_muted` | 只有 `publish_state`。缺任何一个都不是「未静音」 |
 | `audio`、`video` | 只有 `host_mute` 和 `host_unmute`。两路都是 false 时拒绝，不当成清除 |
 
@@ -71,11 +72,11 @@
 | `SHARE_BUSY` | 房间已有一路共享，又收到一次 `share_start`；包括当前共享者自己重复开始 |
 | `NOT_SHARING` | 当前共享者之外的人发 `share_stop`，`host_share_stop` 的目标不是当前共享者，或房间里没有共享 |
 | `NOT_HOST` | 非 Host 做转让、禁止、恢复、停止别人的共享（`host_share_stop`）或录制 |
-| `RECORDING_BUSY` | 房间里已经有一路录制 |
-| `RECORDING_GATE` | 目标 Seat 尚未 `resolved`，或最近一次自报里麦和摄像头没有都开着 |
+| `RECORDING_BUSY` | 房间里已经有一路录制；录 Uplink 或录 Share 都算占用 |
+| `RECORDING_GATE` | 录 Uplink：目标 Seat 尚未 `resolved`，或最近一次自报里麦和摄像头没有都开着。录 Share：房间没有当前共享者，或 Share Source 的 `share_resolved` 还不是 true；录 Share 不看共享者的麦、摄像头或 Seat 解析 |
 | `RECORDING_DISABLED` | 媒体面拒绝录制 |
-| `LEAVE_BLOCKED` | Host 在录制进行中发了显式 `leave`。套接字断开不受这一条限制 |
-| `TRANSFER_BLOCKED` | Host 在录制进行中转主持。一场录制只有 Host 能停，转走后原 Host 可以径直离开，录制就没人管了。停录后可再转 |
+| `LEAVE_BLOCKED` | Host 在录制进行中发了显式 `leave`，录的是 Uplink 还是 Share 都拦。套接字断开不受这一条限制 |
+| `TRANSFER_BLOCKED` | Host 在录制进行中转主持，录的是 Uplink 还是 Share 都拦。一场录制只有 Host 能停，转走后原 Host 可以径直离开，录制就没人管了。停录后可再转 |
 | `SERVER_RESTARTED` | 服务端主动告知，不回应任何请求：媒体面重启，`on_server_started` 清空了房间，这条连接入会的房间连同传输都没了。这帧 `error` 之后服务端关闭连接，原因是「媒体面已重启，请重新入会」，客户端回入会屏重新入会 |
 
 创建房间时口令不是 4 到 32 位字母或数字，用 `INVALID_ARGUMENT`，原因是 `room password must be 4-32 letters or digits`。已有房间的口令问题一律 `AUTH_FAILED`。见 [ADR 0008](../../adr/0008-room-password-owned-by-room.md)。
@@ -142,17 +143,32 @@ m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没�
 
 整表绑定末尾的 `seat_id:"share"` 行：无共享或接收者是共享者本人时为空声明；有共享时其他 Member 的 `row.rtp_id` 和 `row.stream` 都是 `<共享者 user_id>.share`。共享者自己的观看连接因此不订阅自己的 Share Source。共享开始后才入会的人，PlanJoin 的整表已经带当前共享行，无需再协商。
 
-成功后 Room 记住当前共享者、Share 是否就绪和该 Member 的共享传输凭据。`share_stop` 只有当前共享者能发；不是当前共享者（含没人共享）返回 `NOT_SHARING`。成功无直接应答：尽力删共享传输、把每个有传输的 Member 重绑回空共享行、广播 `seat_update`。
+成功后 Room 记住当前共享者、Share 是否就绪、该 Member 的共享传输凭据，以及录制槽是否正指向这路 Share（`recordingShare`）。`share_stop` 只有当前共享者能发；不是当前共享者（含没人共享）返回 `NOT_SHARING`。成功无直接应答：尽力删共享传输、把每个有传输的 Member 重绑回空共享行、广播 `seat_update`。若录制槽正指向这路 Share，服务端先 `stopRecord(<sharer>.share)` 再删共享传输，停录后的 `record_file` 交给仍在的 Host（Host 自己就是共享者且仍在房里时也交给他）；其他人只看到共享与录制字段清空，拿不到文件。
+
+Host 用 `host_share_stop` 停别人的共享不改这条顺序：目标端收到中继后自己走停止并发 `share_stop`，到 `handleShareStop` 时才清槽、自动停录并交预览。目标不理睬时槽与录制留到对方离开或捕获轨道结束。
 
 Host 可以用 `host_share_stop {user_id}` 停掉别人正在进行的 Share。校验顺序：调用者已入会（否则 `INVALID_ARGUMENT`）；是当前 Host（否则 `NOT_HOST`，reason 含 `share`）；目标 `user_id` 非空且是当前共享者，房间确实有一路共享（否则 `NOT_SHARING`）；目标连接存在（否则 `INVALID_ARGUMENT`）。校验通过后只在目标那条 WebSocket 上写一帧 `host_share_stop {user_id, transaction_id}`：不给调用者回执，不保存，不广播，不调用媒体面，也不改 Room 槽位或快照。目标端只处理指名自己的帧（缺 `user_id`、别人的或伪造的 `user_id` 忽略），收到后自行停止共享并发 `share_stop`；服务端到收到 `share_stop` 时才清槽、重绑并广播 `seat_update`。目标端不在共享时收到帧安全忽略；目标不理睬中继时槽位留到对方离开或捕获轨道结束（与 Host-muted 同理）。Host 指向自己且自己正是当前共享者时也走同一校验，中继到自己的连接；Host 指向自己而自己没在共享则是 `NOT_SHARING`。Host 的 `host_mute` / `host_unmute` 只作用于会议上行，不影响 Share，也不能代替 `host_share_stop`。
 
-失败收窄：lint 失败只放回槽；协商失败、answer 条数不符或绑定失败删除这次新建的共享传输、放回槽并（绑定失败时）把已经写过的整表重绑回空共享行；回报 `ZLM_ERROR` 给请求者，其他人收到回滚后的表。会议传输不受影响。共享槽用代数标识每一次占槽，旧请求的回滚不会清掉并发期间别人建立的共享。
+失败收窄：lint 失败只放回槽（若录制槽正指着这次占槽者的 Share Source，同时清录、停录并把预览交给仍在的 Host）；协商失败、answer 条数不符或绑定失败删除这次新建的共享传输、放回槽并（绑定失败时）把已经写过的整表重绑回空共享行；录制槽若正指向被放回的 Share 也同样先停录再删共享传输并交预览。回报 `ZLM_ERROR` 给请求者，其他人收到回滚后的表。会议传输不受影响。共享槽用代数标识每一次占槽，旧请求的回滚不会清掉并发期间别人建立的共享。
 
-共享者离开或断线时，离开路径与 Takeover 都会删掉会议传输和共享传输、清空共享槽、`share_resolved` 与该 Member 的共享凭据。共享者显式 `leave` 与 WebSocket 断开走同一条离开路径：剩余 Member 的整表重绑回空 `share` 行，随后收到不带 `share_user_id`、`share_resolved` 为 false 的 `seat_update`，槽位空闲可供其他人重新 `share_start`。若共享者也是 Host，Host 按加入顺序交给下一位，录制拦截、停录与预览语义不变；最后一人离开时 Room 连同共享状态销毁，没有可重绑的人也照样删除两条传输。`RollbackJoin` 移除 Member 走同一份共享清理。
+共享者离开或断线时，离开路径与 Takeover 都会删掉会议传输和共享传输、清空共享槽、`share_resolved` 与该 Member 的共享凭据。共享者显式 `leave` 与 WebSocket 断开走同一条离开路径：剩余 Member 的整表重绑回空 `share` 行，随后收到不带 `share_user_id`、`share_resolved` 为 false 的 `seat_update`，槽位空闲可供其他人重新 `share_start`。若录制槽正指向这路 Share，离开路径先 `stopRecord(<sharer>.share)` 再删两条传输；共享者离开且 Host 还在时预览交给还在的 Host。若离开的是 Host 本人（无论是否共享者），停录、清槽，文件不交给下一位 Host。若共享者也是 Host，Host 按加入顺序交给下一位，录制拦截、停录与预览语义按上一句处理；最后一人离开时 Room 连同共享状态销毁，没有可重绑的人也照样删除两条传输。`RollbackJoin` 移除 Member 走同一份共享清理。
 
-Takeover 在 `Depose` 时同时没收会议传输与共享传输凭据、清空共享槽与 `share_resolved`、递增共享代数；两条 `delete_webrtc` 都在新协商之前发出。新连接从空 `share` 行重新协商绑定，其他 Member 重绑同为空共享行并收到不带 `share_user_id` 的 `seat_update`；新页面不会自动开始共享。旧连接在 `Depose` 之后迟到的 `leave`、`share_stop`、`share_start` 与错误都不能停掉新连接之后建立的共享或改动新连接；Host 与加入顺序保留不变。
+Takeover 在 `Depose` 时同时没收会议传输与共享传输凭据、清空共享槽与 `share_resolved`、递增共享代数；若录制槽正指向被接管者的 Share，同时清掉录制槽并在删共享传输之前 `stopRecord(<sharer>.share)`，预览交给仍在的 Host（Host 自身被 Takeover 也算 Host 仍在，由新连接的快照收下）。两条 `delete_webrtc` 都在新协商之前发出。新连接从空 `share` 行重新协商绑定，其他 Member 重绑同为空共享行并收到不带 `share_user_id` 的 `seat_update`；新页面不会自动开始共享。旧连接在 `Depose` 之后迟到的 `leave`、`share_stop`、`share_start` 与错误都不能停掉新连接之后建立的共享或改动新连接；Host 与加入顺序保留不变。
 
 媒体面重启时 `on_server_started` 清空全部 Room，Share 状态与共享槽随 Room 一起消失，旧 `.share` 的发布准入也变为未知房间拒绝；旧连接先收到 `SERVER_RESTARTED` 再被关闭。
+
+## 录制
+
+一间 Room 只有一路录制。`record_start` 先看调用者是 Host（否则 `NOT_HOST`），再看槽是否已占（否则 `RECORDING_BUSY`，无论请求录 Uplink 还是 Share，都不换目标）。然后分两种目标：
+
+- `share` 省略或 false：目标是 `user_id` 的 Member，必须 Seat 已 `resolved`，且最近一次自报里麦和摄像头都开着，否则 `RECORDING_GATE`。录制流名是 `<user_id>`。
+- `share: true`：目标是当前共享者，忽略帧里的 `user_id`；要求 `share_user_id` 存在且 `share_resolved` 为 true，否则 `RECORDING_GATE`。不检查共享者的麦、摄像头或 Seat 解析。录制流名是 `<user_id>.share`。
+
+`startRecord` 使用 `type=1`。媒体面拒绝时放掉刚预留的槽；媒体面 `RECORDING_DISABLED` 映射到同名错误码。`startRecord` 在房间锁外飞行，落地后复核槽里仍是同一目标且同一目标种类；失配就立即 `stopRecord` 刚开的流并回 `ZLM_ERROR`，不广播录制。成功广播的 `seat_update` 里 `recording_user_id` 指向目标（录 Share 时是共享者 `user_id`），`recording_share: true` 只在 Host 帧的 Share 录制里出现；非 Host 帧两字段都没有。
+
+`record_stop` 由 Host 发，`user_id` 可省略或必须是当前目标。服务端按槽里的目标种类停 `<user_id>` 或 `<user_id>.share`，成功后清槽并把 `record_file` 交给 Host；媒体面失败保留槽。只有 Host 知道录制，其他 Member 的 `seat_update` 不带 `recording_user_id`、`recording_share` 或 `record_file`。
+
+Share 以任何方式结束（共享者 `share_stop`、Host 停掉后目标发回 `share_stop`、共享者离开或断线、Takeover、共享开始窄回滚）且槽正指向这路 Share 时，服务端先 `stopRecord(<sharer>.share)` 再删共享传输并清槽，停录后的 `record_file` 交给仍在的 Host；Host 自己离开时不交给下一位；Host 自身 Takeover 算 Host 仍在。离开拦截与转让主持拦截都看槽是否被占用，与目标种类无关；显式 `leave` / `transfer_host` 的拒绝码分别是 `LEAVE_BLOCKED` / `TRANSFER_BLOCKED`。
 
 ## seat_update
 
@@ -172,15 +188,16 @@ Takeover 在 `Depose` 时同时没收会议传输与共享传输凭据、清空�
 | 字段 | 含义 |
 | --- | --- |
 | `host_user_id` | 总是在 |
-| `recording_user_id` | 正在录的 `user_id`。只出现在 Host 的这一帧上。没在录，或接收者不是 Host，就省略 |
+| `recording_user_id` | 正在录的目标 `user_id`：录 Uplink 时是 Member，录 Share 时是当前共享者。只出现在 Host 的这一帧上。没在录，或接收者不是 Host，就省略 |
+| `recording_share` | 只在 Host 且录制槽指向当前 Share Source 时出现，值为 true。非 Host 的帧与录 Uplink 时省略；缺省或 false 表示录的是 Uplink |
 | `share_user_id` | 当前共享者的 `user_id`。所有接收者都能看到；没有共享时省略 |
 | `share_resolved` | Share Source 是否已经登记。总是出现 |
 | `seats` | 上表 |
-| `record_file` | 只有 Host 在停止之后的那一帧里才有。含 `user_id`、`url`、`name`。`url` 形如 `/record/<token>`，没有查询串 |
+| `record_file` | 只有 Host 在停止之后的那一帧里才有。含 `user_id`、`url`、`name`；录 Share 时 `user_id` 是共享者 `user_id`。`url` 形如 `/record/<token>`，没有查询串。其他 Member 的帧永远不带它 |
 
 Share Slot 不是 Seat，不出现在 `seats` 里。`share_resolved` 只由以 `.share` 结尾的流事件翻转，而且只有当前共享者的 `<user_id>.share` 能翻转它；它不改该 Member 的 `resolved`（Seat Resolution）。旧共享迟到的 `.share` 注销事件不会改新共享的标志。
 
-发出时机是入会或 Takeover 的 bind 完成、`resolved` 翻转、离开、转让 Host、开始录制、停止录制、共享开始、共享停止、离开或 Takeover 清掉共享，以及 Share Source 的 `.share` 流注册或注销导致 `share_resolved` 翻转。共享者离开或被 Takeover 时 `share_user_id` 省略且 `share_resolved` 为 false。
+发出时机是入会或 Takeover 的 bind 完成、`resolved` 翻转、离开、转让 Host、开始录制、停止录制、共享开始、共享停止、共享开始回滚连带停录、共享结束或 Takeover 清掉共享并连带停录，以及 Share Source 的 `.share` 流注册或注销导致 `share_resolved` 翻转。共享者离开或被 Takeover 时 `share_user_id` 省略且 `share_resolved` 为 false。`record_start` 失败或 `record_stop` 失败不改快照，不广播（共享结束连带停录时 `handleShareStop` 或回滚仍广播清空后的快照）。
 
 ## ping 与读超时
 
