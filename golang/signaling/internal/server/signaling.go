@@ -170,6 +170,8 @@ func (s *session) handle(payload []byte) {
 		s.handleShareStart(msg)
 	case protocol.MethodShareStop:
 		s.handleShareStop(msg)
+	case protocol.MethodHostShareStop:
+		s.handleHostShareStop(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:

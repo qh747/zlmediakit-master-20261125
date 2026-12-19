@@ -51,6 +51,8 @@
 
 `handleShareStop` 要求已入会，Room 锁下 `StopShare` 只接受当前共享者，否则 `NOT_SHARING`。清槽、就绪标志与该 Member 的共享凭据后，释放锁删除共享传输（失败只记日志），把所有有传输的 Member 重绑回空共享行并广播 `seat_update`；成功没有直接应答帧。共享停止尝试进行期间收到自己的旧 `share_user_id` 快照由前端忽略，服务端不保存共享代数到线上帧。
 
+`handleHostShareStop` 是只属于 Host 的中继事务，和 `host_mute` 一样在调用者 goroutine 里直接写目标连接，不碰 Room 状态与媒体面：先要求调用者已入会（否则 `INVALID_ARGUMENT`），读 Room 快照（Room 不在是 `INVALID_ARGUMENT`），调用者不是 `HostUserID` 回 `NOT_HOST`（reason 含 `share`），`ShareUserID` 为空回 `NOT_SHARING`（reason `no one is sharing in the room`），`msg.UserID` 为空或不等于 `ShareUserID` 回 `NOT_SHARING`（reason `host_share_stop target is not sharing`），再按 `sessionFor` 找目标连接，找不到回 `INVALID_ARGUMENT`（reason `host_share_stop target is not connected`）。通过后只在目标连接上写一帧 `host_share_stop`（回显 `transaction_id`，带目标 `user_id`），写失败回 `INVALID_ARGUMENT`；成功后调用者没有回执，其他 Member 收不到帧。目标端收到后自己结束共享并发 `share_stop`，才走 `handleShareStop` 清槽、删共享传输、重绑并广播。
+
 `PublishGate` 只放行 Room 已声明的 `user_id` 与当前 `shareUserID` 的 `<userID>.share`；`user_id` 字符集不含点。`on_stream_changed` 传入的流名以 `.share` 结尾时，`SetResolution` 只翻转 `shareResolved` 且只看当前共享者的 `<userID>.share`，不碰 `Member.Resolved`；翻转时返回快照，由 hook 广播 `seat_update`。普通流仍走原 Seat Resolution 路径。
 
 共享状态只在 Room 锁下改，媒体面的协商、删除、绑定都在锁外；锁序仍是 `Registry.mu -> Room.mu`、`session.mu -> Registry`。
@@ -102,7 +104,7 @@ WS 读空闲（默认 75 秒）只管 `ReadMessage` 里等下一帧的连接，�
 
 ## outbox
 
-每个会话一个队列，深度 64。`internal/server/outbox.go:24`。只缓冲 `seat_update`。`join_accept`、`answer`、`pong`、`error` 和 `host_mute` 中继都在调用者的 goroutine 里直接写。
+每个会话一个队列，深度 64。`internal/server/outbox.go:24`。只缓冲 `seat_update`。`join_accept`、`answer`、`pong`、`error` 和 `host_mute` / `host_unmute` / `host_share_stop` 中继都在调用者的 goroutine 里直接写。
 
 队列已满或已经关闭时，这一帧不入队。`sendSeatUpdate` 关掉套接字。读循环退出后走 `leave`，座位被放开。已经排在队列里的帧仍会写完。深度不是配置项。
 
@@ -111,7 +113,8 @@ WS 读空闲（默认 75 秒）只管 `ReadMessage` 里等下一帧的连接，�
 这些都在 `internal/server` 里，房间规则在 `internal/room`。
 
 - 第一位 Member 成为 Host。转让只有 Host 能发，目标必须是房间里的另一位。成功是一次 `seat_update`，没有单独的应答帧。
-- `host_mute` 和 `host_unmute` 要求调用者是 Host，目标是另一位还连着的 Member，并且 `audio` 或 `video` 至少一个为 true。服务器不保存禁止状态，只把一帧转给目标。房间里其他人要等目标自己的 `publish_state` 才看见开关。
+- `host_mute` 和 `host_unmute` 要求调用者是 Host，目标是另一位还连着的 Member，并且 `audio` 或 `video` 至少一个为 true。服务器不保存禁止状态，只把一帧转给目标。房间里其他人要等目标自己的 `publish_state` 才看见开关；它们只换目标的上行轨，不碰 Room 的共享槽、共享传输或目标页面的共享连接。
+- `host_share_stop` 是 Host 停别人共享的中继事务（`internal/server/host_share_stop_tx.go`）：调用者已入会且是当前 Host，目标 `user_id` 是当前共享者，目标连接仍登记在 `sessions` 里。服务器不保存请求、不广播、不调用媒体面，只在目标连接上写一帧 `host_share_stop`；目标端自行停止并发 `share_stop` 后才由 `handleShareStop` 清槽广播。Host 指向自己且自己是共享者时同样只中继到自己的连接；指向自己而自己没在共享是 `NOT_SHARING`。
 - `publish_state` 的两个布尔都必须在。存在 Member 上。没有应答，也不发 `seat_update`。还没上报过不等于未静音。
 - `record_start` 要求 Host、当前没有录制、目标是 Member、Seat 已 `resolved`、并且最近一次自报里麦和摄像头都开着。然后 `startRecord`，`type=1`。媒体调用失败会把槽清掉。媒体面明确拒绝时是 `RECORDING_DISABLED`。`startRecord` 落地后锁内复核槽位仍归目标——目标在调用飞行期间离开会清掉槽位甚至带走整个 Room，失配就把刚开的录立即停掉、回 `ZLM_ERROR`，不广播一场房间里查无此人的录制。
 - `record_stop` 先停录制再清槽。停止失败不清槽。预览 URL 是 `/record/` 加上 16 字节随机数的十六进制，URL 里是 32 个字符。`internal/server/record_tx.go:154`secret 和磁盘路径留在服务器上。`GET` 和 `HEAD` 才提供文件，token 里不能有 `/`。

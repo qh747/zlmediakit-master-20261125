@@ -107,7 +107,7 @@ A conference participant: a `userId` in a Room, with a meeting transport and, wh
 _Avoid_: 参会者对象, peer
 
 **Host**
-The single **Member** an occupied **Room** holds responsible for recording and for **Host-muted**. The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
+The single **Member** an occupied **Room** holds responsible for recording, for **Host-muted**, and for stopping another Member's **Share** (the stop request is relayed to the target connection only; the target ends the Share itself). The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
 _Avoid_: 主持人, moderator, owner
 
 **Recording**
