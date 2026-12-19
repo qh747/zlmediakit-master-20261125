@@ -5841,6 +5841,9 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
 
     # Host 录着这一路 Share 时，共享画面左上角常显与摄像头同款的「录制中」胶囊，
     # 录制按钮变成「停止录制」；悬浮层里不再另放一份录制提示。
+    # While the Host records this Share, the Share tile keeps the camera-style
+    # 「录制中」 capsule top left, the button reads 「停止录制」, and the overlay
+    # carries no second recording indicator.
     await page.evaluate(
         """arg => window.__webroomTestSeatUpdate({
           seats: arg.seats, share_user_id: arg.user, share_resolved: true,
@@ -5855,6 +5858,7 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
             mark && mark.textContent.trim() === '录制中';
         }""", timeout=5000)
     # 移开鼠标：悬浮层隐藏，但左上角录制胶囊仍然可见。
+    # Moving the mouse away hides the overlay while the top-left capsule stays visible.
     await page.mouse.move(5, 5)
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '0'",
@@ -5881,6 +5885,7 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     assert recording["markBadgeText"] is True, recording
 
     # 文字开关关闭后，共享画面的录制胶囊也只剩红点。
+    # With labels off, the Share tile's recording capsule keeps only the red dot.
     await page.click("#btn-labels")
     labels_off = await page.evaluate("""() => {
       const mark = document.querySelector('.tile[data-mid="share"] .tile-recording');
@@ -5901,6 +5906,7 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     await page.click("#btn-labels")
 
     # 键盘焦点进入覆盖层时重新显示，按 Enter 停掉自己的共享。
+    # Keyboard focus brings the overlay back, and Enter stops the share.
     await page.focus("#share-overlay-stop")
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
