@@ -138,6 +138,11 @@
   var tabChat = document.getElementById('tab-chat');
   var panePeople = document.getElementById('pane-people');
   var paneChat = document.getElementById('pane-chat');
+  var sharePanel = document.getElementById('share-panel');
+  var sharePanelWho = document.getElementById('share-panel-who');
+  var sharePanelStatus = document.getElementById('share-panel-status');
+  var sharePanelActions = document.getElementById('share-panel-actions');
+  var sharePanelStop = document.getElementById('share-panel-stop');
   var peopleList = document.getElementById('people-list');
   var peopleCount = document.getElementById('people-count');
   var chatTabDot = document.getElementById('chat-tab-dot');
@@ -2475,11 +2480,22 @@
    */
   window.__webroomTestSidebar = function () {
     if (!session) return null;
+    var shareOwner = effectiveShareOwner();
     return {
       tab: chatState.tab,
       narrow: isNarrow(),
       drawerOpen: sidebarOpen,
       peopleCount: peopleCount.textContent,
+      sharePanel: {
+        hidden: !sharePanel || sharePanel.hidden,
+        owner: shareOwner,
+        self: !!shareOwner && shareOwner === session.userID,
+        resolved: !!session.shareResolved,
+        who: sharePanelWho ? sharePanelWho.textContent : '',
+        state: sharePanelStatus ? sharePanelStatus.textContent : '',
+        stopHidden: !sharePanelStop || sharePanelStop.hidden,
+        stopText: sharePanelStop ? sharePanelStop.textContent.trim() : '',
+      },
       rows: Array.prototype.map.call(
         peopleList.querySelectorAll('.people-row'),
         function (row) {
@@ -2871,6 +2887,7 @@
     removeShareElements();
     session = null;
     renderShareButton();
+    renderSharePanel();
   }
 
   function leaveMeeting(reason) {
@@ -3326,6 +3343,33 @@
         try { session.shareAudio.pause(); } catch (err) { /* 未播放 */ }
       }
     }
+  }
+
+  /* 侧栏「参会者」面板上的屏幕共享块。只在当前有一路共享时出现：先写清是谁的屏幕，
+     再写共享源是否已经就绪；只有共享者本人在这块里有一个「停止共享」，走与底栏相同
+     的停止路径。操作区留给后续的 Host 录制控件。 */
+  /* The screen-share block in the participants pane. It appears only while a share
+     exists: it names whose screen it is, states whether the source is ready yet, and
+     shows one 「停止共享」 for the sharer themselves through the same stop path as the
+     dock button. The action row is kept for a later Host recording control. */
+  function renderSharePanel() {
+    if (!sharePanel) return;
+    var owner = session ? effectiveShareOwner() : '';
+    if (!owner) {
+      sharePanel.hidden = true;
+      sharePanelWho.textContent = '';
+      sharePanelStatus.textContent = '';
+      sharePanelStop.hidden = true;
+      sharePanelActions.hidden = true;
+      return;
+    }
+    var self = owner === session.userID;
+    sharePanelWho.textContent = self ? '你的屏幕' : owner + '的屏幕';
+    var statusText = session.shareResolved ? '正在共享' : '正在接入共享…';
+    if (sharePanelStatus.textContent !== statusText) sharePanelStatus.textContent = statusText;
+    sharePanelStop.hidden = !self;
+    sharePanelActions.hidden = !self;
+    sharePanel.hidden = false;
   }
 
   function syncShareTileBadges(owner) {
@@ -5071,6 +5115,7 @@
     peopleList.textContent = '';
     people.forEach(function (person) { peopleList.appendChild(peopleRow(person)); });
     peopleCount.textContent = String(people.length);
+    renderSharePanel();
   }
 
   /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
@@ -6025,11 +6070,23 @@
     renderLayout();
   });
 
+  /* 底栏按钮与侧栏共享块里的「停止共享」共用一个入口：只有自己的共享能停，是否发
+     share_stop 取决于是否已经发过开始或服务端已把自己记成共享者。 */
+  /* The dock button and the block's 「停止共享」 share one entry: only your own share
+     can stop, and share_stop is sent when a start was already sent or the server already
+     records you as the sharer. */
+  function stopOwnShareFromUi() {
+    if (!session) return;
+    if (session.shareLocalActive || session.shareUserID === session.userID) {
+      stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
+    }
+  }
+
   if (btnShare) {
     btnShare.addEventListener('click', function () {
       if (!session) return;
       if (session.shareLocalActive || session.shareUserID === session.userID) {
-        stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
+        stopOwnShareFromUi();
         return;
       }
       if (session.shareUserID && session.shareUserID !== session.userID) {
@@ -6037,6 +6094,12 @@
         return;
       }
       startShare();
+    });
+  }
+
+  if (sharePanelStop) {
+    sharePanelStop.addEventListener('click', function () {
+      stopOwnShareFromUi();
     });
   }
 
