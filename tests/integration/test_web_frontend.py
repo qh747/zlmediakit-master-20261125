@@ -5757,6 +5757,7 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
         connecting
 
     # 文字开关关闭时，共享悬浮层和摄像头悬停轨一样藏掉按钮文字、只留图标。
+    # With labels off, the share overlay hides button text and keeps icons, like the tile rail.
     label_toggle = await page.evaluate("""() => {
       const btn = document.getElementById('btn-labels');
       btn.click();
@@ -5772,6 +5773,26 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     }""")
     assert label_toggle["labels"] == "off", label_toggle
     assert label_toggle["stopDisplay"] == "none" and label_toggle["recordDisplay"] == "none", label_toggle
+
+    # 共享窗格窄于 260px 时，和摄像头悬停轨一样藏掉文字只留图标。
+    # In a share tile narrower than 260px the rail text hides just like the camera rail.
+    narrow_tile = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const oldWidth = tile.style.width;
+      const oldFlex = tile.style.flex;
+      tile.style.width = '200px';
+      tile.style.flex = '0 0 200px';
+      const stopText = document.querySelector('#share-overlay-stop .rail-text');
+      const recText = document.querySelector('#share-overlay-record .rail-text');
+      const out = {
+        stopDisplay: getComputedStyle(stopText).display,
+        recordDisplay: getComputedStyle(recText).display,
+      };
+      tile.style.width = oldWidth;
+      tile.style.flex = oldFlex;
+      return out;
+    }""")
+    assert narrow_tile == {"stopDisplay": "none", "recordDisplay": "none"}, narrow_tile
 
     tile = page.locator('.tile[data-mid="share"]')
     await tile.hover()

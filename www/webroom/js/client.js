@@ -3454,7 +3454,6 @@
     var text = recording ? '停止录制' : '录制共享';
     button.innerHTML = withIconClass(recording ? UI_ICONS.stop : UI_ICONS.record) +
       '<span class="rail-text share-overlay-record-text">' + text + '</span>';
-    button.classList.toggle('is-recording', !!recording);
     button.setAttribute('aria-label', text);
     button.title = text;
   }
@@ -3464,7 +3463,6 @@
   function clearShareRecordButton() {
     if (!session || !session.shareTile || !session.shareTile.recordButton) return;
     var button = session.shareTile.recordButton;
-    button.classList.remove('is-recording');
     button.innerHTML = '';
     button.removeAttribute('aria-label');
     button.removeAttribute('title');
@@ -4801,13 +4799,15 @@
   }
 
   /* 界面图标库（票 08 起唯一来源）。麦/摄四枚两处共用——侧栏名单与轨按钮画的是同一枚
-     斜线关态，视觉语言只有一份，改风格只改这里；录制、停止、转让三枚按同一风格新画：
-     24 视窗、1.8 描边、fill none（录制的内点沿用信号柱的 fill currentColor）。
+     斜线关态，视觉语言只有一份，改风格只改这里；录制、停止、转让按同一风格新画：
+     24 视窗、1.8 描边、fill none（录制的内点沿用信号柱的 fill currentColor）；
+     stopDock 是底栏共享按钮专用的 16px 停止方块，悬停轨与共享悬浮层仍用 14px stop。
      The UI icon set (the single source since ticket 08). The mic/cam four are shared by
      two places — the participant rows and the rail buttons draw the same slashed-off
      variant, one visual language held in one place, a restyle lands here alone; record,
-     stop and transfer are drawn new in the same style: a 24 box, 1.8 stroke, fill none
-     (the record dot borrows the signal bars' fill currentColor). */
+     stop and transfer are drawn in the same style: a 24 box, 1.8 stroke, fill none
+     (the record dot borrows the signal bars' fill currentColor); stopDock is the 16px
+     stop square for the dock share button, while the rails keep the 14px stop icon. */
   var UI_ICONS = {
     micOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>',
     micOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>',
