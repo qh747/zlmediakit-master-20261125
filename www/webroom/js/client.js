@@ -143,6 +143,7 @@
   var sharePanelStatus = document.getElementById('share-panel-status');
   var sharePanelActions = document.getElementById('share-panel-actions');
   var sharePanelStop = document.getElementById('share-panel-stop');
+  var sharePanelRecord = document.getElementById('share-panel-record');
   var peopleList = document.getElementById('people-list');
   var peopleCount = document.getElementById('people-count');
   var chatTabDot = document.getElementById('chat-tab-dot');
@@ -2235,10 +2236,13 @@
       if (Object.prototype.hasOwnProperty.call(seatsOrMsg, 'host_user_id')) {
         applyHostUserID(seatsOrMsg.host_user_id);
       }
-      /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉。 */
+      /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉；
+         recording_share 只在 Host 帧出现，表示录的是当前 Share 而不是 Uplink。 */
       /* A whole snapshot. A missing recording_user_id means nothing is recording;
-         stop omits the field. */
+         stop omits the field. recording_share appears only in Host frames and marks
+         the active recording as the current Share rather than an Uplink. */
       session.recordingUserID = seatsOrMsg.recording_user_id || '';
+      session.recordingShare = seatsOrMsg.recording_share === true;
       applyShareUpdateFromServer(seatsOrMsg.share_user_id || '', seatsOrMsg.share_resolved === true);
     }
     renderSeats(seats || []);
@@ -2287,6 +2291,7 @@
       rows: grid.style.gridTemplateRows,
       hostUserID: session.hostUserID || '',
       recordingUserID: session.recordingUserID || '',
+      recordingShare: !!session.recordingShare,
       shareUserID: session.shareUserID || '',
       shareResolved: !!session.shareResolved,
       shareOwner: effectiveShareOwner(),
@@ -2509,6 +2514,11 @@
         state: sharePanelStatus ? sharePanelStatus.textContent : '',
         stopHidden: !sharePanelStop || sharePanelStop.hidden,
         stopText: sharePanelStop ? sharePanelStop.textContent.trim() : '',
+        recordHidden: !sharePanelRecord || sharePanelRecord.hidden,
+        recordText: sharePanelRecord ? sharePanelRecord.textContent.trim() : '',
+        recordDisabled: !sharePanelRecord || !!sharePanelRecord.disabled,
+        recording: !!session.recordingShare,
+        recordingShown: !!(sharePanel && sharePanel.querySelector('.share-panel-recording')),
       },
       rows: Array.prototype.map.call(
         peopleList.querySelectorAll('.people-row'),
@@ -3370,29 +3380,84 @@
   }
 
   /* 侧栏「参会者」面板上的屏幕共享块。只在当前有一路共享时出现：先写清是谁的屏幕，
-     再写共享源是否已经就绪；只有共享者本人在这块里有一个「停止共享」，走与底栏相同
-     的停止路径。操作区留给后续的 Host 录制控件。 */
+     再写共享源是否已经就绪；共享者本人有一个「停止共享」，走与底栏相同的停止路径。
+     Host 在这里多一枚「录制共享」/「停止录制」控件，录着这路 Share 时块里还有
+     「录制中」指示，两者都只出现在 Host 页面上，非 Host 的 DOM 里没有它们。 */
   /* The screen-share block in the participants pane. It appears only while a share
-     exists: it names whose screen it is, states whether the source is ready yet, and
-     shows one 「停止共享」 for the sharer themselves through the same stop path as the
-     dock button. The action row is kept for a later Host recording control. */
+     exists: it names whose screen it is and whether the source is ready yet, and
+     shows one 「停止共享」 for the sharer through the same stop path as the dock
+     button. The Host gets one 「录制共享」/「停止录制」 control here plus a 「录制中」
+     indicator while this Share is being recorded; both appear only on the Host's
+     page and are absent from a non-Host DOM. */
+  function paintShareRecordButton(recording) {
+    if (!sharePanelRecord) return;
+    var text = recording ? '停止录制' : '录制共享';
+    sharePanelRecord.innerHTML = (recording ? UI_ICONS.stop : UI_ICONS.record) +
+      '<span class="share-panel-record-text">' + text + '</span>';
+    sharePanelRecord.classList.toggle('is-recording', !!recording);
+    sharePanelRecord.setAttribute('aria-label', text);
+    sharePanelRecord.title = text;
+  }
+
   function renderSharePanel() {
     if (!sharePanel) return;
     var owner = session ? effectiveShareOwner() : '';
+    var oldIndicator = sharePanel.querySelector('.share-panel-recording');
+    if (oldIndicator) oldIndicator.remove();
     if (!owner) {
       sharePanel.hidden = true;
       sharePanelWho.textContent = '';
       sharePanelStatus.textContent = '';
       sharePanelStop.hidden = true;
+      if (sharePanelRecord) {
+        sharePanelRecord.hidden = true;
+        sharePanelRecord.classList.remove('is-recording');
+        sharePanelRecord.innerHTML = '';
+        sharePanelRecord.removeAttribute('aria-label');
+        sharePanelRecord.removeAttribute('title');
+      }
       sharePanelActions.hidden = true;
       return;
     }
     var self = owner === session.userID;
+    var host = isSessionHost();
     sharePanelWho.textContent = self ? '你的屏幕' : owner + '的屏幕';
     var statusText = session.shareResolved ? '正在共享' : '正在接入共享…';
     if (sharePanelStatus.textContent !== statusText) sharePanelStatus.textContent = statusText;
     sharePanelStop.hidden = !self;
-    sharePanelActions.hidden = !self;
+    if (sharePanelRecord) {
+      sharePanelRecord.hidden = !host;
+      if (host) {
+        paintShareRecordButton(!!session.recordingShare);
+        /* 未就绪也能点：服务端会回 RECORDING_GATE，页面用会议用语说明；录着时
+           永远保留停止录制入口。 */
+        /* Clicking while not ready still reaches the server's RECORDING_GATE and
+           the page explains it in meeting words; while recording, the stop entry
+           always stays available. */
+        sharePanelRecord.disabled = false;
+      } else {
+        /* 非 Host 的页面上连按钮内容都不留：DOM 里看不出是否存在录制入口或正在录。 */
+        /* A non-Host page keeps not even the button's content, so the DOM reveals
+           neither the recording entry nor whether a recording is active. */
+        sharePanelRecord.classList.remove('is-recording');
+        sharePanelRecord.innerHTML = '';
+        sharePanelRecord.removeAttribute('aria-label');
+        sharePanelRecord.removeAttribute('title');
+      }
+    }
+    if (host && session.recordingShare) {
+      var indicator = document.createElement('p');
+      indicator.className = 'share-panel-recording';
+      var dot = document.createElement('span');
+      dot.className = 'recording-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      var label = document.createElement('span');
+      label.textContent = '录制中';
+      indicator.appendChild(dot);
+      indicator.appendChild(label);
+      sharePanel.insertBefore(indicator, sharePanelActions);
+    }
+    sharePanelActions.hidden = !(self || host);
     sharePanel.hidden = false;
   }
 
@@ -3920,6 +3985,7 @@
      rail share it, so the gates are not copied. */
   function sendRecordToggle(target) {
     if (!isSessionHost()) return;
+    if (session.recordingShare) return;
     if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
     if (session.recordingUserID && session.recordingUserID !== target) return;
     sendFrame({
@@ -3972,12 +4038,15 @@
     return null;
   }
 
-  /* 红点加「录制中」，只画在当前 Host 的页面上，贴在被录的那个人的窗格左上角。 */
+  /* 红点加「录制中」，只画在当前 Host 的页面上，贴在被录的那个人的窗格左上角；
+     录的是 Share 时标记在侧栏共享块的「录制中」里，不贴到共享者摄像头上。 */
   /* A red dot plus 「录制中」, drawn only on the current Host's page, on the
-     recorded person's tile, top left. */
+     recorded person's tile top left; when a Share is being recorded the mark
+     lives in the sidebar block's 「录制中」 and is not put onto the sharer's
+     camera tile. */
   function paintRecordingMark() {
     document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
-    if (!session || !session.recordingUserID || !isSessionHost()) return;
+    if (!session || !session.recordingUserID || session.recordingShare || !isSessionHost()) return;
     var tile = tileElementForUser(session.recordingUserID);
     if (!tile) return;
     var mark = document.createElement('span');
@@ -4003,6 +4072,7 @@
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
+    var shareRecording = !!session.recordingShare;
     var isHost = isSessionHost();
     paintRecordingMark();
     if (target) closeRecordTray();
@@ -4018,7 +4088,12 @@
     });
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
-      var stopping = !!target && id === target;
+      /* 录 Share 时录制槽不是任何人的摄像头 Uplink：所有窗格录制按钮禁用，
+         不把共享者 Tile 显示成「停止」；停录入口在侧栏共享块里。 */
+      /* While recording a Share the slot is not anyone's camera Uplink: every
+         tile record button is disabled and the sharer's tile never reads
+         "stop"; the stop entry is in the sidebar share block. */
+      var stopping = !!target && !shareRecording && id === target;
       button.disabled = !isHost || (!!target && !stopping);
       /* 录↔停的图标随动作同翻（票 08）：录制＝圆点，停止＝方块停止符。 */
       /* The record/stop icon flips with the action (ticket 08): record is the dot,
@@ -4026,6 +4101,7 @@
       setRailButtonContent(button, stopping ? UI_ICONS.stop : UI_ICONS.record,
         stopping ? '停止' : '录制', stopping ? '停止录制' : '录制');
     });
+    renderSharePanel();
   }
 
   /* 只接受信令发来的同源 /record/ 路径。带 secret、file_path 或别的主机的地址不挂上播放器。 */
@@ -5357,10 +5433,17 @@
                 /* The current Host's user_id, from seat_update's host_user_id. Empty means
                    none yet. */
                 hostUserID: '',
-                /* 正在录制的 user_id，来自 seat_update 的 recording_user_id。空表示没有。 */
+                /* 正在录制的 user_id，来自 seat_update 的 recording_user_id。空表示没有。
+                   recordingShare 为真表示这路录制指向当前 Share Source 而不是目标的
+                   Uplink；两个字段都只见于 Host 的帧。 */
                 /* The user_id being recorded, from seat_update's recording_user_id.
-                   Empty means none. */
+                   Empty means none. recordingShare true means the recording targets
+                   the active Share Source rather than the target's Uplink; both fields
+                   appear only in Host frames. */
                 recordingUserID: '',
+                recordingShare: false,
+                shareRecordTxn: null,
+                shareRecordSeq: 0,
                 /* Host-muted 只记在这个客户端上。信令不保存它，自己打开麦或摄像头就清掉。 */
                 /* Host-muted lives only on this client. Signaling does not store it,
                    and turning the mic or camera back on clears it. */
@@ -5574,10 +5657,14 @@
         if (Object.prototype.hasOwnProperty.call(msg, 'host_user_id')) {
           applyHostUserID(msg.host_user_id);
         }
-        /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉。 */
+        /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉；
+           recording_share 只在 Host 的快照里出现，表示录的是 Share。 */
         /* Whole-room snapshot. No recording_user_id means nothing is recording;
-           the field is omitted after stop. */
+           the field is omitted after stop. recording_share appears only in Host
+           snapshots and marks the recording as the Share Source. */
         session.recordingUserID = msg.recording_user_id || '';
+        session.recordingShare = msg.recording_share === true;
+        if (session.recordingShare) session.shareRecordTxn = null;
         applyShareUpdateFromServer(msg.share_user_id || '', msg.share_resolved === true);
         renderSeats(msg.seats || []);
         showRecordTray(msg.record_file);
@@ -5617,6 +5704,20 @@
         if (txn && session.abortedShareStartTxn && txn === session.abortedShareStartTxn) {
           session.abortedShareStartTxn = null;
           break;
+        }
+        /* 录 Share 的请求带自己的 transaction_id：未就绪时服务端回 RECORDING_GATE，
+           这里用共享的会议用语说明，而不是 Uplink 的「对方尚未就绪」。其余拒绝
+           （例如槽已有一路录制）继续走通用错误文案。 */
+        /* A record-share request carries its own transaction_id: when the Share
+           Source is not ready the server answers RECORDING_GATE, which is worded
+           here for the Share rather than for an Uplink target. Other refusals
+           (a busy recording slot, for example) keep the shared error text. */
+        if (txn && session.shareRecordTxn && txn === session.shareRecordTxn) {
+          session.shareRecordTxn = null;
+          if (msg.code === 'RECORDING_GATE') {
+            showToast('共享尚未就绪，请稍后再试');
+            break;
+          }
         }
         var shareStartErr = !!(txn && session.shareTxn && txn === session.shareTxn);
         var shareStopErr = !!(txn && session.shareStopTxn && txn === session.shareStopTxn);
@@ -6175,6 +6276,30 @@
   if (sharePanelStop) {
     sharePanelStop.addEventListener('click', function () {
       stopOwnShareFromUi();
+    });
+  }
+
+  /* Host 在侧栏共享块里录当前 Share：未录时发 record_start {share:true}，录着时
+     发 record_stop 继续带共享者 user_id，由服务端按槽里的种类选 <共享者>.share。
+     槽已被 Uplink 占用时照常发给服务端，由它回 RECORDING_BUSY 并保持原来的录制。 */
+  /* The Host records the current Share from the sidebar block: idle sends
+     record_start {share:true}; while recording, record_stop still carries the
+     sharer's user_id and the server picks <sharer>.share from the slot's kind.
+     When an Uplink recording occupies the slot the frame still goes out and the
+     server answers RECORDING_BUSY without disturbing that recording. */
+  if (sharePanelRecord) {
+    sharePanelRecord.addEventListener('click', function () {
+      if (!session || !isSessionHost()) return;
+      if (!session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+      if (session.recordingShare) {
+        if (!session.recordingUserID) return;
+        sendFrame({ method: 'record_stop', user_id: session.recordingUserID });
+        return;
+      }
+      var seq = (session.shareRecordSeq = (session.shareRecordSeq || 0) + 1);
+      var txn = 'share-record-' + seq;
+      session.shareRecordTxn = txn;
+      sendFrame({ method: 'record_start', share: true, transaction_id: txn });
     });
   }
 

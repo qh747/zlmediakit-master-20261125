@@ -194,7 +194,7 @@ max_file_size=256
 class Stack:
     """A real MediaServer plus a real Signaling Service, wired together."""
 
-    def __init__(self, media_binary, signaling_binary, work, max_peers=MAX_PEERS):
+    def __init__(self, media_binary, signaling_binary, work, max_peers=MAX_PEERS, enable_mp4=False):
         self.work = work
         # 满员测试要 9 个座位，而普通用例只需 2 个。做成参数而不是另一个 Stack 子类：
         # 两者除这一个数之外完全相同，重复一份启动逻辑只会让以后改配置漏掉一处。
@@ -202,6 +202,12 @@ class Stack:
         # rather than a Stack subclass: the two differ only in this number, and duplicating the
         # startup logic would mean a future config change misses one copy.
         self.max_peers = max_peers
+        # 录 Share 的浏览器用例要让真实媒体面收 MP4；录制落盘放到本栈自己的目录，
+        # 并把该目录同时写进 downloadRoot，绝不写进二进制旁边的工作区。
+        # The browser case that records a Share enables MP4 on the real media plane;
+        # recordings land in this stack's own directory, which is also added to
+        # downloadRoot, never into the workspace beside the binary.
+        self.enable_mp4 = enable_mp4
         self.media_port = free_port()
         self.rtsp_port = free_port()
         self.rtmp_port = free_port()
@@ -227,6 +233,13 @@ class Stack:
             rtp_proxy_port=self.rtp_proxy_port,
             hook=self.hook_base,
         )
+        if self.enable_mp4:
+            record_root = (self.work / "record-root").resolve()
+            record_root.mkdir(parents=True, exist_ok=True)
+            cfg = cfg.replace("enable_mp4=0", "enable_mp4=1\nmp4_save_path=%s" % record_root)
+            cfg = cfg.replace(
+                "[api]\napiDebug=1\nsecret=e2e\n",
+                "[api]\napiDebug=1\nsecret=e2e\ndownloadRoot=%s\n" % record_root)
         cfg_path = self.work / "config.ini"
         cfg_path.write_text(cfg)
 
@@ -1036,19 +1049,27 @@ async def await_view_rendered(page):
         timeout=10000)
 
 
-async def install_fake_display(page, mode="ok", with_audio=True):
+async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
     """Replace getDisplayMedia with a controllable canvas capture stream.
 
     mode is "ok", "cancel" (NotAllowedError), "abort" (AbortError) or "audio-fail"
     (the audio request fails; a video-only request succeeds). The test can switch
     window.__fakeDisplay.mode later and inspect calls, the returned stream and its
     video track (to simulate the browser's stop bar ending the track).
+
+    animate makes the canvas repaint a few times a second. A static canvas
+    produces no frames, so a real media plane never registers the Share Source
+    and share_resolved stays false; the recording case needs moving frames.
     """
     await page.add_init_script("""
       (() => {
+        const MODE = __MODE__;
+        const WITH_AUDIO = __WITH_AUDIO__;
+        const ANIMATE = __ANIMATE__;
         window.__fakeDisplay = {
-          mode: %s,
-          withAudio: %s,
+          mode: MODE,
+          withAudio: WITH_AUDIO,
+          animate: ANIMATE,
           calls: [],
           lastStream: null,
           videoTrack: null,
@@ -1072,7 +1093,26 @@ async def install_fake_display(page, mode="ok", with_audio=True):
           const ctx = canvas.getContext('2d');
           ctx.fillStyle = '#234';
           ctx.fillRect(0, 0, 320, 180);
-          const stream = canvas.captureStream(5);
+          let timer = null;
+          if (window.__fakeDisplay.animate) {
+            let n = 0;
+            timer = setInterval(function () {
+              ctx.fillStyle = (n % 2) ? '#234' : '#432';
+              ctx.fillRect(0, 0, 320, 180);
+              ctx.fillStyle = '#fff';
+              ctx.fillText('frame ' + (++n), 10 + (n % 50), 50);
+            }, 100);
+          }
+          const stream = canvas.captureStream(10);
+          const videoTrack = stream.getVideoTracks()[0];
+          if (timer) {
+            const origStop = videoTrack.stop.bind(videoTrack);
+            videoTrack.stop = function () {
+              clearInterval(timer);
+              timer = null;
+              origStop();
+            };
+          }
           const allowAudio = window.__fakeDisplay.withAudio && mode !== 'audio-fail';
           if (allowAudio) {
             try {
@@ -1087,11 +1127,13 @@ async def install_fake_display(page, mode="ok", with_audio=True):
             } catch (err) { /* audio is optional for the share tests */ }
           }
           window.__fakeDisplay.lastStream = stream;
-          window.__fakeDisplay.videoTrack = stream.getVideoTracks()[0];
+          window.__fakeDisplay.videoTrack = videoTrack;
           return Promise.resolve(stream);
         };
       })();
-    """ % (json.dumps(mode), "true" if with_audio else "false"))
+    """.replace("__MODE__", json.dumps(mode))
+       .replace("__WITH_AUDIO__", "true" if with_audio else "false")
+       .replace("__ANIMATE__", "true" if animate else "false"))
 
 
 async def record_peer_connections(page):
@@ -4849,6 +4891,9 @@ async def test_share_panel_self_in_people_pane(page, stack):
         stopText: stop.textContent.trim(),
         stopDisabled: stop.disabled,
         stopTabIndex: stop.tabIndex,
+        recordHidden: document.getElementById('share-panel-record').hidden,
+        recordText: document.getElementById('share-panel-record').textContent.trim(),
+        recordDisabled: document.getElementById('share-panel-record').disabled,
         panelButtons: panel.querySelectorAll('button').length,
         dockText: document.getElementById('btn-share').textContent.trim(),
         visibleStops: Array.from(document.querySelectorAll('button')).filter(b => {
@@ -4872,13 +4917,16 @@ async def test_share_panel_self_in_people_pane(page, stack):
     assert connecting["beforeList"] is True and connecting["aboveList"] is True, connecting
     assert connecting["title"] == "屏幕共享", connecting
     assert connecting["ariaLabelledby"], connecting
-    assert "录制" not in connecting["text"], connecting
     assert connecting["who"] == "你的屏幕", connecting
     assert connecting["state"] == "正在接入共享…", connecting
     assert connecting["stopHidden"] is False, connecting
     assert connecting["stopText"] == "停止共享", connecting
     assert connecting["stopDisabled"] is False and connecting["stopTabIndex"] == 0, connecting
-    assert connecting["panelButtons"] == 1, connecting
+    assert connecting["recordHidden"] is False, \
+        "the Host should see the record-share control in the share block: %r" % (connecting,)
+    assert connecting["recordText"] == "录制共享", connecting
+    assert connecting["recordDisabled"] is False, connecting
+    assert connecting["panelButtons"] == 2, connecting
     assert connecting["dockText"] == "停止共享", connecting
     assert sorted(connecting["visibleStops"]) == ["btn-share", "share-panel-stop"], \
         "the sharer has exactly the dock and block stop entries: %r" % (connecting,)
@@ -6429,6 +6477,11 @@ async def run(media_binary, signaling_binary, headless):
     if leave_takeover_status != 0:
         return leave_takeover_status
 
+    # Host recording the Share needs three Members and MP4 → its own Stack (max_peers 3).
+    record_share_status = await host_record_share_case(media_binary, signaling_binary, headless)
+    if record_share_status != 0:
+        return record_share_status
+
     # Host-mute isolation needs three Members → its own Stack (max_peers 3).
     iso_status = await host_mute_isolation_case(media_binary, signaling_binary, headless)
     if iso_status != 0:
@@ -6444,6 +6497,479 @@ async def run(media_binary, signaling_binary, headless):
     print("all browser seam assertions passed", flush=True)
     return 0
 
+
+
+async def host_record_share_case(media_binary, signaling_binary, headless):
+    """Host records the current Share in the participants pane with a real media plane.
+
+    Three real browsers (Host, sharer, viewer) run against a real MediaServer with MP4
+    enabled and its record root inside this stack's own temp directory. The fake display
+    animates its canvas so the Share Source really registers on the media plane; nothing
+    is injected for recording state. Covers the Host-only control and state, the
+    unresolved gate, stopping through record_stop with a usable preview link, an Uplink
+    recording blocking a Share recording with RECORDING_BUSY, auto-stop with the file
+    handed to the Host on self-stop / Host-stop-other / sharer disconnect / Host's own
+    share, and that non-Hosts never see the recording entry, state, or tray.
+    """
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-record-share-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3, enable_mp4=True) as stack:
+            settle_startup_hook_retry()
+
+            def post_hook(path, body):
+                req = urllib.request.Request(
+                    stack.hook_base + path,
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+
+            def fetch_preview(url):
+                with urllib.request.urlopen(stack.page_url + url, timeout=10) as resp:
+                    data = resp.read()
+                    return resp.status, len(data)
+
+            host_probe_js = """() => {
+              const panel = document.getElementById('share-panel');
+              const rec = document.getElementById('share-panel-record');
+              const ind = document.querySelector('.share-panel-recording');
+              const v = window.__webroomTestView();
+              const s = window.__webroomTestSidebar();
+              return {
+                viewRecording: v.recordingShare,
+                viewRecordingUser: v.recordingUserID,
+                sidebarPanel: s.sharePanel,
+                recordHidden: rec.hidden,
+                recordText: rec.textContent.trim(),
+                recordAria: rec.getAttribute('aria-label'),
+                recordTitle: rec.title,
+                recordVisible: !!(rec.offsetWidth || rec.offsetHeight || rec.getClientRects().length),
+                indicatorText: ind ? ind.textContent.trim() : '',
+                indicatorVisible: !!(ind && !ind.hidden && ind.getClientRects().length),
+                panelText: panel.textContent,
+                tileRecordingCount: document.querySelectorAll('.tile-recording').length,
+                recordControls: v.recordControls,
+                transferControls: v.transferControls,
+                trayHidden: document.getElementById('record-tray').hidden,
+                trayCopy: document.getElementById('record-tray-copy').textContent,
+                trayHref: document.getElementById('record-tray-download').getAttribute('href'),
+                toast: document.getElementById('meeting-toast-text').textContent,
+                meetingVisible: !document.getElementById('meeting-screen').hidden,
+                hostUserID: v.hostUserID,
+              };
+            }"""
+
+            non_host_probe_js = """() => {
+              const panel = document.getElementById('share-panel');
+              const rec = document.getElementById('share-panel-record');
+              const v = window.__webroomTestView();
+              const s = window.__webroomTestSidebar();
+              return {
+                owner: window.__webroomTestShare().owner,
+                viewRecording: v.recordingShare,
+                viewRecordingUser: v.recordingUserID,
+                sidebarPanel: s.sharePanel,
+                recordHidden: rec.hidden,
+                recordText: rec.textContent.trim(),
+                recordVisible: !!(rec.offsetWidth || rec.offsetHeight || rec.getClientRects().length),
+                indicatorCount: document.querySelectorAll('.share-panel-recording').length,
+                indicatorVisible: Array.from(document.querySelectorAll('.share-panel-recording'))
+                  .some(e => !e.hidden && e.getClientRects().length),
+                panelText: panel.textContent,
+                tileRecordingCount: document.querySelectorAll('.tile-recording').length,
+                trayHidden: document.getElementById('record-tray').hidden,
+                toast: document.getElementById('meeting-toast-text').textContent,
+              };
+            }"""
+
+            async def assert_non_host_clean(pg, label):
+                probe = await pg.evaluate(non_host_probe_js)
+                assert probe["viewRecording"] is False and probe["viewRecordingUser"] == "", \
+                    (label, probe)
+                assert probe["recordHidden"] is True and probe["recordVisible"] is False, \
+                    (label, probe)
+                assert probe["recordText"] == "", (label, probe)
+                assert probe["indicatorCount"] == 0 and probe["indicatorVisible"] is False, \
+                    (label, probe)
+                assert "录制" not in probe["panelText"], \
+                    "%s page's DOM reveals the Host-only recording control: %r" % (label, probe)
+                assert probe["sidebarPanel"]["recording"] is False and \
+                    probe["sidebarPanel"]["recordingShown"] is False, (label, probe)
+                assert probe["tileRecordingCount"] == 0 and probe["trayHidden"] is True, \
+                    (label, probe)
+                return probe
+
+            async def wait_share_resolved(target_page, resolved=True):
+                await target_page.wait_for_function(
+                    "flag => { const s = window.__webroomTestShare(); return s && s.resolved === flag; }",
+                    arg=resolved, timeout=15000)
+
+            async def wait_recording(target_page, target, share):
+                await target_page.wait_for_function(
+                    """([target, share]) => {
+                      const v = window.__webroomTestView();
+                      return v && v.recordingUserID === target && v.recordingShare === share;
+                    }""", arg=[target, share], timeout=15000)
+
+            async def wait_recording_clear(target_page):
+                await target_page.wait_for_function(
+                    """() => {
+                      const v = window.__webroomTestView();
+                      return v && v.recordingUserID === '' && v.recordingShare === false;
+                    }""", timeout=15000)
+
+            async def wait_share_gone(target_page, label):
+                await target_page.wait_for_function(
+                    """() => {
+                      const s = window.__webroomTestShare();
+                      return s && s.owner === '' && !document.querySelector('.tile[data-mid="share"]');
+                    }""", timeout=15000)
+
+            async def wait_preview(pg, expected_owner, expected_text):
+                await pg.wait_for_function(
+                    "() => document.getElementById('record-tray').hidden === false", timeout=15000)
+                data = await pg.evaluate("""() => ({
+                  copy: document.getElementById('record-tray-copy').textContent,
+                  href: document.getElementById('record-tray-download').getAttribute('href'),
+                  name: document.getElementById('record-tray-download').getAttribute('download'),
+                  videoSrc: document.getElementById('record-tray-video').getAttribute('src'),
+                })""")
+                assert data["href"] and data["href"].startswith("/record/"), data
+                assert "secret" not in data["href"] and "?" not in data["href"], data
+                assert data["copy"] == expected_text, data
+                assert data["videoSrc"] == data["href"], data
+                status, size = await asyncio.to_thread(fetch_preview, data["href"])
+                assert status == 200 and size > 0, (status, size, data)
+                return data
+
+            async def click_tile_record(pg, user_name):
+                ok = await pg.evaluate("""(name) => {
+                  const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                    .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                  const btn = tile && tile.querySelector('.tile-record');
+                  if (!btn || btn.disabled) return false;
+                  btn.click();
+                  return true;
+                }""", user_name)
+                assert ok, "could not click the Tile record button for %s" % user_name
+
+            async def click_tile_share_stop(pg, user_name):
+                ok = await pg.evaluate("""(name) => {
+                  const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                    .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                  const btn = tile && tile.querySelector('.tile-share-stop');
+                  if (!btn || btn.hidden) return false;
+                  btn.click();
+                  return true;
+                }""", user_name)
+                assert ok, "could not click the Tile stop-share button for %s" % user_name
+
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    # Room id 不能含媒体面密钥 "e2e"：媒体面客户端会把返回路径里的密钥
+                    # 字面量抹成 redacted，下载就会找不到文件。
+                    # The room id must not contain the media-plane secret "e2e": the
+                    # client redacts that literal from returned paths, which would make
+                    # the download path point at no file.
+                    room = "record-share-room"
+
+                    ctx_host = await browser.new_context()
+                    contexts.append(ctx_host)
+                    host = await ctx_host.new_page()
+                    await install_fake_display(host, mode="ok", with_audio=True, animate=True)
+                    await join_as(host, stack, "host-rs", room_id=room)
+
+                    ctx_sharer = await browser.new_context()
+                    contexts.append(ctx_sharer)
+                    sharer = await ctx_sharer.new_page()
+                    await install_fake_display(sharer, mode="ok", with_audio=True, animate=True)
+                    await join_as(sharer, stack, "sharer-rs", room_id=room)
+
+                    ctx_viewer = await browser.new_context()
+                    contexts.append(ctx_viewer)
+                    viewer = await ctx_viewer.new_page()
+                    await install_fake_display(viewer, mode="ok", with_audio=True, animate=True)
+                    await join_as(viewer, stack, "viewer-rs", room_id=room)
+
+                    await await_view_rendered(host)
+                    await await_view_rendered(sharer)
+                    await await_view_rendered(viewer)
+                    await host.wait_for_timeout(500)
+
+                    # 无共享时三边都没有「屏幕共享」块，也没有录制入口。
+                    # With no Share none of the three shows the block or a recording entry.
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        panel = await pg.evaluate("() => window.__webroomTestSidebar().sharePanel")
+                        assert panel["hidden"] is True, (name, panel)
+
+                    # 共享者开始共享，真实媒体面把 Share Source 注册为就绪。
+                    # The sharer starts sharing and the real media plane registers the
+                    # Share Source as ready.
+                    await sharer.click("#btn-share")
+                    await host.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'sharer-rs' && s.hasTile; }",
+                        timeout=15000)
+                    await wait_share_resolved(host, True)
+                    await viewer.wait_for_function(
+                        "() => window.__webroomTestShare().owner === 'sharer-rs'", timeout=10000)
+                    await host.wait_for_function(
+                        "() => document.getElementById('share-panel-status').textContent === '正在共享'",
+                        timeout=10000)
+
+                    host_ui = await host.evaluate(host_probe_js)
+                    assert host_ui["sidebarPanel"]["hidden"] is False, host_ui
+                    assert host_ui["sidebarPanel"]["who"] == "sharer-rs的屏幕", host_ui
+                    assert host_ui["recordHidden"] is False and host_ui["recordVisible"] is True, host_ui
+                    assert host_ui["recordText"] == "录制共享", host_ui
+                    assert host_ui["recordAria"] == "录制共享" and host_ui["recordTitle"] == "录制共享", host_ui
+                    assert host_ui["indicatorText"] == "" and host_ui["indicatorVisible"] is False, host_ui
+                    assert "录制中" not in host_ui["panelText"], host_ui
+                    assert host_ui["viewRecording"] is False, host_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+
+                    # Share Source 未就绪：点录共享得到 RECORDING_GATE 的会议用语提示，不能开始。
+                    # Share Source not ready: click gets the RECORDING_GATE meeting wording
+                    # and no recording starts.
+                    post_hook("/hook/on_stream_changed",
+                              {"regist": False, "app": room, "stream": "sharer-rs.share"})
+                    await wait_share_resolved(host, False)
+                    await host.wait_for_function(
+                        "() => document.getElementById('share-panel-status').textContent === '正在接入共享…'",
+                        timeout=5000)
+                    await host.click("#share-panel-record")
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '共享尚未就绪，请稍后再试'",
+                        timeout=5000)
+                    not_ready = await host.evaluate(host_probe_js)
+                    assert not_ready["viewRecording"] is False and not_ready["viewRecordingUser"] == "", not_ready
+                    assert not_ready["sidebarPanel"]["recordingShown"] is False, not_ready
+                    assert not_ready["indicatorVisible"] is False, not_ready
+                    assert not_ready["trayHidden"] is True, not_ready
+                    await assert_non_host_clean(sharer, "sharer")
+                    post_hook("/hook/on_stream_changed",
+                              {"regist": True, "app": room, "stream": "sharer-rs.share"})
+                    await wait_share_resolved(host, True)
+
+                    # Host 开始录 Share：块里变成「停止录制」并出现红点「录制中」，清空
+                    # 目标窗格的录制红点（不把它当成共享者摄像头 Uplink），窗格录制按钮禁用、
+                    # 转让变灰但可点并解释原因，显式离开被页面挡住。
+                    # The Host records the Share: the block switches to 「停止录制」with the
+                    # 「录制中」dot, the sharer's camera Tile gets no recording mark, Tile record
+                    # buttons disable, transfer greys out with its explanation, and leave is
+                    # refused by the page.
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "sharer-rs", True)
+                    rec_ui = await host.evaluate(host_probe_js)
+                    assert rec_ui["sidebarPanel"]["recordText"] == "停止录制", rec_ui
+                    assert rec_ui["recordText"] == "停止录制" and rec_ui["recordAria"] == "停止录制", rec_ui
+                    assert rec_ui["indicatorText"] == "录制中" and rec_ui["indicatorVisible"] is True, rec_ui
+                    assert rec_ui["sidebarPanel"]["recordingShown"] is True, rec_ui
+                    assert rec_ui["tileRecordingCount"] == 0, \
+                        "a Share recording must not paint the sharer's camera Tile: %r" % (rec_ui,)
+                    assert all(c["disabled"] is True and c["label"] == "录制"
+                               for c in rec_ui["recordControls"]), rec_ui
+                    assert all(c["blocked"] is True and c["disabled"] is False
+                               for c in rec_ui["transferControls"]), rec_ui
+                    assert rec_ui["trayHidden"] is True, rec_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+
+                    await host.click("#btn-leave")
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '正在录制，请先停止再离开'",
+                        timeout=5000)
+                    leave_refused = await host.evaluate(host_probe_js)
+                    assert leave_refused["meetingVisible"] is True and leave_refused["viewRecording"] is True, leave_refused
+                    clicked_transfer = await host.evaluate("""() => {
+                      const b = document.querySelector('.tile-rail:not([hidden]) .tile-transfer');
+                      if (!b) return false;
+                      b.click();
+                      return true;
+                    }""")
+                    assert clicked_transfer, "Host has no visible transfer button"
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '结束录制后才允许转主持'",
+                        timeout=5000)
+                    assert (await host.evaluate(host_probe_js))["hostUserID"] == "host-rs"
+
+                    await host.wait_for_timeout(900)
+                    await host.click("#share-panel-record")
+                    await wait_recording_clear(host)
+                    first_preview = await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    stop_ui = await host.evaluate(host_probe_js)
+                    assert stop_ui["sidebarPanel"]["recordText"] == "录制共享", stop_ui
+                    assert stop_ui["indicatorVisible"] is False and stop_ui["viewRecording"] is False, stop_ui
+                    assert stop_ui["sidebarPanel"]["hidden"] is False, stop_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 已有 Uplink 录制时点「录制共享」：服务端回 RECORDING_BUSY，提示
+                    # 「房间里已有一路录制」，原 Uplink 录制与红点保持不动。同时回归 Host
+                    # 录 Uplink 的窗格入口与红点。
+                    # With an Uplink recording active, clicking record-share gets the
+                    # server's RECORDING_BUSY toast and leaves the Uplink recording, its
+                    # mark and its state untouched; this also regresses the Host's Uplink
+                    # recording entry and Tile mark.
+                    assert (await host.evaluate(host_probe_js))["sidebarPanel"]["recordText"] == "录制共享"
+                    await click_tile_record(host, "sharer-rs")
+                    await wait_recording(host, "sharer-rs", False)
+                    await host.wait_for_function(
+                        "() => document.querySelectorAll('.tile-recording').length === 1",
+                        timeout=5000)
+                    uplink_ui = await host.evaluate(host_probe_js)
+                    assert uplink_ui["sidebarPanel"]["recordText"] == "录制共享", uplink_ui
+                    assert uplink_ui["indicatorVisible"] is False, uplink_ui
+                    assert uplink_ui["trayHidden"] is True, uplink_ui
+                    await host.click("#share-panel-record")
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '房间里已有一路录制'",
+                        timeout=5000)
+                    busy_ui = await host.evaluate(host_probe_js)
+                    assert busy_ui["viewRecordingUser"] == "sharer-rs" and busy_ui["viewRecording"] is False, busy_ui
+                    assert busy_ui["tileRecordingCount"] == 1, busy_ui
+                    assert busy_ui["sidebarPanel"]["recordText"] == "录制共享", busy_ui
+                    assert busy_ui["indicatorVisible"] is False, busy_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await click_tile_record(host, "sharer-rs")
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 共享者自己停止共享：录制自动停，文件交给还在的 Host（托盘可见且可下载）。
+                    # The sharer stops their own Share: the recording stops and the file goes
+                    # to the Host still present (tray visible and downloadable).
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "sharer-rs", True)
+                    await host.wait_for_timeout(800)
+                    await sharer.click("#btn-share")
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 共享者换成旁观者，Host 用共享者 Tile 上的「停止共享」停掉：目标发回
+                    # share_stop 后录制自动停，文件交给 Host。
+                    # The viewer shares next and the Host stops their Share from the sharer's
+                    # Tile rail: after the target sends share_stop the recording auto-stops and
+                    # the file goes to the Host.
+                    await viewer.click("#btn-share")
+                    await host.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'viewer-rs' && s.hasTile; }",
+                        timeout=15000)
+                    await wait_share_resolved(host, True)
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "viewer-rs", True)
+                    await host.wait_for_timeout(800)
+                    await click_tile_share_stop(host, "viewer-rs")
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "viewer-rs", "viewer-rs 的录像")
+                    assert (await viewer.evaluate(non_host_probe_js))["toast"] == "主持人已停止你的共享"
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 共享者断线离开：录制自动停，文件交给仍在的 Host，不随主持权交接。
+                    # The sharer's page closes: the recording auto-stops and the file goes to
+                    # the Host still there, not to the next Host.
+                    await sharer.click("#btn-share")
+                    await host.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'sharer-rs' && s.hasTile; }",
+                        timeout=15000)
+                    await wait_share_resolved(host, True)
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "sharer-rs", True)
+                    await host.wait_for_timeout(800)
+                    await ctx_sharer.close()
+                    contexts.remove(ctx_sharer)
+                    for name, pg in (("host", host), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # Host 自己共享并录自己的 Share：侧栏块里出现「录制共享」，共享者就是
+                    # Host 本人；停止自己的共享后录制自动停，文件交给 Host 自己。
+                    # The Host shares and records their own Share: the block shows the record
+                    # control with 「你的屏幕」, and stopping it auto-stops the recording and
+                    # hands the file to the Host themselves.
+                    await host.click("#btn-share")
+                    await host.wait_for_function(
+                        """() => {
+                          const s = window.__webroomTestShare();
+                          return s && s.localActive && s.serverUserID === 'host-rs' && s.resolved === true;
+                        }""", timeout=15000)
+                    await viewer.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'host-rs' && s.resolved === true; }",
+                        timeout=15000)
+                    own_ui = await host.evaluate(host_probe_js)
+                    assert own_ui["sidebarPanel"]["self"] is True, own_ui
+                    assert own_ui["sidebarPanel"]["who"] == "你的屏幕", own_ui
+                    assert own_ui["recordHidden"] is False and own_ui["recordText"] == "录制共享", own_ui
+                    await assert_non_host_clean(viewer, "viewer")
+
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "host-rs", True)
+                    own_rec = await host.evaluate(host_probe_js)
+                    assert own_rec["recordText"] == "停止录制" and own_rec["recordAria"] == "停止录制", own_rec
+                    assert own_rec["indicatorText"] == "录制中" and own_rec["indicatorVisible"] is True, own_rec
+                    assert own_rec["tileRecordingCount"] == 0, own_rec
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.wait_for_timeout(800)
+                    await host.click("#btn-share")
+                    for name, pg in (("host", host), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "host-rs", "host-rs 的录像")
+                    await assert_non_host_clean(viewer, "viewer")
+                    print("ok Host records Share with Host-only controls, auto-stop and previews", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(("host_record_share", exc))
+                    print("FAIL Host records Share: %s" % exc, flush=True)
+                    import traceback
+                    traceback.print_exc()
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
 
 async def host_mute_isolation_case(media_binary, signaling_binary, headless):
     """Three-Member Host-mute camera isolation, in its own Stack (max_peers 3)."""
