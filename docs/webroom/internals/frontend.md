@@ -95,7 +95,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 主连接的 `ontrack` 继续按 mid 索引流。Share Slot 的两个 mid 不在 `seatMids` 里，`bindRemoteTrack` 先识别 `kind === 'share'` 的那对 mid 并把流存进 `session.remoteStreams[mid]`：视频轨挂到共享画面节点的 video（只挂视频轨、节点自身 muted），共享声音挂到独立的隐藏 `<audio autoplay>` 元素；元素挂在会议屏下而不是共享窗格节点内，共享画面缩到底部条或网格时也不被移走。观看者不会把共享声音混进共享视频元素，因此共享声音与共享者的麦克风能同时听见。共享者自己的 share 行为空声明，主连接不会收到自己的 Share Source；本地预览用的是本地捕获流且静音，听不见自己的共享声音。
 
-共享画面在 `share_resolved` 为 false、或远端还没拿到视频轨、或本地还没捕获到视频轨时显示占位提示「正在接入共享…」，隐藏 video；源就绪且有视频轨才显示画面。共享画面左下角只有一行低对比标签：自己的共享写「你的屏幕」，别人的写「<共享者 user_id>的屏幕」；可执行控件只在共享画面内的 `#share-overlay` 悬浮层里出现（见下），普通观看者没有可见控件。共享者的摄像头窗格（本地预览或远端 Tile）与参会者名单行都带「共享中」徽标；共享者自己那行也带。共享者自己关/开麦克风或摄像头、切换摄像头分辨率档位时只改会议上行，Share 捕获流、共享 PC、大窗画面与观看端共享远端视频音频都不受影响，主连接不重新协商。
+共享画面在 `share_resolved` 为 false、或远端还没拿到视频轨、或本地还没捕获到视频轨时显示占位提示「正在接入共享…」，隐藏 video；源就绪且有视频轨才显示画面。共享画面左下角只有一行低对比标签：自己的共享写「你的屏幕」，别人的写「<共享者 user_id>的屏幕」；可执行控件只在共享画面内的 `#share-overlay` 悬浮层里出现（见下）。所有观看者（含普通观看者）的悬浮层都有放大按钮，共享者/Host 另有停止共享与录制共享。共享者的摄像头窗格（本地预览或远端 Tile）与参会者名单行都带「共享中」徽标；共享者自己那行也带。共享者自己关/开麦克风或摄像头、切换摄像头分辨率档位时只改会议上行，Share 捕获流、共享 PC、大窗画面与观看端共享远端视频音频都不受影响，主连接不重新协商。
 
 共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接建立前超时（发 `share_stop` 并 toast「共享连接超时」）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、Host 的停共享中继（见下）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、摘掉 ICE 与连接状态回调、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。一次还没拿到 `share_answer` 的开始被停掉后，它迟到的 `share_start` 错误帧按 `transaction_id` 忽略，避免在停止提示上再叠一条错误。共享者显式离开、套接字断开、被同 `user_id` Takeover 顶掉，或收到 `SERVER_RESTARTED` 后连接被关闭，都会经这些路径停掉本地捕获轨与共享 PC、清掉共享节点后回入会屏，不再往断开/失效的连接发共享帧。
 
@@ -105,13 +105,13 @@ Host 停别人共享的入口在共享画面悬浮层的「停止共享」按钮
 
 观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点、隐藏 audio 与徽标，并让视图回到网格或两人小窗。共享者离开时同一条快照也清掉其座位；若随后有新的共享者开始共享，仍能正常显示。共享结束或换人时只把共享 `video` 和隐藏 `audio` 的 `srcObject` 摘掉，Share Slot 那对 mid 的接收轨继续留在 `session.remoteStreams` 里：会议连接不会为同一条 transceiver 再发一次 `ontrack`，缓存删掉之后下一路共享挂不回去。上一路画面已经从节点上拿掉，不会继续显示。`stopShare` 在本地结束时也先清掉 `pinned`。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
 
-参会者面板 `#pane-people` 只放只读名单 `#people-list`，没有屏幕共享块。共享操作在共享画面节点内的悬浮层 `#share-overlay`（`.share-overlay`）：默认 `opacity: 0` 且 `pointer-events: none`，鼠标悬浮共享画面（大窗、网格或底部条）或键盘焦点进入时变为 `opacity: 1`、`pointer-events: auto`，移开消失；覆盖层及按钮不触发窗格 Pin。悬浮层外观与摄像头 Tile 的悬停轨 `.tile-rail` 复用同一组规则：底部居中的深色胶囊、`padding: 4px`、`gap: 6px`、`border-radius: 999px`，按钮是 28px 高的透明胶囊、图标+`.rail-text` 文字、悬停底色 `var(--btn-hover)`；`data-labels="off"` 或窗格窄于 260px 时与悬停轨一样藏文字只留图标。按钮的 `aria-label` 与 `title` 始终是完整动作。共享者/共享状态文字不重复放进悬浮层：左下角标签已写「你的屏幕」或「<共享者 user_id>的屏幕」，中央占位写「正在接入共享…」。共享者本人看到 `#share-overlay-stop`「停止共享」，与底栏按钮走同一条 `stopShare` 路径；Host 看别人的共享时同一位置看到「停止共享」（发 `host_share_stop`）和 `#share-overlay-record`；Host 看自己的共享时看到停自己的共享与录制控件；普通观看者的 `#share-overlay` 保持 `hidden`，没有任何覆盖控件。只有 Host 看到 `#share-overlay-record`，未录这路 Share 时写「录制共享」，录着时写「停止录制」；录着 Share 时共享画面左上角常显与摄像头录制同款的 `.tile-recording` 胶囊（`.recording-dot` 加「录制中」，`data-labels="off"` 时只留红点），它不放在悬浮层里，悬浮层只保留按钮。非 Host 页面的录制按钮内容、`aria-label`、`title` 都清空且 `hidden`，DOM 里没有录制中指示或「录制中」字样。Share Source 未就绪时录制的点击仍收到 `RECORDING_GATE` 并提示「共享尚未就绪，请稍后再试」。窄于 900px 时侧栏收成抽屉，但共享悬浮层仍在共享画面上可用，不依赖抽屉；共享者仍可用底栏按钮停止自己的共享。「共享中」徽标仍在共享者摄像头窗格与名单行。
+参会者面板 `#pane-people` 只放只读名单 `#people-list`，没有屏幕共享块。共享操作在共享画面节点内的悬浮层 `#share-overlay`（`.share-overlay`）：默认 `opacity: 0` 且 `pointer-events: none`，鼠标悬浮共享画面（大窗、网格或底部条）或键盘焦点进入时变为 `opacity: 1`、`pointer-events: auto`，移开消失；覆盖层及按钮不触发窗格 Pin。悬浮层外观与摄像头 Tile 的悬停轨 `.tile-rail` 复用同一组规则：底部居中的深色胶囊、`padding: 4px`、`gap: 6px`、`border-radius: 999px`，按钮是 28px 高的透明胶囊、图标+`.rail-text` 文字、悬停底色 `var(--btn-hover)`；`data-labels="off"` 或窗格窄于 260px 时与悬停轨一样藏文字只留图标。按钮的 `aria-label` 与 `title` 始终是完整动作。共享者/共享状态文字不重复放进悬浮层：左下角标签已写「你的屏幕」或「<共享者 user_id>的屏幕」，中央占位写「正在接入共享…」。共享者本人看到 `#share-overlay-stop`「停止共享」，与底栏按钮走同一条 `stopShare` 路径；Host 看别人的共享时同一位置看到「停止共享」（发 `host_share_stop`）和 `#share-overlay-record`；Host 看自己的共享时看到停自己的共享与录制控件；普通观看者的 `#share-overlay` 同样可见，但只显示 `#share-overlay-fullscreen` 放大按钮。放大按钮对共享者、Host 和普通观看者都出现，文字在「全屏」与「退出全屏」之间切换，同一个按钮负责进入与退出。点击后进入网页内放大模式（`session.shareZoom = true`，`meeting-screen` 加 `.share-zoom`）：共享画面独占主舞台、`#strip` 隐藏、右侧栏与右上角标签一起隐藏，顶栏与底栏保留；不改写 `session.pinned`，退出后按原来的 Pin/网格和侧栏展开状态恢复。再次点击同一按钮、按 Esc、点顶栏「网格 / 演讲」（先退出放大再切到所点视图）或共享结束/换人都会退出放大。放大期间点击窗格不改变 Pin。共享者自己看到「停止共享」与录制控件；只有 Host 看到 `#share-overlay-record`，未录这路 Share 时写「录制共享」，录着时写「停止录制」；录着 Share 时共享画面左上角常显与摄像头录制同款的 `.tile-recording` 胶囊（`.recording-dot` 加「录制中」，`data-labels="off"` 时只留红点），它不放在悬浮层里，悬浮层只保留按钮。非 Host 页面的录制按钮内容、`aria-label`、`title` 都清空且 `hidden`，DOM 里没有录制中指示或「录制中」字样。Share Source 未就绪时录制的点击仍收到 `RECORDING_GATE` 并提示「共享尚未就绪，请稍后再试」。窄于 900px 时侧栏收成抽屉，但共享悬浮层仍在共享画面上可用，不依赖抽屉；共享者仍可用底栏按钮停止自己的共享。「共享中」徽标仍在共享者摄像头窗格与名单行。
 
 ## 视图是本地 Pin
 
 `renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js` 的 `renderLayout`
 
-可见 Tile 的数量、是否有共享以及 `session.pinned` 交给 `WebRoomLayout.planView`，由它一次算出主舞台、底条、是否网格、是否两人小窗、切换按钮是否显示和按下态；`renderLayout` 只执行算出来的结果。`planView` 还负责清掉不在可见集合里的旧 Pin：没有共享时回到网格，共享期间则回到 Share 大窗。`www/webroom/js/layout.js` 的 `planView`
+可见 Tile 的数量、是否有共享、`session.pinned` 以及共享放大标志 `session.shareZoom` 交给 `WebRoomLayout.planView`，由它一次算出主舞台、底条、是否网格、是否两人小窗、是否放大模式、切换按钮是否显示和按下态；`renderLayout` 只执行算出来的结果。放大模式只在有共享时生效，返回 `zoom: true`、`stage: 'share'`，不改写 `session.pinned`；`renderLayout` 据此隐藏底条并给 `#meeting-screen` 加 `.share-zoom`，退出后按原 Pin 重新计算。`planView` 还负责清掉不在可见集合里的旧 Pin：没有共享时回到网格，共享期间则回到 Share 大窗。`www/webroom/js/layout.js` 的 `planView`
 
 没有共享时可见 Tile 的数量决定视图。
 
@@ -130,7 +130,7 @@ Host 停别人共享的入口在共享画面悬浮层的「停止共享」按钮
 
 Pin 不发给服务器，离开房间也不保留。共享画面节点不是 `session.tiles` 的成员，`renderSeats` 的整房快照对齐不会把它当成消失的 Seat 删掉。
 
-`#sidebar` 不是胶片条。它放参会名单和聊天。宽屏默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `webroom-sidebar-width`。窄于 900px 时收成抽屉；底栏不再放聊天/参会者按钮，抽屉合上时由右侧边缘的 `#btn-sidebar-open`「参会者 / 聊天」把手打开，打开后把手隐藏，抽屉内的 `#btn-sidebar-close` 收起并把焦点还给把手。宽屏侧栏常驻，两个页签 `#tab-people` / `#tab-chat` 直接切换面板。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后。
+`#sidebar` 不是胶片条。它放参会名单和聊天。每次入会默认收起：宽屏与窄屏都只在视频窗格区右上角显示 `#btn-sidebar-open`「参会者 / 聊天」标签，其上边沿与窗格上边沿对齐（`.meeting-stage` 上内边距 12px），点击展开；展开后宽屏是停靠列（默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `webroom-sidebar-width`），窄于 900px 是从右侧滑出的抽屉。展开态的 `#btn-sidebar-close` 在宽窄屏都显示，收起后焦点回到标签。收起时选中态退回参会者页（聊天看不见不算已读），未读红点同时画在收起标签 `#sidebar-handle-dot`、聊天页签和页面标题上；收起/展开状态不跨刷新记忆，离开会议和重新入会都回到默认收起。`meeting-screen.share-zoom` 时侧栏与标签都隐藏。底栏不放聊天/参会者按钮。两个页签 `#tab-people` / `#tab-chat` 直接切换面板。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后；名单行的徽标顺序是「主持徽标 → 共享中徽标 → 名字 → 你」，共享中与主持一样放在名字前。
 
 ## 底栏关掉设备，Host 轨换成静音或黑帧
 
@@ -195,7 +195,7 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 自己的窗格左下角：麦关是黄胶囊「已静音」，摄像头关是同一格式的「摄像头关」，两个都关时并排，静音在前。别人的窗格不画这两枚。「文字」关掉后只留划掉的麦克风和划掉的摄像头。
 
-停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」；录 Share 时 `user_id` 是共享者。这个文件是该 Member 的上行或这一路 Share Source，不是混好的会议室画面。界面只写归属者，这句话留在文档里。共享结束或回滚连带停录时，服务端下发的那一帧直接带 `record_file`，Host 的 `recordingUserID`/`recordingShare` 清空，托盘出现下载链接；非 Host 的帧不带文件。`www/webroom/js/client.js` 的 `showRecordTray`
+停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开；默认收起的侧栏会同时展开，让 Host 直接看到预览和下载。文案是「{user_id} 的录像」；录 Share 时 `user_id` 是共享者。这个文件是该 Member 的上行或这一路 Share Source，不是混好的会议室画面。界面只写归属者，这句话留在文档里。共享结束或回滚连带停录时，服务端下发的那一帧直接带 `record_file`，Host 的 `recordingUserID`/`recordingShare` 清空，托盘出现下载链接；非 Host 的帧不带文件。`www/webroom/js/client.js` 的 `showRecordTray`
 
 `safeRecordURL` 只接受以 `/record/` 开头的字符串。含有 `?`、`#`、`\`、`..`、`secret`、`file_path` 或 `downloadRoot` 的地址被丢掉，视频和下载链接都不会装上。下载文件名优先用 `file.name`。名字里有斜杠或 `secret` 时，下载名用 `uplink.mp4`。`www/webroom/js/client.js` 的 `safeRecordURL`
 
@@ -205,4 +205,4 @@ Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开
 
 ## 页面边界
 
-底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板只有只读名单，没有共享块。共享者本人和 Host 在鼠标悬浮共享画面或焦点进入时看到与摄像头悬停轨同款胶囊的 `#share-overlay`：共享者可停自己的共享，Host 可停别人的共享、并在 `#share-overlay-record` 里录制或停止录制当前 Share（包括自己的）；普通观看者没有覆盖控件。摄像头 Tile 悬停轨不再有停止共享入口。录制进行中离开和转让都仍被挡住。底栏和顶栏按钮都有悬浮提示；窄屏抽屉由右侧边缘把手打开。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
+底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板只有只读名单，没有共享块。所有观看者在鼠标悬浮共享画面或焦点进入时都看到与摄像头悬停轨同款胶囊的 `#share-overlay`：共享者可停自己的共享，Host 可停别人的共享、并在 `#share-overlay-record` 里录制或停止录制当前 Share（包括自己的），普通观看者只看到 `#share-overlay-fullscreen` 放大/退出全屏按钮；放大模式在网页内把共享画面铺满并隐藏侧栏与底部小窗，保留顶栏和底栏。摄像头 Tile 悬停轨不再有停止共享入口。录制进行中离开和转让都仍被挡住。底栏和顶栏按钮都有悬浮提示；侧栏默认收起，由视频区右上角与窗格上边沿对齐的 `#btn-sidebar-open` 标签打开，宽窄屏都能再收起。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。

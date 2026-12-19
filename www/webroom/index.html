@@ -194,10 +194,12 @@
         </div>
       </div>
 
-      <!-- 右侧常驻栏。不超过 900px 时它收成从右侧滑出的抽屉，窗格区拿回全宽。 -->
-      <!-- The persistent right column. At 900px and below it collapses into a drawer that slides in
-           from the right and the tile area takes the full width back. -->
-      <aside id="sidebar" class="sidebar" aria-label="侧栏">
+      <!-- 右侧栏。宽屏可停靠在右侧、窄屏收成抽屉；入会默认收起，由视频区右上角的
+           「参会者 / 聊天」标签打开，展开后栏内的按钮再收起。 -->
+      <!-- The right column. Docked on wide screens and a drawer on narrow ones; collapsed on
+           entry, opened from the 「参会者 / 聊天」 tab at the tile area's top-right and
+           collapsed again from the column's own button. -->
+      <aside id="sidebar" class="sidebar collapsed" aria-label="侧栏">
         <!-- 侧栏的拖宽手柄。只有常驻态（900px 以上）可拖；抽屉态由断点媒体查询整块隐藏。
              只响应指针拖动，没有点击语义，所以 aria-hidden。 -->
         <!-- The column's resize handle. Draggable only while docked (above 900px); the
@@ -213,9 +215,9 @@
                   aria-selected="false" aria-controls="pane-chat">
             聊天 <span id="chat-tab-dot" class="dot" hidden></span>
           </button>
-          <!-- 抽屉的关闭按钮。只有窄窗口下侧栏收成抽屉时才出现。 -->
-          <!-- The drawer's close button. It appears only when the column collapses into a
-               drawer on a narrow window. -->
+          <!-- 收起按钮。宽屏与窄屏都要能把侧栏收回到右上角标签。 -->
+          <!-- The collapse button. Both wide and narrow layouts return the column to the
+               top-right tab. -->
           <button id="btn-sidebar-close" type="button" class="sidebar-close" aria-label="收起侧栏">×</button>
         </div>
 
@@ -259,10 +261,12 @@
         </div>
       </aside>
 
-      <!-- 窄窗口抽屉的打开把手。宽屏下侧栏常驻，这个把手隐藏；窄屏合上抽屉时从右侧中间滑出。 -->
-      <!-- The handle that opens the narrow-window drawer. Hidden while the sidebar is
-           docked on a wide screen; appears at the right edge when the drawer is closed. -->
-      <button id="btn-sidebar-open" type="button" class="sidebar-handle" aria-label="打开侧栏" title="打开侧栏">参会者 / 聊天</button>
+      <!-- 侧栏（含聊天未读红点）的打开标签，位于视频窗格区右上角、上边沿与窗格对齐；
+           侧栏收起时可见，展开后隐藏。放大共享画面时与侧栏一起隐藏。 -->
+      <!-- The tab that opens the column (and carries its chat unread dot), at the tile
+           area's top-right with its top edge aligned to the tiles. Visible while the column
+           is collapsed, hidden while expanded, and hidden with the column during share zoom. -->
+      <button id="btn-sidebar-open" type="button" class="sidebar-handle" aria-label="打开侧栏" title="打开侧栏"><span class="sidebar-handle-text">参会者 / 聊天</span><span id="sidebar-handle-dot" class="dot" hidden></span></button>
     </div>
 
     <div id="menu-pop" class="menu-pop" hidden></div>

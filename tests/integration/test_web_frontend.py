@@ -2457,9 +2457,9 @@ async def test_grid_columns_follow_the_container(page, stack):
     the unit suite already covers.
 
     The expected counts below are the ones the container-driven rule produces at the default
-    1280x720 viewport, where the tile area is 924x558 (the 320px column and the dock both
-    take their share). The second half of the case is the point of ticket 11: the same head
-    count in a smaller area gives a different column count.
+    1280x720 viewport, where the sidebar starts collapsed and the tile area is 1256x558 (the
+    dock still takes its bottom strip). The second half of the case is the point of ticket 11:
+    the same head count in a smaller area gives a different column count.
     """
     await join_as(page, stack, USER_ID + "-grid")
 
@@ -2467,10 +2467,10 @@ async def test_grid_columns_follow_the_container(page, stack):
     # The local preview is itself a visible tile, so take (target - 1) remote Seats.
     cases = [
         (1, 1),  # only the local preview
-        (3, 2),
-        (4, 2),
+        (3, 3),
+        (4, 3),
         (6, 3),
-        (9, 3),
+        (9, 4),
     ]
 
     for total, expected_columns in cases:
@@ -2609,6 +2609,140 @@ async def test_solo_click_never_switches(page, stack):
     print("ok a solo click never switches the view", flush=True)
 
 
+async def test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top(page, stack):
+    """Assertion: on admission the right column is collapsed and only its top-right tab shows.
+
+    The tab's top edge must line up with the tile area's top edge. Opening the column shows
+    its own collapse button and shrinks the tile area; collapsing returns to the tab and
+    gives the tile area its width back.
+    """
+    await join_as(page, stack, USER_ID + "-side-default")
+    await await_first_layout(page)
+
+    closed = await page.evaluate("""() => {
+      const sidebar = document.getElementById('sidebar');
+      const handle = document.getElementById('btn-sidebar-open');
+      const close = document.getElementById('btn-sidebar-close');
+      const grid = document.getElementById('grid');
+      const stage = document.querySelector('.meeting-stage');
+      const hr = handle.getBoundingClientRect();
+      const gr = grid.getBoundingClientRect();
+      const sr = stage.getBoundingClientRect();
+      return {
+        sidebarDisplay: getComputedStyle(sidebar).display,
+        collapsed: sidebar.classList.contains('collapsed'),
+        handleHidden: handle.hidden,
+        handleDisplay: getComputedStyle(handle).display,
+        handleTop: Math.round(hr.top),
+        gridTop: Math.round(gr.top),
+        handleRight: Math.round(hr.right),
+        stageRight: Math.round(sr.right),
+        dotHidden: document.getElementById('sidebar-handle-dot').hidden,
+        closeDisplay: getComputedStyle(close).display,
+        gridWidth: Math.round(gr.width),
+        columns: grid.style.gridTemplateColumns,
+      };
+    }""")
+    assert closed["collapsed"] is True and closed["sidebarDisplay"] == "none", closed
+    assert closed["handleHidden"] is False and closed["handleDisplay"] != "none", closed
+    assert closed["handleTop"] == closed["gridTop"], \
+        "the opening tab must align with the tiles' top edge: %r" % (closed,)
+    assert closed["handleRight"] == closed["stageRight"], closed
+    assert closed["dotHidden"] is True, closed
+    assert closed["closeDisplay"] == "grid", closed
+
+    await page.click("#btn-sidebar-open")
+    await page.wait_for_function(
+        "() => !document.getElementById('sidebar').classList.contains('collapsed')")
+    opened = await page.evaluate("""() => {
+      const sidebar = document.getElementById('sidebar');
+      const grid = document.getElementById('grid');
+      const handle = document.getElementById('btn-sidebar-open');
+      return {
+        display: getComputedStyle(sidebar).display,
+        handleHidden: handle.hidden,
+        gridWidth: Math.round(grid.getBoundingClientRect().width),
+        closeDisplay: getComputedStyle(document.getElementById('btn-sidebar-close')).display,
+      };
+    }""")
+    assert opened["display"] != "none", opened
+    assert opened["handleHidden"] is True, opened
+    assert opened["closeDisplay"] == "grid", opened
+    assert opened["gridWidth"] < closed["gridWidth"], \
+        "opening the docked column must take width from the tiles: %r vs %r" % (opened, closed)
+
+    await page.click("#btn-sidebar-close")
+    await page.wait_for_function(
+        "() => document.getElementById('sidebar').classList.contains('collapsed')")
+    restored = await page.evaluate("""() => {
+      const handle = document.getElementById('btn-sidebar-open');
+      const grid = document.getElementById('grid');
+      return {
+        sidebarDisplay: getComputedStyle(document.getElementById('sidebar')).display,
+        handleHidden: handle.hidden,
+        handleDisplay: getComputedStyle(handle).display,
+        gridWidth: Math.round(grid.getBoundingClientRect().width),
+      };
+    }""")
+    assert restored["sidebarDisplay"] == "none", restored
+    assert restored["handleHidden"] is False and restored["handleDisplay"] != "none", restored
+    assert restored["gridWidth"] == closed["gridWidth"], restored
+    print("ok sidebar starts collapsed with a top-aligned tab", flush=True)
+
+
+async def test_participant_sharing_badge_sits_before_name_like_host(page, stack):
+    """Assertion: a participant row orders badges before the name, Host then sharing."""
+    user = USER_ID + "-order"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-badge-order")
+    await await_first_layout(page)
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+    await page.evaluate("""u => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: 'alice',
+      share_user_id: 'alice',
+      share_resolved: false,
+    })""", user)
+    await page.wait_for_function(
+        "() => !!document.querySelector('.people-row[data-id=\"101\"] .people-share-badge')",
+        timeout=5000)
+
+    host_and_share = await page.evaluate("""() => {
+      const row = document.querySelector('.people-row[data-id="101"]');
+      return Array.from(row.querySelector('.people-ident').children).map(el => ({
+        className: el.className,
+        text: el.textContent,
+      }));
+    }""")
+    assert host_and_share == [
+        {"className": "host-badge", "text": "主持"},
+        {"className": "people-share-badge", "text": "共享中"},
+        {"className": "people-name", "text": "alice"},
+    ], host_and_share
+
+    # 非 Host 的共享者同样把共享中放在名字前。
+    # A non-Host sharer also carries the sharing badge before the name.
+    await page.evaluate("""u => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: u,
+      share_user_id: 'alice',
+      share_resolved: false,
+    })""", user)
+    await page.wait_for_function(
+        "() => !document.querySelector('.people-row[data-id=\"101\"] .host-badge')")
+    share_only = await page.evaluate("""() => {
+      const row = document.querySelector('.people-row[data-id="101"]');
+      return Array.from(row.querySelector('.people-ident').children).map(el => ({
+        className: el.className,
+        text: el.textContent,
+      }));
+    }""")
+    assert share_only == [
+        {"className": "people-share-badge", "text": "共享中"},
+        {"className": "people-name", "text": "alice"},
+    ], share_only
+    print("ok sharing badge sits before the name", flush=True)
+
+
 async def test_the_sidebar_lists_the_members(page, stack):
     """Assertion: the column on the right lists the Members, with their mute state.
 
@@ -2622,8 +2756,9 @@ async def test_the_sidebar_lists_the_members(page, stack):
 
     state = await page.evaluate("() => window.__webroomTestSidebar()")
     assert state["tab"] == "people", "the participants pane is selected at first: %r" % (state,)
-    assert state["narrow"] is False, "a wide window keeps the column docked: %r" % (state,)
-    assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
+    assert state["narrow"] is False, "a wide window keeps the column docked when open: %r" % (state,)
+    assert state["drawerOpen"] is False, "the column starts collapsed: %r" % (state,)
+    assert state["collapsed"] is True, "the column starts collapsed on admission: %r" % (state,)
     no_block = await page.evaluate(
         "() => document.getElementById('share-panel') === null && "
         "document.getElementById('share-overlay') === null && "
@@ -2678,8 +2813,10 @@ async def test_the_sidebar_lists_the_members(page, stack):
         assert row["quality"] is not None, \
             "every remote Member carries a quality level: %r" % (state,)
 
-    # 点名单里的一行不能切换主舞台。
-    # Clicking a row of the list must not change the stage.
+    # 点名单里的一行不能切换主舞台。先展开默认收起的侧栏，行才可点。
+    # Clicking a row of the list must not change the stage. Expand the collapsed column
+    # first so the row is clickable.
+    await open_sidebar(page)
     before = await layout_view(page)
     await page.click(".people-row:nth-child(2)")
     after = await layout_view(page)
@@ -3032,6 +3169,17 @@ async def chat_state(page):
     return await page.evaluate("() => window.__webroomTestChat()")
 
 
+async def open_sidebar(page):
+    """Expand the collapsed right column through its top-right tab."""
+    await page.evaluate("""() => {
+      const handle = document.getElementById('btn-sidebar-open');
+      if (handle && !handle.hidden) handle.click();
+    }""")
+    await page.wait_for_function(
+        "() => !document.getElementById('sidebar').classList.contains('collapsed')",
+        timeout=5000)
+
+
 async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
     """Assertion: the panel is closed by default, the sidebar tab opens it and returns.
 
@@ -3047,6 +3195,7 @@ async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
     assert state["title"] == "e2e-room - 会议", \
         "the title carries the room and no prefix: %r" % (state,)
 
+    await open_sidebar(page)
     await page.click("#tab-chat")
     opened = await chat_state(page)
     assert opened["tab"] == "chat", "clicking the tab switches to the chat pane: %r" % (opened,)
@@ -3070,6 +3219,8 @@ async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
     assert state["unread"] is True, "a message on a closed panel is unread: %r" % (state,)
     assert state["tabDotHidden"] is False, \
         "the chat tab must carry the dot: %r" % (state,)
+    assert state["handleDotHidden"] is False, \
+        "the collapsed column's top-right tab must carry the unread dot: %r" % (state,)
     assert state["title"] == "● e2e-room - 会议", \
         "the title gains the prefix: %r" % (state,)
     assert "1" not in state["title"], "the prefix carries no count: %r" % (state,)
@@ -3095,12 +3246,16 @@ async def test_opening_the_panel_clears_the_dot_and_prefix(page, stack):
         "() => window.__webroomTestReceiveChat({kind:'chat', from:'alice', text:'hi'})")
     before = await chat_state(page)
     assert before["unread"] is True, "precondition: unread: %r" % (before,)
+    assert before["handleDotHidden"] is False, \
+        "precondition: the collapsed tab shows the unread dot: %r" % (before,)
 
+    await open_sidebar(page)
     await page.click("#tab-chat")
     after = await chat_state(page)
 
     assert after["unread"] is False, "opening clears unread: %r" % (after,)
     assert after["tabDotHidden"] is True, "the tab dot goes away: %r" % (after,)
+    assert after["handleDotHidden"] is True, "the collapsed tab dot goes away: %r" % (after,)
     assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
     print("ok opening the panel clears the dot and prefix", flush=True)
 
@@ -3114,6 +3269,7 @@ async def test_message_text_and_sender_are_rendered(page, stack):
     await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob', text: 'a\\nb <script>x</script> & done'
     })""")
+    await open_sidebar(page)
     await page.click("#tab-chat")
     state = await chat_state(page)
 
@@ -3151,6 +3307,7 @@ async def test_a_chat_url_is_clickable_and_copies(page, stack):
     await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob', text: 'javascript:alert(1) 不是链接'
     })""")
+    await open_sidebar(page)
     await page.click("#tab-chat")
 
     state = await chat_state(page)
@@ -3191,6 +3348,7 @@ async def test_a_chat_url_is_clickable_and_copies(page, stack):
 async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, stack):
     """Assertion: an open panel does not make a message read while the window is unfocused."""
     await join_as(page, stack, USER_ID + "-blur")
+    await open_sidebar(page)
     await page.click("#tab-chat")
     await page.evaluate("() => window.__webroomTestSetFocus(false)")
 
@@ -3227,6 +3385,7 @@ async def test_a_member_with_no_media_cannot_send_chat(page, stack):
     from breaking on punctuation while still proving the reason reached the user.
     """
     await join_without_media(page, stack, USER_ID + "-nomedia")
+    await open_sidebar(page)
     await page.click("#tab-chat")
     state = await chat_state(page)
 
@@ -3274,6 +3433,7 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
     conference. This checks the enabled state on the fake-camera path the other cases use.
     """
     await join_as(page, stack, USER_ID + "-hasmedia")
+    await open_sidebar(page)
     await page.click("#tab-chat")
 
     # 生产里通道一两秒内就开；沙箱连不上 ICE，用钩子把通道摆到已开，这条用例测的才是
@@ -3296,6 +3456,7 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
 async def test_blank_message_is_not_sent(page, stack):
     """Assertion: blank input sends nothing and adds no bubble."""
     await join_as(page, stack, USER_ID + "-blank")
+    await open_sidebar(page)
     await page.click("#tab-chat")
 
     # 沙箱里 ICE 连不完，通道停在 connecting，入口按门控是禁用的；先把通道摆到已开，
@@ -3324,6 +3485,7 @@ async def test_the_chat_entry_follows_the_data_channel_state(page, stack):
     test_the_send_button_explains_an_unready_channel.
     """
     await join_as(page, stack, USER_ID + "-gated")
+    await open_sidebar(page)
     await page.click("#tab-chat")
 
     before = await chat_state(page)
@@ -3376,6 +3538,7 @@ async def test_the_send_button_explains_an_unready_channel(page, stack):
     race, on the real send path.
     """
     await join_as(page, stack, USER_ID + "-unready")
+    await open_sidebar(page)
     await page.click("#tab-chat")
 
     # 通道摆到「已开」让入口可用；真实通道仍停在 connecting，点发送的瞬间守卫必须自己
@@ -3442,6 +3605,7 @@ async def test_a_malformed_frame_is_dropped_without_breaking_the_ui(page, stack)
 async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
     """Assertion: Enter sends, Shift+Enter inserts a newline instead of sending."""
     await join_as(page, stack, USER_ID + "-enter")
+    await open_sidebar(page)
     await page.click("#tab-chat")
 
     # 同 test_blank_message_is_not_sent：通道摆到已开，输入框才是可编辑的。
@@ -3878,13 +4042,15 @@ async def full_room_case(media_binary, signaling_binary, headless):
                             "browser %d must have one local tile, got %r" % (who, counts)
                         assert counts["negs"] == 1, \
                             "browser %d must negotiate once, got %r" % (who, counts)
-                        # 9 人 3 列 3 行。列轨是算出来的像素封顶（letterbox 安全），
-                        # 行高是 auto 以保住 16:9。只断言列/行数，不钉死像素值。
-                        # Nine people: three columns by three rows. Column tracks are capped
-                        # at the computed tile width (letterbox-safe); row height stays auto
-                        # for 16:9. Assert counts, not pixel literals.
-                        assert grid_column_count(counts["columns"]) == 3, \
-                            "browser %d must be 3 columns, got %r" % (who, counts)
+                        # 9 人 4 列 3 行（默认侧栏收起，窗格区全宽）。列轨是算出来的像素
+                        # 封顶（letterbox 安全），行高是 auto 以保住 16:9。只断言列/行数，
+                        # 不钉死像素值。
+                        # Nine people: four columns by three rows (the sidebar starts
+                        # collapsed, so the tile area is full width). Column tracks are
+                        # capped at the computed tile width (letterbox-safe); row height
+                        # stays auto for 16:9. Assert counts, not pixel literals.
+                        assert grid_column_count(counts["columns"]) == 4, \
+                            "browser %d must be 4 columns, got %r" % (who, counts)
                         assert counts["rows"] == "repeat(3, auto)", \
                             "browser %d must be 3 rows, got %r" % (who, counts)
 
@@ -4348,10 +4514,12 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
     assert state["objectFit"] == "contain", state
     assert state["label"] == "你的屏幕", state
     assert state["hintHidden"] is True, state
-    assert state["controls"] == 2, state
+    assert state["controls"] == 3, state
     assert state["overlay"]["hidden"] is False, state
     assert state["overlay"]["opacity"] == "0", state
     assert state["overlay"]["stopHidden"] is False and state["overlay"]["recordHidden"] is False, state
+    assert state["overlay"]["fullscreenHidden"] is False and \
+        state["overlay"]["fullscreenText"] == "全屏", state
     assert state["audioExists"] is True and state["audioHidden"] is True, state
     assert state["audioHasStream"] is False, "the sharer must not hear their own capture: %r" % (state,)
     assert state["btnText"] == "停止共享", state
@@ -4483,7 +4651,7 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert before["label"] == "sharer-x的屏幕", before
     assert before["hint"] == "正在接入共享…" and before["hintHidden"] is False, before
     assert before["videoHidden"] is True, before
-    assert before["tileButtonCount"] == 2, before
+    assert before["tileButtonCount"] == 3, before
     assert before["overlayInTile"] is True, before
     assert before["overlay"]["hidden"] is False, before
     assert before["overlay"]["opacity"] == "0" and before["overlay"]["pointerEvents"] == "none", before
@@ -4491,6 +4659,8 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert before["overlay"]["stopText"] == "停止共享", before
     assert before["overlay"]["recordHidden"] is False, before
     assert before["overlay"]["recordText"] == "录制共享", before
+    assert before["overlay"]["fullscreenHidden"] is False, before
+    assert before["overlay"]["fullscreenText"] == "全屏", before
     assert before["audioExists"] is True and before["audioHidden"] is True, before
     assert before["tileBadge"] == "共享中", before
     assert "共享中" in before["rowText"], before
@@ -5625,6 +5795,171 @@ async def test_share_bad_offer_ends_only_this_attempt(page, stack):
     assert retried["meeting"] is True and retried["count"] == 1 and retried["btnText"] == "共享屏幕", retried
     print("ok a bad share offer ends only this attempt and the meeting continues", flush=True)
 
+async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
+    """Assertion: the share zoom button enlarges the share in-page, hides the column and
+    strip, keeps the top bar and dock, toggles on the same button, exits on Esc/view
+    switches/share end and restores the previous sidebar and pinned view."""
+    user = USER_ID + "-zoom"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-zoom")
+    await await_first_layout(page)
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+    await page.evaluate("""() => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: 'alice',
+      share_user_id: 'alice',
+      share_resolved: true,
+    })""")
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v && v.stageIDs.length === 1 && v.stageIDs[0] === 'share' && v.shareZoom === false; }",
+        timeout=5000)
+
+    # 普通观看者：悬浮层可见，只有放大按钮，没有停止/录制。
+    viewer = await page.evaluate("() => window.__webroomTestShare()")
+    assert viewer["overlay"]["hidden"] is False, viewer
+    assert viewer["overlay"]["stopHidden"] is True, viewer
+    assert viewer["overlay"]["recordHidden"] is True, viewer
+    assert viewer["overlay"]["fullscreenHidden"] is False, viewer
+    assert viewer["overlay"]["fullscreenText"] == "全屏", viewer
+    assert viewer["overlay"]["fullscreenAria"] == "全屏", viewer
+    assert viewer["overlay"]["fullscreenLabel"] == "全屏", viewer
+
+    # 先把本地窗格钉上，退出放大后要回到这个视图，而不是共享大窗。
+    assert await page.evaluate("() => window.__webroomTestClickTile('local')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'local'",
+        timeout=5000)
+
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === true && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+
+    zoomed = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const share = window.__webroomTestShare();
+      const sidebar = document.getElementById('sidebar');
+      const handle = document.getElementById('btn-sidebar-open');
+      const top = document.querySelector('.meeting-top');
+      const dock = document.querySelector('.meeting-dock');
+      const strip = document.getElementById('strip');
+      return {
+        view: v,
+        classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+        sidebarDisplay: getComputedStyle(sidebar).display,
+        handleDisplay: getComputedStyle(handle).display,
+        topDisplay: getComputedStyle(top).display,
+        dockDisplay: getComputedStyle(dock).display,
+        stripHidden: strip.hidden,
+        zoom: share.zoom,
+        buttonText: share.overlay.fullscreenText,
+        buttonAria: share.overlay.fullscreenAria,
+        buttonPressed: share.overlay.fullscreenPressed,
+        controls: document.querySelector('.tile[data-mid="share"]')
+          .querySelectorAll('button, input, select').length,
+      };
+    }""")
+    assert zoomed["view"]["stageIDs"] == ["share"], zoomed
+    assert zoomed["view"]["pinned"] == "local", \
+        "zoom must not overwrite the saved pin: %r" % (zoomed,)
+    assert zoomed["view"]["shareZoom"] is True and zoomed["zoom"] is True, zoomed
+    assert zoomed["view"]["gridHidden"] is True and zoomed["view"]["stageViewHidden"] is False, zoomed
+    assert zoomed["classOn"] is True, zoomed
+    assert zoomed["sidebarDisplay"] == "none" and zoomed["handleDisplay"] == "none", zoomed
+    assert zoomed["stripHidden"] is True, zoomed
+    assert zoomed["topDisplay"] != "none" and zoomed["dockDisplay"] != "none", zoomed
+    assert zoomed["buttonText"] == "退出全屏" and zoomed["buttonAria"] == "退出全屏", zoomed
+    assert zoomed["buttonPressed"] == "true", zoomed
+    assert zoomed["controls"] == 3, zoomed
+
+    # 同一按钮再点一次退出，并按原来的本地 Pin 恢复视图。
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === false && window.__webroomTestView().stageIDs[0] === 'local'",
+        timeout=5000)
+    restored = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const share = window.__webroomTestShare();
+      const handle = document.getElementById('btn-sidebar-open');
+      return {
+        view: v,
+        classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+        stripHidden: document.getElementById('strip').hidden,
+        handleHidden: handle.hidden,
+        handleDisplay: getComputedStyle(handle).display,
+        buttonText: share.overlay.fullscreenText,
+        buttonPressed: share.overlay.fullscreenPressed,
+      };
+    }""")
+    assert restored["view"]["pinned"] == "local", restored
+    assert restored["view"]["stageIDs"] == ["local"], restored
+    assert restored["view"]["shareZoom"] is False and restored["classOn"] is False, restored
+    assert restored["stripHidden"] is False, restored
+    assert restored["handleHidden"] is False and restored["handleDisplay"] != "none", restored
+    assert restored["buttonText"] == "全屏" and restored["buttonPressed"] == "false", restored
+
+    # 展开的侧栏进入放大时一起隐藏，Esc 退出后原样恢复展开。
+    await open_sidebar(page)
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
+    hidden = await page.evaluate(
+        "() => getComputedStyle(document.getElementById('sidebar')).display")
+    assert hidden == "none", hidden
+    await page.keyboard.press("Escape")
+    await page.wait_for_function("() => window.__webroomTestView().shareZoom === false")
+    expanded_back = await page.evaluate("""() => ({
+      sidebarDisplay: getComputedStyle(document.getElementById('sidebar')).display,
+      handleHidden: document.getElementById('btn-sidebar-open').hidden,
+    })""")
+    assert expanded_back["sidebarDisplay"] != "none", expanded_back
+    assert expanded_back["handleHidden"] is True, expanded_back
+    await page.click("#btn-sidebar-close")
+    await page.wait_for_function(
+        "() => document.getElementById('sidebar').classList.contains('collapsed')")
+
+    # 放大期间点顶部「网格」先退出放大再切到网格。
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
+    await page.click("#btn-view-grid")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === false && window.__webroomTestView().gridHidden === false",
+        timeout=5000)
+    grid_back = await page.evaluate("() => window.__webroomTestView()")
+    assert grid_back["pinned"] is None and grid_back["shareZoom"] is False, grid_back
+
+    # 共享结束自动退出放大并清掉样式类。
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
+    await page.evaluate("""u => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: 'alice',
+      share_user_id: '',
+      share_resolved: false,
+    })""", user)
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && !window.__webroomTestView().shareZoom",
+        timeout=5000)
+    ended = await page.evaluate("""() => ({
+      zoom: window.__webroomTestShare() ? window.__webroomTestShare().zoom : null,
+      classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+      handleDisplay: getComputedStyle(document.getElementById('btn-sidebar-open')).display,
+    })""")
+    assert ended["zoom"] is False and ended["classOn"] is False, ended
+    assert ended["handleDisplay"] != "none", ended
+    print("ok share zoom enlarges in-page, restores the view and exits on Esc/grid/share end",
+          flush=True)
+
+
 async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     """The share controls live inside the shared picture, shown on hover/focus.
 
@@ -6416,10 +6751,12 @@ async def share_case(media_binary, signaling_binary, headless):
                       };
                     }""")
                     assert viewer["label"] == "alice-sc的屏幕", viewer
-                    assert viewer["controls"] == 2, viewer
-                    assert viewer["overlay"]["hidden"] is True, viewer
+                    assert viewer["controls"] == 3, viewer
+                    assert viewer["overlay"]["hidden"] is False, viewer
                     assert viewer["overlay"]["stopHidden"] is True, viewer
                     assert viewer["overlay"]["recordHidden"] is True, viewer
+                    assert viewer["overlay"]["fullscreenHidden"] is False, viewer
+                    assert viewer["overlay"]["fullscreenText"] == "全屏", viewer
                     assert viewer["audioExists"] is True and viewer["audioHidden"] is True, viewer
                     assert viewer["cameraTile"] is True and viewer["cameraName"] == "alice-sc", viewer
                     assert viewer["tileBadge"] == "共享中", viewer
@@ -6852,9 +7189,11 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                         assert state["sharer"]["overlay"]["hidden"] is False and \
                             state["sharer"]["overlay"]["stopHidden"] is False and \
                             state["sharer"]["overlay"]["recordHidden"] is True, (label, state["sharer"])
-                        assert state["viewer"]["overlay"]["hidden"] is True and \
+                        assert state["viewer"]["overlay"]["hidden"] is False and \
                             state["viewer"]["overlay"]["stopHidden"] is True and \
-                            state["viewer"]["overlay"]["recordHidden"] is True, (label, state["viewer"])
+                            state["viewer"]["overlay"]["recordHidden"] is True and \
+                            state["viewer"]["overlay"]["fullscreenHidden"] is False, \
+                            (label, state["viewer"])
                         return state
 
                     # 无共享时谁都没有停止共享入口。
@@ -6939,9 +7278,10 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                                 non_host["overlay"]["stopHidden"] is False and \
                                 non_host["overlay"]["recordHidden"] is True, (label, non_host)
                         else:
-                            assert non_host["overlay"]["hidden"] is True and \
+                            assert non_host["overlay"]["hidden"] is False and \
                                 non_host["overlay"]["stopHidden"] is True and \
-                                non_host["overlay"]["recordHidden"] is True, (label, non_host)
+                                non_host["overlay"]["recordHidden"] is True and \
+                                non_host["overlay"]["fullscreenHidden"] is False, (label, non_host)
 
                     # 目标端只认指名自己的中继：别的/伪造/缺失的 user_id 都忽略；
                     # 不在共享的人收到指名自己的帧也安全忽略。
@@ -7477,6 +7817,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_grid_columns_follow_the_container,
                         test_solo_hides_name_and_letterboxes,
                         test_solo_click_never_switches,
+                        test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top,
+                        test_participant_sharing_badge_sits_before_name_like_host,
                         test_the_sidebar_lists_the_members,
                         test_the_layout_switch_follows_the_pin,
                         test_a_narrow_window_turns_the_column_into_a_drawer,
@@ -7516,6 +7858,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_error_before_admission_stays_in_meeting,
                         test_share_start_unnegotiated_is_refused_without_leaving,
                         test_share_bad_offer_ends_only_this_attempt,
+
+                        test_share_zoom_mode_toggle_layout_and_exit,
 
                         test_share_overlay_self_host_hover_focus_and_stop,
                         test_share_overlay_narrow_window_keeps_stop_entry,

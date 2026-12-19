@@ -328,7 +328,8 @@ html[data-labels="off"] .tile-transfer,
 html[data-labels="off"] .tile-record,
 html[data-labels="off"] .tile-mute,
 html[data-labels="off"] .share-overlay-stop,
-html[data-labels="off"] .share-overlay-record { padding: 0 8px; }
+html[data-labels="off"] .share-overlay-record,
+html[data-labels="off"] .share-overlay-fullscreen { padding: 0 8px; }
 html[data-labels="off"] .icon-eye { display: none; }
 html[data-labels="on"] .icon-eye-off { display: none; }
 
@@ -738,6 +739,13 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
    flow (absolutely positioned); invisible at rest, a lit line on hover/drag as the
    affordance. The width itself is written by JS as the column's flex-basis; this only
    styles the strip. */
+/* 入会默认收起：宽屏直接不占 flex 宽度，窗格区拿回全宽；窄屏由下方媒体查询保留抽屉
+   的 transform/visibility 机制，收起态同样不占位置。 */
+/* Collapsed on entry: on wide screens the column takes no flex width and the tiles take the
+   full width back; on narrow screens the media query below keeps the drawer's
+   transform/visibility mechanism, and the collapsed shape takes no space either. */
+.sidebar.collapsed { display: none; }
+
 .sidebar-resizer {
   position: absolute;
   left: 0;
@@ -941,11 +949,12 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 .people-icon[data-quality="fair"] { color: #e0a341; }
 .people-icon[data-quality="poor"] { color: #e0574b; }
 
-/* 抽屉的关闭按钮。宽窗口下侧栏常驻，没有「收起」这回事，所以平时不出现。
-   The drawer's close button. On a wide window the column is docked and there is nothing to
-   close, so the button stays out of the way. */
+/* 侧栏的收起按钮。宽屏与窄屏都显示：收起后回到右上角标签。 */
+/* The column's collapse button. Shown on both wide and narrow layouts: collapsing returns
+   it to the top-right tab. */
 .sidebar-close {
-  display: none;
+  display: grid;
+  place-items: center;
   margin-left: auto;
   width: 26px;
   height: 26px;
@@ -957,21 +966,19 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 .sidebar-close:hover { color: var(--text); background: var(--btn); }
 
-/* 窄窗口下侧栏收成抽屉：从右侧滑出盖在窗格区上，窗格区拿回全宽。阈值 900px——
-   不超过它时，常驻的 320px 会把窗格区压到 580px，两列 16:9 每格只剩 285px。
-   At 900px and below the column collapses into a drawer that slides in from the right over the
-   tile area, and the tile area takes the full width back. At or below that threshold a docked
-   320px column leaves the tile area 580px wide, where two 16:9 columns give each tile
-   only 285px. */
-/* 窄窗口抽屉把手：只有抽屉形态需要它，宽屏侧栏常驻所以默认隐藏。 */
-/* The narrow-window drawer handle: only the drawer shape needs it, so it stays hidden
-   while the wide-screen sidebar is docked. */
+/* 侧栏收起时的打开标签：贴在视频区右上角，顶边与窗格上边沿齐平（.meeting-stage 的
+   上内边距是 12px）。宽屏收起和窄屏抽屉合上时都用它，点击恢复侧栏。 */
+/* The tab that opens the collapsed column: at the tile area's top-right, its top edge
+   aligned with the tiles' top edge (the .meeting-stage top padding is 12px). Used both by
+   the wide-screen collapsed state and the narrow drawer's closed state; a click restores
+   the column. */
 .sidebar-handle {
-  display: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   position: absolute;
   right: 0;
-  top: 50%;
-  transform: translateY(-50%);
+  top: 12px;
   z-index: 35;
   padding: 12px 6px;
   border: 1px solid var(--line);
@@ -987,9 +994,26 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 }
 .sidebar-handle:hover { background: var(--btn-hover); }
 .sidebar-handle[hidden] { display: none !important; }
+.sidebar-handle .dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e0574b;
+}
+.sidebar-handle .dot[hidden] { display: none; }
+
+/* 共享画面网页内放大时，侧栏和右上角打开标签一起隐藏；退出放大后原样恢复。 */
+/* In the in-page share zoom mode both the column and the top-right tab hide; leaving zoom
+   brings them back as they were. */
+.meeting-screen.share-zoom .sidebar,
+.meeting-screen.share-zoom .sidebar-handle { display: none !important; }
 
 @media (max-width: 900px) {
   .sidebar-handle { display: inline-flex; align-items: center; justify-content: center; }
+  .sidebar.collapsed { display: flex; }
   .sidebar {
     position: absolute;
     top: 0;
@@ -1016,8 +1040,6 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
     visibility: visible;
     transition: transform 220ms cubic-bezier(.2, .8, .3, 1), visibility 0s;
   }
-
-  .sidebar-close { display: grid; place-items: center; }
 
   /* 抽屉态不拖宽：抽屉盖在窗格区上，宽度属于断点，不该被手柄改写。 */
   /* No resizing in the drawer state: the drawer overlays the tile area and its width
@@ -1354,7 +1376,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 .tile-record,
 .tile-mute,
 .share-overlay-stop,
-.share-overlay-record {
+.share-overlay-record,
+.share-overlay-fullscreen {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
@@ -1373,7 +1396,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 .tile-record svg,
 .tile-mute svg,
 .share-overlay-stop svg,
-.share-overlay-record svg {
+.share-overlay-record svg,
+.share-overlay-fullscreen svg {
   flex: none;
 }
 
@@ -1392,14 +1416,16 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   .tile-record,
   .tile-mute,
   .share-overlay-stop,
-  .share-overlay-record { padding: 0 8px; }
+  .share-overlay-record,
+  .share-overlay-fullscreen { padding: 0 8px; }
 }
 
 .tile-transfer:hover:not([aria-disabled="true"]),
 .tile-mute:hover,
 .tile-record:hover:not(:disabled),
 .share-overlay-stop:hover,
-.share-overlay-record:hover { background: var(--btn-hover); }
+.share-overlay-record:hover,
+.share-overlay-fullscreen:hover { background: var(--btn-hover); }
 
 .tile-record:disabled,
 .tile-transfer[aria-disabled="true"] {
@@ -1459,7 +1485,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
    buttons (shared rules above). The who/ready text stays on the corner label and
    centre placeholder instead of being repeated here. */
 .share-overlay-stop:focus-visible,
-.share-overlay-record:focus-visible {
+.share-overlay-record:focus-visible,
+.share-overlay-fullscreen:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }

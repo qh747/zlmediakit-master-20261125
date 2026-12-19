@@ -166,6 +166,7 @@
   var btnViewFocus = document.getElementById('btn-view-focus');
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
   var btnSidebarOpen = document.getElementById('btn-sidebar-open');
+  var sidebarHandleDot = document.getElementById('sidebar-handle-dot');
 
   /* 第一次 seat_update 前：藏网格/主舞台，显示「正在进入会议…」。
      Before the first seat_update: hide grid/stage and show "entering…". */
@@ -176,12 +177,12 @@
   }
 
   /*
-   * 窄窗口下侧栏收成抽屉。阈值 900px：不超过它时，常驻的 320px 会把窗格区压到 580px，
-   * 两列 16:9 每格只剩 285px，画面就挤了。
+   * 右侧栏默认收起，由视频区右上角的标签打开；宽屏展开为停靠列，窄屏（≤900px）展开为
+   * 从右侧滑出的抽屉。sidebarOpen 统一表示「当前是否展开」，收起态添加 collapsed 类。
    *
-   * At 900px and below the column collapses into a drawer. At or below that threshold a docked 320px
-   * column leaves the tile area 580px wide, where two 16:9 columns give each tile only
-   * 285px and the picture gets cramped.
+   * The column starts collapsed and opens from the tab at the tile area's top-right: docked
+   * on wide screens, a slide-in drawer at 900px and below. sidebarOpen means "currently
+   * expanded" in both layouts; the collapsed state carries the collapsed class.
    */
   var narrowQuery = window.matchMedia('(max-width: 900px)');
   var sidebarOpen = false;
@@ -840,15 +841,16 @@
    */
   var chatState = WebRoomChat.initialState();
 
-  /* 渲染未读的表现：侧栏聊天 tab 上的点与页面标题前缀。两者永远同进同退，因为它们
-     读的是同一个 chatState.unread。
-     Renders unread on the sidebar chat tab and the page-title prefix. They always move
-     together because both read the same chatState.unread. */
+  /* 渲染未读的表现：侧栏聊天 tab 上的点、收起标签上的点与页面标题前缀。三者永远同进
+     同退，因为它们读的是同一个 chatState.unread。
+     Renders unread on the sidebar chat tab, the collapsed tab and the page-title prefix.
+     They always move together because all three read the same chatState.unread. */
   function renderChatState() {
     if (!session) return;
 
     var unread = WebRoomChat.showsDot(chatState);
     chatTabDot.hidden = !unread;
+    if (sidebarHandleDot) sidebarHandleDot.hidden = !unread;
     document.title = WebRoomChat.titleFor(chatState, session.roomID || '会议');
 
     /* 聊天面板不再是浮层，所以用 hidden 切换而不是 transform 滑出：侧栏本来就在布局
@@ -1109,25 +1111,37 @@
     return narrowQuery.matches;
   }
 
+  /* 把 sidebarOpen 写成侧栏的类：收起态 collapsed 在宽屏隐藏整列，open 在窄屏把抽屉
+     滑入；打开标签只在收起时可见。 */
+  /* Write sidebarOpen onto the column's classes: collapsed hides the docked column on wide
+     screens, open slides the drawer in on narrow ones; the tab shows only while collapsed. */
+  function applySidebarState() {
+    sidebar.classList.toggle('collapsed', !sidebarOpen);
+    sidebar.classList.toggle('open', sidebarOpen);
+    if (btnSidebarOpen) btnSidebarOpen.hidden = sidebarOpen;
+  }
+
   function openSidebar() {
     sidebarOpen = true;
-    sidebar.classList.add('open');
-    if (btnSidebarOpen) btnSidebarOpen.hidden = true;
+    applySidebarState();
+    /* 窗格区宽度变了，列数要重排。 */
+    /* The tile area width changed, so the column count must be recomputed. */
+    if (session && session.seatsReady) renderLayout();
   }
 
   /*
-   * 收起抽屉。**同时把选中态退回参会者页**：抽屉关着的时候聊天页不在屏幕上，
+   * 收起侧栏。**同时把选中态退回参会者页**：侧栏收起的时候聊天页不在屏幕上，
    * 留着「聊天开着」会让新消息被当成已读，而用户其实根本没看见。
    *
-   * Close the drawer. The selected pane goes back to participants at the same time: with
-   * the drawer closed the chat pane is not on screen, and leaving "the chat is showing"
-   * would make new messages count as read while the user cannot see them.
+   * Collapse the column. The selected pane goes back to participants at the same time:
+   * with the column collapsed the chat pane is not on screen, and leaving "the chat is
+   * showing" would make new messages count as read while the user cannot see them.
    */
   function closeSidebar() {
     sidebarOpen = false;
-    sidebar.classList.remove('open');
-    if (btnSidebarOpen) btnSidebarOpen.hidden = false;
+    applySidebarState();
     if (chatState.tab === 'chat') selectSidebarTab('people');
+    if (session && session.seatsReady) renderLayout();
   }
 
   /* 收到一条 datachannel 文本。解析与筛选在 WebRoomChat.parseIncoming（纯函数、有单测），
@@ -2275,6 +2289,7 @@
       recordingShare: !!session.recordingShare,
       shareUserID: session.shareUserID || '',
       shareResolved: !!session.shareResolved,
+      shareZoom: !!session.shareZoom,
       shareOwner: effectiveShareOwner(),
       recordingCapsule: (function () {
         var text = document.querySelector('.tile-recording .badge-text');
@@ -2373,6 +2388,7 @@
       tileLabel: session.shareTile ? session.shareTile.label.textContent : '',
       tileHint: session.shareTile ? session.shareTile.hint.textContent : '',
       inTiles: !!(session.shareTile && session.tiles && session.tiles.share),
+      zoom: !!session.shareZoom,
       overlay: (function () {
         var tile = session.shareTile;
         if (!tile || !tile.actions) return null;
@@ -2387,6 +2403,11 @@
           recordHidden: !tile.recordButton || !!tile.recordButton.hidden,
           recordText: tile.recordButton ? tile.recordButton.textContent.trim() : '',
           recordDisabled: !tile.recordButton || !!tile.recordButton.disabled,
+          fullscreenHidden: !tile.fullscreenButton || !!tile.fullscreenButton.hidden,
+          fullscreenText: tile.fullscreenButton ? tile.fullscreenButton.textContent.trim() : '',
+          fullscreenAria: tile.fullscreenButton ? tile.fullscreenButton.getAttribute('aria-label') : '',
+          fullscreenPressed: tile.fullscreenButton ? tile.fullscreenButton.getAttribute('aria-pressed') : '',
+          fullscreenLabel: tile.fullscreenButton ? tile.fullscreenButton.title : '',
         };
       })(),
     };
@@ -2404,6 +2425,7 @@
       focused: chatState.focused,
       unread: chatState.unread,
       tabDotHidden: chatTabDot.hidden,
+      handleDotHidden: sidebarHandleDot ? sidebarHandleDot.hidden : true,
       title: document.title,
       panelOpen: !paneChat.hidden,
       messages: Array.prototype.map.call(
@@ -2486,6 +2508,8 @@
       tab: chatState.tab,
       narrow: isNarrow(),
       drawerOpen: sidebarOpen,
+      open: sidebarOpen,
+      collapsed: !sidebarOpen,
       peopleCount: peopleCount.textContent,
       rows: Array.prototype.map.call(
         peopleList.querySelectorAll('.people-row'),
@@ -2885,6 +2909,7 @@
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
+    meetingScreen.classList.remove('share-zoom');
     cleanupLocalShareMedia();
     removeShareElements();
     session = null;
@@ -2922,10 +2947,13 @@
     peopleCount.textContent = '';
     paneChat.hidden = true;
     panePeople.hidden = false;
+    /* 每次退会都回到入会默认：侧栏收起、聊天页签回到参会者，红点全清。 */
+    /* Every departure returns to the admission default: column collapsed, chat tab back
+       to participants, every dot cleared. */
     sidebarOpen = false;
-    sidebar.classList.remove('open');
-    if (btnSidebarOpen) btnSidebarOpen.hidden = false;
+    applySidebarState();
     chatTabDot.hidden = true;
+    if (sidebarHandleDot) sidebarHandleDot.hidden = true;
     /* 聊天可用性回到默认（可发送）。resetSession 已把 session 置空，canSendChat 因此返回
        可发送；显式调用是为了让输入框与提示复位，不依赖"下次入会时总会重算"这个假设。
        Chat availability returns to its default (sendable). resetSession already cleared
@@ -3325,12 +3353,30 @@
         sendFrame({ method: 'record_start', share: true, transaction_id: txn });
       });
       actions.appendChild(recordButton);
+
+      /* 放大/退出放大是网页内模式：同一个按钮切换，普通观看者也能用，只在共享画面
+         悬浮或焦点进入时出现。 */
+      /* The in-page zoom toggle: one button switches enter/exit and every viewer gets it,
+         shown only while the shared picture is hovered or holds focus. */
+      var fullscreenButton = document.createElement('button');
+      fullscreenButton.type = 'button';
+      fullscreenButton.id = 'share-overlay-fullscreen';
+      fullscreenButton.className = 'share-overlay-fullscreen';
+      fullscreenButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session || !effectiveShareOwner()) return;
+        session.shareZoom = !session.shareZoom;
+        renderLayout();
+      });
+      actions.appendChild(fullscreenButton);
       element.appendChild(actions);
 
       grid.appendChild(element);
       session.shareTile = {
         element: element, video: video, hint: hint, label: label,
         actions: actions, stopButton: stopButton, recordButton: recordButton,
+        fullscreenButton: fullscreenButton,
         videoStream: null
       };
     }
@@ -3467,6 +3513,21 @@
     button.removeAttribute('title');
   }
 
+  /* 共享放大按钮的图标与文字跟着 session.shareZoom 走；同一按钮负责进入与退出。 */
+  /* The zoom button's icon and words follow session.shareZoom; the same button enters and
+     exits. */
+  function paintShareFullscreenButton() {
+    if (!session || !session.shareTile || !session.shareTile.fullscreenButton) return;
+    var button = session.shareTile.fullscreenButton;
+    var zoomed = !!session.shareZoom;
+    var text = zoomed ? '退出全屏' : '全屏';
+    button.innerHTML = withIconClass(zoomed ? UI_ICONS.fullscreenExit : UI_ICONS.fullscreen) +
+      '<span class="rail-text share-overlay-fullscreen-text">' + text + '</span>';
+    button.setAttribute('aria-label', text);
+    button.title = text;
+    button.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
+  }
+
   function renderShareActions() {
     if (!session || !session.shareTile) return;
     var tile = session.shareTile;
@@ -3480,6 +3541,7 @@
         tile.recordButton.hidden = true;
         clearShareRecordButton();
       }
+      if (tile.fullscreenButton) tile.fullscreenButton.hidden = true;
       return;
     }
     var self = owner === session.userID;
@@ -3499,7 +3561,14 @@
         clearShareRecordButton();
       }
     }
-    actions.hidden = !(self || host);
+    if (tile.fullscreenButton) {
+      tile.fullscreenButton.hidden = false;
+      paintShareFullscreenButton();
+    }
+    /* 普通观看者也有可用控件（放大），所以有共享时悬浮层始终存在。 */
+    /* A plain viewer has a usable control too (zoom), so the overlay exists whenever a
+       share does. */
+    actions.hidden = false;
   }
 
   function syncShareTileBadges(owner) {
@@ -3541,6 +3610,8 @@
     if (!session) return;
     var owner = effectiveShareOwner();
     if (!owner) {
+      session.shareZoom = false;
+      meetingScreen.classList.remove('share-zoom');
       removeShareElements();
       syncShareTileBadges('');
       renderShareButton();
@@ -3600,6 +3671,7 @@
       session.pinned = WebRoomLayout.pinnedOnShareChange(
         session.pinned, session.shareViewOwner, owner);
       if (owner) session.frontPins = [];
+      if (owner) session.shareZoom = false;
       session.shareViewOwner = owner;
     }
     if (!owner) detachShareTileMedia();
@@ -3635,6 +3707,7 @@
     cleanupLocalShareMedia();
     session.shareUserID = '';
     session.shareResolved = false;
+    session.shareZoom = false;
     session.shareViewOwner = '';
     /* 共享结束清掉 Pinned：共享者即使刚才把某位 Member 钉在大窗，也回到无共享视图。 */
     /* Ending a share clears Pinned: even if the sharer had pinned a Member on stage, the
@@ -3847,6 +3920,7 @@
     session.shareTxn = null;
     session.pinned = 'share';
     session.frontPins = [];
+    session.shareZoom = false;
     session.shareViewOwner = session.userID || '';
 
     videoTrack.onended = function () {
@@ -3990,6 +4064,7 @@
       session.pinned = WebRoomLayout.pinnedOnShareChange(
         session.pinned, session.shareViewOwner, owner);
       if (owner) session.frontPins = [];
+      if (owner) session.shareZoom = false;
       session.shareViewOwner = owner;
     }
     if (!owner || owner !== prevOwner) detachShareTileMedia();
@@ -4318,6 +4393,10 @@
         recordTrayDownload.setAttribute('download', 'uplink.mp4');
       }
     }
+    /* 录像预览托盘在侧栏里：默认收起时主动展开，Host 停录后不用再手动找入口。 */
+    /* The recording tray lives in the sidebar: expand it when collapsed so the Host sees
+       the preview as soon as recording stops. */
+    if (!sidebarOpen) openSidebar();
     recordTray.hidden = false;
   }
 
@@ -4818,6 +4897,8 @@
        than the 14px rail variant. */
     stopDock: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>',
     transfer: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg>',
+    fullscreen: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5"/><path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M16 21h5v-5"/></svg>',
+    fullscreenExit: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h5V3"/><path d="M16 3v5h5"/><path d="M21 16h-5v5"/><path d="M8 21v-5H3"/></svg>',
   };
 
   /* 轨按钮的内容一颗心（票 08）：图标+文字一次写全，title/aria-label 恒为全文——文字
@@ -5181,13 +5262,19 @@
        departed pin returns to Share); pinning a Member puts that Member on stage with Share
        in the strip; two people without a share default the other person to the stage
        (without storing that default as a pin). This only executes the result. */
-    var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner());
+    var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner(),
+      !!session.shareZoom);
     session.pinned = plan.pinned;
+    /* 共享放大模式隐藏右侧栏（含右上角标签），只留窗格区；顶栏、底栏与窗格本身不动。 */
+    /* Share zoom hides the right column (and its top-right tab) and leaves the tile area;
+       the top bar, dock and tiles stay as they are. */
+    meetingScreen.classList.toggle('share-zoom', !!plan.zoom);
 
     webroomLog('info', 'layout', {
       order: order.slice(),
       stage: plan.stage,
       grid: !!plan.grid,
+      zoom: !!plan.zoom,
       pinned: session.pinned,
     });
 
@@ -5260,25 +5347,27 @@
       return;
     }
 
-    strip.hidden = false;
+    strip.hidden = !!plan.zoom;
     var stripIDs = WebRoomLayout.orderStrip(plan.strip, session.frontPins);
     stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
     /* 小窗固定 200px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
        Small windows stay 200px. They center when they fit; past that the row scrolls and
        each small window grows a pin. */
-    var need = stripIDs.length * 200 + Math.max(0, stripIDs.length - 1) * 8;
-    var scrolling = need > strip.clientWidth + 1;
-    strip.classList.toggle('is-scroll', scrolling);
-    if (scrolling) {
-      stripIDs.forEach(function (id) {
-        var pin = document.createElement('button');
-        pin.type = 'button';
-        pin.className = 'tile-pin' + (session.frontPins.indexOf(id) >= 0 ? ' on' : '');
-        pin.setAttribute('data-pin', id);
-        pin.setAttribute('aria-label', session.frontPins.indexOf(id) >= 0 ? '取消固定' : '固定到最前');
-        pin.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v2l-1 5h3v2h-5.2L12 20l-.8-7H6v-2h3L8 6z"/></svg>';
-        byID[id].appendChild(pin);
-      });
+    if (!plan.zoom) {
+      var need = stripIDs.length * 200 + Math.max(0, stripIDs.length - 1) * 8;
+      var scrolling = need > strip.clientWidth + 1;
+      strip.classList.toggle('is-scroll', scrolling);
+      if (scrolling) {
+        stripIDs.forEach(function (id) {
+          var pin = document.createElement('button');
+          pin.type = 'button';
+          pin.className = 'tile-pin' + (session.frontPins.indexOf(id) >= 0 ? ' on' : '');
+          pin.setAttribute('data-pin', id);
+          pin.setAttribute('aria-label', session.frontPins.indexOf(id) >= 0 ? '取消固定' : '固定到最前');
+          pin.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v2l-1 5h3v2h-5.2L12 20l-.8-7H6v-2h3L8 6z"/></svg>';
+          byID[id].appendChild(pin);
+        });
+      }
     }
     renderViewSwitch(plan);
     renderSidebar();
@@ -5407,21 +5496,23 @@
       'hsl(' + avatarHue(person.name) + ' 45% 55%)');
     item.appendChild(avatar);
 
-    /* 左：主持徽标、名字、「你」。右：麦、摄、信号格。一行，不换行。 */
-    /* Left: Host badge, name, "you". Right: mic, camera, signal bars. One line. */
+    /* 左：主持徽标、共享中徽标、名字、「你」。右：麦、摄、信号格。一行，不换行。
+       共享中与主持一样放在名字前。 */
+    /* Left: Host badge, sharing badge, name, "you". Right: mic, camera, signal bars. One
+       line. The sharing badge sits before the name, like the Host badge. */
     var ident = document.createElement('span');
     ident.className = 'people-ident';
     if (person.host) ident.appendChild(makeHostBadge(false));
-    var name = document.createElement('span');
-    name.className = 'people-name';
-    name.textContent = person.name;
-    ident.appendChild(name);
     if (person.sharing) {
       var shareBadge = document.createElement('span');
       shareBadge.className = 'people-share-badge';
       shareBadge.textContent = '共享中';
       ident.appendChild(shareBadge);
     }
+    var name = document.createElement('span');
+    name.className = 'people-name';
+    name.textContent = person.name;
+    ident.appendChild(name);
     if (person.self) {
       var you = document.createElement('span');
       you.className = 'people-you';
@@ -5516,6 +5607,7 @@
                 shareTxn: null, shareStopTxn: null, shareTimer: null,
                 abortedShareStartTxn: null, hostShareStopTxn: null,
                 shareTile: null, shareAudio: null, shareMids: null, shareViewOwner: '',
+                shareZoom: false,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -5712,11 +5804,16 @@
         meetingScreen.hidden = false;
         showEnteringOverlay();
         webroomLog('info', 'join_accept', { room: msg.room_id, user: msg.user_id });
-        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀。
-           Reset chat on admission and sync the title once: the previous room may have left an
-           unread prefix behind. */
+        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀；右侧栏也
+           按入会默认收起，只留视频区右上角的打开标签。 */
+        /* Reset chat on admission and sync the title once: the previous room may have left an
+           unread prefix behind. The column also starts collapsed, with only the top-right tab
+           visible. */
         chatState = WebRoomChat.initialState();
-        document.title = WebRoomChat.titleFor(chatState, msg.room_id);
+        renderChatState();
+        sidebarOpen = false;
+        applySidebarState();
+        meetingScreen.classList.remove('share-zoom');
         /* 取流还要很久。通道要等协商完才开，这段时间输入必须已经禁用。
            Capture still takes a while. The channel opens only after negotiation, and the
            composer must already be disabled for that whole wait. */
@@ -6348,11 +6445,7 @@
    */
   narrowQuery.addEventListener('change', function () {
     if (!session) return;
-    if (!isNarrow()) {
-      sidebarOpen = false;
-      sidebar.classList.remove('open');
-      if (btnSidebarOpen) btnSidebarOpen.hidden = false;
-    }
+    applySidebarState();
     renderLayout();
   });
 
@@ -6399,12 +6492,16 @@
    */
   btnViewGrid.addEventListener('click', function () {
     if (!session) return;
+    /* 放大模式里点视图切换先退出放大，再执行所点的视图。 */
+    /* Clicking a view switch while zoomed leaves zoom first, then applies the chosen view. */
+    session.shareZoom = false;
     session.pinned = null;
     renderLayout();
   });
 
   btnViewFocus.addEventListener('click', function () {
     if (!session) return;
+    session.shareZoom = false;
     /* 共享期间点「演讲」回到 Share 大窗，而不是钉住正在说话的人。 */
     /* While a share is active「演讲」returns to the Share stage instead of pinning the
        speaker. */
@@ -6452,6 +6549,15 @@
 
   btnChatSend.addEventListener('click', function () {
     sendChat();
+  });
+
+  /* Esc 退出共享放大模式；只认放大状态，不拦截其它按键。 */
+  /* Esc leaves the share zoom mode; it only acts while zoomed and touches no other keys. */
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape' || !session || !session.shareZoom) return;
+    event.preventDefault();
+    session.shareZoom = false;
+    renderLayout();
   });
 
   chatInput.addEventListener('keydown', function (event) {
@@ -6526,6 +6632,9 @@
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
     if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail, .share-overlay')) return;
+    /* 共享放大期间窗格点击不改 Pin：退出放大要恢复原来的视图。 */
+    /* Tile clicks do not edit the pin during share zoom: leaving zoom restores that view. */
+    if (session.shareZoom) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {

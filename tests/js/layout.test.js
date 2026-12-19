@@ -441,6 +441,31 @@ test('grid counts Share as an equal tile and clicking it returns to the Share st
   assert.strictEqual(layout.nextPinForClick(two, 'local', 'alice', false), 'alice');
 });
 
+test('zooming a share stages it without disturbing the saved pin', () => {
+  // 共享放大模式把共享画面铺满、隐藏底部小窗，但不改写用户原来的 Pin；退出后按原 Pin 恢复。
+  // Zoom mode gives the stage to Share and hides the strip, without overwriting the user's pin,
+  // so leaving restores the previous view.
+  const ids = ['local', 'alice', 'share'];
+  for (const pin of [null, 'alice', 'share']) {
+    const zoomed = layout.planView(ids, pin, true, true);
+    assert.strictEqual(zoomed.zoom, true);
+    assert.strictEqual(zoomed.grid, false);
+    assert.strictEqual(zoomed.stage, 'share');
+    assert.deepStrictEqual(zoomed.strip, ['local', 'alice']);
+    assert.strictEqual(zoomed.pip, false);
+    assert.strictEqual(zoomed.pinned, pin, 'zoom must keep the saved pin untouched');
+    assert.strictEqual(zoomed.switchHidden, false);
+  }
+  // 退出放大回到普通规则：Pin 的人都还在时照常由它上大窗。
+  // Leaving zoom goes back to the ordinary rules: a pinned Member takes the stage again.
+  assert.strictEqual(layout.planView(ids, 'alice', true, false).stage, 'alice');
+  // 没有共享时放大标志不生效，仍走普通规则。
+  // Without a share the zoom flag has no effect and ordinary rules apply.
+  const noShare = layout.planView(ids, 'alice', false, true);
+  assert.strictEqual(noShare.zoom, false);
+  assert.strictEqual(noShare.stage, 'alice');
+});
+
 test('ending a share clears the pin and returns to the plain view', () => {
   // Share 结束时清掉共享期间看的那个人，不恢复共享开始前的 Pin；三人及以上回网格，两人回小窗。
   // Ending a share clears whoever was pinned during it and does not restore the pre-share pin;
