@@ -74,7 +74,7 @@ python3 tests/integration/test_web_frontend.py \
 
 它拉起真实的媒体面和信令服务，在 Chromium 里走进会议页。共享栈的 `max_peers` 是 2。另有 3 人 Share 流程、3 人 Host 禁摄像头和 9 人满员的独立栈。`--headful` 可以看见窗口。
 
-屏幕共享在浏览器套件里用 `page.add_init_script` 覆写 `navigator.mediaDevices.getDisplayMedia`，返回 canvas `captureStream()`（可加 `AudioContext` 音轨）来模拟选择器，并可切成取消（`NotAllowedError` / `AbortError`）、带声音请求被拒后纯视频降级，以及轨道 `ended`。单页用例钉住：`#btn-share` 在摄像头后、图标路径、文字开关关闭后的无障碍名、取消静默不弹提示不改状态、音频失败降级纯视频、共享中按钮变绿色停止方块与「停止共享」、本地预览静音不镜像按比例留白、隐藏共享声音元素在自己这边不出声、「共享中」徽标同时出现在窗格与名单、座位快照驱动的「正在接入共享…」占位/视图切换/结束清理、轨道 `ended` 结束共享、ICE 失败 toast「共享中断」与底栏按钮停止恢复，以及共享错误文案不落「入会失败：」前缀。共享事务错误按 `transaction_id` 区分，主连接 `__webroomNegotiationCount` 始终为 1。
+屏幕共享在浏览器套件里用 `page.add_init_script` 覆写 `navigator.mediaDevices.getDisplayMedia`，返回 canvas `captureStream()`（可加 `AudioContext` 音轨）来模拟选择器，并可切成取消（`NotAllowedError` / `AbortError`）、带声音请求被拒后纯视频降级，以及轨道 `ended`。单页用例钉住：`#btn-share` 在摄像头后、图标路径、文字开关关闭后的无障碍名、取消静默不弹提示不改状态、音频失败降级纯视频、共享中按钮变绿色停止方块与「停止共享」、本地预览静音不镜像按比例留白、隐藏共享声音元素在自己这边不出声、「共享中」徽标同时出现在窗格与名单、座位快照驱动的「正在接入共享…」占位/视图切换/结束清理、轨道 `ended` 结束共享、ICE 失败 toast「共享中断」与底栏按钮停止恢复，以及共享错误文案不落「入会失败：」前缀。参会者面板的「屏幕共享」块也由单页用例钉住：无 Share 时隐藏；有 Share 时在 `#pane-people` 内、`#people-list` 上方，自己的共享写「你的屏幕」、观看者写「<共享者>的屏幕」，`share_resolved` 由 false 翻 true 时状态从「正在接入共享…」变「正在共享」；观看者不显示停止按钮；切到聊天页时块随面板隐藏、切回参会者恢复；共享者键盘按 Enter 触发块里的「停止共享」后共享结束且块消失；800px 抽屉合上时可见的停止入口只有底栏按钮且仍能停掉自己的共享，展开抽屉时块不溢出、舞台大窗内没有新增控件。侧栏用例同时断言无 Share 时该块隐藏。共享事务错误按 `transaction_id` 区分，主连接 `__webroomNegotiationCount` 始终为 1。
 
 视图规则的单页断言还包括：共享出现自动占大窗、其他人缩到底部条；点底部成员后该成员上大窗且隐藏的共享 audio 元素仍是同一节点、仍连着音频流并继续播放；点底部 Share 格、网格里的 Share 格或「演讲」回 Share 大窗，有人正在说话时「演讲」也不去钉说话的人；网格里 Share 与成员格同宽同高、宽高比 16:9、画面 `object-fit: contain`；只有自己并且正在共享时「网格 / 演讲」可用，网格里点本地点上大窗、点 Share 格回 Share，停止共享后恢复单人网格；通过 `seat_update` 驱动共享开始/换共享者清旧 Pin、同一共享者快照（含成员开关麦或进出）保留正在看的人、被 Pin 的 Member 离开后大窗回 Share、共享结束清 Pin 并回到三人网格或两人 PiP（不恢复共享前的 Pin）；有共享的两人房不出现 `pip-float` 且切换按钮可见。
 
@@ -99,5 +99,5 @@ webroom 的这些用例不跑在任何 CI workflow 上：
 - `test_webroom` 不断言 DataChannel、换源矫正或 DTLS。
 - Go 的 `TestE2E` 把换源日志留给 `test_webroom_dtls.py`，自己不断言那一行。
 - 浏览器套件的共享栈是 2 人。3 人 Share 流程单独起 `share_case` 栈，9 人只在 `full_room_case` 里看 offer 的 m-line 数量和字节数，不把 9 路画面都播完。
-- 浏览器共享用例的屏幕内容来自 canvas 捕获与注入流，不验证真实系统选择器、系统声音权限或真实 ICE 连通后的远端共享画面；Host 停止别人共享、侧栏「屏幕共享」状态块与录制 Share 还没有浏览器用例。
+- 浏览器共享用例的屏幕内容来自 canvas 捕获与注入流，不验证真实系统选择器、系统声音权限或真实 ICE 连通后的远端共享画面；Host 停止别人共享与录制 Share 还没有浏览器用例。
 - 没有一份提交进仓库的容量基准。人数、SDP 和队列的上限见 [排障与容量](operations.md)。

@@ -101,6 +101,8 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。`stopShare` 在本地结束时也先清掉 `pinned`。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
 
+参会者面板 `#pane-people` 里、`#people-list` 上方有 `#share-panel`「屏幕共享」块，只在有 Share 时显示；没有 Share 时 `hidden` 且文字清空，名单保持原样。块内写着共享者：自己的共享显示「你的屏幕」，别人的显示「<共享者 user_id>的屏幕」；状态在 `share_resolved` 为 false 时是「正在接入共享…」，为 true 时是「正在共享」。只有共享者本人看到 `#share-panel-stop`「停止共享」，它与底栏按钮走同一条 `stopShare` 路径，共享者自己的停止入口只有块里和底栏这两处；不是共享者或没有共享时不显示停止按钮。块内 `#share-panel-actions` 是留给后续 Host 录制控件的容器。没有共享时整块隐藏而不删掉标题结构，因此不会影响名单上方间距。切到「聊天」页签时 `#pane-people` 整块隐藏，这块也随名单一起藏起来，切回参会者恢复。窄于 900px 时侧栏收成抽屉，块随抽屉一起移出视野；抽屉合上时共享者仍用底栏按钮停止自己的共享，块外不增加第三套入口。舞台大窗仍只有左下角一行低对比标签，没有覆盖控件；「共享中」徽标仍在 Tile 与名单行。
+
 ## 视图是本地 Pin
 
 `renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js:4814`
@@ -197,4 +199,4 @@ Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开
 
 ## 页面边界
 
-底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标。Host 停止别人的共享、侧栏独立的「屏幕共享」状态块、Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
+底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板名单上方有只在 Share 期间出现的「屏幕共享」块，切到聊天时随面板隐藏，共享者可以在块里或底栏停止自己的共享。Host 停止别人的共享（入口在共享者摄像头格子的悬停条上）与 Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
