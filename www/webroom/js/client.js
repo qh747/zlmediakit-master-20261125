@@ -2344,6 +2344,19 @@
       muteVideoTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-video'),
         function (button) { return button.dataset.userId || ''; }),
+      /* Host 停别人共享的入口只算看得见的轨和没藏起来的按钮。 */
+      /* The Host's stop-other-share entry counts only a visible rail and a
+         button that is not hidden. */
+      shareStopControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-share-stop:not([hidden])'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            label: button.textContent || '',
+            ariaLabel: button.getAttribute('aria-label') || '',
+          };
+        }),
     };
   };
 
@@ -3414,12 +3427,14 @@
       removeShareElements();
       syncShareTileBadges('');
       renderShareButton();
+      syncShareStopControls();
       return;
     }
     ensureShareElements();
     syncShareMedia(owner);
     syncShareTileBadges(owner);
     renderShareButton();
+    syncShareStopControls();
   }
 
   function cleanupLocalShareMedia() {
@@ -3493,6 +3508,14 @@
         sent = true;
       } catch (err) { sent = false; }
     }
+    /* 还没拿到 share_answer 就开始被停掉时，记下那次 share_start 的
+       transaction_id：服务端稍后为它回的 error 属于已经拆掉的尝试，不能再弹
+       第二条提示盖掉这次停止的文案。 */
+    /* When a start is stopped before share_answer arrives, remember that
+       share_start's transaction_id: a later error the server sends for it
+       belongs to an attempt already torn down and must not raise a second
+       notice over the one this stop showed. */
+    if (session.shareTxn) session.abortedShareStartTxn = session.shareTxn;
     session.shareStopPending = sent;
     session.shareTxn = null;
     cleanupLocalShareMedia();
@@ -4511,9 +4534,29 @@
     if (!tile.rail) return;
     var canAct = isSessionHost() && !!userID && userID !== session.userID;
     tile.rail.hidden = !canAct;
-    var buttons = tile.rail.querySelectorAll('.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
+    var buttons = tile.rail.querySelectorAll(
+      '.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record, .tile-share-stop');
     Array.prototype.forEach.call(buttons, function (button) {
       button.dataset.userId = userID || '';
+    });
+    syncShareStopControls();
+  }
+
+  /* Host 停别人共享的入口只在当前共享者的远端 Tile 悬停轨上：自己的停止在底栏，
+     不是 Host 或目标不是当前共享者时不显示。共享状态、Host 变化和 Tile 换人都在
+     这里对齐，窄窗口抽屉合上也不影响。 */
+  /* The Host's entry to stop someone else's Share lives only on the current sharer's
+     remote Tile rail: own stop is the dock, and a non-Host or a target who is not the
+     current sharer sees nothing. Share-state, Host, and Tile-occupant changes all align
+     here; a closed sidebar drawer on a narrow window does not hide it. */
+  function syncShareStopControls() {
+    if (!session) return;
+    var isHost = isSessionHost();
+    var sharer = session.shareUserID || '';
+    document.querySelectorAll('.tile-share-stop').forEach(function (button) {
+      var target = button.dataset.userId || '';
+      var show = !!(isHost && sharer && target && target === sharer && target !== session.userID);
+      button.hidden = !show;
     });
   }
 
@@ -4683,6 +4726,26 @@
     }
     railMuteButton('audio');
     railMuteButton('video');
+    var shareStopButton = railButton('tile-share-stop', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      if (!isSessionHost()) return;
+      if (session.shareUserID !== target) return;
+      var stopTxn = nextShareTxn('host-share-stop-');
+      session.hostShareStopTxn = stopTxn;
+      sendFrame({
+        method: 'host_share_stop',
+        transaction_id: stopTxn,
+        user_id: target
+      });
+    });
+    /* 停止共享复用现有的停止方块图标，和禁麦按钮并排放在悬停轨上。它只对当前
+       共享者的远端 Tile 显示，可见性由 syncShareStopControls 对齐。 */
+    /* Stop-share reuses the existing stop-square icon beside the mute buttons on the
+       hover rail. It shows only on the current sharer's remote Tile; visibility is
+       aligned by syncShareStopControls. */
+    setRailButtonContent(shareStopButton, UI_ICONS.stop, '停止共享');
+    shareStopButton.hidden = true;
     var transferButton = railButton('tile-transfer', function (button) {
       /* 录制进行中变灰但仍可点。点了只说明原因，不发转让帧。 */
       /* Grey while a recording is active, but still clickable. The click only
@@ -5257,6 +5320,7 @@
                 shareStarting: false, shareStartSent: false,
                 shareStopPending: false,
                 shareTxn: null, shareStopTxn: null, shareTimer: null,
+                abortedShareStartTxn: null, hostShareStopTxn: null,
                 shareTile: null, shareAudio: null, shareMids: null, shareViewOwner: '',
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
@@ -5569,8 +5633,16 @@
            meeting offer failure still returns to the join screen. */
         webroomLog('warn', 'error', { code: msg.code, reason: msg.reason || '' });
         var txn = msg.transaction_id || '';
+        /* 已经被停掉的开始尝试晚到的 error 只属于过去：忽略，别盖掉停止时给出的提示。 */
+        /* A late error for a start attempt already stopped belongs to the past:
+           ignore it so it cannot replace the notice shown when stopping. */
+        if (txn && session.abortedShareStartTxn && txn === session.abortedShareStartTxn) {
+          session.abortedShareStartTxn = null;
+          break;
+        }
         var shareStartErr = !!(txn && session.shareTxn && txn === session.shareTxn);
         var shareStopErr = !!(txn && session.shareStopTxn && txn === session.shareStopTxn);
+        var hostShareStopErr = !!(txn && session.hostShareStopTxn && txn === session.hostShareStopTxn);
         if (shareStartErr) {
           abortLocalShareAttempt();
           showToast(shareErrorText(msg.code));
@@ -5578,6 +5650,11 @@
         }
         if (shareStopErr) {
           session.shareStopPending = false;
+          showToast(shareErrorText(msg.code));
+          break;
+        }
+        if (hostShareStopErr) {
+          session.hostShareStopTxn = null;
           showToast(shareErrorText(msg.code));
           break;
         }
@@ -5615,6 +5692,23 @@
            none of this client's business and must not open this uplink. */
         if (msg.user_id && session.userID && msg.user_id !== session.userID) break;
         applyHostUnmute(!!msg.audio, !!msg.video);
+        break;
+
+      case 'host_share_stop':
+        /* 只处理指名自己的中继：缺 user_id、别人的或伪造的 user_id 一律忽略。不在
+           共享时也安全忽略。自己正在共享才走本地停止并发 share_stop，服务端到那时
+           才清槽并广播；cleanup 先摘掉回调，停止后不会叠出「共享中断」等第二条提示。 */
+        /* Only a relay naming this client applies: a missing, someone else's, or
+           forged user_id is ignored, and so is the frame while not sharing. When
+           this client is sharing it runs the local stop and sends share_stop, and
+           the server clears and broadcasts at that point; cleanup detaches the
+           callbacks first so stopping cannot stack a second notice such as
+           "共享中断". */
+        if (!msg.user_id || !session.userID || msg.user_id !== session.userID) break;
+        var hostStopLocalSharing = !!(session.shareLocalActive ||
+          session.shareUserID === session.userID || session.sharePc);
+        if (!hostStopLocalSharing) break;
+        stopShare(true, '主持人已停止你的共享');
         break;
 
       default:
@@ -5655,6 +5749,9 @@
         }
         if (reason && reason.indexOf('record') !== -1) {
           return '只有 Host 可以录制';
+        }
+        if (reason && reason.indexOf('share') !== -1) {
+          return '只有 Host 可以停止别人的共享';
         }
         return '只有 Host 可以转让';
       case 'RECORDING_BUSY':

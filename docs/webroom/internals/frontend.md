@@ -97,7 +97,11 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 共享画面在 `share_resolved` 为 false、或远端还没拿到视频轨、或本地还没捕获到视频轨时显示占位提示「正在接入共享…」，隐藏 video；源就绪且有视频轨才显示画面。共享画面左下角只有一行低对比标签：自己的共享写「你的屏幕」，别人的写「<共享者 user_id>的屏幕」；画面节点里没有按钮或其它控件。共享者的摄像头窗格（本地预览或远端 Tile）与参会者名单行都带「共享中」徽标；共享者自己那行也带。
 
-共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。
+共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、Host 的停共享中继（见下）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。一次还没拿到 `share_answer` 的开始被停掉后，它迟到的 `share_start` 错误帧按 `transaction_id` 忽略，避免在停止提示上再叠一条错误。
+
+Host 停别人共享的入口是远端摄像头 Tile 悬停轨上、禁麦按钮旁边的「停止共享」按钮（`.tile-share-stop`，复用 `UI_ICONS.stop` 图标）。按钮只在本地是 Host、且该 Tile 的占用者就是当前共享者（并且不是自己）时显示；自己的共享仍用底栏按钮停止，本地 Tile 上没有这个按钮。非 Host 整条悬停轨仍然隐藏，按钮本身也保持 hidden。窄于 900px、侧栏收成抽屉并合上时入口仍在共享者的 Tile 上。点击发送 `host_share_stop {user_id, transaction_id}`，不在本地改状态，等服务端与目标端流程；Host 的失败错误（`NOT_SHARING`、`NOT_HOST`、`INVALID_ARGUMENT` 等）用会议用语 toast（如「对方没有在共享」「只有 Host 可以停止别人的共享」），`NOT_HOST` 的 reason 含 `share` 时 `rejectText` 不会误写成「只有 Host 可以转让」。
+
+目标端收到 `host_share_stop` 只在 `user_id` 恰好等于自己时才处理：缺 `user_id`、别人的或伪造的 `user_id` 直接忽略，自己没在共享时也安全忽略。自己正在共享时调用与底栏相同的 `stopShare`，发 `share_stop` 并 toast「主持人已停止你的共享」；清理会先摘掉捕获轨 `onended` 与共享 PC 的 ICE 回调再停轨、关 PC，因此停止后不会再叠出「共享中断」等第二条提示。目标发 `share_stop` 后服务端才清槽、重绑并广播 `seat_update`，所有页面的 Share 画面与徽标随之消失，槽位空闲后可以开始新的一路共享。Host 的 `host_mute` / `host_unmute` 只替换或恢复会议上行轨，不碰共享 PC、捕获轨与共享状态。
 
 观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
 
@@ -143,7 +147,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 每次麦或摄像头变化，以及入会当时，`sendSelfState` 发两份相同的开关。DataChannel 帧是 `{ "kind": "state", "audio_muted", "video_muted" }`。WebSocket 帧是 `{ "method": "publish_state", "audio_muted", "video_muted" }`，且只在已经 `joined` 之后发。信令进程读不到 DataChannel，录制门闩读的是 WebSocket 这一份。`www/webroom/js/client.js:1287`
 
-Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webroom/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webroom/js/client.js:4402`
+Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webroom/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webroom/js/client.js:4402` 这些帧只换会议上行（静音振荡器/黑画布），不影响共享捕获流、共享 PC 或推送的共享状态。
 
 `applyHostMute` 把上行换成静音或黑帧，并关掉对应的底栏状态。音频是增益为 0 的振荡器。视频是 160×90 的画布，每 200ms 重画，`captureStream(5)`。别人发来的禁麦提示「Host 已禁止你的麦克风」或摄像头，和其余会中提示共用窗格正上方的一条，5 秒后消失，也可以点 × 提前关掉。关掉提示不会把设备打开。自己点底栏或自己窗格上的开关时不写这句，只写短句：关麦「已静音」，开麦「麦克风已打开」，关摄像头「摄像头关」，开摄像头「摄像头已打开」。
 
@@ -191,4 +195,4 @@ Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开
 
 ## 页面边界
 
-底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板名单上方有只在 Share 期间出现的「屏幕共享」块，切到聊天时随面板隐藏，共享者可以在块里或底栏停止自己的共享。Host 停止别人的共享（入口在共享者摄像头格子的悬停条上）与 Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
+底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板名单上方有只在 Share 期间出现的「屏幕共享」块，切到聊天时随面板隐藏，共享者可以在块里或底栏停止自己的共享。Host 可以在共享者的摄像头 Tile 悬停条上停止别人的共享。Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
