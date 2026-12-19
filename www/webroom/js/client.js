@@ -2387,7 +2387,6 @@
           recordHidden: !tile.recordButton || !!tile.recordButton.hidden,
           recordText: tile.recordButton ? tile.recordButton.textContent.trim() : '',
           recordDisabled: !tile.recordButton || !!tile.recordButton.disabled,
-          recordingShown: !!tile.actions.querySelector('.share-overlay-recording'),
         };
       })(),
     };
@@ -3443,11 +3442,11 @@
   }
 
   /* 共享画面悬浮层。只在有 Share 且当前页有可执行动作时出现：
-     共享者本人和 Host 能看到「停止共享」；Host 另见「录制共享」/「停止录制」与
-     「录制中」指示。普通观看者没有任何覆盖控件。 */
+     共享者本人和 Host 能看到「停止共享」；Host 另见「录制共享」/「停止录制」。
+     普通观看者没有任何覆盖控件。 */
   /* The share overlay. It exists only while a Share is active and this page has an
      action: the sharer and the Host get 「停止共享」; the Host also gets the record
-     control and the recording indicator. A plain viewer gets no overlay controls. */
+     control. A plain viewer gets no overlay controls. */
   function paintShareRecordButton(recording) {
     if (!session || !session.shareTile || !session.shareTile.recordButton) return;
     var button = session.shareTile.recordButton;
@@ -3473,8 +3472,6 @@
     var tile = session.shareTile;
     var actions = tile.actions;
     if (!actions) return;
-    var oldIndicator = actions.querySelector('.share-overlay-recording');
-    if (oldIndicator) oldIndicator.remove();
     var owner = effectiveShareOwner();
     if (!owner) {
       actions.hidden = true;
@@ -3501,18 +3498,6 @@
       } else {
         clearShareRecordButton();
       }
-    }
-    if (host && session.recordingShare) {
-      var indicator = document.createElement('p');
-      indicator.className = 'share-overlay-recording';
-      var dot = document.createElement('span');
-      dot.className = 'recording-dot';
-      dot.setAttribute('aria-hidden', 'true');
-      var label = document.createElement('span');
-      label.textContent = '录制中';
-      indicator.appendChild(dot);
-      indicator.appendChild(label);
-      actions.appendChild(indicator);
     }
     actions.hidden = !(self || host);
   }
@@ -3713,9 +3698,12 @@
   }
 
   /* 按实际捕获尺寸算需要缩小的倍数；Chrome 可能忽略 getDisplayMedia 的宽高约束，
-     编码前用 sender 的 scaleResolutionDownBy 等比缩到不超过 1920×1080。 */
+     编码前用 sender 的 scaleResolutionDownBy 等比缩到不超过 1920×1080。getSettings()
+     在首帧到达前可能只报约束尺寸，所以这个倍数只作为不支持绝对上限的浏览器回退。 */
   /* Scale factor from the actual capture size; Chrome may ignore the getDisplayMedia
-     width/height caps, so the sender scales down before encoding to fit 1920×1080. */
+     width/height caps, so the sender scales down before encoding to fit 1920×1080.
+     Before the first frame getSettings() can report the requested size, so this ratio
+     is only the fallback for browsers without the absolute cap. */
   function shareScaleFactor() {
     if (!session || !session.shareVideoTrack ||
         typeof session.shareVideoTrack.getSettings !== 'function') return 1;
@@ -3730,10 +3718,15 @@
       settings.height / SHARE_VIDEO_MAX_HEIGHT, 1);
   }
 
-  /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。失败只记控制台，
-     不结束共享；encodings 尚未生成时留到 share_answer 应用成功后再试一次。 */
-  /* Tune only the share sender, never the meeting camera sender. Failures go to the
-     console only; when encodings are not populated yet, retry after share_answer. */
+  /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。绝对宽高上限让
+     编码输出不依赖首帧前 getSettings() 返回的采集尺寸；不支持它的浏览器忽略该项，
+     仍用 scaleResolutionDownBy 等比回退。失败只记控制台，不结束共享；encodings 尚未
+     生成时留到 share_answer 应用成功后再试一次。 */
+  /* Tune only the share sender, never the meeting camera sender. The absolute
+     dimension cap keeps the encoded size independent of the capture size reported by
+     getSettings() before the first frame; browsers without it ignore that member and
+     still use the scaleResolutionDownBy ratio fallback. Failures go to the console
+     only; when encodings are not populated yet, retry after share_answer. */
   function tuneShareSender(sender) {
     if (!sender || typeof sender.getParameters !== 'function' ||
         typeof sender.setParameters !== 'function') return;
@@ -3747,6 +3740,10 @@
     if (!params || !params.encodings || !params.encodings.length) return;
     try {
       params.degradationPreference = 'maintain-resolution';
+      params.encodings[0].scaleResolutionDownTo = {
+        maxWidth: SHARE_VIDEO_MAX_WIDTH,
+        maxHeight: SHARE_VIDEO_MAX_HEIGHT
+      };
       params.encodings[0].scaleResolutionDownBy = shareScaleFactor();
       params.encodings[0].maxBitrate = SHARE_VIDEO_MAX_BITRATE;
       params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
@@ -4214,16 +4211,17 @@
     return null;
   }
 
-  /* 红点加「录制中」，只画在当前 Host 的页面上，贴在被录的那个人的窗格左上角；
-     录的是 Share 时标记在共享画面悬浮层的「录制中」里，不贴到共享者摄像头上。 */
-  /* A red dot plus 「录制中」, drawn only on the current Host's page, on the
-     recorded person's tile top left; when a Share is being recorded the mark
-     lives in the share overlay's 「录制中」 and is not put onto the sharer's
-     camera tile. */
+  /* 红点加「录制中」，只画在当前 Host 的页面上：录 Uplink 时贴在被录成员的
+     窗格左上角，录 Share 时贴在共享画面左上角，与摄像头同款且始终可见。 */
+  /* A red dot plus 「录制中」, drawn only on the current Host's page: on the
+     recorded member's tile top left for an Uplink, and on the Share tile top
+     left for a Share, using the same always-visible capsule. */
   function paintRecordingMark() {
     document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
-    if (!session || !session.recordingUserID || session.recordingShare || !isSessionHost()) return;
-    var tile = tileElementForUser(session.recordingUserID);
+    if (!session || !session.recordingUserID || !isSessionHost()) return;
+    var tile = session.recordingShare
+      ? (session.shareTile && session.shareTile.element)
+      : tileElementForUser(session.recordingUserID);
     if (!tile) return;
     var mark = document.createElement('span');
     mark.className = 'tile-recording';

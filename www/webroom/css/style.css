@@ -1454,27 +1454,10 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 }
 
 /* 共享画面悬浮操作层沿用摄像头悬停轨的深色胶囊与透明胶囊按钮，见上方
-   .tile-rail 公共规则；这里只保留「录制中」指示。文字信息留在画面本身的左下角
-   标签和中央占位，不重复一份。 */
+   .tile-rail 公共规则。文字信息留在画面本身的左下角标签和中央占位，不重复一份。 */
 /* The share overlay reuses the camera hover rail's dark pill and transparent pill
-   buttons (shared rules above); only the recording indicator is local. */
-.share-overlay-recording {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  font-size: 12px;
-  color: var(--live);
-  white-space: nowrap;
-}
-
-.share-overlay-recording .recording-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--live);
-}
-
+   buttons (shared rules above). The who/ready text stays on the corner label and
+   centre placeholder instead of being repeated here. */
 .share-overlay-stop:focus-visible,
 .share-overlay-record:focus-visible {
   outline: 2px solid var(--accent);

@@ -1452,6 +1452,13 @@ async def test_transfer_entry_disabled_while_recording(page, stack, context, bro
             "with no recording the transfer entry must be usable: %r" % (before,)
         assert before["transferControls"][0]["blocked"] is False, before
 
+        # 点击断言只看本地对伪造录制态的反应，先断开 Host 的 WebSocket，
+        # 免得迟到的真实 seat_update 把录制状态清掉。
+        # The click assertion only observes the local reaction to the fabricated
+        # recording state; disconnect the Host's WebSocket first so a late real
+        # seat_update cannot clear it.
+        await page.evaluate("() => window.__webroomTestDisconnect()")
+
         # 录 member 的整帧快照按服务端形状注入；标记出现在他的窗格上。
         # The whole snapshot naming the member as recorded is injected in the
         # server's shape; the mark appears on that member's tile.
@@ -4221,8 +4228,11 @@ async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     assert params["degradationPreference"] == "maintain-resolution", params
     assert params["encodings"][0]["maxBitrate"] == 2500000, params
     assert params["encodings"][0]["maxFramerate"] == 15, params
+    assert params["encodings"][0].get("scaleResolutionDownTo") == {
+        "maxWidth": 1920, "maxHeight": 1080
+    }, "the absolute 1080p cap must not depend on early getSettings(): %r" % (params,)
     assert abs(params["encodings"][0]["scaleResolutionDownBy"] - 2.0) < 1e-6, \
-        "a 3840x2088 capture must be scaled by 2 to fit under 1920x1080: %r" % (params,)
+        "older browsers without scaleResolutionDownTo keep the relative fallback: %r" % (params,)
     assert fallback["share"]["localActive"] is True, fallback
     assert fallback["share"]["owner"] == USER_ID + "-sh-btn", fallback
 
@@ -5829,7 +5839,8 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     assert ready["recordText"] == "录制共享", ready
     assert "正在共享" not in ready["overlayText"], ready
 
-    # Host 录着这一路 Share 时，悬浮层出现「录制中」，录制按钮变成「停止录制」。
+    # Host 录着这一路 Share 时，共享画面左上角常显与摄像头同款的「录制中」胶囊，
+    # 录制按钮变成「停止录制」；悬浮层里不再另放一份录制提示。
     await page.evaluate(
         """arg => window.__webroomTestSeatUpdate({
           seats: arg.seats, share_user_id: arg.user, share_resolved: true,
@@ -5839,26 +5850,57 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     await page.wait_for_function(
         """() => {
           const rec = document.getElementById('share-overlay-record');
-          const ind = document.querySelector('.share-overlay-recording');
+          const mark = document.querySelector('.tile[data-mid="share"] .tile-recording');
           return rec && rec.textContent.trim() === '停止录制' &&
-            ind && ind.textContent.trim() === '录制中';
+            mark && mark.textContent.trim() === '录制中';
         }""", timeout=5000)
-    recording = await page.evaluate("""() => {
-      const rec = document.getElementById('share-overlay-record');
-      return {
-        recordAria: rec.getAttribute('aria-label'),
-        recordTitle: rec.title,
-        indicatorVisible: !!document.querySelector('.share-overlay-recording'),
-      };
-    }""")
-    assert recording["recordAria"] == "停止录制" and recording["recordTitle"] == "停止录制", recording
-    assert recording["indicatorVisible"] is True, recording
-
-    # 移开鼠标后隐藏；键盘焦点进入覆盖层时重新显示，按 Enter 停掉自己的共享。
+    # 移开鼠标：悬浮层隐藏，但左上角录制胶囊仍然可见。
     await page.mouse.move(5, 5)
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '0'",
         timeout=3000)
+    recording = await page.evaluate("""() => {
+      const rec = document.getElementById('share-overlay-record');
+      const mark = document.querySelector('.tile[data-mid="share"] .tile-recording');
+      const mr = mark ? mark.getBoundingClientRect() : null;
+      return {
+        recordAria: rec.getAttribute('aria-label'),
+        recordTitle: rec.title,
+        overlayIndicatorCount: document.querySelectorAll('.share-overlay-recording').length,
+        markText: mark ? mark.textContent.trim() : '',
+        markInShareTile: !!(mark && mark.closest('.tile[data-mid="share"]')),
+        markVisible: !!(mark && mr && mr.width > 0 && mr.height > 0),
+        markDot: !!(mark && mark.querySelector('.recording-dot')),
+        markBadgeText: !!(mark && mark.querySelector('.badge-text')),
+      };
+    }""")
+    assert recording["recordAria"] == "停止录制" and recording["recordTitle"] == "停止录制", recording
+    assert recording["overlayIndicatorCount"] == 0, recording
+    assert recording["markText"] == "录制中" and recording["markVisible"] is True, recording
+    assert recording["markInShareTile"] is True and recording["markDot"] is True, recording
+    assert recording["markBadgeText"] is True, recording
+
+    # 文字开关关闭后，共享画面的录制胶囊也只剩红点。
+    await page.click("#btn-labels")
+    labels_off = await page.evaluate("""() => {
+      const mark = document.querySelector('.tile[data-mid="share"] .tile-recording');
+      const text = mark ? mark.querySelector('.badge-text') : null;
+      const dot = mark ? mark.querySelector('.recording-dot') : null;
+      const mr = mark ? mark.getBoundingClientRect() : null;
+      const dr = dot ? dot.getBoundingClientRect() : null;
+      return {
+        labels: document.documentElement.getAttribute('data-labels'),
+        textDisplay: text ? getComputedStyle(text).display : null,
+        markVisible: !!(mark && mr && mr.width > 0 && mr.height > 0),
+        dotVisible: !!(dot && dr && dr.width > 0 && dr.height > 0),
+      };
+    }""")
+    assert labels_off == {
+        "labels": "off", "textDisplay": "none", "markVisible": True, "dotVisible": True
+    }, labels_off
+    await page.click("#btn-labels")
+
+    # 键盘焦点进入覆盖层时重新显示，按 Enter 停掉自己的共享。
     await page.focus("#share-overlay-stop")
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
@@ -7593,7 +7635,9 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
             host_probe_js = """() => {
               const overlay = document.getElementById('share-overlay');
               const rec = document.getElementById('share-overlay-record');
-              const ind = document.querySelector('.share-overlay-recording');
+              const shareTile = document.querySelector('.tile[data-mid="share"]');
+              const mark = shareTile ? shareTile.querySelector('.tile-recording') : null;
+              const mr = mark ? mark.getBoundingClientRect() : null;
               const v = window.__webroomTestView();
               const os = overlay ? getComputedStyle(overlay) : null;
               const share = window.__webroomTestShare();
@@ -7609,8 +7653,13 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                 recordAria: rec ? rec.getAttribute('aria-label') : '',
                 recordTitle: rec ? rec.title : '',
                 recordVisible: !!(rec && !rec.hidden && rec.getClientRects().length),
-                indicatorText: ind ? ind.textContent.trim() : '',
-                indicatorVisible: !!(ind && !ind.hidden && ind.getClientRects().length),
+                overlayIndicatorCount: document.querySelectorAll('.share-overlay-recording').length,
+                shareMarkText: mark ? mark.textContent.trim() : '',
+                shareMarkVisible: !!(mark && !mark.hidden && mr && mr.width > 0 && mr.height > 0),
+                cameraTileRecordingCount: document.querySelectorAll(
+                  '.tile[data-seat-id] .tile-recording').length,
+                localRecordingCount: document.querySelectorAll(
+                  '.tile[data-mid="local"] .tile-recording').length,
                 tileRecordingCount: document.querySelectorAll('.tile-recording').length,
                 recordControls: v.recordControls,
                 transferControls: v.transferControls,
@@ -7639,9 +7688,7 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                 recordHidden: !rec || rec.hidden,
                 recordText: rec ? rec.textContent.trim() : '',
                 recordVisible: !!(rec && !rec.hidden && rec.getClientRects().length),
-                indicatorCount: document.querySelectorAll('.share-overlay-recording').length,
-                indicatorVisible: Array.from(document.querySelectorAll('.share-overlay-recording'))
-                  .some(e => !e.hidden && e.getClientRects().length),
+                overlayIndicatorCount: document.querySelectorAll('.share-overlay-recording').length,
                 tileRecordingCount: document.querySelectorAll('.tile-recording').length,
                 trayHidden: document.getElementById('record-tray').hidden,
                 toast: document.getElementById('meeting-toast-text').textContent,
@@ -7655,8 +7702,7 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                 assert probe["recordHidden"] is True and probe["recordVisible"] is False, \
                     (label, probe)
                 assert probe["recordText"] == "", (label, probe)
-                assert probe["indicatorCount"] == 0 and probe["indicatorVisible"] is False, \
-                    (label, probe)
+                assert probe["overlayIndicatorCount"] == 0, (label, probe)
                 assert "录制" not in probe["overlayText"], \
                     "%s page's DOM reveals the Host-only recording control: %r" % (label, probe)
                 assert probe["tileRecordingCount"] == 0 and probe["trayHidden"] is True, \
@@ -7803,7 +7849,8 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     assert host_ui["recordHidden"] is False and host_ui["recordVisible"] is True, host_ui
                     assert host_ui["recordText"] == "录制共享", host_ui
                     assert host_ui["recordAria"] == "录制共享" and host_ui["recordTitle"] == "录制共享", host_ui
-                    assert host_ui["indicatorText"] == "" and host_ui["indicatorVisible"] is False, host_ui
+                    assert host_ui["shareMarkText"] == "" and host_ui["shareMarkVisible"] is False, host_ui
+                    assert host_ui["overlayIndicatorCount"] == 0, host_ui
                     assert "录制中" not in host_ui["overlayText"], host_ui
                     assert host_ui["shareLabel"] == "sharer-rs的屏幕", host_ui
                     assert host_ui["viewRecording"] is False, host_ui
@@ -7840,28 +7887,30 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                         timeout=5000)
                     not_ready = await host.evaluate(host_probe_js)
                     assert not_ready["viewRecording"] is False and not_ready["viewRecordingUser"] == "", not_ready
-                    assert not_ready["indicatorVisible"] is False, not_ready
+                    assert not_ready["shareMarkVisible"] is False, not_ready
                     assert not_ready["trayHidden"] is True, not_ready
                     await assert_non_host_clean(sharer, "sharer")
                     post_hook("/hook/on_stream_changed",
                               {"regist": True, "app": room, "stream": "sharer-rs.share"})
                     await wait_share_resolved(host, True)
 
-                    # Host 开始录 Share：块里变成「停止录制」并出现红点「录制中」，清空
-                    # 目标窗格的录制红点（不把它当成共享者摄像头 Uplink），窗格录制按钮禁用、
+                    # Host 开始录 Share：共享画面左上角常显「录制中」胶囊，按钮变「停止录制」，
+                    # 不把标记贴到共享者摄像头 Tile，悬浮层里不重复放一份；窗格录制按钮禁用、
                     # 转让变灰但可点并解释原因，显式离开被页面挡住。
-                    # The Host records the Share: the block switches to 「停止录制」with the
-                    # 「录制中」dot, the sharer's camera Tile gets no recording mark, Tile record
-                    # buttons disable, transfer greys out with its explanation, and leave is
-                    # refused by the page.
+                    # The Host records the Share: the Share tile gets the always-visible
+                    # 「录制中」capsule, the button switches to 「停止录制」, neither the sharer's
+                    # camera Tile nor the overlay gets another mark; Tile record buttons disable,
+                    # transfer greys out with its explanation, and leave is refused by the page.
                     await click_share_record(host)
                     await wait_recording(host, "sharer-rs", True)
                     rec_ui = await host.evaluate(host_probe_js)
                     assert rec_ui["recordText"] == "停止录制" and rec_ui["recordAria"] == "停止录制", rec_ui
-                    assert rec_ui["indicatorText"] == "录制中" and rec_ui["indicatorVisible"] is True, rec_ui
-                    assert rec_ui["overlay"]["recordingShown"] is True, rec_ui
-                    assert rec_ui["tileRecordingCount"] == 0, \
+                    assert rec_ui["shareMarkText"] == "录制中" and rec_ui["shareMarkVisible"] is True, rec_ui
+                    assert rec_ui["overlayIndicatorCount"] == 0, rec_ui
+                    assert rec_ui["tileRecordingCount"] == 1, rec_ui
+                    assert rec_ui["cameraTileRecordingCount"] == 0, \
                         "a Share recording must not paint the sharer's camera Tile: %r" % (rec_ui,)
+                    assert rec_ui["localRecordingCount"] == 0, rec_ui
                     assert all(c["disabled"] is True and c["label"] == "录制"
                                for c in rec_ui["recordControls"]), rec_ui
                     assert all(c["blocked"] is True and c["disabled"] is False
@@ -7894,7 +7943,8 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     first_preview = await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
                     stop_ui = await host.evaluate(host_probe_js)
                     assert stop_ui["recordText"] == "录制共享", stop_ui
-                    assert stop_ui["indicatorVisible"] is False and stop_ui["viewRecording"] is False, stop_ui
+                    assert stop_ui["shareMarkVisible"] is False and stop_ui["viewRecording"] is False, stop_ui
+                    assert stop_ui["tileRecordingCount"] == 0, stop_ui
                     assert stop_ui["overlayHidden"] is False, stop_ui
                     await assert_non_host_clean(sharer, "sharer")
                     await assert_non_host_clean(viewer, "viewer")
@@ -7917,7 +7967,9 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                         timeout=5000)
                     uplink_ui = await host.evaluate(host_probe_js)
                     assert uplink_ui["recordText"] == "录制共享", uplink_ui
-                    assert uplink_ui["indicatorVisible"] is False, uplink_ui
+                    assert uplink_ui["shareMarkVisible"] is False, uplink_ui
+                    assert uplink_ui["cameraTileRecordingCount"] == 1, uplink_ui
+                    assert uplink_ui["tileRecordingCount"] == 1, uplink_ui
                     assert uplink_ui["trayHidden"] is True, uplink_ui
                     await click_share_record(host)
                     await host.wait_for_function(
@@ -7926,8 +7978,9 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     busy_ui = await host.evaluate(host_probe_js)
                     assert busy_ui["viewRecordingUser"] == "sharer-rs" and busy_ui["viewRecording"] is False, busy_ui
                     assert busy_ui["tileRecordingCount"] == 1, busy_ui
+                    assert busy_ui["cameraTileRecordingCount"] == 1, busy_ui
+                    assert busy_ui["shareMarkVisible"] is False, busy_ui
                     assert busy_ui["recordText"] == "录制共享", busy_ui
-                    assert busy_ui["indicatorVisible"] is False, busy_ui
                     await assert_non_host_clean(sharer, "sharer")
                     await click_tile_record(host, "sharer-rs")
                     await wait_recording_clear(host)
@@ -8023,8 +8076,10 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     await wait_recording(host, "host-rs", True)
                     own_rec = await host.evaluate(host_probe_js)
                     assert own_rec["recordText"] == "停止录制" and own_rec["recordAria"] == "停止录制", own_rec
-                    assert own_rec["indicatorText"] == "录制中" and own_rec["indicatorVisible"] is True, own_rec
-                    assert own_rec["tileRecordingCount"] == 0, own_rec
+                    assert own_rec["shareMarkText"] == "录制中" and own_rec["shareMarkVisible"] is True, own_rec
+                    assert own_rec["tileRecordingCount"] == 1, own_rec
+                    assert own_rec["cameraTileRecordingCount"] == 0, own_rec
+                    assert own_rec["localRecordingCount"] == 0, own_rec
                     await assert_non_host_clean(viewer, "viewer")
                     await host.wait_for_timeout(800)
                     await host.click("#btn-share")
