@@ -70,6 +70,30 @@ type server struct {
 	// the token.
 	recordsMu sync.Mutex
 	records   map[string]recordDownload
+
+	// shareLocks 按 Room 分片串行化共享状态迁移后的整表重绑：停止/回滚的
+	// 旧绑定不能落在后来开始的共享新绑定之后。分片固定，不随 Room 数增长。
+	// shareLocks serializes whole-table rebinds after share state transitions
+	// per Room shard: a stale stop/rollback bind must not land after a later
+	// start's active bind. The shard count is fixed and does not grow with
+	// the number of Rooms.
+	shareLocks [64]sync.Mutex
+}
+
+// lockShare 拿到 roomID 所在分片的共享迁移锁，返回解锁函数。锁序是它先于
+// session.mu、Registry 和 Room 锁；持有它时不能再反向拿锁进 session 或房间。
+// lockShare takes the share-transition lock for roomID's shard and returns the
+// unlock function. It is ordered before session.mu, Registry, and Room locks;
+// nothing may acquire it while holding one of those.
+func (s *server) lockShare(roomID string) func() {
+	var h uint32 = 2166136261
+	for i := 0; i < len(roomID); i++ {
+		h ^= uint32(roomID[i])
+		h *= 16777619
+	}
+	mu := &s.shareLocks[h%uint32(len(s.shareLocks))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 func newServer(cfg config.Config) *server {

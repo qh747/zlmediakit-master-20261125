@@ -15,7 +15,7 @@
 - `delete_webrtc failed`、`rebind ... failed`。离开和回滚会继续，座位仍会放开。
 - `did not answer within` 表示媒体面在这次调用的预算内没有回包（控制面 10 秒、下载 300 秒），调用已按失败处理。
 - `seat_update` 行里带有 reason、host、recording 和当前 share 的 user_id/就绪标志。
-- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share start ... failed` 记录失败的共享开始；回滚时删除共享传输或重绑失败还记 `share rollback ...`（继续跑），会议不受影响。录制 Share 的日志同样记 `record start/stop <room>/<host> target <sharer>.share`；共享结束连带停录失败记 `share end stop record`。
+- `share start <room>/<user> transport <id>`、`share stop <room>/<user>` 是共享成功开始与停止。`share start ... failed` 记录失败的共享开始（lint 拒绝在媒体面前返回，不写这一行；协商、answer 条数、bind 失败或被接管/离开打断会写）；回滚时删除共享传输或重绑失败还记 `share rollback ...`（继续跑），会议不受影响。回滚后的 `seat_update` reason 是 `share_rollback`。录制 Share 的日志同样记 `record start/stop <room>/<host> target <sharer>.share`；共享结束连带停录失败记 `share end stop record`。
 - `recording disabled` 表示媒体面没开录制。
 - `shutdown: deadline exceeded` 表示 5 秒内还有会话没删完，进程放弃剩余会话并退出等待。
 
@@ -39,11 +39,13 @@ offer 发出去连接直接断了，没有 JSON 错误。多半是 `[http] maxRe
 
 `on_room_join` 返回拒绝，协商 `code` 为 `-400`。`PublishGate` 不认识这个 `app` / `stream`。流名必须是已经入会的 `user_id`，或者当前共享者的 `<user_id>.share`。共享协商也会问 `on_room_join`；槽被占之前别人的 `.share` 一律被拒，所以共享开始失败不会在媒体面留下第二条流。`user_id` 不含点，`<user_id>.share` 冒充不了别人。
 
-共享开始返回 `SHARE_BUSY`，提示「已经有人在共享」。房间已经有一路共享，或者共享者自己重复开始。会议不受影响。非当前共享者发 `share_stop` 返回 `NOT_SHARING`，提示「对方没有在共享」。
+共享开始返回 `SHARE_BUSY`，提示「已经有人在共享」。房间已经有一路共享，或者共享者自己重复开始；槽忙先于 offer 形状检查，不触达媒体面、不广播 `seat_update`，会议连接、摄像头/麦克风、原有 publish 状态与原共享都不变。第二个人即使绕过按钮直接发 `share_start` 也只拿到这个拒绝；共享者自己重复发也不会拆掉正在进行的共享。非当前共享者发 `share_stop` 返回 `NOT_SHARING`，提示「对方没有在共享」。
 
-共享 offer 被回 `BAD_LAYOUT` / `BAD_DIRECTION`。共享连接必须恰好一条视频 `sendonly`、零或一条音频 `sendonly`、最多一条 application，媒体 mid 从 0 连续（视频 0、可选音频 1）。这类拒绝不调用媒体面，槽放回。
+共享开始返回 `INVALID_ARGUMENT`，提示「共享请求无效，请重试」。连接还没入会，或已入会但会议连接还没协商完成（offer 还没拿到 answer），就发 `share_start`。不占槽、不建传输、不调用媒体面；页面的共享事务错误只 toast，留在会议里，不按入会失败退回入会屏。
 
-共享开始 `ZLM_ERROR`：媒体面协商失败、answer m-line 数与 offer 不同、或复用整张座位表 bind 失败。信令只删这次新建的共享传输、放回槽并（绑定失败时）把已经写过的整表重绑回空共享行，会议连接与其传输不动；请求者看到共享失败提示并留在会议里。共享连接自己的 10 秒计时到了或 ICE 报 `failed` / `disconnected` 时，页面只结束这一路；ICE 断开时提示「共享中断」。
+共享 offer 被回 `BAD_LAYOUT` / `BAD_DIRECTION`。共享连接必须恰好一条视频 `sendonly`、零或一条音频 `sendonly`、最多一条 application，媒体 mid 从 0 连续（视频 0、可选音频 1）。这类拒绝不调用媒体面，槽放回；页面的共享连接参数提示只结束本次尝试，会议继续。
+
+共享开始 `ZLM_ERROR`：媒体面协商失败、answer m-line 数与 offer 不同、或复用整张座位表 bind 失败。信令只删这次新建的共享传输、放回槽并（绑定失败或整表已经写过时）把已经写过的整表重绑回空共享行，不能残留指向失败共享的 `share` 行；会议连接与其传输、既有座位行不动。共享槽用代数区分每次占槽：被 stop/leave/takeover 打断的旧开始回来时只删自己新建的传输，不会删新共享、不会重绑覆盖新共享；同一 Room 的共享停止/回滚与开始重绑串行生效，旧绑定不会盖过新共享。被同 `user_id` 接管顶掉的旧开始回滚时，接管后的新连接也会收到空共享 `seat_update`。请求者看到共享失败提示并留在会议里。共享连接自己的 10 秒计时到了或 ICE 报 `failed` / `disconnected` 时，页面只结束这一路；ICE 断开时提示「共享中断」。
 
 共享源 `resolved` 一直是 false（占位「正在接入共享…」）：`on_stream_changed` 没指到信令、`[hook] enable=0`、或流名不是当前共享者的 `<user_id>.share`。`.share` 流**只翻 `share_resolved`，不翻该 Member 的 Seat `resolved`**；不要把 Tile 的「接入中」与共享占位混为一谈。只有当前共享者的 `.share` 事件能翻转共享就绪。
 

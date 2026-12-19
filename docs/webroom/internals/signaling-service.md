@@ -40,22 +40,25 @@
 
 `handleShareStart`：
 
-1. 要求这条连接已经 `joined` 且 `negotiated`，否则 `INVALID_ARGUMENT`。
-2. `ClaimShare` 在 Room 锁下占槽并返回本轮代数；已有共享（包括调用者自己重复开始）是 `SHARE_BUSY`。槽先占再协商，因此 `PublishGate` 只放行占槽者的 `.share`，后到者在槽上就被拒。
-3. `sdp.LintShare`：恰好一条视频 sendonly、零或一条音频 sendonly、最多一条 application，非 application 的 mid 从 `"0"` 连续；形状错 `BAD_LAYOUT`，方向错 `BAD_DIRECTION`。失败只 `ReleaseShareClaim` 放回仍归本轮代数的槽，不调用媒体面；槽正指着这次占槽者的 Share Source 录制时（例如 `share_resolved` 被迟到事件翻过），同时清录制槽、回 `ZLM_ERROR`/lint 错误后先停录并广播清空快照与 Host 预览。
-4. `media.Negotiate(roomID, userID+".share", offer)`。失败收窄回滚：`RollbackShareStart` 清掉仍归本轮代数的槽与凭据，回 `ZLM_ERROR`，不重绑已无人改过的表；槽正指着这路 Share 录制时先停录并交预览。
+1. 要求这条连接已经 `joined` 且 `negotiated`（两者在同一 `session.mu` 临界区读取），否则 `INVALID_ARGUMENT`，不占槽、不碰媒体面。
+2. `ClaimShare` 在 Room 锁下占槽并返回本轮代数；已有共享（包括调用者自己重复开始）是 `SHARE_BUSY`，先于 offer 形状检查，不触达媒体面。槽先占再协商，因此 `PublishGate` 只放行占槽者的 `.share`，后到者在槽上就被拒。
+3. `sdp.LintShare`：恰好一条视频 sendonly、零或一条音频 sendonly、最多一条 application，非 application 的 mid 从 `"0"` 连续；形状错 `BAD_LAYOUT`，方向错 `BAD_DIRECTION`。失败只 `ReleaseShareClaim` 放回仍归本轮代数的槽，不调用媒体面；槽正指着这次占槽者的 Share Source 录制时（例如 `share_resolved` 被迟到事件翻过），同时清录制槽、先停录并把清空后的快照与 Host 预览广播出去。
+4. `media.Negotiate(roomID, userID+".share", offer)`。失败收窄回滚：`RollbackShareStartState` 同时返回回滚前的就绪标志，清掉仍归本轮代数的槽与凭据，回 `ZLM_ERROR`；没有写过整表且共享此前未就绪时不重绑；槽正指着这路 Share 录制时一并返回 `StoppedRecording`，先停录并交预览。
 5. 复核 answer 与 offer 的 m-line 条数相等，不等同样回滚并删掉这时新建的共享传输。
-6. 在 `session.mu` 临界区里复核连接未被接管或离开，再 `CommitShare` 复核共享槽仍归本轮代数，记下共享凭据并生成每个有传输 Member 的整表绑定；槽已易主或连接已死就只删自己刚建的传输。
-7. 逐张 bind 整表。任一失败（媒体面可能已写进部分传输）走 `failShareStart(restore=true)`：`RollbackShareStart` 清槽和凭据，若录制槽正指着这路 Share 先停录并准备预览，再删共享传输、把恢复后的空共享行整表重绑、回 `ZLM_ERROR`；有停录时把清空后的快照（Host 那一帧带 `record_file`）推给所有人，否则仍只推给除请求者之外的人。
-8. 全部 bind 成功后再复核一次会话与槽归属，写 `share_answer`（回显 `share_start` 的 `transaction_id`），再 `broadcastSeatUpdate`。
+6. 拿到该 Room 的共享迁移锁后，在 `session.mu` 临界区里复核连接未被接管或离开，再 `CommitShare` 复核共享槽仍归本轮代数，记下共享凭据并生成每个有传输 Member 的整表绑定；槽已易主或连接已死就只删自己刚建的传输。
+7. 逐张 bind 整表。任一失败（媒体面可能已写进部分传输）走 `failShareStart(restore=true)`：先 `RollbackShareStartState` 清槽和凭据，若录制槽正指着这路 Share 先停录并准备预览，再删共享传输、把恢复后的空共享行整表重绑、回 `ZLM_ERROR`；有连带停录时把清空后的快照（Host 那一帧带 `record_file`）推给所有人，否则按下面的回滚规则推给除仍登记请求者之外的人。
+8. 全部 bind 成功后再复核一次会话与槽归属；此时若连接已被接管或离开，或槽已不再属于本轮，按「整表已经写过」回滚：删共享传输、清槽与凭据、把空共享行整表重绑并广播回滚快照。回滚快照只在请求者仍是当前登记的会话时排除它；同 `user_id` 的接管顶掉旧连接后，新连接也收到空共享快照。
+9. 通过复核后写 `share_answer`（回显 `share_start` 的 `transaction_id`），再 `broadcastSeatUpdate`。
 
-`handleShareStop` 要求已入会，Room 锁下 `StopShare` 只接受当前共享者，否则 `NOT_SHARING`。清槽、就绪标志与该 Member 的共享凭据后，若录制槽正指向这路 Share 则同时清掉录制槽并返回 `StoppedRecording`；释放锁后先按它 `stopRecord(<shared>.share)` 并在需要预览时列文件，再删除共享传输（失败只记日志），把所有有传输的 Member 重绑回空共享行并广播 `seat_update`（`broadcastSeatUpdateExceptNote` 把 `record_file` 只放进 Host 的帧）；成功没有直接应答帧。共享停止尝试进行期间收到自己的旧 `share_user_id` 快照由前端忽略，服务端不保存共享代数到线上帧。
+`handleShareStop` 要求已入会，拿到该 Room 的共享迁移锁后，Room 锁下 `StopShare` 只接受当前共享者，否则 `NOT_SHARING`。清槽、就绪标志与该 Member 的共享凭据后，若录制槽正指向这路 Share 则同时清掉录制槽并返回 `StoppedRecording`；释放 Room 锁后先按它 `stopRecord(<shared>.share)` 并在需要预览时列文件，再删除共享传输（失败只记日志），把所有有传输的 Member 重绑回空共享行并广播 `seat_update`（`broadcastSeatUpdateExceptNote` 把 `record_file` 只放进 Host 的帧）；成功没有直接应答帧。共享停止尝试进行期间收到自己的旧 `share_user_id` 快照由前端忽略，服务端不保存共享代数到线上帧。
+
+每个 Room 的共享状态迁移与随后的整表重绑按分片锁串行（`server.shareLocks`，按 `room_id` 哈希分片）：开始成功、停止、失败回滚以及离开时的清槽与重绑都在这把锁内提交并绑定，协商本身仍在锁外。这样停止、回滚或离开的旧绑定都不会落在后来开始的共享新绑定之后，旧失败也不会盖过新共享已写下的 `share` 行。只清仍归本轮代数的槽；槽属于别人时旧失败只删自己新建的共享传输，不重绑、不广播。若离开或接管已经清空槽并递增代数，已经写过整表的旧开始回滚只要槽仍为空就按当前 Room 重绑回空共享行；槽已是别人的新共享时仍不碰。
 
 `handleHostShareStop` 是只属于 Host 的中继事务，和 `host_mute` 一样在调用者 goroutine 里直接写目标连接，不碰 Room 状态与媒体面：先要求调用者已入会（否则 `INVALID_ARGUMENT`），读 Room 快照（Room 不在是 `INVALID_ARGUMENT`），调用者不是 `HostUserID` 回 `NOT_HOST`（reason 含 `share`），`ShareUserID` 为空回 `NOT_SHARING`（reason `no one is sharing in the room`），`msg.UserID` 为空或不等于 `ShareUserID` 回 `NOT_SHARING`（reason `host_share_stop target is not sharing`），再按 `sessionFor` 找目标连接，找不到回 `INVALID_ARGUMENT`（reason `host_share_stop target is not connected`）。通过后只在目标连接上写一帧 `host_share_stop`（回显 `transaction_id`，带目标 `user_id`），写失败回 `INVALID_ARGUMENT`；成功后调用者没有回执，其他 Member 收不到帧。目标端收到后自己结束共享并发 `share_stop`，才走 `handleShareStop` 清槽、删共享传输、重绑并广播；若正录着这路 Share，同样在那一步先停录并把预览交给 Host，中继本身不碰录制槽。
 
-`PublishGate` 只放行 Room 已声明的 `user_id` 与当前 `shareUserID` 的 `<userID>.share`；`user_id` 字符集不含点。`on_stream_changed` 传入的流名以 `.share` 结尾时，`SetResolution` 只翻转 `shareResolved` 且只看当前共享者的 `<userID>.share`，不碰 `Member.Resolved`；翻转时返回快照，由 hook 广播 `seat_update`。普通流仍走原 Seat Resolution 路径。
+`PublishGate` 只放行 Room 已声明的 `user_id` 与当前占着共享槽且仍是本 Room Member 的 `<userID>.share`；`user_id` 字符集不含点。`on_stream_changed` 传入的流名以 `.share` 结尾时，`SetResolution` 只翻转 `shareResolved` 且只看当前共享者（仍为 Member）的 `<userID>.share`，不碰 `Member.Resolved`；翻转时返回快照，由 hook 广播 `seat_update`。普通流仍走原 Seat Resolution 路径。
 
-共享状态只在 Room 锁下改，媒体面的协商、删除、绑定都在锁外；锁序仍是 `Registry.mu -> Room.mu`、`session.mu -> Registry`。
+共享状态只在 Room 锁下改，媒体面的协商在共享迁移锁之外；共享开始/停止的删除与整表绑定在共享迁移锁内。锁序是共享迁移锁最先，然后 `session.mu -> Registry.mu -> Room.mu`。
 
 ## leave
 
@@ -65,7 +68,7 @@
 
 `Leave` 在两把锁里做。房间或 Member 已经不在就返回，重复离开不会把座位放两次。`removeMemberLocked` 把这个人移出 `members` 和 `joinOrder`。离开者是录制目标，或是正在录制的 Host 时，清掉录制槽并带出目标种类 `StopRecordShare`（录 Share 时 `StopRecordUserID` 是共享者）；`DeliverRecordPreview` 只在离开者不是 Host 时为真。若他是 Host，Host 变成 `joinOrder` 的第一位。这个顺序是加入顺序，不是座位号。离开者若正占着共享槽，同一处清空共享槽、`share_resolved` 与该 Member 的共享凭据，共享代数递增，旧代数的回滚失效；`LeaveEvent` 把会议传输和共享传输两套凭据都带出来，`Snapshot` 的 `ShareUserID` 为空。`RollbackJoin` 移除 Member 走同一份清理；最后一位离开时 Room 连同共享状态一起销毁。Takeover 不走这条离开，录制槽留在同一位 Host 身上（被接管者占着共享槽且槽正录着这路 Share 时除外，见下）；Host 的录制离开拦截与停录/预览语义不变。
 
-锁放开之后，离开仍会尽力做完下面几步。某一步 HTTP 失败只打日志。
+锁放开之后，离开仍会尽力做完下面几步。某一步 HTTP 失败只打日志。离开的清槽与随后的删除、整表重绑和广播全程持有该 Room 的共享迁移锁（锁先于 `session.mu`），所以别人在离开清槽后立刻开始的新共享必须等离开的空共享绑定写完才落，反之也不会被旧绑定盖掉。
 
 1. 若他是录制目标，或他是正在录制的 Host，先 `stopRecord`：`StopRecordShare` 为真时流名是 `<shared>.share`，否则是 `<user>`。被录的人离开且 Host 还在时才准备预览（共享者离开、Host 还在时列 `<shared>.share` 并把预览交给还在的 Host；Host 同时也是共享者并自己离开时不给预览）。Host 自己离开时不准备预览。先停再删传输，避免源看起来已经没了；共享录制也按同一顺序在删两条传输之前停掉。
 2. 有会议 transport id 就 `delete_webrtc`；若 `LeaveEvent` 带着共享传输凭据，再为共享传输调用一次 `delete_webrtc`。两条删除都在任何重绑之前。
@@ -86,7 +89,7 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 
 ## 锁
 
-房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。
+房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。共享开始/停止/回滚/离开清槽另有一层按 Room 分片的共享迁移锁：它最先拿，之后才进 `session.mu` 或 `Registry`；持有 `session.mu` 或房间锁时不会反向拿它。
 
 `session.mu` 保护 `joined`、`negotiated`、`takeover`、`deposed`。接管从另一条连接改的是旧连接上的 `joined`、`negotiated`、`deposed`，不读也不写旧连接的 `roomID` / `userID`。这两个字段只由本连接的读循环在入会成功时写入。`joined` 被清掉之后，同一次连接再入会会再写一次，房间和用户都可以换成另一对。读循环里锁外读它们是安全的，因为没有别的写者；cleanup 读它们时仍拿锁。锁序统一为先 `session.mu`、再进 sessions 注册表或 `Registry`，没有反向路径，媒体面 HTTP 也不在 `session.mu` 里发。takeover 的「`Depose` + 字段切换」、leave 的「座位去留」、offer 的「凭据写回 + `negotiated` 置位」各构成一段临界区，两两互斥。会话对自己 Member 的移除（`Leave`、`RollbackJoin`）都在自己的临界区内完成，注册条目活到移除之后——takeover 才总能通过注册表找到旧会话，用它的锁与在飞的移除互斥，不会出现「Member 还在、旧连接已查无此人」的窗口。
 

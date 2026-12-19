@@ -108,13 +108,13 @@ webroom 不另注册录制路由。信令服务对一路目标流调用既有的
 
 | 配置键 | 信令路径 | 作用 |
 | --- | --- | --- |
-| `hook.on_room_join` | `POST /hook/on_room_join` | 入会与共享发布鉴权。正文里有 `app`、`stream`、`ip`、`port`，外加媒体面加上的 `mediaServerId` 和 `hook_index`。放行已声明 Member 自己的 `user_id` 和当前共享者的 `<user_id>.share`，其他 `.share` 拒绝 |
+| `hook.on_room_join` | `POST /hook/on_room_join` | 入会与共享发布鉴权。正文里有 `app`、`stream`、`ip`、`port`，外加媒体面加上的 `mediaServerId` 和 `hook_index`。放行已声明 Member 自己的 `user_id` 和当前占着共享槽且仍在房间里的 Member 的 `<user_id>.share`；其他 `.share`、未登记流与满员时无座可容的未知用户都拒绝 |
 | `hook.on_stream_changed` | `POST /hook/on_stream_changed` | 流注册或注销。流名以 `.share` 结尾且属于当前共享者时只翻转 `share_resolved`（不改 Seat `resolved`）并广播 `seat_update`；其余流翻转 Seat `resolved` 并广播 |
 | `hook.on_server_started` | `POST /hook/on_server_started` | 媒体面起来了。信令服务清空全部房间 |
 
 回环（`127.0.0.1`、`::1`）始终放行。`sigConf.ini` 的 `[hook] secret` 留空时，其他来源 403 且状态不动。配上之后，非回环来源要在 URL 上带查询参数 `hook_secret`，值与这把密钥相同；不对或没带仍是 403。来源闸门的取舍见 [ADR 0013](../../adr/0013-webroom-hook-secret.md)。正文上限 131072 字节，与 `[http] maxReqSize` 同值，超限按无效请求处理（code 0，媒体面不会重试），取舍见 [ADR 0012](../../adr/0012-webroom-hook-loopback-auth.md)。
 
-`on_room_join` 的应答是 JSON，整数 `code`。`0` 放行。非 0 拒绝，`getAnswerSdp` 失败。网络错误、非 200、`code` 不是整数时，按 `hook.retry` 重试，然后拒绝入会。共享连接协商时同样的 `on_room_join` 会问一次 `stream=<user_id>.share`；只有当前占着共享槽的 Member 拿到放行，所以别人既不能抢在协商前占槽，也不能冒充共享者发布 `.share`。
+`on_room_join` 的应答是 JSON，整数 `code`。`0` 放行。非 0 拒绝，`getAnswerSdp` 失败。网络错误、非 200、`code` 不是整数时，按 `hook.retry` 重试，然后拒绝入会。共享连接协商时同样的 `on_room_join` 会问一次 `stream=<user_id>.share`：信令服务在发起协商之前就占住共享槽，所以协商中途只有占槽者的 `.share` 拿到放行；另一个 `share_start` 请求在槽上直接得到 `SHARE_BUSY`，不会走到媒体面，也不能冒充共享者发布 `.share`。占槽者在 Room 里离开后槽不再放行它（离开清槽由离开/接管路径完成）。
 
 `[hook] enable=0` 或 `on_room_join` 为空时，媒体面不发这条 HTTP，入会直接放行。`server/WebHook.cpp` 里 `hook.enable` 为假或 URL 为空就调用允许。座位表的进程内 `kBroadcastMediaChanged` 不受 `hook.enable` 影响。信令服务要收到 `on_stream_changed`，仍然需要 `[hook] enable=1` 且 URL 非空。`on_stream_changed` 对流名后缀 `.share` 的事件只驱动 Share 就绪标志，不碰 Member 的 Seat `resolved`。
 

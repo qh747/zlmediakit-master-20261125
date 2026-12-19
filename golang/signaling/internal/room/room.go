@@ -856,7 +856,7 @@ func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapsh
 	// new one.
 	if IsShareStream(userID) {
 		sharer := strings.TrimSuffix(userID, ".share")
-		if r.shareUserID == "" || r.shareUserID != sharer || r.shareResolved == resolved {
+		if r.shareUserID == "" || r.shareUserID != sharer || r.members[sharer] == nil || r.shareResolved == resolved {
 			return nil
 		}
 		r.shareResolved = resolved

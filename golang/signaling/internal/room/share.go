@@ -214,6 +214,32 @@ func (reg *Registry) CommitShare(roomID, userID string, gen uint64, transportID,
 	return r.shareTransitionLocked(), true
 }
 
+// EmptyShareTransition 返回当前 Room 的空共享整表重绑计划：只有共享槽此刻为空
+// 时才成立，槽已属于别人的新共享时返回 false，避免把新共享的整表盖回空行。
+// 离开或接管清空共享槽并递增代数后，在飞的旧开始回滚拿不到本轮代数的回滚
+// 计划，但已经写过的旧共享行仍要靠这份计划重绑回空声明。
+// EmptyShareTransition returns the current empty-share whole-table rebind plan,
+// valid only while the share slot is empty; when the slot now belongs to
+// another share it answers false so the new share's tables are never painted
+// back to empty rows. After a leave or takeover clears the slot and advances
+// its generation, an in-flight old start's rollback cannot get a plan for its
+// own generation, yet tables it already wrote still need this plan to return
+// to empty share declarations.
+func (reg *Registry) EmptyShareTransition(roomID string) (*ShareTransition, bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	r := reg.rooms[roomID]
+	if r == nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.shareUserID != "" {
+		return nil, false
+	}
+	return r.shareTransitionLocked(), true
+}
+
 // RollbackShareStart 把一次已经协商过的开始窄回滚到占槽之前：仍归这次占槽
 // 者时清掉槽、就绪标志与该 Member 的共享传输凭据，并返回空共享行的整表
 // 重绑计划；拓扑与会议传输不动。已经不属于这次占槽者时返回 nil，不碰并发
@@ -225,17 +251,30 @@ func (reg *Registry) CommitShare(roomID, userID string, gen uint64, transportID,
 // transports stay untouched. Once the claim no longer owns the slot it
 // answers nil and never touches a share someone else established meanwhile.
 func (reg *Registry) RollbackShareStart(roomID, userID string, gen uint64) *ShareTransition {
+	tr, _ := reg.RollbackShareStartState(roomID, userID, gen)
+	return tr
+}
+
+// RollbackShareStartState 与 RollbackShareStart 相同，另外报告回滚前共享
+// 就绪标志是否已经翻成 true：调用方据此决定要不要把已经对外可见的共享状态
+// 清回去，而不是在读取标志与回滚之间留下竞态。
+// RollbackShareStartState is RollbackShareStart plus whether the share-ready
+// flag had already flipped to true before the rollback: callers decide from
+// that whether externally visible share state needs clearing, instead of
+// leaving a race between reading the flag and rolling back.
+func (reg *Registry) RollbackShareStartState(roomID, userID string, gen uint64) (*ShareTransition, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
 	if r == nil {
-		return nil
+		return nil, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.shareUserID != userID || r.shareGen != gen {
-		return nil
+		return nil, false
 	}
+	wasResolved := r.shareResolved
 	stopped := r.stopRecordingForShareEndLocked(userID)
 	if m := r.members[userID]; m != nil {
 		m.ShareTransportID = ""
@@ -246,7 +285,7 @@ func (reg *Registry) RollbackShareStart(roomID, userID string, gen uint64) *Shar
 	r.shareGen++
 	tr := r.shareTransitionLocked()
 	tr.StoppedRecording = stopped
-	return tr
+	return tr, wasResolved
 }
 
 // StopShare 结束 userID 自己发起的共享：清掉共享槽、就绪标志与该 Member 的

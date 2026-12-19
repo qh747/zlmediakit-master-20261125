@@ -2841,6 +2841,17 @@
     return true;
   };
 
+  /* 测试钩子：经客户端发帧的真实路径发一帧，用来绕过界面直接验证协议层拒绝
+     （重复 share_start、未协商时发 share_start）。 */
+  /* A test hook that sends one frame through the client's real send path, so
+     tests can bypass the UI and exercise protocol-level refusals (a repeated
+     share_start, or a share_start before negotiation). */
+  window.__webroomTestSend = function (frame) {
+    if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) return false;
+    sendFrame(frame);
+    return true;
+  };
+
   /* 测试钩子：直接把一条流当成某个 mid 的下行流。存在的理由是「resolved 由真变假时
      必须清掉画面」这条断言要先有画面才能观察，而在 ICE 建不起来的环境里真实下行流永远
      不会出现。断言的对象是占位的取舍，不是包从哪来。
@@ -3644,15 +3655,17 @@
   }
 
   async function startShare() {
-    if (!session || !session.joined) return;
-    var mine = session;
-    if (!session.negotiated) {
-      var deadline = Date.now() + CONNECT_TIMEOUT_MS;
-      while (session === mine && !session.negotiated && Date.now() < deadline) {
-        await new Promise(function (resolve) { setTimeout(resolve, 25); });
-      }
+    if (!session) return;
+    /* 还没入会，或会议连接还没协商完，都不能开始共享：按共享错误用会议里的话
+       提示，不取屏幕，也不触及会议连接。 */
+    /* Not admitted yet, or the meeting connection has not finished negotiating:
+       a share cannot start; tell the user in meeting words, capture nothing, and
+       never touch the meeting connection. */
+    if (!session.joined || !session.negotiated) {
+      showToast(shareErrorText('INVALID_ARGUMENT'));
+      return;
     }
-    if (!session || session !== mine || !session.joined || !session.negotiated) return;
+    var mine = session;
     if (session.shareStarting) return;
     if (session.shareLocalActive || session.shareUserID === session.userID) {
       stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
@@ -5698,6 +5711,7 @@
            meeting offer failure still returns to the join screen. */
         webroomLog('warn', 'error', { code: msg.code, reason: msg.reason || '' });
         var txn = msg.transaction_id || '';
+        var isShareTxn = !!(txn && (txn.indexOf('share-start-') === 0 || txn.indexOf('share-stop-') === 0));
         /* 已经被停掉的开始尝试晚到的 error 只属于过去：忽略，别盖掉停止时给出的提示。 */
         /* A late error for a start attempt already stopped belongs to the past:
            ignore it so it cannot replace the notice shown when stopping. */
@@ -5737,12 +5751,35 @@
           showToast(shareErrorText(msg.code));
           break;
         }
+        /* 不属于当前未确认尝试的共享事务错误（绕过界面重复发 share_start，或
+           还没协商就发了共享帧）只提示、留在会里：不能拆掉已经在进行的共享，
+           也不能当成入会失败退会。会议主 offer 不带 transaction_id，所以协商
+           完成前带 transaction_id 的错误也只能是共享事务的。 */
+        /* A share-transaction error that does not belong to the current
+           unconfirmed attempt (a bypassed repeated share_start, or a share frame
+           sent before negotiation) only toasts and stays in the meeting: it must
+           not tear down an active share or read as a join failure. The meeting
+           offer carries no transaction_id, so before negotiation an error with
+           one can only belong to a share transaction. */
+        if (isShareTxn || (txn && (!session.joined || !session.negotiated))) {
+          showToast(shareErrorText(msg.code));
+          break;
+        }
         if (msg.code === 'NOT_SHARING') {
           showToast(shareErrorText(msg.code));
           break;
         }
-        if (msg.code === 'SHARE_BUSY' && (session.shareLocalActive || session.shareTxn)) {
-          abortLocalShareAttempt();
+        if (msg.code === 'SHARE_BUSY') {
+          /* 只有还在等这次 share_start 应答的本地尝试需要清掉；已经收到
+             share_answer 的共享（包括还没应用完应答的短暂窗口）收到重复开始
+             的拒绝时原共享继续。 */
+          /* Only a local attempt still waiting for its share_start reply is
+             cleared; a share that already received share_answer — including the
+             brief window before it finishes applying — keeps running when a
+             repeated start is refused. */
+          if (session.shareTxn) {
+            abortLocalShareAttempt();
+          }
           showToast(shareErrorText(msg.code));
           break;
         }

@@ -79,7 +79,7 @@ The full `m=` inventory a Member receives at join and that never changes afterwa
 _Avoid_: offer 模板, Layout Slot, 视觉布局（屏幕上的排布叫「视图」；前端 `client.js` 里那个 `renderLayout()` 是旧名遗留）
 
 **Share**
-A presentation that at most one **Member** in a **Room** shows to everyone at a time: a screen, window, or tab they pick for the moment. It travels over an on-demand second transport beside the meeting transport and does not renegotiate the meeting connection. Any joined, negotiated Member can start one; a second start while the slot is occupied is refused. It ends when the sharer stops, leaves or disconnects, or is replaced by a **Takeover** of their `userId`; the slot then becomes free for another Member. See ADR 0015.
+A presentation that at most one **Member** in a **Room** shows to everyone at a time: a screen, window, or tab they pick for the moment. A Room allows only one Share at a time: the unique Share Slot is claimed before the media plane negotiates, and a second start while it is occupied — including the current sharer starting again — is refused without disturbing the meeting or the active Share. It travels over an on-demand second transport beside the meeting transport and does not renegotiate the meeting connection. Any joined, negotiated Member can start one. It ends when the sharer stops, leaves or disconnects, or is replaced by a **Takeover** of their `userId`; the slot then becomes free for another Member. See ADR 0015.
 _Avoid_: 投屏, 屏幕共享流
 
 **Share Slot**

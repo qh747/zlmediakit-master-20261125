@@ -210,7 +210,11 @@ func (reg *Registry) PublishGate(app, stream string) string {
 		return ""
 	}
 	if IsShareStream(stream) {
-		if r.shareUserID != "" && stream == ShareStream(r.shareUserID) {
+		// 占槽者必须仍然是这间房的 Member：离开后残留的槽不能继续放行一个
+		// 不在房里的 user_id。
+		// The slot holder must still be a Member of the Room: a stale slot
+		// after departure cannot keep allowing a user_id who is no longer here.
+		if r.shareUserID != "" && r.members[r.shareUserID] != nil && stream == ShareStream(r.shareUserID) {
 			// 当前占着共享槽的 Member 在发自己的共享源，放行。
 			// the Member currently holding the share slot publishing their
 			// own share source.
