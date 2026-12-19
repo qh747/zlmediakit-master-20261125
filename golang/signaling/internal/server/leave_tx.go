@@ -96,15 +96,16 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	// and leave the file open.
 	var note *recordFileNote
 	if ev.StopRecordUserID != "" {
-		if err := s.media.StopRecord(roomID, ev.StopRecordUserID); err != nil {
-			logger.Errorf("leave %s/%s: stopRecord failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
+		stream := recordingStream(ev.StopRecordUserID, ev.StopRecordShare)
+		if err := s.media.StopRecord(roomID, stream); err != nil {
+			logger.Errorf("leave %s/%s: stopRecord target %s failed (continuing): %s", roomID, userID, stream, media.RedactQuerySecrets(err.Error()))
 		}
 		// Host 自己离开时不给下一位预览。被录的人离开、Host 还在时才给。
 		// No preview for the next Host when the Host themselves left. The
 		// preview is sent only when the recorded Member left and the Host
 		// is still here.
 		if ev.DeliverRecordPreview {
-			note = s.previewNote(roomID, ev.StopRecordUserID)
+			note = s.previewNote(roomID, ev.StopRecordUserID, ev.StopRecordShare)
 		}
 	}
 	if ev.TransportID != "" {
@@ -142,15 +143,7 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	snap := &ev.Snapshot
 	if note != nil && ev.HostUserID != "" {
 		logSeatUpdate(roomID, "leave", snap)
-		s.broadcastSeatUpdateExcept(roomID, snap, ev.HostUserID)
-		for _, m := range ev.Members {
-			if m.UserID != ev.HostUserID {
-				continue
-			}
-			if sess := s.sessionFor(roomID, m.UserID); sess != nil {
-				sess.sendSeatUpdate(snap, m.Seat, note)
-			}
-		}
+		s.broadcastSeatUpdateExceptNote(roomID, snap, "", note)
 		return
 	}
 	s.broadcastSeatUpdate(roomID, snap, "leave")

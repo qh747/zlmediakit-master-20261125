@@ -132,6 +132,13 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 	// sharing, the share transport are deleted before the new connection
 	// negotiates. The old page's capture tracks die with it, and the new page
 	// does not restore the previous share.
+	// 结束共享录制时停录要在删共享传输之前落地，预览先列好，再删旧传输。
+	// When a share recording ends here, stop it before deleting the share
+	// transport and list the preview first, then delete the old transports.
+	var note *recordFileNote
+	if res.StoppedRecording != nil {
+		note = s.srv.stopEndedRecording(msg.RoomID, res.StoppedRecording)
+	}
 	if res.TransportID != "" {
 		if err := s.srv.media.DeleteTransport(res.TransportID, res.Token); err != nil {
 			logger.Errorf("takeover %s/%s: delete_webrtc failed (continuing): %v",
@@ -143,6 +150,11 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 			logger.Errorf("takeover %s/%s: share delete_webrtc failed (continuing): %v",
 				msg.RoomID, msg.UserID, err)
 		}
+	}
+	if note != nil {
+		s.mu.Lock()
+		s.pendingRecordNote = note
+		s.mu.Unlock()
 	}
 
 	seat, ok := s.srv.rooms.SeatOf(msg.RoomID, msg.UserID)

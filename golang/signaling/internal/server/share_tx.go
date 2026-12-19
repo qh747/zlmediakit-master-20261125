@@ -50,18 +50,30 @@ func (s *server) bindShareTransition(roomID, reason string, tr *room.ShareTransi
 func (s *session) failShareStart(roomID, userID string, gen uint64, neg *media.NegotiateResult, txn string, cause error, restore bool) {
 	reason := media.RedactQuerySecrets(cause.Error())
 	logger.Errorf("share start %s/%s failed: %s", roomID, userID, reason)
+	_, wasResolved, _ := s.srv.rooms.ShareOwner(roomID)
+	tr := s.srv.rooms.RollbackShareStart(roomID, userID, gen)
+	var note *recordFileNote
+	if tr != nil && tr.StoppedRecording != nil {
+		note = s.srv.stopEndedRecording(roomID, tr.StoppedRecording)
+	}
 	if neg != nil {
 		if err := s.srv.media.DeleteTransport(neg.TransportID, neg.Token); err != nil {
 			logger.Errorf("share rollback %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
-	_, wasResolved, _ := s.srv.rooms.ShareOwner(roomID)
-	tr := s.srv.rooms.RollbackShareStart(roomID, userID, gen)
 	needRestore := tr != nil && (restore || wasResolved)
 	if needRestore {
 		s.srv.bindShareTransition(roomID, "share rollback", tr)
 	}
 	s.sendError(txn, protocol.ErrCodeZLMError, reason)
+	if tr == nil {
+		return
+	}
+	if tr.StoppedRecording != nil {
+		logSeatUpdate(roomID, "share_rollback", tr.Snapshot)
+		s.srv.broadcastSeatUpdateExceptNote(roomID, tr.Snapshot, "", note)
+		return
+	}
 	if needRestore {
 		logSeatUpdate(roomID, "share_rollback", tr.Snapshot)
 		s.srv.broadcastSeatUpdateExcept(roomID, tr.Snapshot, userID)
@@ -99,8 +111,13 @@ func (s *session) handleShareStart(msg protocol.ClientMessage) {
 		return
 	}
 	if lerr := sdp.LintShare(msg.SDP); lerr != nil {
-		s.srv.rooms.ReleaseShareClaim(roomID, userID, gen)
+		tr := s.srv.rooms.ReleaseShareClaim(roomID, userID, gen)
 		s.sendError(msg.TransactionID, lerr.Code, lerr.Reason)
+		if tr != nil && tr.StoppedRecording != nil {
+			note := s.srv.stopEndedRecording(roomID, tr.StoppedRecording)
+			logSeatUpdate(roomID, "share_lint_rollback", tr.Snapshot)
+			s.srv.broadcastSeatUpdateExceptNote(roomID, tr.Snapshot, "", note)
+		}
 		return
 	}
 
@@ -196,6 +213,10 @@ func (s *session) handleShareStop(msg protocol.ClientMessage) {
 		s.sendRoomError(msg.TransactionID, err)
 		return
 	}
+	var note *recordFileNote
+	if tr != nil && tr.StoppedRecording != nil {
+		note = s.srv.stopEndedRecording(roomID, tr.StoppedRecording)
+	}
 	if transportID != "" {
 		if err := s.srv.media.DeleteTransport(transportID, token); err != nil {
 			logger.Errorf("share stop %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
@@ -205,6 +226,6 @@ func (s *session) handleShareStop(msg protocol.ClientMessage) {
 	logger.Infof("share stop %s/%s", roomID, userID)
 	if tr != nil {
 		logSeatUpdate(roomID, "share_stop", tr.Snapshot)
-		s.srv.broadcastSeatUpdateExcept(roomID, tr.Snapshot, "")
+		s.srv.broadcastSeatUpdateExceptNote(roomID, tr.Snapshot, "", note)
 	}
 }

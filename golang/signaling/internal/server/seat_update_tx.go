@@ -57,6 +57,7 @@ type seatUpdateMessage struct {
 	protocol.Header
 	HostUserID      string            `json:"host_user_id"`
 	RecordingUserID string            `json:"recording_user_id,omitempty"`
+	RecordingShare  bool              `json:"recording_share,omitempty"`
 	ShareUserID     string            `json:"share_user_id,omitempty"`
 	ShareResolved   bool              `json:"share_resolved"`
 	Seats           []seatUpdateEntry `json:"seats"`
@@ -112,19 +113,25 @@ func (s *session) sendSeatUpdate(snap *room.Snapshot, ownSeat int, file *recordF
 		return
 	}
 
-	// 录制只告诉现任 Host。其他人的座位表照常到，但不带 recording_user_id，
-	// 被录的人和其他成员都看不到正在录谁。
+	// 录制只告诉现任 Host。其他人的座位表照常到，但不带 recording_user_id
+	// 与 recording_share，也拿不到 record_file；被录的人和其他成员都看不到
+	// 正在录谁或哪一路共享。
 	// Only the current Host is told about a recording. Everyone else still
-	// gets the seat table, without recording_user_id, so neither the recorded
-	// Member nor anyone else can see who is being recorded.
+	// gets the seat table, without recording_user_id, recording_share, or
+	// record_file, so neither the recorded Member nor anyone else can see who
+	// or which Share is being recorded.
 	recordingUserID := snap.RecordingUserID
+	recordingShare := snap.RecordingShare
 	if s.userID != snap.HostUserID {
 		recordingUserID = ""
+		recordingShare = false
+		file = nil
 	}
 	msg := seatUpdateMessage{
 		Header:          protocol.Header{Method: protocol.MethodSeatUpdate},
 		HostUserID:      snap.HostUserID,
 		RecordingUserID: recordingUserID,
+		RecordingShare:  recordingShare,
 		ShareUserID:     snap.ShareUserID,
 		ShareResolved:   snap.ShareResolved,
 		Seats:           buildSeatUpdate(snap.MaxPeers, ownSeat, snap.Seats),
@@ -177,6 +184,17 @@ func (s *server) broadcastSeatUpdate(roomID string, snap *room.Snapshot, reason 
 // but exclude, who already has it. The exclusion is what keeps a post-entry
 // fan-out from sending the entering Member the same table twice.
 func (s *server) broadcastSeatUpdateExcept(roomID string, snap *room.Snapshot, exclude string) {
+	s.broadcastSeatUpdateExceptNote(roomID, snap, exclude, nil)
+}
+
+// broadcastSeatUpdateExceptNote 与 broadcastSeatUpdateExcept 相同，并把一条
+// 停录预览带给接收者中的现任 Host；sendSeatUpdate 只把 record_file 写进
+// Host 的帧，其他人的帧照常不带。
+// broadcastSeatUpdateExceptNote is broadcastSeatUpdateExcept plus a
+// stopped-recording preview for whichever recipient is the current Host;
+// sendSeatUpdate writes record_file only into the Host's frame, and everyone
+// else still gets a frame without it.
+func (s *server) broadcastSeatUpdateExceptNote(roomID string, snap *room.Snapshot, exclude string, note *recordFileNote) {
 	if snap == nil {
 		return
 	}
@@ -185,7 +203,7 @@ func (s *server) broadcastSeatUpdateExcept(roomID string, snap *room.Snapshot, e
 			continue
 		}
 		if sess := s.sessionFor(roomID, m.UserID); sess != nil {
-			sess.sendSeatUpdate(snap, m.Seat, nil)
+			sess.sendSeatUpdate(snap, m.Seat, note)
 		}
 	}
 }
@@ -200,7 +218,7 @@ func (s *server) broadcastSeatUpdateExcept(roomID string, snap *room.Snapshot, e
 // The entering Member gets their own table first and is then excluded from the
 // broadcast, so nobody receives the same table twice — which is also what
 // makes a takeover's return exactly one update per Member.
-func (s *server) publishSeatTables(roomID, userID, reason string) {
+func (s *server) publishSeatTables(roomID, userID, reason string, note *recordFileNote) {
 	snap := s.rooms.RoomState(roomID)
 	if snap == nil {
 		return
@@ -211,9 +229,9 @@ func (s *server) publishSeatTables(roomID, userID, reason string) {
 		return
 	}
 	if sess := s.sessionFor(roomID, userID); sess != nil {
-		sess.sendSeatUpdate(snap, me.Seat, nil)
+		sess.sendSeatUpdate(snap, me.Seat, note)
 	}
-	s.broadcastSeatUpdateExcept(roomID, snap, userID)
+	s.broadcastSeatUpdateExceptNote(roomID, snap, userID, note)
 }
 
 // logSeatUpdate 把一次 seat_update 的原因与整张表写进日志：每个座位按

@@ -135,7 +135,11 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	// included whether occupied or not, so placeholders come from one message.
 	// The other Members get the same table for their own Seat hole, so the
 	// newcomer shows up on their screens immediately.
-	s.srv.publishSeatTables(roomID, userID, s.eventKind())
+	s.mu.Lock()
+	note := s.pendingRecordNote
+	s.pendingRecordNote = nil
+	s.mu.Unlock()
+	s.srv.publishSeatTables(roomID, userID, s.eventKind(), note)
 }
 
 // deposedNow 报告这条连接是否已被 takeover 顶掉，读取走锁。
