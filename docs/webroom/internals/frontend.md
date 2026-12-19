@@ -134,7 +134,7 @@ Pin 不发给服务器，离开房间也不保留。共享画面节点不是 `se
 
 ## 已加入时长
 
-顶栏最左是只显示不交互的胶囊 `#meeting-duration`（时钟图标加时间文本），顺序在视图切换 `.view-seg` 与「链接」`#btn-invite` 之前。时间从本地收到 `join_accept`（会议屏出现）起算，按整分钟向下取整，格式恒为 `hh:mm`，小时不封顶；离开后重新入会是全新会话，自然回到 `00:00`。走时由 `session.joinedAt` 锚点每秒从 `Date.now()` 重算，不做累加，后台标签页被节流也不漂移；`resetSession` 清掉间隔。它是数据不是标签：`data-labels="off"` 时不隐藏也不收窄，所以没有复用会把胶囊收成 36px 图标胶囊的 `.meeting-btn` 类。测试接缝是 `window.__webroomTestElapsed`。`www/webroom/js/client.js` 的 `renderElapsedDuration`
+顶栏右上角动作组最左是只显示不交互的胶囊 `#meeting-duration`（时钟图标加时间文本），顺序在视图切换 `.view-seg` 与「链接」`#btn-invite` 之前。时间从本地收到 `join_accept`（会议屏出现）起算，按整分钟向下取整，格式恒为 `hh:mm`，小时不封顶；离开后重新入会是全新会话，自然回到 `00:00`。走时由 `session.joinedAt` 锚点每秒从 `Date.now()` 重算，不做累加，后台标签页被节流也不漂移；`resetSession` 清掉间隔。它是数据不是标签：`data-labels="off"` 时不隐藏也不收窄，所以没有复用会把胶囊收成 36px 图标胶囊的 `.meeting-btn` 类。测试接缝是 `window.__webroomTestElapsed`。`www/webroom/js/client.js` 的 `renderElapsedDuration`
 
 ## 底栏关掉设备，Host 轨换成静音或黑帧
 

@@ -4303,9 +4303,10 @@ async def test_dock_and_top_buttons_have_hover_tooltips(page, stack):
 
 
 async def test_joined_duration_pill_ticks_and_resets(page, stack):
-    """The joined-duration pill is the first control in the top bar, left of the view
-    switch and the invite button. It reads hh:mm from whole minutes, its time text
-    ignores the labels toggle, and a rejoin in the same page starts it over at 00:00."""
+    """The joined-duration pill is the first control in the top-right action group, left
+    of the view switch and the invite button. It reads hh:mm from whole minutes, ticks on
+    its own once a minute boundary passes, its time text ignores the labels toggle, and a
+    rejoin in the same page starts it over at 00:00."""
     await join_as(page, stack, USER_ID + "-duration", room_id=ROOM_ID + "-duration")
     await await_first_layout(page)
 
@@ -4320,21 +4321,20 @@ async def test_joined_duration_pill_ticks_and_resets(page, stack):
         visible: !!(pill && pill.getClientRects().length),
       };
     }""")
-    assert top["order"][:3] == ["meeting-duration", "view-seg", "btn-invite"], top
+    assert top["order"] == [
+        "meeting-duration", "view-seg", "btn-invite", "btn-labels", "btn-leave"], top
     assert top["title"] == "已加入时长" and top["aria"] == "已加入时长", top
     assert top["text"] == "00:00", top
     assert top["visible"] is True, top
 
     async def read_after(ms):
-        return await page.evaluate("""(ms) => {
-          window.__webroomTestElapsed.set(ms);
-          return document.getElementById('meeting-duration-text').textContent;
-        }""", ms)
+        return await page.evaluate("(ms) => window.__webroomTestElapsed(ms)", ms)
 
     assert await read_after(61_000) == "00:01"
     assert await read_after(90 * 60_000) == "01:30"
     assert await read_after(25 * 3600_000 + 30 * 60_000) == "25:30"
 
+    # 文字开关收起按钮文字，但时间不是标签：仍然完整显示。
     # The labels toggle collapses button text but not the time: the time is data.
     await page.click("#btn-labels")
     labels_off = await page.evaluate("""() => {
@@ -4349,6 +4349,17 @@ async def test_joined_duration_pill_ticks_and_resets(page, stack):
     assert labels_off["width"] > 36, labels_off
     await page.click("#btn-labels")
 
+    # 假经过时间设到 59 秒（仍显示 00:00），不碰页面等真正的 1 秒间隔自己走到
+    # 00:01：证明走时不是只在接缝里同步重画。
+    # Set the fake elapsed time to 59 seconds (still 00:00) and let the real one-second
+    # interval move it to 00:01 by itself: ticking is not only the seam's synchronous
+    # repaint.
+    assert await read_after(59_000) == "00:00"
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-duration-text').textContent === '00:01'",
+        timeout=5000)
+
+    # 离开后在同一个页面重新入会，计时从头开始。
     # Leaving and joining again in the same page starts the clock over.
     await page.click("#btn-leave")
     await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)

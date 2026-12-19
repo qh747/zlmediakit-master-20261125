@@ -2775,18 +2775,14 @@
     };
   };
 
-  /* 已加入时长的接缝：塞入假经过时间并立刻重画，读回当前文本。没入会时 no-op。
-     Joined-duration seam: feed a fake elapsed time and repaint at once, then read the
-     current text. A no-op outside a meeting. */
-  window.__webroomTestElapsed = {
-    set: function (ms) {
-      if (!session || !session.joinedAt) return;
-      session.joinedAt = Date.now() - ms;
-      renderElapsedDuration();
-    },
-    read: function () {
-      return meetingDurationText.textContent;
-    }
+  /* 已加入时长的接缝：塞入假经过时间、立刻重画并返回当前文本；没入会时返回 null。
+     Joined-duration seam: feed a fake elapsed time, repaint at once, and return the
+     current text; null outside a meeting. */
+  window.__webroomTestElapsed = function (ms) {
+    if (!session || !session.joinedAt) return null;
+    session.joinedAt = Date.now() - ms;
+    renderElapsedDuration();
+    return meetingDurationText.textContent;
   };
 
   /* Host-muted 的接缝：标题下提示的出现和关掉、以及底栏自己再打开。
