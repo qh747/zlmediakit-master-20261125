@@ -51,19 +51,19 @@ flowchart LR
 
 共享者停共享时删除共享传输（尽力而为）、清掉共享槽与凭据、全员重绑为空共享行并广播 `seat_update`。共享协商失败、answer 条数不符或绑定失败时只收窄回滚这一次开始：删除这次新建的共享传输、放回仍属于这次占槽的槽、需要时重绑空共享行；会议传输不动。`share_start` / `share_stop` 都不产生会议连接的新 offer/answer。
 
-共享状态和 Room 一起只活在信令进程里；`on_server_started` 清房时随 Room 消失。
+共享状态和 Room 一起只活在信令进程里；`on_server_started` 清房时随 Room 消失，旧连接收到 `SERVER_RESTARTED` 后被关闭，页面的本地捕获与共享连接随退会清理。
 
 ## 离开
 
 显式 `leave` 在 Host 正在录制时被拒绝，码是 `LEAVE_BLOCKED`。套接字断开不走这条拒绝。断开仍离开，信令停止进行中的录制，Host 按加入顺序交给下一位。下一位不继承这路录制。
 
-离开会删传输、把该 Seat 从其他人的表里清掉，并再 bind 一次。最后一位离开时房间删除。
+离开会删传输、把该 Seat 从其他人的表里清掉，并再 bind 一次。若离开者正占着共享槽，同一条路径还会删除他的共享传输、清空共享槽与 `share_resolved`，其他 Member 的整表重绑回空 `share` 行并收到不带 `share_user_id` 的 `seat_update`；共享槽空闲，可被其他人重新开始共享。最后一位离开时房间连同共享状态一起删除。回滚入会移除 Member 走同一份共享清理。
 
 ## 换人与 Takeover
 
 Seat 不被某个人占有。下一位 Occupant 绑到同一对 `mid` 上，不重新协商。媒体面用 `RtpSwitchCorrector` 把 seq 和 timestamp 接上。见 [媒体面内部](../internals/media-plane.md)。
 
-Takeover 是同一 `user_id` 带着正确口令再入会。旧传输被删，Seat、Host 和加入顺序保留。媒体面若仍报 `already publishing`，信令服务在 2 秒内每隔 100 毫秒重试一次协商。预算用尽则回 `ZLM_ERROR`，房间里的 Member 还在。细节见 [信令服务内部](../internals/signaling-service.md)。
+Takeover 是同一 `user_id` 带着正确口令再入会。旧的会议传输与共享传输都被删，Seat、Host 和加入顺序保留。若被接管者正共享，共享槽、共享就绪标志与共享传输凭据同时清空；启动时的旧连接迟到的 `leave`、`share_stop` 或 `share_start` 不能停掉或占走新连接之后的共享。新连接重新协商时从空共享行开始，其他 Member 重绑并收到不带 `share_user_id` 的 `seat_update`；新页面不会自动恢复旧捕获或开始共享。媒体面若仍报 `already publishing`，信令服务在 2 秒内每隔 100 毫秒重试一次协商。预算用尽则回 `ZLM_ERROR`，房间里的 Member 还在。细节见 [信令服务内部](../internals/signaling-service.md)。
 
 ## 并发与生命周期
 
@@ -73,4 +73,4 @@ Takeover 是同一 `user_id` 带着正确口令再入会。旧传输被删，Sea
 
 媒体面的座位表只在该传输自己的 poller 上读写。`bind` 和 `info` 都切到这条线程再回调。`close` 从调用方线程进来只把 shutdown 交回这条 poller，自己不写上行源指针；置空发生在 poller 上的 `onShutdown`。收包和 DataChannel 使用前允许它为空。
 
-信令进程收到 `on_server_started` 会清空全部房间，并给每条还入着会的连接先发一帧 `SERVER_RESTARTED` 错误再关掉它，客户端由此回到入会屏。媒体面重启后，旧的 transport id 不再可用，需要重新入会。
+信令进程收到 `on_server_started` 会清空全部房间（含各房间的共享状态与共享槽），并给每条还入着会的连接先发一帧 `SERVER_RESTARTED` 错误再关掉它，客户端由此回到入会屏并停掉本地共享捕获与共享连接。媒体面重启后，旧的 transport id 不再可用，需要重新入会。

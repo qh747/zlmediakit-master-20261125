@@ -3277,6 +3277,16 @@
       try { session.shareAudio.pause(); } catch (err) { /* 未播放 */ }
       session.shareAudio.srcObject = null;
     }
+    /* 共享画面与声音的远端流属于当前共享者：共享结束或换人时一并摘掉，
+       下一位共享者就绪时不会把上一位的旧画面或旧声音挂回来。 */
+    /* The remote share video and audio streams belong to the current sharer:
+       drop them when the share ends or changes hands so the next sharer never
+       inherits the previous picture or sound. */
+    var mids = shareMidsOf();
+    if (mids && session.remoteStreams) {
+      if (mids.videoMid) delete session.remoteStreams[mids.videoMid];
+      if (mids.audioMid) delete session.remoteStreams[mids.audioMid];
+    }
   }
 
   function removeShareElements() {

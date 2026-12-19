@@ -76,20 +76,24 @@ func (s *session) failShareStart(roomID, userID string, gen uint64, neg *media.N
 // media-plane call; a post-negotiation answer-count mismatch also only deletes
 // the freshly created share transport and releases the slot.
 func (s *session) handleShareStart(msg protocol.ClientMessage) {
+	// 占槽与会话状态检查在同一临界区里完成：接管把旧连接标成 deposed 后，
+	// 迟到的旧 share_start 不能先占住新连接的空槽。
+	// Claiming the slot and checking the session state share one critical
+	// section: once a takeover marks the old connection deposed, a late
+	// share_start from it cannot grab the new connection's free slot.
 	s.mu.Lock()
-	joined, negotiated := s.joined, s.negotiated
-	roomID, userID := s.roomID, s.userID
-	s.mu.Unlock()
-	if !joined || !negotiated {
+	if !s.joined || !s.negotiated || s.deposed {
+		s.mu.Unlock()
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "share_start requires a joined, negotiated connection")
 		return
 	}
-
+	roomID, userID := s.roomID, s.userID
 	// 先占槽再协商：后到的开始请求在槽上就被拒绝，媒体面钩子也只放行占槽
 	// 者的 .share 流。
 	// Claim the slot before negotiating: a later start is refused on the slot
 	// and the media-plane hook lets only the claimer's .share stream publish.
 	gen, err := s.srv.rooms.ClaimShare(roomID, userID)
+	s.mu.Unlock()
 	if err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 		return
@@ -174,16 +178,20 @@ func (s *session) handleShareStart(msg protocol.ClientMessage) {
 // to an empty share row, and broadcasts seat_update; success has no direct
 // reply frame. A non-sharer answers NOT_SHARING.
 func (s *session) handleShareStop(msg protocol.ClientMessage) {
+	// 停止与「这条连接是否已被接管」在同一临界区里判断：旧连接在 Depose
+	// 之后迟到的 share_stop 不能停掉同一 user_id 新连接建立的共享。
+	// Stopping and "has this connection been displaced" are decided in one
+	// critical section: a late share_stop from the old connection after
+	// Depose must not end the share the same user_id's new connection started.
 	s.mu.Lock()
-	joined := s.joined
-	roomID, userID := s.roomID, s.userID
-	s.mu.Unlock()
-	if !joined {
+	if !s.joined || s.deposed {
+		s.mu.Unlock()
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
-
+	roomID, userID := s.roomID, s.userID
 	tr, transportID, token, err := s.srv.rooms.StopShare(roomID, userID)
+	s.mu.Unlock()
 	if err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 		return

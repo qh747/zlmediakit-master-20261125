@@ -266,3 +266,247 @@ func TestRollbackShareStartIsNarrowAndGenerationGuarded(t *testing.T) {
 		t.Errorf("second rollback = %+v, want nil", tr2)
 	}
 }
+
+// shareReadyRoom 建一个两人房并把共享槽交给 alice，返回该轮的代数供测试
+// 后续构造迟到的回滚或新共享。transports 一并为两人记上会议与共享凭据。
+// shareReadyRoom builds a two-member Room with the share slot held by alice,
+// returning that claim's generation so tests can arm a late rollback or a new
+// share. Meeting and share credentials are recorded for both members.
+func shareReadyRoom(t *testing.T) (reg *Registry, gen uint64) {
+	t.Helper()
+	reg = NewRegistry(3)
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reg.Join("room-a", "bob", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	reg.CommitTransport("room-a", "alice", "transport-1", "token-1")
+	reg.CommitTransport("room-a", "bob", "transport-2", "token-2")
+	var err error
+	gen, err = reg.ClaimShare("room-a", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.CommitShare("room-a", "alice", gen, "share-transport", "share-token"); !ok {
+		t.Fatal("CommitShare failed for alice")
+	}
+	return reg, gen
+}
+
+func TestLeaveSharerClearsShareSlotAndRestoresEmptyBindRow(t *testing.T) {
+	reg, gen := shareReadyRoom(t)
+
+	ev := reg.Leave("room-a", "alice")
+	if ev == nil {
+		t.Fatal("Leave returned nil")
+	}
+	if ev.TransportID != "transport-1" || ev.Token != "token-1" {
+		t.Errorf("leave meeting credentials = %q/%q, want transport-1/token-1", ev.TransportID, ev.Token)
+	}
+	if ev.ShareTransportID != "share-transport" || ev.ShareToken != "share-token" {
+		t.Errorf("leave share credentials = %q/%q, want share-transport/share-token", ev.ShareTransportID, ev.ShareToken)
+	}
+	if ev.Snapshot.ShareUserID != "" || ev.Snapshot.ShareResolved {
+		t.Errorf("leave snapshot share = %q/%v, want empty/false", ev.Snapshot.ShareUserID, ev.Snapshot.ShareResolved)
+	}
+	if user, resolved, ok := reg.ShareOwner("room-a"); !ok || user != "" || resolved {
+		t.Errorf("share owner after share leave = %q/%v/%v, want empty/false/true", user, resolved, ok)
+	}
+	// 旧代数的回滚与归属检查都失效，槽空出来可被剩下的人重新开始。
+	// The old generation's rollback and ownership check are stale, and the
+	// freed slot can be claimed by a remaining member.
+	if reg.ShareOwned("room-a", "alice", gen) {
+		t.Error("departed sharer still owns the share slot")
+	}
+	if tr := reg.RollbackShareStart("room-a", "alice", gen); tr != nil {
+		t.Errorf("departed sharer rollback = %+v, want nil", tr)
+	}
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("departed sharer's .share still allowed")
+	}
+	genBob, err := reg.ClaimShare("room-a", "bob")
+	if err != nil {
+		t.Fatalf("bob claim after sharer left: %v", err)
+	}
+	tr, ok := reg.CommitShare("room-a", "bob", genBob, "share-b", "token-b")
+	if !ok {
+		t.Fatal("CommitShare failed for bob")
+	}
+	if len(tr.Binds) != 1 || tr.Binds[0].UserID != "bob" {
+		t.Fatalf("binds after bob starts = %+v, want only bob", tr.Binds)
+	}
+	// bob 自己的共享行是空声明。
+	// bob's own share row is an empty declaration.
+	if row := tr.Binds[0].Seats[len(tr.Binds[0].Seats)-1]; row.RTPID != nil || row.Stream != nil {
+		t.Errorf("bob's own share row = %+v, want empty", row)
+	}
+
+	// 重复离开是空操作：不会第二次清槽或影响 bob 的新共享。
+	// A repeated leave is a no-op: it neither clears the slot again nor
+	// disturbs bob's new share.
+	if again := reg.Leave("room-a", "alice"); again != nil {
+		t.Errorf("second leave = %+v, want nil", again)
+	}
+	if user, _, _ := reg.ShareOwner("room-a"); user != "bob" {
+		t.Errorf("share owner after repeated leave = %q, want bob", user)
+	}
+}
+
+func TestLeaveNonSharerKeepsShareIntact(t *testing.T) {
+	reg, gen := shareReadyRoom(t)
+
+	ev := reg.Leave("room-a", "bob")
+	if ev == nil {
+		t.Fatal("Leave returned nil")
+	}
+	if ev.Snapshot.ShareUserID != "alice" || ev.Snapshot.ShareResolved {
+		t.Errorf("snapshot share after non-sharer left = %q/%v, want alice/false", ev.Snapshot.ShareUserID, ev.Snapshot.ShareResolved)
+	}
+	if user, _, ok := reg.ShareOwner("room-a"); !ok || user != "alice" {
+		t.Errorf("share owner after non-sharer left = %q/%v, want alice/true", user, ok)
+	}
+	if !reg.ShareOwned("room-a", "alice", gen) {
+		t.Error("alice lost share ownership when non-sharer left")
+	}
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict != "" {
+		t.Errorf("alice.share verdict = %q, want allowed", verdict)
+	}
+}
+
+func TestLeaveLastSharerDestroysRoomAndClearsShare(t *testing.T) {
+	reg := NewRegistry(2)
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	reg.CommitTransport("room-a", "alice", "transport-1", "token-1")
+	gen, err := reg.ClaimShare("room-a", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.CommitShare("room-a", "alice", gen, "share-transport", "share-token"); !ok {
+		t.Fatal("CommitShare failed")
+	}
+	ev := reg.Leave("room-a", "alice")
+	if ev == nil {
+		t.Fatal("Leave returned nil")
+	}
+	if !ev.RoomGone {
+		t.Error("last leave did not report RoomGone")
+	}
+	if ev.Snapshot.ShareUserID != "" || ev.Snapshot.ShareResolved {
+		t.Errorf("room-gone snapshot share = %q/%v, want empty/false", ev.Snapshot.ShareUserID, ev.Snapshot.ShareResolved)
+	}
+	if _, _, ok := reg.ShareOwner("room-a"); ok {
+		t.Error("Room survived last sharer's leave")
+	}
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("destroyed Room's .share still allowed")
+	}
+}
+
+func TestDeposeSharerClearsShareSlotAndFreesIt(t *testing.T) {
+	reg, gen := shareReadyRoom(t)
+
+	transportID, token, ok := reg.Depose("room-a", "alice")
+	if !ok {
+		t.Fatal("Depose returned false for a present Member")
+	}
+	if transportID != "transport-1" || token != "token-1" {
+		t.Errorf("deposed meeting credentials = %q/%q, want transport-1/token-1", transportID, token)
+	}
+	if user, resolved, ok := reg.ShareOwner("room-a"); !ok || user != "" || resolved {
+		t.Errorf("share owner after Depose = %q/%v/%v, want empty/false/true", user, resolved, ok)
+	}
+	if reg.ShareOwned("room-a", "alice", gen) {
+		t.Error("deposed sharer still owns the share slot")
+	}
+	if tr := reg.RollbackShareStart("room-a", "alice", gen); tr != nil {
+		t.Errorf("deposed stale rollback = %+v, want nil", tr)
+	}
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("deposed sharer's .share still allowed")
+	}
+	// 槽空出来，另一位 Member 可以开始新共享。
+	// The freed slot can be claimed by another Member.
+	if _, err := reg.ClaimShare("room-a", "bob"); err != nil {
+		t.Fatalf("bob claim after Depose: %v", err)
+	}
+}
+
+func TestDeposeWithShareReturnsAndClearsShareCredentials(t *testing.T) {
+	reg, _ := shareReadyRoom(t)
+
+	res, ok := reg.DeposeWithShare("room-a", "alice")
+	if !ok {
+		t.Fatal("DeposeWithShare returned false")
+	}
+	if res.TransportID != "transport-1" || res.Token != "token-1" {
+		t.Errorf("deposed meeting credentials = %q/%q, want transport-1/token-1", res.TransportID, res.Token)
+	}
+	if res.ShareTransportID != "share-transport" || res.ShareToken != "share-token" {
+		t.Errorf("deposed share credentials = %q/%q, want share-transport/share-token", res.ShareTransportID, res.ShareToken)
+	}
+	// 第二次 Depose 时 Member 仍在，但会议与共享凭据都已清空，不能再交出上一次的传输。
+	// On a second Depose the Member is still there, but both the meeting and
+	// share credentials are empty: the previous transports are not handed out twice.
+	again, ok := reg.DeposeWithShare("room-a", "alice")
+	if !ok {
+		t.Fatal("second DeposeWithShare returned false")
+	}
+	if again != (DeposeResult{}) {
+		t.Errorf("second DeposeWithShare = %+v, want all credentials cleared", again)
+	}
+	if user, resolved, ok := reg.ShareOwner("room-a"); !ok || user != "" || resolved {
+		t.Errorf("share owner after second Depose = %q/%v/%v, want empty/false/true", user, resolved, ok)
+	}
+}
+
+func TestDeposeNonSharerKeepsShareIntact(t *testing.T) {
+	reg, _ := shareReadyRoom(t)
+
+	transportID, token, ok := reg.Depose("room-a", "bob")
+	if !ok || transportID != "transport-2" || token != "token-2" {
+		t.Fatalf("Depose bob = %q/%q/%v, want transport-2/token-2/true", transportID, token, ok)
+	}
+	if user, _, _ := reg.ShareOwner("room-a"); user != "alice" {
+		t.Errorf("share owner after non-sharer Depose = %q, want alice", user)
+	}
+}
+
+func TestRollbackJoinRemovingSharerClearsShareAndRestoresEmptyRow(t *testing.T) {
+	reg, gen := shareReadyRoom(t)
+
+	// 回滚把共享者移出房间时，共享槽与快照一起清掉，碰过的 Member 整表恢复
+	// 为空共享行。这条路径与 Leave 共用同一份离开清理。
+	// When a rollback removes the sharer, the share slot and snapshot are
+	// cleared together and touched Members get an empty share row. This path
+	// shares the leave cleanup with Leave.
+	restores := reg.RollbackJoin("room-a", "alice", []string{"bob"})
+	if user, _, ok := reg.ShareOwner("room-a"); !ok || user != "" {
+		t.Errorf("share owner after rollback removed sharer = %q/%v, want empty/true", user, ok)
+	}
+	if reg.ShareOwned("room-a", "alice", gen) {
+		t.Error("rolled-back sharer still owns the share")
+	}
+	if len(restores) != 1 || restores[0].UserID != "bob" {
+		t.Fatalf("restores = %+v, want only bob", restores)
+	}
+	if row := restores[0].Seats[len(restores[0].Seats)-1]; row.SeatID != ShareSeatID || row.RTPID != nil || row.Stream != nil {
+		t.Errorf("bob restore share row = %+v, want empty share row", row)
+	}
+}
+
+func TestClearDropsSharedRoomState(t *testing.T) {
+	reg, _ := shareReadyRoom(t)
+	reg.Clear()
+	if _, _, ok := reg.ShareOwner("room-a"); ok {
+		t.Error("share state survived Clear")
+	}
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("cleared Room's .share still allowed")
+	}
+	if reg.ShareOwned("room-a", "alice", 1) {
+		t.Error("share ownership survived Clear")
+	}
+}

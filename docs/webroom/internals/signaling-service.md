@@ -63,14 +63,14 @@
 
 套接字读失败或对端关掉时不经过 `handleLeave`，直接 `leave`。Host 的浏览器被关掉时，进行中的录制由信令停掉，槽清空，Host 传给下一位。下一位看不到这路录制，也不能靠 `record_stop` 接管它。
 
-`Leave` 在两把锁里做。房间或 Member 已经不在就返回，重复离开不会把座位放两次。`removeMemberLocked` 把这个人移出 `members` 和 `joinOrder`。离开者是录制目标，或是正在录制的 Host 时，清掉录制槽。若他是 Host，Host 变成 `joinOrder` 的第一位。这个顺序是加入顺序，不是座位号。Takeover 不走这条离开，录制槽留在同一位 Host 身上。
+`Leave` 在两把锁里做。房间或 Member 已经不在就返回，重复离开不会把座位放两次。`removeMemberLocked` 把这个人移出 `members` 和 `joinOrder`。离开者是录制目标，或是正在录制的 Host 时，清掉录制槽。若他是 Host，Host 变成 `joinOrder` 的第一位。这个顺序是加入顺序，不是座位号。离开者若正占着共享槽，同一处清空共享槽、`share_resolved` 与该 Member 的共享凭据，共享代数递增，旧代数的回滚失效；`LeaveEvent` 把会议传输和共享传输两套凭据都带出来，`Snapshot` 的 `ShareUserID` 为空。`RollbackJoin` 移除 Member 走同一份清理；最后一位离开时 Room 连同共享状态一起销毁。Takeover 不走这条离开，录制槽留在同一位 Host 身上；Host 的录制离开拦截与停录/预览语义不变。
 
 锁放开之后，离开仍会尽力做完下面几步。某一步 HTTP 失败只打日志。
 
-1. 若他是录制目标，或他是正在录制的 Host，先 `stopRecord`。被录的人离开且 Host 还在时才准备预览。Host 自己离开时不准备预览。先停再删传输，避免源看起来已经没了。
-2. 有 transport id 就 `delete_webrtc`。
-3. 给每个还有传输的剩余 Member 再 bind，空出的座位是空的。
-4. 发 `seat_update`。若有预览且还有 Host，Host 那一帧多一个 `record_file`，其他人没有。
+1. 若他是录制目标，或他是正在录制的 Host，先 `stopRecord`。被录的人离开且 Host 还在时才准备预览。Host 自己离开时不准备预览。先停再删传输，避免源看起来已经没了；将来共享录制也按同一顺序在删两条传输之前停掉。
+2. 有会议 transport id 就 `delete_webrtc`；若 `LeaveEvent` 带着共享传输凭据，再为共享传输调用一次 `delete_webrtc`。两条删除都在任何重绑之前。
+3. 给每个还有传输的剩余 Member 再 bind：空出的座位与末尾 `share` 行都是空声明。
+4. 发 `seat_update`：`share_user_id` 省略、`share_resolved` 为 false，共享槽空闲可被其他人重新占用。若有预览且还有 Host，Host 那一帧多一个 `record_file`，其他人没有。
 
 ## takeover
 
@@ -78,9 +78,9 @@
 
 入会事务整段被一把按 `room_id + user_id` 的闸门挡住，全新入会与接管共用它。同一 user 的第二条连接因此在第一条的登记落地之前不会继续，`sessionFor` 必能找到它，接管方也就不会在「已入会、还没登记」的间隙里把凭据清空；两条接管并发时被串行化，`Depose` 不会对同一成员二次成立。闸门按引用计数，第一个持有者创建、归零即删，不随用户数增长。锁序是闸门 → 会话锁 → 注册表/房间注册表，媒体面 HTTP 调用仍在会话锁外。
 
-`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉 transport id、删除用的 token 和 `resolved`，并返回旧传输的凭据。旧连接还在时，`Depose` 与旧连接的字段切换在旧连接自己的锁的同一临界区里完成：`joined`、`negotiated` 清零，标上 `deposed`，摘掉注册，然后断开连接。旧连接自己的读循环并发跑到一半时，leave 见到 `deposed` 提前终止，不再放座位；在飞 offer 在 negotiate 返回后回滚——删掉刚建的传输、回一帧 error、不 `CommitTransport`。先于临界区完成的 leave 会让 `Depose` 找不到 Member，接管退回全新入会。
+`Depose` 留着 Member、Seat、Host、录制槽和加入顺序，清掉会议 transport id、删除用的 token 和 `resolved`，并返回旧会议传输的凭据。若被接管者正占着共享槽，它同时清掉共享槽、`share_resolved` 与该 Member 的共享传输凭据并递增共享代数，把旧共享传输的 id/token 一并交回调用方；`DeposeWithShare` 返回两套凭据，`Depose` 保留只取会议凭据的原签名。旧连接还在时，`Depose` 与旧连接的字段切换在旧连接自己的锁的同一临界区里完成：`joined`、`negotiated` 清零，标上 `deposed`，摘掉注册，然后断开连接。旧连接自己的读循环并发跑到一半时，leave 见到 `deposed` 提前终止，不再放座位；在飞 offer 在 negotiate 返回后回滚——删掉刚建的传输、回一帧 error、不 `CommitTransport`；迟到的 `share_stop` 在自己的 session 锁内复核 `joined`/`deposed` 后才调用 `StopShare`，迟到的 `share_start` 在 session 锁内占槽且提交时再复核 `deposed`，都碰不到新连接之后建立的共享。先于临界区完成的 leave 会让 `Depose` 找不到 Member，接管退回全新入会。
 
-旧传输的 `delete_webrtc` 失败只打日志，Takeover 继续。然后这条新连接带着原 Seat 的 Layout 走和普通入会一样的 `join_accept`。
+旧会议传输与旧共享传输的 `delete_webrtc` 都在新协商之前发出，失败只打日志，Takeover 继续。然后这条新连接带着原 Seat 的 Layout 走和普通入会一样的 `join_accept` 与 join/offer 绑定；`PlanJoin` 按已清空的共享槽计算整表，留下的每个 Member 重新绑定空 `share` 行，并在 bind 完成后收到不带 `share_user_id` 的 `seat_update`。新连接从空共享行开始，不会自动恢复旧捕获或开始共享；共享槽空闲后可被任何 Member 重新 `share_start`。新连接还没走到 offer 绑定之前，旧共享槽在 Room 里已经为空且共享传输已删。
 
 offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预算 2 秒。其他错误立即返回。预算用尽时删掉新传输（如果已经有），不释放座位，清掉这条连接的入会标记，回 `ZLM_ERROR`。Member 仍在房间里，只是传输凭据是空的。其他人要等 bind 成功后的那一次 `seat_update` 才知道这次换了连接。
 
@@ -92,7 +92,7 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 
 每条连接的读循环跑在 HTTP 的那个 goroutine 上。`seat_update` 的写出在另一条 `drainOutbox` 上。`session.writeMu` 保证套接字上同时只有一个写者。
 
-hook 处理本身不调用媒体面，应答也不等任何 WebSocket 对端。三条 hook 路由都套了来源闸门：回环（`127.0.0.1`、`::1`）直接放行。没配 hook secret 时，其他来源一律 403，状态不动；配了之后，非回环来源要带上同一个 `hook_secret`，不对或没带同样 403。正文限长 131072 字节，超限按无效正文处理。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表，然后遍历注册表里还入着会的会话：每条在自己的 goroutine 里先收到一帧 `SERVER_RESTARTED` 的 `error`（原因是「媒体面已重启，请重新入会」），随后连接被服务端关闭。关闭让读循环退出、走正常清理——`joined` 清零、注册条目摘除——不再有对着空房间表还 `joined` 为 true 的僵尸会话，客户端也不再困在 offer 得 `INVALID_ARGUMENT`、再 join 得 already joined 的双死路里。仍不发 `seat_update`：该收到它的会话都在被断开。
+hook 处理本身不调用媒体面，应答也不等任何 WebSocket 对端。三条 hook 路由都套了来源闸门：回环（`127.0.0.1`、`::1`）直接放行。没配 hook secret 时，其他来源一律 403，状态不动；配了之后，非回环来源要带上同一个 `hook_secret`，不对或没带同样 403。正文限长 131072 字节，超限按无效正文处理。`on_stream_changed` 在这次调用里翻转 `Resolved` 并广播。`on_server_started` 清空房间表（共享槽、共享就绪标志与共享凭据随 Room 一起消失，旧 `.share` 的发布准入随之关闭），然后遍历注册表里还入着会的会话：每条在自己的 goroutine 里先收到一帧 `SERVER_RESTARTED` 的 `error`（原因是「媒体面已重启，请重新入会」），随后连接被服务端关闭。关闭让读循环退出、走正常清理——`joined` 清零、注册条目摘除——不再有对着空房间表还 `joined` 为 true 的僵尸会话，客户端也不再困在 offer 得 `INVALID_ARGUMENT`、再 join 得 already joined 的双死路里。仍不发 `seat_update`：该收到它的会话都在被断开。
 
 ## 媒体面调用预算
 

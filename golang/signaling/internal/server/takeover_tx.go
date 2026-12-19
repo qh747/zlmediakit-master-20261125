@@ -77,13 +77,13 @@ const (
 // likewise never sees a destroy race a fresh negotiate for the same stream.
 func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 	prior := s.srv.sessionFor(msg.RoomID, msg.UserID)
-	var transportID, token string
+	var res room.DeposeResult
 	var ok bool
 	if prior == nil {
 		// 旧连接已经不在（它自己走完了清理）：要没收的只剩注册表里的传输凭据。
 		// No prior connection is around (it finished its own cleanup): the
 		// only thing left to take is the transport credentials in the registry.
-		transportID, token, ok = s.srv.rooms.Depose(msg.RoomID, msg.UserID)
+		res, ok = s.srv.rooms.DeposeWithShare(msg.RoomID, msg.UserID)
 	} else {
 		// Depose 与旧连接的字段切换在旧连接锁的同一临界区里完成：旧连接的
 		// leave / 在飞 offer 与这里互斥，插不进「凭据已没收、字段还没切换」
@@ -96,7 +96,7 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 		// Depose find no Member, turning the takeover into a fresh join; a
 		// leave or offer after it sees deposed and stops on its own.
 		prior.mu.Lock()
-		transportID, token, ok = s.srv.rooms.Depose(msg.RoomID, msg.UserID)
+		res, ok = s.srv.rooms.DeposeWithShare(msg.RoomID, msg.UserID)
 		if ok {
 			prior.joined = false
 			prior.negotiated = false
@@ -126,9 +126,21 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 		return
 	}
 
-	if transportID != "" {
-		if err := s.srv.media.DeleteTransport(transportID, token); err != nil {
+	// 会议传输与（若前任正在共享）共享传输都在新连接协商之前删掉；旧页面的
+	// 捕获轨随页面一起死掉，新页面不恢复旧共享。
+	// Both the meeting transport and, when the previous connection was
+	// sharing, the share transport are deleted before the new connection
+	// negotiates. The old page's capture tracks die with it, and the new page
+	// does not restore the previous share.
+	if res.TransportID != "" {
+		if err := s.srv.media.DeleteTransport(res.TransportID, res.Token); err != nil {
 			logger.Errorf("takeover %s/%s: delete_webrtc failed (continuing): %v",
+				msg.RoomID, msg.UserID, err)
+		}
+	}
+	if res.ShareTransportID != "" {
+		if err := s.srv.media.DeleteTransport(res.ShareTransportID, res.ShareToken); err != nil {
+			logger.Errorf("takeover %s/%s: share delete_webrtc failed (continuing): %v",
 				msg.RoomID, msg.UserID, err)
 		}
 	}

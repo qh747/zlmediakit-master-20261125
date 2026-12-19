@@ -79,7 +79,7 @@ The full `m=` inventory a Member receives at join and that never changes afterwa
 _Avoid_: offer 模板, Layout Slot, 视觉布局（屏幕上的排布叫「视图」；前端 `client.js` 里那个 `renderLayout()` 是旧名遗留）
 
 **Share**
-A presentation that at most one **Member** in a **Room** shows to everyone at a time: a screen, window, or tab they pick for the moment. It travels over an on-demand second transport beside the meeting transport and does not renegotiate the meeting connection. Any joined, negotiated Member can start one; a second start while the slot is occupied is refused. See ADR 0015.
+A presentation that at most one **Member** in a **Room** shows to everyone at a time: a screen, window, or tab they pick for the moment. It travels over an on-demand second transport beside the meeting transport and does not renegotiate the meeting connection. Any joined, negotiated Member can start one; a second start while the slot is occupied is refused. It ends when the sharer stops, leaves or disconnects, or is replaced by a **Takeover** of their `userId`; the slot then becomes free for another Member. See ADR 0015.
 _Avoid_: 投屏, 屏幕共享流
 
 **Share Slot**
@@ -123,7 +123,7 @@ A line of text one **Member** addresses to the other **Members** of the same **R
 _Avoid_: 消息
 
 **Takeover**
-A Member reconnecting with a `userId` that is still recorded in the Room: their previous transport is deleted, and they are re-joined into the same Seat rather than refused. Takeover is what makes a dropped connection recoverable without leaking a Seat.
+A Member reconnecting with a `userId` that is still recorded in the Room: their previous meeting transport and, when they were sharing, share transport are deleted, the share slot and Share are cleared, and they are re-joined into the same Seat rather than refused. The new page starts from an empty share row and does not resume the previous capture. Takeover is what makes a dropped connection recoverable without leaking a Seat.
 _Avoid_: 重连, DUPLICATE_USER
 
 **Signaling Service**
