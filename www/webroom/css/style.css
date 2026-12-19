@@ -853,7 +853,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   margin-top: 4px;
 }
 
-.share-panel-stop {
+.share-panel-stop,
+.share-panel-record {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -867,11 +868,37 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   transition: background 140ms cubic-bezier(.2, .8, .3, 1);
 }
 
-.share-panel-stop:hover { background: var(--btn-hover); }
+.share-panel-stop:hover,
+.share-panel-record:hover { background: var(--btn-hover); }
 .share-panel-stop .icon { color: var(--live); }
-.share-panel-stop:focus-visible {
+/* Host 的录制共享按钮：未录是红点，正在录这一个 Share 时文字换成停止录制，
+   与块里的录制中指示一起只出现在 Host 的页面上。 */
+/* The Host's record-share button: a red dot while idle, changing to stop-recording
+   while this Share is being recorded; together with the in-block recording
+   indicator it appears only on the Host's page. */
+.share-panel-record .icon { color: var(--live); }
+.share-panel-record.is-recording { border-color: var(--live); }
+.share-panel-record.is-recording .icon { color: var(--live); }
+.share-panel-stop:focus-visible,
+.share-panel-record:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+.share-panel-recording {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--live);
+}
+
+.share-panel-recording .recording-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--live);
 }
 
 /* 参会者列表。只读。

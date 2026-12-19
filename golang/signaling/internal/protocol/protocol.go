@@ -133,10 +133,13 @@ const (
 	// ErrCodeRecordingBusy rejects a second start while the Room already has
 	// one recording.
 	ErrCodeRecordingBusy = "RECORDING_BUSY"
-	// ErrCodeRecordingGate 拒绝目标 Seat 未解析、或最新状态自报里麦克风/摄像头
-	// 不是全部打开的开始录制。
+	// ErrCodeRecordingGate 拒绝目标 Seat 未解析、最新状态自报里麦克风/摄像头
+	// 不是全部打开的开始录制，或当前 Share 不存在、Share Source 还没就绪的录
+	// 共享请求。录共享不看共享者的麦克风与摄像头。
 	// ErrCodeRecordingGate rejects a start whose target Seat is unresolved or
-	// whose latest self-report does not have both mic and camera unmuted.
+	// whose latest self-report does not have both mic and camera unmuted, or a
+	// share recording request with no active Share or an unresolved Share
+	// Source. Recording a share does not check the sharer's mic or camera.
 	ErrCodeRecordingGate = "RECORDING_GATE"
 	// ErrCodeRecordingDisabled 拒绝被媒体面以「录制功能未开启」驳回的开始录制。
 	// 不悄悄当作成功。
@@ -218,6 +221,14 @@ type ClientMessage struct {
 	// and a Host restore names what it restores.
 	MuteAudio bool `json:"audio,omitempty"`
 	MuteVideo bool `json:"video,omitempty"`
+	// Share 只属于 record_start。为真时把房间唯一的录制槽指向当前 Share
+	// Source，忽略 user_id；目标不存在或 Share Source 未就绪回 RECORDING_GATE。
+	// Slot 已被占用时无论录哪种目标都回 RECORDING_BUSY。
+	// Share belongs only to record_start. True points the Room's one recording
+	// slot at the active Share Source and ignores user_id; a missing Share or
+	// unresolved Share Source answers RECORDING_GATE. A busy slot answers
+	// RECORDING_BUSY regardless of which kind of target is requested.
+	Share bool `json:"share,omitempty"`
 }
 
 // Header 为所有出站消息共用，回带 transaction_id。

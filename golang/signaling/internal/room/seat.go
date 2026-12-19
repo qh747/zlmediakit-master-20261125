@@ -54,12 +54,18 @@ type LeaveEvent struct {
 	// 离开的是 Room 里最后一人。
 	// the departing Member was the Room's last.
 	RoomGone bool
-	// StopRecordUserID 是这次离开要停掉的那条上行。离开者是被录的人，或离开者
-	// 是正在录制的 Host 时都要停。为空表示这次离开不停止录制。
-	// StopRecordUserID is the uplink this departure must stop. That happens
-	// when the leaver is the recorded Member, or when the leaver is the Host
-	// of an active recording. Empty means this departure does not stop one.
+	// StopRecordUserID 是这次离开要停掉的那路录制目标。离开者是被录的人，或
+	// 离开者是正在录制的 Host 时都要停。为空表示这次离开不停止录制。
+	// StopRecordUserID is the recording target this departure must stop. That
+	// happens when the leaver is the recorded target, or when the leaver is
+	// the Host of an active recording. Empty means this departure does not
+	// stop one.
 	StopRecordUserID string
+	// StopRecordShare 表示 StopRecordUserID 那条录制指向 Share Source，流名是
+	// <StopRecordUserID>.share；否则是目标的 Uplink。
+	// StopRecordShare marks StopRecordUserID as recording the Share Source
+	// (stream <StopRecordUserID>.share); otherwise it is the target's Uplink.
+	StopRecordShare bool
 	// DeliverRecordPreview 为真时，把停录后的预览交给还在的 Host。Host 自己
 	// 离开时为假：录制结束，文件不交给下一位。
 	// DeliverRecordPreview is set when the preview after the stop goes to the

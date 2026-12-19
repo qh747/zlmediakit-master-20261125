@@ -82,6 +82,14 @@ type session struct {
 	// rolls back its freshly negotiated transport instead of committing the
 	// credentials.
 	deposed bool
+	// pendingRecordNote 是 Takeover 结束这路 Share 时生成的预览，等新连接走完
+	// offer 绑定、推自己的 setup 表时交给仍在的 Host（被接管者就是 Host 时
+	// 就是这条新连接）。
+	// pendingRecordNote is the preview generated when a Takeover ends a Share
+	// recording; it is handed to the Host still present when the new connection
+	// finishes its offer bind and publishes its setup table (the new connection
+	// itself when the deposed Member was the Host).
+	pendingRecordNote *recordFileNote
 }
 
 // joinedNow 报告这条连接当前是否持有 Membership，读取走锁。

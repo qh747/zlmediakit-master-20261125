@@ -58,48 +58,56 @@ func (s *session) handleRecordStart(msg protocol.ClientMessage) {
 		return
 	}
 
-	if _, err := s.srv.rooms.BeginRecording(s.roomID, s.userID, msg.UserID); err != nil {
+	snap, err := s.srv.rooms.BeginRecording(s.roomID, s.userID, msg.UserID, msg.Share)
+	if err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 		return
 	}
+	target, share := snap.RecordingUserID, snap.RecordingShare
+	stream := recordingStream(target, share)
 
-	if err := s.srv.media.StartRecord(s.roomID, msg.UserID); err != nil {
+	if err := s.srv.media.StartRecord(s.roomID, stream); err != nil {
 		// 槽位在调用之前已预留。这里把它放掉，一次拒绝不能让 Host 既不能
 		// 离开也不能重新起录。
 		// The slot was reserved before the call. Drop it so a refusal does
 		// not leave the Host unable to leave or start again.
-		s.srv.rooms.EndRecording(s.roomID, msg.UserID)
+		s.srv.rooms.EndRecording(s.roomID, target, share)
 		var me *media.Error
 		if errors.As(err, &me) && me.RecordingDisabled {
-			logger.Infof("record start %s/%s target %s: recording disabled", s.roomID, s.userID, msg.UserID)
+			logger.Infof("record start %s/%s target %s: recording disabled", s.roomID, s.userID, stream)
 			s.sendError(msg.TransactionID, protocol.ErrCodeRecordingDisabled, "media plane recording is disabled")
 			return
 		}
 		reason := media.RedactQuerySecrets(err.Error())
-		logger.Errorf("record start %s/%s target %s: %s", s.roomID, s.userID, msg.UserID, reason)
+		logger.Errorf("record start %s/%s target %s: %s", s.roomID, s.userID, stream, reason)
 		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, reason)
 		return
 	}
 	// 起录调用在两把房间锁之外飞行，期间目标可能已经离开：离开会清掉槽
 	// 位、甚至带走整个 Room，而媒体面那边录制却真的开了起来。落地后锁内
-	// 复核槽位，失配就把刚开的录立即停掉、回错误，不广播一场房间里查无
-	// 此人的录制；停录失败也照回错误——房间与媒体面不能再各说各话。
+	// 复核槽位与目标种类，失配就把刚开的录立即停掉、回错误，不广播一场房
+	// 间里查无此人的录制；停录失败也照回错误——房间与媒体面不能再各说各话。
 	// The start call flew outside both room locks, and the target may have
 	// left while it was in flight: the leave clears the slot or even takes the
 	// whole Room while the media plane has genuinely begun recording. Re-check
-	// the slot under the locks once the call lands; on a mismatch, stop the
-	// recording just started and answer an error instead of broadcasting a
-	// recording the Room no longer declares. A failed stop still answers the
-	// error — the Room and the media plane must not be left disagreeing.
-	if !s.srv.rooms.RecordingStillTarget(s.roomID, msg.UserID) {
-		if err := s.srv.media.StopRecord(s.roomID, msg.UserID); err != nil {
-			logger.Errorf("record start %s/%s target %s: revert stop failed: %s", s.roomID, s.userID, msg.UserID, media.RedactQuerySecrets(err.Error()))
+	// the slot and target kind under the locks once the call lands; on a
+	// mismatch, stop the recording just started and answer an error instead of
+	// broadcasting a recording the Room no longer declares. A failed stop still
+	// answers the error — the Room and the media plane must not be left
+	// disagreeing.
+	if !s.srv.rooms.RecordingStillTarget(s.roomID, target, share) {
+		if err := s.srv.media.StopRecord(s.roomID, stream); err != nil {
+			logger.Errorf("record start %s/%s target %s: revert stop failed: %s", s.roomID, s.userID, stream, media.RedactQuerySecrets(err.Error()))
 		}
-		logger.Infof("record start %s/%s target %s: target left during start, recording stopped", s.roomID, s.userID, msg.UserID)
-		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, "the recording target left while the recording was starting")
+		reason := "the recording target left while the recording was starting"
+		if share {
+			reason = "the share ended while the recording was starting"
+		}
+		logger.Infof("record start %s/%s target %s: target changed during start, recording stopped", s.roomID, s.userID, stream)
+		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, reason)
 		return
 	}
-	logger.Infof("record start %s/%s target %s", s.roomID, s.userID, msg.UserID)
+	logger.Infof("record start %s/%s target %s", s.roomID, s.userID, stream)
 	// 媒体面调用之后再读一次状态。BeginRecording 给的快照可能漏掉
 	// startRecord 飞行期间恰好入会的人。
 	// Re-read after the media call. The snapshot from BeginRecording can miss
@@ -113,7 +121,7 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 		return
 	}
 
-	target, err := s.srv.rooms.RecordingTarget(s.roomID, s.userID)
+	target, share, err := s.srv.rooms.RecordingTarget(s.roomID, s.userID)
 	if err != nil {
 		s.sendRoomError(msg.TransactionID, err)
 		return
@@ -124,16 +132,29 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 		return
 	}
 
-	if err := s.srv.media.StopRecord(s.roomID, target); err != nil {
+	stream := recordingStream(target, share)
+	if err := s.srv.media.StopRecord(s.roomID, stream); err != nil {
 		reason := media.RedactQuerySecrets(err.Error())
-		logger.Errorf("record stop %s/%s target %s: %s", s.roomID, s.userID, target, reason)
+		logger.Errorf("record stop %s/%s target %s: %s", s.roomID, s.userID, stream, reason)
 		s.sendError(msg.TransactionID, protocol.ErrCodeZLMError, reason)
 		return
 	}
 
-	s.srv.rooms.EndRecording(s.roomID, target)
-	logger.Infof("record stop %s/%s target %s", s.roomID, s.userID, target)
-	s.publishStoppedRecording(target)
+	s.srv.rooms.EndRecording(s.roomID, target, share)
+	logger.Infof("record stop %s/%s target %s", s.roomID, s.userID, stream)
+	s.publishStoppedRecording(target, share)
+}
+
+// recordingStream 把录制目标与种类换成媒体面流名：Share Source 是
+// <target>.share，Member 的 Uplink 就是 target。
+// recordingStream turns a recording target and kind into the media-plane
+// stream name: a Share Source is <target>.share and a Member's Uplink is the
+// target itself.
+func recordingStream(target string, share bool) string {
+	if share {
+		return room.ShareStream(target)
+	}
+	return target
 }
 
 // publishStoppedRecording 告诉房间槽位空出来了，并只告诉 Host 到哪里预览文
@@ -141,8 +162,8 @@ func (s *session) handleRecordStop(msg protocol.ClientMessage) {
 // publishStoppedRecording tells the room the slot is free, and tells only the
 // Host where to preview the file. The preview path is an opaque /record token.
 // The media-plane path and secret stay on this process.
-func (s *session) publishStoppedRecording(target string) {
-	note := s.srv.previewNote(s.roomID, target)
+func (s *session) publishStoppedRecording(target string, share bool) {
+	note := s.srv.previewNote(s.roomID, target, share)
 	snap := s.srv.rooms.RoomState(s.roomID)
 	if snap == nil {
 		return
@@ -159,14 +180,39 @@ func (s *session) publishStoppedRecording(target string) {
 	}
 }
 
-// previewNote 列出刚停录的那条上行流（Uplink），并给 Host 留一个同源的
-// token。列表失败不影响录制已停止的事实。
-// previewNote lists the uplink that just stopped and keeps a same-origin
-// token for the Host. A list failure still leaves the recording stopped.
-func (s *server) previewNote(roomID, target string) *recordFileNote {
-	files, err := s.media.ListMP4(roomID, target)
+// stopEndedRecording 停掉随一次共享结束清掉的录制槽，并在该预览交给仍在的
+// Host 时返回文件条目。停录要在删除共享传输之前调用，媒体面才能按源找到这
+// 条流；列表与签名失败只记日志，录制停止本身不变。
+// stopEndedRecording stops the recording slot cleared alongside a Share ending
+// and returns the file note when the Host still present gets the preview. The
+// stop must run before deleting the share transport so the media plane can
+// still find the source; a list or token failure only logs, the recording
+// still stops.
+func (s *server) stopEndedRecording(roomID string, stopped *room.StoppedRecording) *recordFileNote {
+	if stopped == nil || stopped.UserID == "" {
+		return nil
+	}
+	stream := recordingStream(stopped.UserID, stopped.Share)
+	if err := s.media.StopRecord(roomID, stream); err != nil {
+		logger.Errorf("share end stop record %s target %s: %s", roomID, stream, media.RedactQuerySecrets(err.Error()))
+	}
+	if !stopped.DeliverPreview {
+		return nil
+	}
+	return s.previewNote(roomID, stopped.UserID, stopped.Share)
+}
+
+// previewNote 列出刚停录的那条目标流（Uplink 用 user_id，Share 用
+// <user_id>.share），并给 Host 留一个同源的 token。列表失败不影响录制已停止
+// 的事实。
+// previewNote lists the stream that just stopped (the Uplink user_id or the
+// Share Source <user_id>.share) and keeps a same-origin token for the Host. A
+// list failure still leaves the recording stopped.
+func (s *server) previewNote(roomID, target string, share bool) *recordFileNote {
+	stream := recordingStream(target, share)
+	files, err := s.media.ListMP4(roomID, stream)
 	if err != nil {
-		logger.Errorf("record list %s target %s: %s", roomID, target, media.RedactQuerySecrets(err.Error()))
+		logger.Errorf("record list %s target %s: %s", roomID, stream, media.RedactQuerySecrets(err.Error()))
 		return nil
 	}
 	if len(files) == 0 {
@@ -176,7 +222,7 @@ func (s *server) previewNote(roomID, target string) *recordFileNote {
 	file := files[len(files)-1]
 	token, err := newRecordToken()
 	if err != nil {
-		logger.Errorf("record token %s target %s: %s", roomID, target, media.RedactQuerySecrets(err.Error()))
+		logger.Errorf("record token %s target %s: %s", roomID, stream, media.RedactQuerySecrets(err.Error()))
 		return nil
 	}
 	s.keepRecord(token, roomID, file.Path)

@@ -582,6 +582,118 @@ func TestClearDropsSharedRoomState(t *testing.T) {
 	}
 }
 
+// shareRecordingRoom 建一个两人房，alice 是 Host，bob 正在共享且 Source 已就绪，
+// alice 正录着这路 Share。返回该次共享占槽的代数。
+// shareRecordingRoom builds a two-member Room where alice is Host, bob is
+// sharing with the Share Source resolved, and alice records that Share.
+// Returns the generation of that share claim.
+func shareRecordingRoom(t *testing.T) (*Registry, uint64) {
+	t.Helper()
+	reg := NewRegistry(3)
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reg.Join("room-a", "bob", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	reg.CommitTransport("room-a", "alice", "transport-1", "token-1")
+	reg.CommitTransport("room-a", "bob", "transport-2", "token-2")
+	gen, err := reg.ClaimShare("room-a", "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.CommitShare("room-a", "bob", gen, "share-bob", "tok-bob"); !ok {
+		t.Fatal("CommitShare failed for bob")
+	}
+	if snap := reg.SetResolution("room-a", "bob.share", true); snap == nil || !snap.ShareResolved {
+		t.Fatalf("share resolution snapshot = %+v, want resolved", snap)
+	}
+	snap, err := reg.BeginRecording("room-a", "alice", "", true)
+	if err != nil {
+		t.Fatalf("BeginRecording share: %v", err)
+	}
+	if snap.RecordingUserID != "bob" || !snap.RecordingShare {
+		t.Fatalf("share recording snapshot = %+v, want bob share recording", snap)
+	}
+	return reg, gen
+}
+
+func assertStoppedShareRecording(t *testing.T, stopped *StoppedRecording) {
+	t.Helper()
+	if stopped == nil {
+		t.Fatal("StoppedRecording = nil, want the share recording reported")
+	}
+	if stopped.UserID != "bob" || !stopped.Share || !stopped.DeliverPreview {
+		t.Fatalf("StoppedRecording = %+v, want bob/share/deliverPreview", stopped)
+	}
+}
+
+func TestRollbackShareStartStopsShareRecording(t *testing.T) {
+	reg, gen := shareRecordingRoom(t)
+	tr := reg.RollbackShareStart("room-a", "bob", gen)
+	if tr == nil {
+		t.Fatal("RollbackShareStart returned nil for the current claim")
+	}
+	assertStoppedShareRecording(t, tr.StoppedRecording)
+	if tr.Snapshot.ShareUserID != "" || tr.Snapshot.ShareResolved {
+		t.Errorf("rollback snapshot share = %q/%v, want cleared", tr.Snapshot.ShareUserID, tr.Snapshot.ShareResolved)
+	}
+	if tr.Snapshot.RecordingUserID != "" || tr.Snapshot.RecordingShare {
+		t.Errorf("rollback snapshot recording = %q/%v, want cleared", tr.Snapshot.RecordingUserID, tr.Snapshot.RecordingShare)
+	}
+	if reg.RecordingStillTarget("room-a", "bob", true) {
+		t.Error("recording slot still names the rolled-back share")
+	}
+}
+
+func TestReleaseShareClaimStopsShareRecording(t *testing.T) {
+	reg, gen := shareRecordingRoom(t)
+	tr := reg.ReleaseShareClaim("room-a", "bob", gen)
+	if tr == nil {
+		t.Fatal("ReleaseShareClaim returned nil for the current claim")
+	}
+	assertStoppedShareRecording(t, tr.StoppedRecording)
+	if tr.Snapshot.ShareUserID != "" || tr.Snapshot.ShareResolved {
+		t.Errorf("release snapshot share = %q/%v, want cleared", tr.Snapshot.ShareUserID, tr.Snapshot.ShareResolved)
+	}
+	if tr.Snapshot.RecordingUserID != "" || tr.Snapshot.RecordingShare {
+		t.Errorf("release snapshot recording = %q/%v, want cleared", tr.Snapshot.RecordingUserID, tr.Snapshot.RecordingShare)
+	}
+}
+
+func TestStopShareAndDeposeStopShareRecording(t *testing.T) {
+	t.Run("stop share", func(t *testing.T) {
+		reg, _ := shareRecordingRoom(t)
+		tr, transportID, token, err := reg.StopShare("room-a", "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if transportID != "share-bob" || token != "tok-bob" {
+			t.Errorf("stop shared transport = %q/%q, want share-bob/tok-bob", transportID, token)
+		}
+		assertStoppedShareRecording(t, tr.StoppedRecording)
+		if tr.Snapshot.RecordingUserID != "" || tr.Snapshot.RecordingShare {
+			t.Errorf("stop snapshot recording = %q/%v, want cleared", tr.Snapshot.RecordingUserID, tr.Snapshot.RecordingShare)
+		}
+	})
+
+	t.Run("depose sharer", func(t *testing.T) {
+		reg, _ := shareRecordingRoom(t)
+		res, ok := reg.DeposeWithShare("room-a", "bob")
+		if !ok {
+			t.Fatal("DeposeWithShare returned false for bob")
+		}
+		assertStoppedShareRecording(t, res.StoppedRecording)
+		snap := reg.RoomState("room-a")
+		if snap == nil || snap.ShareUserID != "" || snap.ShareResolved || snap.RecordingUserID != "" || snap.RecordingShare {
+			t.Fatalf("snapshot after sharer depose = %+v, want share and recording cleared", snap)
+		}
+		if snap.HostUserID != "alice" {
+			t.Errorf("host after sharer depose = %q, want alice", snap.HostUserID)
+		}
+	})
+}
+
 func TestRollbackShareStartStateReportsPriorResolved(t *testing.T) {
 	reg := NewRegistry(2)
 	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {

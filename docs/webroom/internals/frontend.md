@@ -38,7 +38,7 @@
 
 收到 `join_accept` 之后套接字断开（含还在等设备授权、offer 还没完成）都回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会自动重连。`join_accept` 之前的断开仍是连接错误或超时，不进这条退会。`www/webroom/js/client.js:4593`
 
-`error` 帧按处境分处。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）的普通主连接错误都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，状态行是 `rejectText` 按错误码给出的固定中文，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒、共享被拒），toast 是同一句固定中文，不退会。共享事务的 error 帧用 `transaction_id` 区分：当前未确认的 `share_start` 事务失败时只清理这一次本地共享事务尝试并 toast，`share_stop` 事务失败只清停止等待并 toast；带 `share-start-` / `share-stop-` 前缀或不带当前尝试、以及协商完成前任何带 `transaction_id` 的共享错误（会议主 offer 本身不带 `transaction_id`）都只 toast，不拆掉正在进行的共享、不按入会失败退会，即使 `joined` 或 `negotiated` 还不是 true 也留在会议屏。`SHARE_BUSY` 只有未确认的本地尝试才会撤回；已确认的共享保持本地画面与按钮状态。共享相关错误文案（`SHARE_BUSY`「已经有人在共享」、`NOT_SHARING`「对方没有在共享」、`INVALID_ARGUMENT`「共享请求无效，请重试」、`BAD_LAYOUT`/`BAD_DIRECTION`「共享连接参数不正确」、`ZLM_ERROR`）都使用会议里的话，不落到默认「入会失败：」前缀。帧里的 `reason` 只进浏览器控制台，并且 `secret`、`hook_secret` 的查询值已换成 `redacted`。`www/webroom/js/client.js:5589`
+`error` 帧按处境分处。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）的普通主连接错误都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，状态行是 `rejectText` 按错误码给出的固定中文，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒、共享被拒），toast 是同一句固定中文，不退会。共享事务的 error 帧用 `transaction_id` 区分：当前未确认的 `share_start` 事务失败时只清理这一次本地共享事务尝试并 toast，`share_stop` 事务失败只清停止等待并 toast；带 `share-start-` / `share-stop-` 前缀或不带当前尝试、以及协商完成前任何带 `transaction_id` 的共享错误（会议主 offer 本身不带 `transaction_id`）都只 toast，不拆掉正在进行的共享、不按入会失败退会，即使 `joined` 或 `negotiated` 还不是 true 也留在会议屏。`SHARE_BUSY` 只有未确认的本地尝试才会撤回；已确认的共享保持本地画面与按钮状态。录共享的 `record_start` 带 `share-record-<n>`，它的 `RECORDING_GATE` 用共享专用文案，其余录制拒绝仍按错误码显示。共享相关错误文案（`SHARE_BUSY`「已经有人在共享」、`NOT_SHARING`「对方没有在共享」、`INVALID_ARGUMENT`「共享请求无效，请重试」、`BAD_LAYOUT`/`BAD_DIRECTION`「共享连接参数不正确」、`ZLM_ERROR`）都使用会议里的话，不落到默认「入会失败：」前缀。帧里的 `reason` 只进浏览器控制台，并且 `secret`、`hook_secret` 的查询值已换成 `redacted`。`www/webroom/js/client.js:5589`
 
 `join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`、`SHARE_BUSY`、`NOT_SHARING`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webroom/js/client.js:5747`
 
@@ -67,7 +67,7 @@
 `seat_update` 是除你以外的整房快照，不是增量。处理时做这些事。
 
 - `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
-- `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。非 Host 的帧没有这个字段。
+- `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。录 Share 时它仍是共享者的 `user_id`。`recording_share` 也只在 Host 帧为 true 时出现，表示录制槽指向当前 Share Source；非 Host 的帧这两个字段与 `record_file` 都没有。
 - `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Member Pin，把大窗交给 Share（`session.pinned = 'share'`，不指向任何 Member）；同一个共享者后续快照不改当前 Pin；共享结束（`share_user_id` 变空，包括共享者离开或 Takeover）清掉 Pin、移除共享画面节点与隐藏 audio、清掉徽标，并摘除缓存里的共享远端流。`pinnedOnShareChange` 算这几种转移。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
@@ -105,7 +105,7 @@ Host 停别人共享的入口是远端摄像头 Tile 悬停轨上、禁麦按钮
 
 观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点、隐藏 audio 与徽标，并让视图回到网格或两人小窗。共享者离开时同一条快照也清掉其座位；若随后有新的共享者开始共享，仍能正常显示。共享画面与共享声音的远端流在共享结束或换人时一并从 `session.remoteStreams` 摘除，下一位共享者源就绪而新画面尚未到达时只显示「正在接入共享…」，不会把上一位的旧画面或旧声音挂回来。`stopShare` 在本地结束时也先清掉 `pinned`。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
 
-参会者面板 `#pane-people` 里、`#people-list` 上方有 `#share-panel`「屏幕共享」块，只在有 Share 时显示；没有 Share 时 `hidden` 且文字清空，名单保持原样。块内写着共享者：自己的共享显示「你的屏幕」，别人的显示「<共享者 user_id>的屏幕」；状态在 `share_resolved` 为 false 时是「正在接入共享…」，为 true 时是「正在共享」。只有共享者本人看到 `#share-panel-stop`「停止共享」，它与底栏按钮走同一条 `stopShare` 路径，共享者自己的停止入口只有块里和底栏这两处；不是共享者或没有共享时不显示停止按钮。块内 `#share-panel-actions` 是留给后续 Host 录制控件的容器。没有共享时整块隐藏而不删掉标题结构，因此不会影响名单上方间距。切到「聊天」页签时 `#pane-people` 整块隐藏，这块也随名单一起藏起来，切回参会者恢复。窄于 900px 时侧栏收成抽屉，块随抽屉一起移出视野；抽屉合上时共享者仍用底栏按钮停止自己的共享，块外不增加第三套入口。舞台大窗仍只有左下角一行低对比标签，没有覆盖控件；「共享中」徽标仍在 Tile 与名单行。
+参会者面板 `#pane-people` 里、`#people-list` 上方有 `#share-panel`「屏幕共享」块，只在有 Share 时显示；没有 Share 时 `hidden` 且文字清空，名单保持原样。块内写着共享者：自己的共享显示「你的屏幕」，别人的显示「<共享者 user_id>的屏幕」；状态在 `share_resolved` 为 false 时是「正在接入共享…」，为 true 时是「正在共享」。只有共享者本人看到 `#share-panel-stop`「停止共享」，它与底栏按钮走同一条 `stopShare` 路径，共享者自己的停止入口只有块里和底栏这两处；不是共享者或没有共享时不显示停止按钮。块内 `#share-panel-actions` 同时放 Host 的录制控件：只有 Host 看到 `#share-panel-record`，未录这路 Share 时写「录制共享」，录着时写「停止录制」并带录制红点；录着 Share 时块里动态出现 `.share-panel-recording`（`.recording-dot` 加「录制中」）。非 Host 页面的录制按钮内容、`aria-label`、`title` 都清空且 `hidden`，DOM 里没有录制中指示或「录制中」字样，因此看不出是否正在录。没有共享时整块隐藏而不删掉标题结构，因此不会影响名单上方间距。切到「聊天」页签时 `#pane-people` 整块隐藏，这块也随名单一起藏起来，切回参会者恢复。窄于 900px 时侧栏收成抽屉，块随抽屉一起移出视野；抽屉合上时共享者仍用底栏按钮停止自己的共享，块外不增加第三套入口。舞台大窗仍只有左下角一行低对比标签，没有覆盖控件；「共享中」徽标仍在 Tile 与名单行。
 
 ## 视图是本地 Pin
 
@@ -185,22 +185,24 @@ Enter 发送，Shift+Enter 换行。`isComposing` 为真时 Enter 不发送。
 
 同一条通道上的 `kind: state` 不是聊天。`frameKind` 只返回 `chat`、`state` 或空。
 
-## Host 录一路上行
+## Host 录一路上行或 Share
 
-只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id`。已经有一路录制时，其他录制按钮禁用，点击不会改目标。非 Host 的轨保持 `hidden`。`www/webroom/js/client.js:2960`
+只有 Host 能发 `record_start` 和 `record_stop`。目标是某个 `user_id` 的 Uplink，或通过侧栏共享块里的「录制共享」把目标换成当前 Share Source。已经有一路录制时，其他录制按钮禁用，点击不会改目标；在已有 Uplink 录制时点 `#share-panel-record` 仍发 `record_start {share:true, transaction_id}`，服务端回 `RECORDING_BUSY`，toast「房间里已有一路录制」，原 Uplink 录制状态、窗格红点和 `tile-recording` 不变。非 Host 的轨保持 `hidden`。`www/webroom/js/client.js:2960`
 
-录制进行中，只有 Host 的页面在被录成员的窗格左上角显示红点和「录制中」。被录的人和其他成员的页面不画这枚标识。顶栏「文字」关掉后，Host 的页面只留红点。录制按钮的悬停是「录制」。Host 在录制中点转让：按钮变灰但仍可点，提示「结束录制后才允许转主持」，不发 `transfer_host`。停录后按钮恢复。会中提示永远只有最新一条，浮在窗格正上方，不压缩画面。
+`#share-panel-record` 的点击分两种：`session.recordingShare` 为真时发 `record_stop {user_id: recordingUserID}`（带共享者 `user_id`，服务端按槽里的 `recordingShare` 选 `<共享者>.share`）；否则发带 `share: true` 的 `record_start` 和递增的 `share-record-<n>` `transaction_id`。`share_resolved` 为 false 时按钮仍可点但不会开始：服务端的 `RECORDING_GATE` 错误帧按 `transaction_id` 对应回本次录共享，toast 写「共享尚未就绪，请稍后再试」；Uplink 的 `RECORDING_GATE` 仍是「对方尚未就绪」。共享确认未就绪或录制槽是别人的目标时按钮文本恢复「录制共享」。Host 自己正在共享时同一块显示「你的屏幕」，也可以录自己的 Share。
+
+录制进行中，录 Uplink 时只有 Host 的页面在被录成员的窗格左上角显示红点和「录制中」；录 Share 时那枚标记在侧栏共享块的「录制中」里，不贴到共享者摄像头 Tile 上，所有 `.tile-record` 禁用且不显示成「停止录制」，转让按钮变灰但仍可点，离开按钮 toast「正在录制，请先停止再离开」并阻止发送 `leave`。被录的人和其他成员的页面不画任何录制标识，也不含 `recording_share`/`record_file`。顶栏「文字」关掉后，Host 的页面只留红点。录制按钮的悬停是「录制」。Host 在录制中点转让：按钮变灰但仍可点，提示「结束录制后才允许转主持」，不发 `transfer_host`。停录后按钮恢复。会中提示永远只有最新一条，浮在窗格正上方，不压缩画面。
 
 自己的窗格左下角：麦关是黄胶囊「已静音」，摄像头关是同一格式的「摄像头关」，两个都关时并排，静音在前。别人的窗格不画这两枚。「文字」关掉后只留划掉的麦克风和划掉的摄像头。
 
-停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」。这个文件是该 Member 的上行，不是混好的会议室画面。界面只写归属者，这句话留在文档里。`www/webroom/js/client.js:3032`
+停止之后，`seat_update.record_file` 进入 `showRecordTray`。托盘只在你是 Host、且 `recordingUserID` 已经空了的时候打开。文案是「{user_id} 的录像」；录 Share 时 `user_id` 是共享者。这个文件是该 Member 的上行或这一路 Share Source，不是混好的会议室画面。界面只写归属者，这句话留在文档里。共享结束或回滚连带停录时，服务端下发的那一帧直接带 `record_file`，Host 的 `recordingUserID`/`recordingShare` 清空，托盘出现下载链接；非 Host 的帧不带文件。`www/webroom/js/client.js:3032`
 
 `safeRecordURL` 只接受以 `/record/` 开头的字符串。含有 `?`、`#`、`\`、`..`、`secret`、`file_path` 或 `downloadRoot` 的地址被丢掉，视频和下载链接都不会装上。下载文件名优先用 `file.name`。名字里有斜杠或 `secret` 时，下载名用 `uplink.mp4`。`www/webroom/js/client.js:3017`
 
 Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开」，并且不发 `leave`。`pagehide` 同样不发 `leave`。套接字断开后信令停止这路录制，不交给下一位 Host，也不把预览交给下一位。服务器若回 `LEAVE_BLOCKED`，文案相同。
 
-相关拒绝文案也在 `rejectText` 里。`NOT_HOST` 且原因含 `record` 时是「只有 Host 可以录制」。`RECORDING_BUSY` 是「房间里已有一路录制」。`RECORDING_GATE` 是「对方尚未就绪」。`RECORDING_DISABLED` 是「录制功能未开启」。`ZLM_ERROR` 是「视频服务出错，请稍后重试」。`SERVER_RESTARTED` 是「视频服务已重启，请重新入会」。`BAD_LAYOUT` 与 `BAD_DIRECTION` 是「连接参数不正确」。
+相关拒绝文案也在 `rejectText` 里。`NOT_HOST` 且原因含 `record` 时是「只有 Host 可以录制」。`RECORDING_BUSY` 是「房间里已有一路录制」。`RECORDING_GATE` 在 Uplink 是「对方尚未就绪」，带 `share-record-<n>` `transaction_id` 的录共享失败则 toast「共享尚未就绪，请稍后再试」。`RECORDING_DISABLED` 是「录制功能未开启」。`ZLM_ERROR` 是「视频服务出错，请稍后重试」。`SERVER_RESTARTED` 是「视频服务已重启，请重新入会」。`BAD_LAYOUT` 与 `BAD_DIRECTION` 是「连接参数不正确」。
 
 ## 页面边界
 
-底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板名单上方有只在 Share 期间出现的「屏幕共享」块，切到聊天时随面板隐藏，共享者可以在块里或底栏停止自己的共享。Host 可以在共享者的摄像头 Tile 悬停条上停止别人的共享。Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
+底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板名单上方有只在 Share 期间出现的「屏幕共享」块，切到聊天时随面板隐藏，共享者可以在块里或底栏停止自己的共享。Host 可以在共享者的摄像头 Tile 悬停条上停止别人的共享，并在共享块的 `#share-panel-record` 里录制或停止录制当前 Share（包括自己的）；录制进行中离开和转让都仍被挡住。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。

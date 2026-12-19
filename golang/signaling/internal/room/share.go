@@ -36,6 +36,40 @@ func IsShareStream(stream string) bool { return strings.HasSuffix(stream, ".shar
 type ShareTransition struct {
 	Snapshot *Snapshot
 	Binds    []PlannedBind
+	// StoppedRecording 非 nil 表示这次共享状态变化同时清掉了指向这路 Share
+	// 的录制槽；调用方必须在删共享传输之前按它停录，并在 DeliverPreview 时把
+	// 停录后的预览交给还在的 Host。
+	// StoppedRecording is non-nil when this share transition also cleared a
+	// recording slot pointing at this Share; the caller must stop that
+	// recording before deleting the share transport and hand the preview to
+	// the Host still present when DeliverPreview is set.
+	StoppedRecording *StoppedRecording
+}
+
+// StoppedRecording 描述随一次共享状态变化一起清掉的录制槽：被录的共享者、
+// 是否录的是 Share Source，以及停录后的预览是否交给仍在的 Host。
+// StoppedRecording describes the recording slot cleared with a share change:
+// the recorded sharer, whether it recorded the Share Source, and whether the
+// preview after the stop is handed to the Host still present.
+type StoppedRecording struct {
+	UserID         string
+	Share          bool
+	DeliverPreview bool
+}
+
+// stopRecordingForShareEndLocked 在录制槽正指向 userID 的 Share Source 时清掉
+// 它并报告调用方要停的那路录制；Host 还在时把预览交给他。调用方持有 r.mu。
+// stopRecordingForShareEndLocked clears the recording slot when it points at
+// userID's Share Source and reports the recording the caller must stop; the
+// Host still present gets the preview. The caller holds r.mu.
+func (r *Room) stopRecordingForShareEndLocked(userID string) *StoppedRecording {
+	if !r.recordingShare || r.recordingUserID == "" || r.recordingUserID != userID {
+		return nil
+	}
+	r.recordingUserID = ""
+	r.recordingShare = false
+	deliver := r.hostUserID != "" && r.members[r.hostUserID] != nil
+	return &StoppedRecording{UserID: userID, Share: true, DeliverPreview: deliver}
 }
 
 // shareTransitionLocked 在当前共享状态下为每个持有传输的 Member 构建整表
@@ -91,25 +125,35 @@ func (reg *Registry) ClaimShare(roomID, userID string) (uint64, error) {
 }
 
 // ReleaseShareClaim 把一次失败前占的槽放回，只有槽仍属于这一轮代数的调用
-// 方时才生效：期间别人建立的共享不会被清掉。
+// 方时才生效：期间别人建立的共享不会被清掉。槽正指着这次占槽者的 Share
+// Source 录制时一并清掉录制槽并通过返回的迁移报告要停录与预览；否则返回的
+// 迁移只有清空后的快照。调用方不重绑时可以直接忽略返回值。
 // ReleaseShareClaim puts back a slot claimed by a failed start, only when the
 // slot still belongs to this generation's caller: a share someone else
-// established in the meantime is never cleared.
-func (reg *Registry) ReleaseShareClaim(roomID, userID string, gen uint64) {
+// established in the meantime is never cleared. When the recording slot names
+// this claimer's Share Source, it clears that slot too and the returned
+// transition reports the stop and preview; otherwise the transition only
+// carries the cleared snapshot. Callers that do not rebind may ignore the
+// return value.
+func (reg *Registry) ReleaseShareClaim(roomID, userID string, gen uint64) *ShareTransition {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
 	if r == nil {
-		return
+		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.shareUserID != userID || r.shareGen != gen {
-		return
+		return nil
 	}
+	stopped := r.stopRecordingForShareEndLocked(userID)
 	r.shareUserID = ""
 	r.shareResolved = false
 	r.shareGen++
+	tr := r.shareTransitionLocked()
+	tr.StoppedRecording = stopped
+	return tr
 }
 
 // ShareOwned 报告这一轮占槽是否仍归 userID 所有。协商与绑定都在锁外飞行，
@@ -231,6 +275,7 @@ func (reg *Registry) RollbackShareStartState(roomID, userID string, gen uint64) 
 		return nil, false
 	}
 	wasResolved := r.shareResolved
+	stopped := r.stopRecordingForShareEndLocked(userID)
 	if m := r.members[userID]; m != nil {
 		m.ShareTransportID = ""
 		m.ShareToken = ""
@@ -238,7 +283,9 @@ func (reg *Registry) RollbackShareStartState(roomID, userID string, gen uint64) 
 	r.shareUserID = ""
 	r.shareResolved = false
 	r.shareGen++
-	return r.shareTransitionLocked(), wasResolved
+	tr := r.shareTransitionLocked()
+	tr.StoppedRecording = stopped
+	return tr, wasResolved
 }
 
 // StopShare 结束 userID 自己发起的共享：清掉共享槽、就绪标志与该 Member 的
@@ -269,8 +316,11 @@ func (reg *Registry) StopShare(roomID, userID string) (*ShareTransition, string,
 	}
 	transportID, token := m.ShareTransportID, m.ShareToken
 	m.ShareTransportID, m.ShareToken = "", ""
+	stopped := r.stopRecordingForShareEndLocked(userID)
 	r.shareUserID = ""
 	r.shareResolved = false
 	r.shareGen++
-	return r.shareTransitionLocked(), transportID, token, nil
+	tr := r.shareTransitionLocked()
+	tr.StoppedRecording = stopped
+	return tr, transportID, token, nil
 }
