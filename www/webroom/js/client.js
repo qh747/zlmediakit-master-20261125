@@ -50,19 +50,26 @@
   var CONNECT_TIMEOUT_MS = 10000;
 
   /* 屏幕共享采集约束：整屏 4K 收成 1080p / 15fps，先降像素再让编码器跟得上。
-     以后若实测可用上行仍卡在约 200 kbps，只改这一处（720p 回退档）。 */
-  /* Share capture constraints: squash a 4K screen to 1080p / 15fps. The fallback tier is
-     a change to this one object if the measured uplink still sits near 200 kbps. */
+     上限宽高与上限帧率只在 SHARE_VIDEO_CONSTRAINTS 里写一份，其余地方读它的 max。
+     以后若实测可用上行仍卡在约 200 kbps，按计划改用 720p 回退档（改这一处并相应调低
+     SHARE_VIDEO_MAX_BITRATE）。 */
+  /* Share capture constraints: squash a 4K screen to 1080p / 15fps. The max size and
+     frame rate live only in SHARE_VIDEO_CONSTRAINTS; the rest reads its max values.
+     If a measured uplink still sits near 200 kbps, switch this object to the planned
+     720p fallback and lower SHARE_VIDEO_MAX_BITRATE accordingly. */
   var SHARE_VIDEO_CONSTRAINTS = {
     width: { ideal: 1920, max: 1920 },
     height: { ideal: 1080, max: 1080 },
     frameRate: { ideal: 15, max: 15 }
   };
-  var SHARE_VIDEO_MAX_WIDTH = 1920;
-  var SHARE_VIDEO_MAX_HEIGHT = 1080;
-  var SHARE_VIDEO_MAX_FRAMERATE = 15;
+  var SHARE_VIDEO_MAX_WIDTH = SHARE_VIDEO_CONSTRAINTS.width.max;
+  var SHARE_VIDEO_MAX_HEIGHT = SHARE_VIDEO_CONSTRAINTS.height.max;
+  var SHARE_VIDEO_MAX_FRAMERATE = SHARE_VIDEO_CONSTRAINTS.frameRate.max;
   var SHARE_VIDEO_MIN_FRAMERATE = 5;
   var SHARE_VIDEO_MAX_BITRATE = 2500000;
+  /* 「明显高于」1080p 才告警：留 5% 余量，避免浏览器取整差几像素就刷日志。 */
+  /* Warn only when clearly above 1080p: 5% slack keeps rounding from spamming. */
+  var SHARE_CAPTURE_WARN_RATIO = 1.05;
 
   /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
   /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
@@ -3215,6 +3222,12 @@
     return !!(mids && mid && (mid === mids.videoMid || mid === mids.audioMid));
   }
 
+  /* 给共享按钮的 SVG 补统一的 .icon 类，避免各处各自做一次字符串替换。 */
+  /* Adds the shared .icon class to an SVG string once instead of per call site. */
+  function withIconClass(svg) {
+    return svg.replace('<svg ', '<svg class="icon" ');
+  }
+
   function ensureShareElements() {
     if (!session) return;
     if (!session.shareAudio) {
@@ -3266,8 +3279,7 @@
       stopButton.id = 'share-overlay-stop';
       stopButton.className = 'share-overlay-stop';
       stopButton.hidden = true;
-      stopButton.innerHTML = UI_ICONS.stop.replace('<svg ', '<svg class="icon" ') +
-        '<span>停止共享</span>';
+      stopButton.innerHTML = withIconClass(UI_ICONS.stop) + '<span>停止共享</span>';
       stopButton.addEventListener('click', function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -3437,12 +3449,22 @@
     if (!session || !session.shareTile || !session.shareTile.recordButton) return;
     var button = session.shareTile.recordButton;
     var text = recording ? '停止录制' : '录制共享';
-    button.innerHTML = (recording ? UI_ICONS.stop : UI_ICONS.record)
-      .replace('<svg ', '<svg class="icon" ') +
+    button.innerHTML = withIconClass(recording ? UI_ICONS.stop : UI_ICONS.record) +
       '<span class="share-overlay-record-text">' + text + '</span>';
     button.classList.toggle('is-recording', !!recording);
     button.setAttribute('aria-label', text);
     button.title = text;
+  }
+
+  /* 清空录制按钮的内容与状态；非 Host 页连按钮内容都不留。 */
+  /* Clears the record button content and state; a non-Host page keeps none of it. */
+  function clearShareRecordButton() {
+    if (!session || !session.shareTile || !session.shareTile.recordButton) return;
+    var button = session.shareTile.recordButton;
+    button.classList.remove('is-recording');
+    button.innerHTML = '';
+    button.removeAttribute('aria-label');
+    button.removeAttribute('title');
   }
 
   function renderShareActions() {
@@ -3458,10 +3480,7 @@
       if (tile.stopButton) tile.stopButton.hidden = true;
       if (tile.recordButton) {
         tile.recordButton.hidden = true;
-        tile.recordButton.classList.remove('is-recording');
-        tile.recordButton.innerHTML = '';
-        tile.recordButton.removeAttribute('aria-label');
-        tile.recordButton.removeAttribute('title');
+        clearShareRecordButton();
       }
       return;
     }
@@ -3479,13 +3498,7 @@
            always stays available. */
         tile.recordButton.disabled = false;
       } else {
-        /* 非 Host 的页面上连按钮内容都不留：DOM 里看不出是否存在录制入口或正在录。 */
-        /* A non-Host page keeps not even the button's content, so the DOM reveals
-           neither the recording entry nor whether a recording is active. */
-        tile.recordButton.classList.remove('is-recording');
-        tile.recordButton.innerHTML = '';
-        tile.recordButton.removeAttribute('aria-label');
-        tile.recordButton.removeAttribute('title');
+        clearShareRecordButton();
       }
     }
     if (host && session.recordingShare) {
@@ -3523,7 +3536,7 @@
     if (sharing) {
       btnShare.classList.add('live');
       btnShare.classList.remove('off');
-      btnShare.innerHTML = UI_ICONS.stop.replace('<svg ', '<svg class="icon" ') +
+      btnShare.innerHTML = withIconClass(UI_ICONS.stop) +
         '<span class="meeting-btn-text">停止共享</span>';
       btnShare.setAttribute('aria-label', '停止共享');
       btnShare.title = '停止共享';
@@ -3708,7 +3721,10 @@
     var params;
     try {
       params = sender.getParameters();
-    } catch (err) { return; }
+    } catch (err) {
+      webroomLog('warn', 'share sender parameters read failed', { message: err && err.message });
+      return;
+    }
     if (!params || !params.encodings || !params.encodings.length) return;
     try {
       params.degradationPreference = 'maintain-resolution';
@@ -3781,14 +3797,23 @@
        fall to 0Hz and add latency. A failed applyConstraints never ends the share. */
     if ('contentHint' in videoTrack) videoTrack.contentHint = 'detail';
     if (typeof videoTrack.applyConstraints === 'function') {
-      videoTrack.applyConstraints({
-        frameRate: { min: SHARE_VIDEO_MIN_FRAMERATE, max: SHARE_VIDEO_MAX_FRAMERATE }
-      }).catch(function () { /* 浏览器拒绝最低帧率约束；browser rejected the frame-rate constraint */ });
+      try {
+        var frameConstraint = videoTrack.applyConstraints({
+          frameRate: { min: SHARE_VIDEO_MIN_FRAMERATE, max: SHARE_VIDEO_MAX_FRAMERATE }
+        });
+        if (frameConstraint && frameConstraint.catch) {
+          frameConstraint.catch(function (err) {
+            webroomLog('warn', 'share frame-rate constraint rejected', { message: err && err.message });
+          });
+        }
+      } catch (err) {
+        webroomLog('warn', 'share frame-rate constraint failed', { message: err && err.message });
+      }
     }
     if (typeof videoTrack.getSettings === 'function') {
       var captured = videoTrack.getSettings();
-      if (captured && ((captured.width && captured.width > SHARE_VIDEO_MAX_WIDTH) ||
-          (captured.height && captured.height > SHARE_VIDEO_MAX_HEIGHT))) {
+      if (captured && ((captured.width && captured.width > SHARE_VIDEO_MAX_WIDTH * SHARE_CAPTURE_WARN_RATIO) ||
+          (captured.height && captured.height > SHARE_VIDEO_MAX_HEIGHT * SHARE_CAPTURE_WARN_RATIO))) {
         webroomLog('warn', 'share capture exceeds 1080p', {
           width: captured.width, height: captured.height
         });
@@ -5324,7 +5349,6 @@
     peopleList.textContent = '';
     people.forEach(function (person) { peopleList.appendChild(peopleRow(person)); });
     peopleCount.textContent = String(people.length);
-    renderShareActions();
   }
 
   /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
@@ -6375,8 +6399,8 @@
     renderLayout();
   });
 
-  /* 底栏按钮与侧栏共享块里的「停止共享」共用一个入口：只有自己的共享能停，是否发
-     share_stop 取决于是否已经发过开始或服务端已把自己记成共享者。 */
+  /* 底栏按钮与共享画面悬浮层里的「停止共享」共用一个入口：只有自己的共享能停，
+     是否发 share_stop 取决于是否已经发过开始或服务端已把自己记成共享者。 */
   /* The dock button and the block's 「停止共享」 share one entry: only your own share
      can stop, and share_stop is sent when a start was already sent or the server already
      records you as the sharer. */

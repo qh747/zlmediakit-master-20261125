@@ -2599,6 +2599,7 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
     no_block = await page.evaluate(
         "() => document.getElementById('share-panel') === null && "
+        "document.getElementById('share-overlay') === null && "
         "document.querySelector('#pane-people > :first-child').id === 'people-list'")
     assert no_block is True, "the participants pane holds only the read-only list"
 
@@ -7717,7 +7718,6 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     await click_share_record(host)
                     await wait_recording(host, "sharer-rs", True)
                     rec_ui = await host.evaluate(host_probe_js)
-                    assert rec_ui["recordText"] == "停止录制", rec_ui
                     assert rec_ui["recordText"] == "停止录制" and rec_ui["recordAria"] == "停止录制", rec_ui
                     assert rec_ui["indicatorText"] == "录制中" and rec_ui["indicatorVisible"] is True, rec_ui
                     assert rec_ui["overlay"]["recordingShown"] is True, rec_ui
