@@ -38,16 +38,35 @@ func (s *server) bindShareTransition(roomID, reason string, tr *room.ShareTransi
 	}
 }
 
-// failShareStart 收尾一次失败的开始：删共享传输（若有），在锁内放回仍归
-// 这次占槽的槽并清凭据，需要时把整表重绑回空共享行，给请求者发 ZLM_ERROR
-// 并把回滚后的快照推给其他人。请求者只拿错误帧，不拿自己刚撤销的广播。
-// failShareStart finishes a failed start: delete the share transport when one
-// was negotiated, release the slot and credentials under the lock when the
-// slot still belongs to this claim, rebind whole tables back to empty share
-// rows when needed, send ZLM_ERROR to the requester, and push the rolled-back
-// snapshot to everyone else. The requester gets the error frame only, not a
-// broadcast of the share it just withdrew.
+// failShareStart 收尾一次失败的开始，先拿 Room 的共享迁移锁，再交给锁内的
+// 收尾函数。锁把回滚的重绑和后来开始的共享重绑排在同一顺序上。
+// failShareStart finishes a failed start: it takes the Room's share-transition
+// lock and delegates to the locked finisher, which orders rollback rebinds
+// against any later start's active rebinds.
 func (s *session) failShareStart(roomID, userID string, gen uint64, neg *media.NegotiateResult, txn string, cause error, restore bool) {
+	unlock := s.srv.lockShare(roomID)
+	defer unlock()
+	s.failShareStartLocked(roomID, userID, gen, neg, txn, cause, restore)
+}
+
+// failShareStartLocked 是持有共享迁移锁时的失败收尾：删共享传输（若有），
+// 在 Room 锁内放回仍归这次占槽的槽并清凭据，依据这次是否已经写过整表以及
+// 回滚前是否已就绪决定要不要把整表重绑回空共享行；给请求者发 ZLM_ERROR，
+// 并把回滚后的快照推给其他 Member。请求者仍是在会里的那条连接时排除它，
+// 已被同 user_id 的接管顶掉时新连接也要收到回滚快照。已经属于别人新共享
+// 的槽不回滚、不重绑、不广播。
+// failShareStartLocked is the failure finisher under the share-transition lock:
+// it deletes the share transport when one was negotiated, releases the slot and
+// credentials under the Room lock when the slot still belongs to this claim,
+// and decides from whether whole tables were already written and whether the
+// share had become ready whether to rebind them back to empty share rows; it
+// sends ZLM_ERROR to the requester and pushes the rolled-back snapshot to the
+// others. It excludes the requester only while that connection is still the
+// Room's registered session for the user_id; after a takeover of the same
+// user_id the new connection receives the rollback too. A slot that already
+// belongs to someone else's new share is not rolled back, rebound, or
+// broadcast.
+func (s *session) failShareStartLocked(roomID, userID string, gen uint64, neg *media.NegotiateResult, txn string, cause error, restore bool) {
 	reason := media.RedactQuerySecrets(cause.Error())
 	logger.Errorf("share start %s/%s failed: %s", roomID, userID, reason)
 	if neg != nil {
@@ -55,8 +74,7 @@ func (s *session) failShareStart(roomID, userID string, gen uint64, neg *media.N
 			logger.Errorf("share rollback %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
-	_, wasResolved, _ := s.srv.rooms.ShareOwner(roomID)
-	tr := s.srv.rooms.RollbackShareStart(roomID, userID, gen)
+	tr, wasResolved := s.srv.rooms.RollbackShareStartState(roomID, userID, gen)
 	needRestore := tr != nil && (restore || wasResolved)
 	if needRestore {
 		s.srv.bindShareTransition(roomID, "share rollback", tr)
@@ -64,7 +82,11 @@ func (s *session) failShareStart(roomID, userID string, gen uint64, neg *media.N
 	s.sendError(txn, protocol.ErrCodeZLMError, reason)
 	if needRestore {
 		logSeatUpdate(roomID, "share_rollback", tr.Snapshot)
-		s.srv.broadcastSeatUpdateExcept(roomID, tr.Snapshot, userID)
+		exclude := ""
+		if s.srv.sessionFor(roomID, userID) == s {
+			exclude = userID
+		}
+		s.srv.broadcastSeatUpdateExcept(roomID, tr.Snapshot, exclude)
 	}
 }
 
@@ -119,27 +141,36 @@ func (s *session) handleShareStart(msg protocol.ClientMessage) {
 	// 记下共享传输凭据并生成全员整表绑定；槽在协商期间被停掉或易主、
 	// 或这条连接已被接管/离开时不写任何东西，只删这次自己协商出的传输。
 	// 提交与接管在同一临界区里复核，已死的连接不能把共享写回 Member。
+	// 提交、绑定、回滚和后续开始共用 Room 的共享迁移锁：旧的重绑不会落在
+	// 新共享的重绑之后。
 	// Retain the share transport credentials and build every Member's
 	// whole-table bind; when the slot was stopped or changed hands while
 	// negotiating, or this connection was displaced or left, write nothing
 	// and only delete this call's own transport. The commit re-checks against
 	// takeover in the same critical section, so a dead connection cannot write
-	// a share back onto the Member.
+	// a share back onto the Member. Commit, binds, rollback, and later starts
+	// share the Room's share-transition lock so no older bind wave lands after
+	// a newer share's active bind wave.
+	unlock := s.srv.lockShare(roomID)
+	defer unlock()
+
 	s.mu.Lock()
 	if s.deposed || !s.joined {
 		s.mu.Unlock()
-		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("connection was displaced while starting share"), false)
+		s.failShareStartLocked(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("connection was displaced while starting share"), false)
 		return
 	}
 	tr, ok := s.srv.rooms.CommitShare(roomID, userID, gen, neg.TransportID, neg.Token)
 	s.mu.Unlock()
 	if !ok {
-		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("share was stopped while starting"), false)
+		s.failShareStartLocked(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("share was stopped while starting"), false)
 		return
 	}
+	bindsAttempted := false
 	for _, b := range tr.Binds {
+		bindsAttempted = true
 		if err := s.srv.media.Bind(b.TransportID, b.Seats); err != nil {
-			s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, err, true)
+			s.failShareStartLocked(roomID, userID, gen, neg, msg.TransactionID, err, true)
 			return
 		}
 	}
@@ -147,7 +178,12 @@ func (s *session) handleShareStart(msg protocol.ClientMessage) {
 	stillHere := !s.deposed && s.joined
 	s.mu.Unlock()
 	if !stillHere || !s.srv.rooms.ShareOwned(roomID, userID, gen) {
-		s.failShareStart(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("share was stopped while starting"), false)
+		// 整表已经写过，回滚必须把空共享行重绑回去，不能留下指向已删共享
+		// 传输的共享行。
+		// The whole tables were already written, so the rollback must rebind
+		// empty share rows instead of leaving rows pointing at the deleted
+		// share transport.
+		s.failShareStartLocked(roomID, userID, gen, neg, msg.TransactionID, fmt.Errorf("share was stopped while starting"), bindsAttempted)
 		return
 	}
 
@@ -182,6 +218,9 @@ func (s *session) handleShareStop(msg protocol.ClientMessage) {
 		s.sendError(msg.TransactionID, protocol.ErrCodeInvalidArgument, "connection has not joined a room")
 		return
 	}
+
+	unlock := s.srv.lockShare(roomID)
+	defer unlock()
 
 	tr, transportID, token, err := s.srv.rooms.StopShare(roomID, userID)
 	if err != nil {

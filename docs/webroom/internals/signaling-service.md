@@ -40,20 +40,23 @@
 
 `handleShareStart`：
 
-1. 要求这条连接已经 `joined` 且 `negotiated`，否则 `INVALID_ARGUMENT`。
-2. `ClaimShare` 在 Room 锁下占槽并返回本轮代数；已有共享（包括调用者自己重复开始）是 `SHARE_BUSY`。槽先占再协商，因此 `PublishGate` 只放行占槽者的 `.share`，后到者在槽上就被拒。
+1. 要求这条连接已经 `joined` 且 `negotiated`（两者在同一 `session.mu` 临界区读取），否则 `INVALID_ARGUMENT`，不占槽、不碰媒体面。
+2. `ClaimShare` 在 Room 锁下占槽并返回本轮代数；已有共享（包括调用者自己重复开始）是 `SHARE_BUSY`，先于 offer 形状检查，不触达媒体面。槽先占再协商，因此 `PublishGate` 只放行占槽者的 `.share`，后到者在槽上就被拒。
 3. `sdp.LintShare`：恰好一条视频 sendonly、零或一条音频 sendonly、最多一条 application，非 application 的 mid 从 `"0"` 连续；形状错 `BAD_LAYOUT`，方向错 `BAD_DIRECTION`。失败只 `ReleaseShareClaim` 放回仍归本轮代数的槽，不调用媒体面。
-4. `media.Negotiate(roomID, userID+".share", offer)`。失败收窄回滚：`RollbackShareStart` 清掉仍归本轮代数的槽与凭据，回 `ZLM_ERROR`，不重绑已无人改过的表。
+4. `media.Negotiate(roomID, userID+".share", offer)`。失败收窄回滚：`RollbackShareStartState` 同时返回回滚前的就绪标志，清掉仍归本轮代数的槽与凭据，回 `ZLM_ERROR`；没有写过整表且共享此前未就绪时不重绑。
 5. 复核 answer 与 offer 的 m-line 条数相等，不等同样回滚并删掉这时新建的共享传输。
-6. 在 `session.mu` 临界区里复核连接未被接管或离开，再 `CommitShare` 复核共享槽仍归本轮代数，记下共享凭据并生成每个有传输 Member 的整表绑定；槽已易主或连接已死就只删自己刚建的传输。
-7. 逐张 bind 整表。任一失败（媒体面可能已写进部分传输）走 `failShareStart(restore=true)`：删共享传输、`RollbackShareStart` 清槽和凭据、把恢复后的空共享行整表重绑、回 `ZLM_ERROR`，并把回滚快照推给除请求者之外的人。
-8. 全部 bind 成功后再复核一次会话与槽归属，写 `share_answer`（回显 `share_start` 的 `transaction_id`），再 `broadcastSeatUpdate`。
+6. 拿到该 Room 的共享迁移锁后，在 `session.mu` 临界区里复核连接未被接管或离开，再 `CommitShare` 复核共享槽仍归本轮代数，记下共享凭据并生成每个有传输 Member 的整表绑定；槽已易主或连接已死就只删自己刚建的传输。
+7. 逐张 bind 整表。任一失败（媒体面可能已写进部分传输）走 `failShareStart(restore=true)`：删共享传输、`RollbackShareStartState` 清槽和凭据、把恢复后的空共享行整表重绑、回 `ZLM_ERROR`，并把回滚快照推给除请求者之外的人。
+8. 全部 bind 成功后再复核一次会话与槽归属；此时若连接已被接管或离开，或槽已不再属于本轮，按「整表已经写过」回滚：删共享传输、清槽与凭据、把空共享行整表重绑并广播回滚快照。回滚快照只在请求者仍是当前登记的会话时排除它；同 `user_id` 的接管顶掉旧连接后，新连接也收到空共享快照。
+9. 通过复核后写 `share_answer`（回显 `share_start` 的 `transaction_id`），再 `broadcastSeatUpdate`。
 
-`handleShareStop` 要求已入会，Room 锁下 `StopShare` 只接受当前共享者，否则 `NOT_SHARING`。清槽、就绪标志与该 Member 的共享凭据后，释放锁删除共享传输（失败只记日志），把所有有传输的 Member 重绑回空共享行并广播 `seat_update`；成功没有直接应答帧。共享停止尝试进行期间收到自己的旧 `share_user_id` 快照由前端忽略，服务端不保存共享代数到线上帧。
+`handleShareStop` 要求已入会，拿到该 Room 的共享迁移锁后，Room 锁下 `StopShare` 只接受当前共享者，否则 `NOT_SHARING`。清槽、就绪标志与该 Member 的共享凭据后，释放 Room 锁删除共享传输（失败只记日志），把所有有传输的 Member 重绑回空共享行并广播 `seat_update`；成功没有直接应答帧。共享停止尝试进行期间收到自己的旧 `share_user_id` 快照由前端忽略，服务端不保存共享代数到线上帧。
 
-`PublishGate` 只放行 Room 已声明的 `user_id` 与当前 `shareUserID` 的 `<userID>.share`；`user_id` 字符集不含点。`on_stream_changed` 传入的流名以 `.share` 结尾时，`SetResolution` 只翻转 `shareResolved` 且只看当前共享者的 `<userID>.share`，不碰 `Member.Resolved`；翻转时返回快照，由 hook 广播 `seat_update`。普通流仍走原 Seat Resolution 路径。
+每个 Room 的共享状态迁移与随后的整表重绑按分片锁串行（`server.shareLocks`，按 `room_id` 哈希分片）：开始成功、停止和失败回滚都在这把锁内提交并绑定，协商本身仍在锁外。这样停止或回滚的旧绑定不会落在后来开始的共享新绑定之后，旧失败也不会盖过新共享已写下的 `share` 行。只清仍归本轮代数的槽；槽属于别人时旧失败只删自己新建的共享传输，不重绑、不广播。
 
-共享状态只在 Room 锁下改，媒体面的协商、删除、绑定都在锁外；锁序仍是 `Registry.mu -> Room.mu`、`session.mu -> Registry`。
+`PublishGate` 只放行 Room 已声明的 `user_id` 与当前占着共享槽且仍是本 Room Member 的 `<userID>.share`；`user_id` 字符集不含点。`on_stream_changed` 传入的流名以 `.share` 结尾时，`SetResolution` 只翻转 `shareResolved` 且只看当前共享者（仍为 Member）的 `<userID>.share`，不碰 `Member.Resolved`；翻转时返回快照，由 hook 广播 `seat_update`。普通流仍走原 Seat Resolution 路径。
+
+共享状态只在 Room 锁下改，媒体面的协商在共享迁移锁之外；共享开始/停止的删除与整表绑定在共享迁移锁内。锁序是共享迁移锁最先，然后 `session.mu -> Registry.mu -> Room.mu`。
 
 ## leave
 
@@ -84,7 +87,7 @@ offer 阶段若媒体面回 `already publishing`，每隔 100 毫秒重试，预
 
 ## 锁
 
-房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。
+房间突变先拿 `Registry` 的锁，再拿 `Room` 的锁。媒体面 HTTP 在两把锁都放开之后才发。共享开始/停止/回滚另有一层按 Room 分片的共享迁移锁：它最先拿，之后才进 `session.mu` 或 `Registry`；持有 `session.mu` 或房间锁时不会反向拿它。
 
 `session.mu` 保护 `joined`、`negotiated`、`takeover`、`deposed`。接管从另一条连接改的是旧连接上的 `joined`、`negotiated`、`deposed`，不读也不写旧连接的 `roomID` / `userID`。这两个字段只由本连接的读循环在入会成功时写入。`joined` 被清掉之后，同一次连接再入会会再写一次，房间和用户都可以换成另一对。读循环里锁外读它们是安全的，因为没有别的写者；cleanup 读它们时仍拿锁。锁序统一为先 `session.mu`、再进 sessions 注册表或 `Registry`，没有反向路径，媒体面 HTTP 也不在 `session.mu` 里发。takeover 的「`Depose` + 字段切换」、leave 的「座位去留」、offer 的「凭据写回 + `negotiated` 置位」各构成一段临界区，两两互斥。会话对自己 Member 的移除（`Leave`、`RollbackJoin`）都在自己的临界区内完成，注册条目活到移除之后——takeover 才总能通过注册表找到旧会话，用它的锁与在飞的移除互斥，不会出现「Member 还在、旧连接已查无此人」的窗口。
 

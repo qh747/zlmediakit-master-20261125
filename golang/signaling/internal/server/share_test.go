@@ -399,6 +399,23 @@ func TestShareStartAnswerMismatchAndBindFailureRollBackNarrowly(t *testing.T) {
 		if last.SeatID != "share" || last.RTPID != nil || last.Stream != nil {
 			t.Errorf("restore bind %s share row = %+v, want empty declaration", body.ID, last)
 		}
+		// 其余座位行保持原样：回滚只清共享行。
+		// The other seat rows stay intact: rollback only clears the share row.
+		if len(body.Seats) != 2 {
+			t.Fatalf("restore bind %s has %d rows, want 2 (one Seat + share)", body.ID, len(body.Seats))
+		}
+		switch body.ID {
+		case "transport-1":
+			if s := body.Seats[0]; s.SeatID != "2" || s.RTPID == nil || *s.RTPID != "bob" || s.Stream == nil || *s.Stream != "bob" {
+				t.Errorf("restore transport-1 seat row = %+v, want bob", s)
+			}
+		case "transport-2":
+			if s := body.Seats[0]; s.SeatID != "1" || s.RTPID == nil || *s.RTPID != "alice" || s.Stream == nil || *s.Stream != "alice" {
+				t.Errorf("restore transport-2 seat row = %+v, want alice", s)
+			}
+		default:
+			t.Errorf("unexpected restore transport id %q", body.ID)
+		}
 	}
 	if user, _, _ := srv.rooms.ShareOwner("room-a"); user != "" {
 		t.Errorf("slot still owned by %q after bind failure", user)

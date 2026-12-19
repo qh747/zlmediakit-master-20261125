@@ -102,6 +102,21 @@ type Plane struct {
 	// another connection takes over. Close it before the test returns so the
 	// handler exits.
 	HoldNegotiate <-chan struct{}
+	// holdNegotiateStream/holdNegotiateOnce 让闸门只拦某条流的第一次协商：
+	// 共享交错测试按住旧共享的协商，同时让新共享的协商照常通过。
+	// holdNegotiateStream/holdNegotiateOnce narrow the gate to the first
+	// negotiate for one stream, so a share-interleave test can hold an old
+	// share's negotiation while a new share passes.
+	holdNegotiateStream string
+	holdNegotiateOnce   bool
+	// holdBind/holdBindID/holdBindOnce 同理，只把某一传输的第一次 bind 按在
+	// 媒体面里，用来构造「旧共享已经写了一些整表，随后被接管」的窗口。
+	// Likewise holdBind/holdBindID/holdBindOnce hold the first bind for one
+	// transport, opening the window where an old share has written some tables
+	// and is then displaced by a takeover.
+	holdBind     <-chan struct{}
+	holdBindID   string
+	holdBindOnce bool
 
 	// HoldAll 不为 nil 时，所有端点记完请求就停在该通道上，直到通道关闭：
 	// 模拟「接受连接、收下请求、不回包」的卡死媒体面。超时测试用它断言
@@ -240,6 +255,41 @@ func (f *Plane) SetHoldNegotiate(hold <-chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.HoldNegotiate = hold
+	f.holdNegotiateStream = ""
+	f.holdNegotiateOnce = false
+}
+
+// SetHoldNextNegotiateStream 只拦住指定流的第一次 negotiate；它一到闸门
+// 就消耗掉闸门，之后的协商（包括同一流的新共享）照常通过。
+// SetHoldNextNegotiateStream holds only the first negotiate for stream; the
+// gate is consumed when that request reaches it, so later negotiations —
+// including a new share on the same stream — pass freely.
+func (f *Plane) SetHoldNextNegotiateStream(stream string, hold <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.HoldNegotiate = hold
+	f.holdNegotiateStream = stream
+	f.holdNegotiateOnce = true
+}
+
+// SetHoldNextBindFor 只拦住指定传输的第一次 bind；到闸门即消耗，后续整表
+// 绑定照常通过。
+// SetHoldNextBindFor holds only the first bind for transportID; the gate is
+// consumed on arrival so later whole-table binds pass.
+func (f *Plane) SetHoldNextBindFor(transportID string, hold <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.holdBind = hold
+	f.holdBindID = transportID
+	f.holdBindOnce = true
+}
+
+// SetHoldDelete 在 fake 自己的锁下装上或撤掉 delete 的闸门。
+// SetHoldDelete arms or clears the delete hold under the fake's lock.
+func (f *Plane) SetHoldDelete(hold <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.HoldDelete = hold
 }
 
 // SetHoldAll 在 fake 自己的锁下装上或撤掉全局卡死闸门。连接中途装上即可：
@@ -466,6 +516,15 @@ func (f *Plane) handleNegotiate(w http.ResponseWriter, r *http.Request) {
 	f.holdAll()
 	f.mu.Lock()
 	hold := f.HoldNegotiate
+	if hold != nil && f.holdNegotiateStream != "" {
+		if req.Query.Get("stream") != f.holdNegotiateStream {
+			hold = nil
+		} else if f.holdNegotiateOnce {
+			f.HoldNegotiate = nil
+			f.holdNegotiateStream = ""
+			f.holdNegotiateOnce = false
+		}
+	}
 	f.mu.Unlock()
 	if hold != nil {
 		<-hold
@@ -567,6 +626,25 @@ type bindEcho struct {
 func (f *Plane) handleBind(w http.ResponseWriter, r *http.Request) {
 	req := f.record(r)
 	f.holdAll()
+	var bindID struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(req.Body), &bindID)
+	f.mu.Lock()
+	holdBind := f.holdBind
+	if holdBind != nil && f.holdBindID != "" {
+		if bindID.ID != f.holdBindID {
+			holdBind = nil
+		} else if f.holdBindOnce {
+			f.holdBind = nil
+			f.holdBindID = ""
+			f.holdBindOnce = false
+		}
+	}
+	f.mu.Unlock()
+	if holdBind != nil {
+		<-holdBind
+	}
 	if f.RequireBindSecret != "" && req.Query.Get("secret") != f.RequireBindSecret {
 		// 真媒体面的路径是 CHECK_SECRET → AuthException → API::AuthFailed
 		// （-100）。

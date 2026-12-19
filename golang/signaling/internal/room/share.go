@@ -181,17 +181,30 @@ func (reg *Registry) CommitShare(roomID, userID string, gen uint64, transportID,
 // transports stay untouched. Once the claim no longer owns the slot it
 // answers nil and never touches a share someone else established meanwhile.
 func (reg *Registry) RollbackShareStart(roomID, userID string, gen uint64) *ShareTransition {
+	tr, _ := reg.RollbackShareStartState(roomID, userID, gen)
+	return tr
+}
+
+// RollbackShareStartState 与 RollbackShareStart 相同，另外报告回滚前共享
+// 就绪标志是否已经翻成 true：调用方据此决定要不要把已经对外可见的共享状态
+// 清回去，而不是在读取标志与回滚之间留下竞态。
+// RollbackShareStartState is RollbackShareStart plus whether the share-ready
+// flag had already flipped to true before the rollback: callers decide from
+// that whether externally visible share state needs clearing, instead of
+// leaving a race between reading the flag and rolling back.
+func (reg *Registry) RollbackShareStartState(roomID, userID string, gen uint64) (*ShareTransition, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
 	if r == nil {
-		return nil
+		return nil, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.shareUserID != userID || r.shareGen != gen {
-		return nil
+		return nil, false
 	}
+	wasResolved := r.shareResolved
 	if m := r.members[userID]; m != nil {
 		m.ShareTransportID = ""
 		m.ShareToken = ""
@@ -199,7 +212,7 @@ func (reg *Registry) RollbackShareStart(roomID, userID string, gen uint64) *Shar
 	r.shareUserID = ""
 	r.shareResolved = false
 	r.shareGen++
-	return r.shareTransitionLocked()
+	return r.shareTransitionLocked(), wasResolved
 }
 
 // StopShare 结束 userID 自己发起的共享：清掉共享槽、就绪标志与该 Member 的
