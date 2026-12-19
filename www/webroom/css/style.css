@@ -289,6 +289,28 @@ h1, p { margin: 0; }
   color: #fff;
 }
 
+/* 已加入时长。外观与右上按钮同款胶囊，但只显示不交互，所以没有悬停反馈。刻意不复用
+   .meeting-btn：文字开关关掉时那条规则会把所有 .meeting-btn 收成 36px 图标胶囊，而
+   时间是数据，必须一直完整显示。
+   The joined duration. It looks like the top-bar button pill but only displays, so it has
+   no hover feedback. It deliberately does not reuse .meeting-btn: the labels-off rule
+   collapses every .meeting-btn to a 36px icon capsule, and the time is data that must stay
+   fully visible. */
+.meeting-duration {
+  height: 36px;
+  padding: 0 12px 0 10px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--btn);
+  color: var(--text);
+  font-size: 13px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  cursor: default;
+}
+
 /* 不超过两人时视图固定（一人一窗；两人一大窗 + 角落小窗），没有第二种排法，
    于是整个切换隐藏——留一个按了没反应的按钮比没有更糟。
    With at most two people the arrangement is fixed (one tile alone; or one big window

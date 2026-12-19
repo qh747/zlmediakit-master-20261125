@@ -166,6 +166,10 @@ _Avoid_: 右栏, 右侧栏
 The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.
 _Avoid_: pin, 置顶, 焦点
 
+**已加入时长**:
+The wall-clock time since this **Member**'s own `join_accept`, when the meeting screen appears, shown in the top bar as `hh:mm` floored to whole minutes with unbounded hours. Purely local display: it starts over on every rejoin and is not a property of the **Room**.
+_Avoid_: 会议时长, 房间时长
+
 ## Naming notes
 
 Avoid these:

@@ -92,10 +92,13 @@
         <strong id="meeting-room-name"></strong>
       </div>
       <div class="meeting-top-actions">
-        <button id="btn-invite" type="button" class="meeting-btn icon-btn" aria-label="复制邀请链接" title="复制邀请链接">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
-          <span class="meeting-btn-text">链接</span>
-        </button>
+        <!-- 已加入时长。只显示不交互；时间文本是数据不是标签，不随「文字」开关收起。 -->
+        <!-- Joined duration. Display-only; the time text is data rather than a label, so it
+             does not collapse with the labels toggle. -->
+        <div id="meeting-duration" class="meeting-duration" aria-label="已加入时长" title="已加入时长">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span id="meeting-duration-text">00:00</span>
+        </div>
 
         <!-- 布局切换。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
              取消钉住即网格。点按钮只是把钉住状态改掉。 -->
@@ -106,6 +109,11 @@
           <button id="btn-view-grid" type="button" class="view-seg-btn" data-view="grid" aria-pressed="false" title="切换到网格视图">网格</button>
           <button id="btn-view-focus" type="button" class="view-seg-btn" data-view="focus" aria-pressed="false" title="切换到演讲视图">演讲</button>
         </div>
+
+        <button id="btn-invite" type="button" class="meeting-btn icon-btn" aria-label="复制邀请链接" title="复制邀请链接">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
+          <span class="meeting-btn-text">链接</span>
+        </button>
 
         <!-- 显示文字。默认睁开（按钮带文字）；点一下划掉眼睛则只留图标。 -->
         <!-- Label visibility. Open eye by default (buttons show text); a click crosses it

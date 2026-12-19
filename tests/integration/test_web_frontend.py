@@ -4253,8 +4253,8 @@ async def test_dock_and_top_buttons_have_hover_tooltips(page, stack):
     def read_titles():
         return page.evaluate("""() => {
           const ids = ['btn-mic', 'btn-cam', 'btn-share', 'btn-mic-device',
-            'btn-cam-device', 'btn-tier', 'btn-invite', 'btn-view-grid', 'btn-view-focus',
-            'btn-labels', 'btn-leave'];
+            'btn-cam-device', 'btn-tier', 'meeting-duration', 'btn-invite', 'btn-view-grid',
+            'btn-view-focus', 'btn-labels', 'btn-leave'];
           const out = {};
           ids.forEach(id => {
             const el = document.getElementById(id);
@@ -4271,6 +4271,7 @@ async def test_dock_and_top_buttons_have_hover_tooltips(page, stack):
         "btn-mic-device": "选择麦克风",
         "btn-cam-device": "选择摄像头",
         "btn-tier": "分辨率",
+        "meeting-duration": "已加入时长",
         "btn-invite": "复制邀请链接",
         "btn-view-grid": "切换到网格视图",
         "btn-view-focus": "切换到演讲视图",
@@ -4299,6 +4300,65 @@ async def test_dock_and_top_buttons_have_hover_tooltips(page, stack):
     await page.click("#btn-labels")
     assert (await read_titles())["btn-labels"] == "隐藏按钮文字"
     print("ok dock and top-right buttons carry hover titles", flush=True)
+
+
+async def test_joined_duration_pill_ticks_and_resets(page, stack):
+    """The joined-duration pill is the first control in the top bar, left of the view
+    switch and the invite button. It reads hh:mm from whole minutes, its time text
+    ignores the labels toggle, and a rejoin in the same page starts it over at 00:00."""
+    await join_as(page, stack, USER_ID + "-duration", room_id=ROOM_ID + "-duration")
+    await await_first_layout(page)
+
+    top = await page.evaluate("""() => {
+      const kids = Array.from(document.querySelector('.meeting-top-actions').children);
+      const pill = document.getElementById('meeting-duration');
+      return {
+        order: kids.map(el => el.id || el.className),
+        title: pill ? pill.title : null,
+        aria: pill ? pill.getAttribute('aria-label') : null,
+        text: document.getElementById('meeting-duration-text').textContent,
+        visible: !!(pill && pill.getClientRects().length),
+      };
+    }""")
+    assert top["order"][:3] == ["meeting-duration", "view-seg", "btn-invite"], top
+    assert top["title"] == "已加入时长" and top["aria"] == "已加入时长", top
+    assert top["text"] == "00:00", top
+    assert top["visible"] is True, top
+
+    async def read_after(ms):
+        return await page.evaluate("""(ms) => {
+          window.__webroomTestElapsed.set(ms);
+          return document.getElementById('meeting-duration-text').textContent;
+        }""", ms)
+
+    assert await read_after(61_000) == "00:01"
+    assert await read_after(90 * 60_000) == "01:30"
+    assert await read_after(25 * 3600_000 + 30 * 60_000) == "25:30"
+
+    # The labels toggle collapses button text but not the time: the time is data.
+    await page.click("#btn-labels")
+    labels_off = await page.evaluate("""() => {
+      const text = document.getElementById('meeting-duration-text');
+      const pill = document.getElementById('meeting-duration');
+      const cs = getComputedStyle(text);
+      return { text: text.textContent.trim(), display: cs.display,
+               visibility: cs.visibility, width: pill.getBoundingClientRect().width };
+    }""")
+    assert labels_off["text"] == "25:30", labels_off
+    assert labels_off["display"] != "none" and labels_off["visibility"] != "hidden", labels_off
+    assert labels_off["width"] > 36, labels_off
+    await page.click("#btn-labels")
+
+    # Leaving and joining again in the same page starts the clock over.
+    await page.click("#btn-leave")
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+    await fill_join_form(page, ROOM_ID + "-duration", USER_ID + "-duration", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => window.__webroomNegotiationCount === 2", timeout=30000)
+    assert await page.evaluate(
+        "() => document.getElementById('meeting-duration-text').textContent") == "00:00"
+    print("ok joined duration pill ticks and resets", flush=True)
 
 
 async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
@@ -7940,6 +8000,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_the_quality_dot_is_unknown_before_the_stream,
                         test_each_tile_has_a_hidden_playable_audio_element,
                         test_dock_and_top_buttons_have_hover_tooltips,
+                        test_joined_duration_pill_ticks_and_resets,
                         test_share_button_icon_cancel_fallback_and_error_text,
                         test_share_local_preview_badges_and_track_ended,
                         test_share_placeholder_view_and_badges_via_snapshot,

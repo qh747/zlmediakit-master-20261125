@@ -164,6 +164,10 @@
   var viewSeg = document.querySelector('.view-seg');
   var btnViewGrid = document.getElementById('btn-view-grid');
   var btnViewFocus = document.getElementById('btn-view-focus');
+  /* 右上角「已加入时长」的时间文本。锚点和走时逻辑见 join_accept 分支。 */
+  /* The time text of the top-bar joined-duration pill. Its anchor and tick live in the
+     join_accept branch. */
+  var meetingDurationText = document.getElementById('meeting-duration-text');
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
   var btnSidebarOpen = document.getElementById('btn-sidebar-open');
   var sidebarHandleDot = document.getElementById('sidebar-handle-dot');
@@ -2223,6 +2227,24 @@
 
   var session = null;
 
+  /* 已加入时长按整分钟向下取整，小时不封顶：61 秒显示 00:01，90 分钟显示 01:30。
+     The joined duration floors to whole minutes with unbounded hours: 61 seconds reads
+     00:01 and 90 minutes reads 01:30. */
+  function formatElapsedHM(ms) {
+    var minutes = Math.floor(ms / 60000);
+    var hours = Math.floor(minutes / 60);
+    var mm = minutes % 60;
+    return (hours < 10 ? '0' : '') + hours + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+
+  /* 每次从锚点重算，不做累加：后台标签页被节流时，间隔回调晚到也不会走偏。
+     Recomputed from the anchor on every tick instead of accumulating, so a throttled
+     background tab whose interval fires late still shows the right minutes. */
+  function renderElapsedDuration() {
+    if (!session || !session.joinedAt) return;
+    meetingDurationText.textContent = formatElapsedHM(Date.now() - session.joinedAt);
+  }
+
   /*
    * 协商次数。整个会议期间必须是 1：这是「一次协商固定到会议结束」这条约束的可观测
    * 形式。放在 window 上是因为只有浏览器能数清它——服务端看到的只是同一条 WebSocket
@@ -2753,6 +2775,20 @@
     };
   };
 
+  /* 已加入时长的接缝：塞入假经过时间并立刻重画，读回当前文本。没入会时 no-op。
+     Joined-duration seam: feed a fake elapsed time and repaint at once, then read the
+     current text. A no-op outside a meeting. */
+  window.__webroomTestElapsed = {
+    set: function (ms) {
+      if (!session || !session.joinedAt) return;
+      session.joinedAt = Date.now() - ms;
+      renderElapsedDuration();
+    },
+    read: function () {
+      return meetingDurationText.textContent;
+    }
+  };
+
   /* Host-muted 的接缝：标题下提示的出现和关掉、以及底栏自己再打开。
      apply 立刻能读到提示和麦镜状态；restore 要等 replaceTrack，所以返回 Promise。
      expire 走和自动消失同一个函数。 */
@@ -2907,6 +2943,7 @@
   function resetSession() {
     if (!session) return;
     if (session.pingTimer) clearInterval(session.pingTimer);
+    if (session.elapsedTimer) clearInterval(session.elapsedTimer);
     /* 两个循环必须先停：它们持有 session 引用，退会后还会跑一次 tick，
        那时 session 已空，会抛。 */
     /* The loops stop first: they hold a session reference and would run one more tick after
@@ -5651,6 +5688,10 @@
                    join screen without waiting for local tracks. joined still means the tracks
                    are attached; the state report and the leave on page hide keep reading it. */
                 admitted: false,
+                /* 收到 join_accept 时的本地墙钟毫秒数，「已加入时长」从它起算。 */
+                /* The local wall-clock milliseconds at join_accept; the joined duration is
+                   measured from it. */
+                joinedAt: 0,
                 joinedWithoutVideo: false,
                 pc: null, localStream: null,
                 /* 入会应答里的 ICE 服务器，共享连接复用同一组。 */
@@ -5751,7 +5792,8 @@
                 blackCanvasTimer: null,
                 lastSelfState: null,
                 speechTimer: null,
-                qualityTimer: null };
+                qualityTimer: null,
+                elapsedTimer: null };
 
     /* 两段各 CONNECT_TIMEOUT_MS。第一段从这里开始，套接字打不开（端口没开、反代挂了）就超时。
        打开后 onopen 拆掉这一段并重新计时，第二段等 join_accept。每武装或拆掉一次都把记号加一：
@@ -5858,6 +5900,13 @@
            local tracks are attached, and using it would leave the user behind the overlay
            for the whole capture. */
         session.admitted = true;
+        /* 「已加入时长」从会议屏出现这一刻起算；重新入会是全新会话，自然归零。 */
+        /* The joined duration starts when the meeting screen appears; a rejoin is a fresh
+           session, so it starts over. */
+        session.joinedAt = Date.now();
+        renderElapsedDuration();
+        if (session.elapsedTimer) clearInterval(session.elapsedTimer);
+        session.elapsedTimer = setInterval(renderElapsedDuration, 1000);
         session.roomID = msg.room_id;
         session.userID = msg.user_id;
         session.iceServers = msg.ice_servers || [];

@@ -132,6 +132,10 @@ Pin 不发给服务器，离开房间也不保留。共享画面节点不是 `se
 
 `#sidebar` 不是胶片条。它放参会名单和聊天。每次入会默认收起：宽屏与窄屏都只在视频窗格区右上角显示 `#btn-sidebar-open`「参会者 / 聊天」标签，其上边沿与当前可见窗格的顶边对齐（`positionSidebarHandle` 量实际窗格位置，网格垂直居中留白时也跟随），点击展开；展开后宽屏是停靠列（默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `webroom-sidebar-width`），窄于 900px 是从右侧滑出的抽屉。展开态的 `#btn-sidebar-close` 在宽窄屏都显示，收起后焦点回到标签。收起时选中态退回参会者页（聊天看不见不算已读），未读红点同时画在收起标签 `#sidebar-handle-dot`、聊天页签和页面标题上；收起/展开状态不跨刷新记忆，离开会议和重新入会都回到默认收起。`meeting-screen.share-zoom` 时侧栏与标签都隐藏。底栏不放聊天/参会者按钮。两个页签 `#tab-people` / `#tab-chat` 直接切换面板。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后；名单行的徽标顺序是「主持徽标 → 共享中徽标 → 名字 → 你」，共享中与主持一样放在名字前。
 
+## 已加入时长
+
+顶栏最左是只显示不交互的胶囊 `#meeting-duration`（时钟图标加时间文本），顺序在视图切换 `.view-seg` 与「链接」`#btn-invite` 之前。时间从本地收到 `join_accept`（会议屏出现）起算，按整分钟向下取整，格式恒为 `hh:mm`，小时不封顶；离开后重新入会是全新会话，自然回到 `00:00`。走时由 `session.joinedAt` 锚点每秒从 `Date.now()` 重算，不做累加，后台标签页被节流也不漂移；`resetSession` 清掉间隔。它是数据不是标签：`data-labels="off"` 时不隐藏也不收窄，所以没有复用会把胶囊收成 36px 图标胶囊的 `.meeting-btn` 类。测试接缝是 `window.__webroomTestElapsed`。`www/webroom/js/client.js` 的 `renderElapsedDuration`
+
 ## 底栏关掉设备，Host 轨换成静音或黑帧
 
 底栏是你自己把设备关掉。Host 轨是 [Host-muted](../../../GLOSSARY.md)。两套状态不要混。底栏顺序是麦克风、摄像头、共享屏幕、麦克风设备、摄像头设备、分辨率，不再有聊天或参会者按钮；每个底栏与顶栏按钮都有原生 `title` 悬浮提示，状态变化时更新文案。
