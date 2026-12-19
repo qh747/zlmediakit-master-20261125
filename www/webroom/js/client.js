@@ -3563,7 +3563,6 @@
       try { pc.close(); } catch (err) { /* 已关；already closed */ }
     }
     session.shareLocalActive = false;
-    session.shareConfirmed = false;
     session.shareStartSent = false;
   }
 
@@ -3721,7 +3720,6 @@
     session.shareVideoTrack = videoTrack;
     session.shareAudioTrack = audioTrack;
     session.shareLocalActive = true;
-    session.shareConfirmed = false;
     session.shareStartSent = false;
     session.shareStopPending = false;
     session.shareResolved = false;
@@ -5422,7 +5420,7 @@
                 shareUserID: '', shareResolved: false,
                 sharePc: null, shareStream: null,
                 shareVideoTrack: null, shareAudioTrack: null,
-                shareLocalActive: false, shareConfirmed: false,
+                shareLocalActive: false,
                 shareStarting: false, shareStartSent: false,
                 shareStopPending: false,
                 shareTxn: null, shareStopTxn: null, shareTimer: null,
@@ -5693,7 +5691,6 @@
         sharePc.setRemoteDescription(shareDesc).then(function () {
           if (session !== shareMine || session.sharePc !== sharePc) return;
           if (!session.shareLocalActive) return;
-          session.shareConfirmed = true;
           syncShareVisuals();
           if (session.seatsReady) renderLayout();
         }).catch(function () {
