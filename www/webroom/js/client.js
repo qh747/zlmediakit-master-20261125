@@ -49,6 +49,21 @@
      Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
+  /* 屏幕共享采集约束：整屏 4K 收成 1080p / 15fps，先降像素再让编码器跟得上。
+     以后若实测可用上行仍卡在约 200 kbps，只改这一处（720p 回退档）。 */
+  /* Share capture constraints: squash a 4K screen to 1080p / 15fps. The fallback tier is
+     a change to this one object if the measured uplink still sits near 200 kbps. */
+  var SHARE_VIDEO_CONSTRAINTS = {
+    width: { ideal: 1920, max: 1920 },
+    height: { ideal: 1080, max: 1080 },
+    frameRate: { ideal: 15, max: 15 }
+  };
+  var SHARE_VIDEO_MAX_WIDTH = 1920;
+  var SHARE_VIDEO_MAX_HEIGHT = 1080;
+  var SHARE_VIDEO_MAX_FRAMERATE = 15;
+  var SHARE_VIDEO_MIN_FRAMERATE = 5;
+  var SHARE_VIDEO_MAX_BITRATE = 2500000;
+
   /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
   /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
      5 seconds is enough to read, and longer would cover the picture. */
@@ -113,8 +128,6 @@
   var selectTier = document.getElementById('select-tier');
   var selectMic = document.getElementById('select-mic');
   var selectCam = document.getElementById('select-cam');
-  var btnChat = document.getElementById('btn-chat');
-  var chatDot = document.getElementById('chat-dot');
   var chatMessages = document.getElementById('chat-messages');
   var chatInput = document.getElementById('chat-input');
   var btnChatSend = document.getElementById('btn-chat-send');
@@ -138,20 +151,14 @@
   var tabChat = document.getElementById('tab-chat');
   var panePeople = document.getElementById('pane-people');
   var paneChat = document.getElementById('pane-chat');
-  var sharePanel = document.getElementById('share-panel');
-  var sharePanelWho = document.getElementById('share-panel-who');
-  var sharePanelStatus = document.getElementById('share-panel-status');
-  var sharePanelActions = document.getElementById('share-panel-actions');
-  var sharePanelStop = document.getElementById('share-panel-stop');
-  var sharePanelRecord = document.getElementById('share-panel-record');
   var peopleList = document.getElementById('people-list');
   var peopleCount = document.getElementById('people-count');
   var chatTabDot = document.getElementById('chat-tab-dot');
   var viewSeg = document.querySelector('.view-seg');
   var btnViewGrid = document.getElementById('btn-view-grid');
   var btnViewFocus = document.getElementById('btn-view-focus');
-  var btnPeople = document.getElementById('btn-people');
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
+  var btnSidebarOpen = document.getElementById('btn-sidebar-open');
 
   /* 第一次 seat_update 前：藏网格/主舞台，显示「正在进入会议…」。
      Before the first seat_update: hide grid/stage and show "entering…". */
@@ -663,6 +670,8 @@
     btnMic.classList.toggle('live', !!session.audioTrack && session.micOn);
     btnMic.classList.toggle('off', !!session.audioTrack && !session.micOn);
     btnMic.setAttribute('aria-pressed', session.micOn ? 'false' : 'true');
+    btnMic.title = !session.audioTrack ? '麦克风不可用'
+      : (session.micOn ? '关闭麦克风' : '打开麦克风');
     btnMic.querySelector('.meeting-btn-text').textContent = session.micOn ? '麦克风' : '已静音';
 
     /* 摄像头：没有视频轨就禁用。关掉之后按钮保持可点，用户要能再打开。
@@ -672,6 +681,8 @@
     btnCam.classList.toggle('live', !!session.tiers && session.camOn);
     btnCam.classList.toggle('off', !!session.tiers && !session.camOn);
     btnCam.setAttribute('aria-pressed', session.camOn ? 'false' : 'true');
+    btnCam.title = !session.tiers ? '摄像头不可用'
+      : (session.camOn ? '关闭摄像头' : '打开摄像头');
     btnCam.querySelector('.meeting-btn-text').textContent = session.camOn ? '摄像头' : '摄像头关';
 
     /* 档位：选项由能力裁剪，当前档位选中。没有档位就整个隐藏，而不是给一个空下拉。
@@ -822,16 +833,14 @@
    */
   var chatState = WebRoomChat.initialState();
 
-  /* 渲染未读的三种表现：坞里聊天按钮上的红点、侧栏聊天 tab 上的点、页面标题前缀。
-     三者永远同进同退，因为它们读的是同一个 chatState.unread。
-     Renders the three faces of unread: the dot on the dock's chat button, the dot on the
-     sidebar's chat tab, and the title prefix. They always move together because all three
-     read the same chatState.unread. */
+  /* 渲染未读的表现：侧栏聊天 tab 上的点与页面标题前缀。两者永远同进同退，因为它们
+     读的是同一个 chatState.unread。
+     Renders unread on the sidebar chat tab and the page-title prefix. They always move
+     together because both read the same chatState.unread. */
   function renderChatState() {
     if (!session) return;
 
     var unread = WebRoomChat.showsDot(chatState);
-    chatDot.hidden = !unread;
     chatTabDot.hidden = !unread;
     document.title = WebRoomChat.titleFor(chatState, session.roomID || '会议');
 
@@ -845,8 +854,6 @@
     panePeople.hidden = onChat;
     tabChat.setAttribute('aria-selected', onChat ? 'true' : 'false');
     tabPeople.setAttribute('aria-selected', onChat ? 'false' : 'true');
-    btnChat.setAttribute('aria-expanded', onChat ? 'true' : 'false');
-    btnPeople.setAttribute('aria-expanded', onChat ? 'false' : 'true');
   }
 
   /* 链接段画成的 <a>。点击不导航：把 URL 复制到剪贴板并提示去浏览器打开——在会议页里
@@ -1078,13 +1085,12 @@
    * 切到某个面板。聊天搬进侧栏之后，「聊天是不是开着」就是「侧栏选中哪个面板」，
    * 所以这里只有一种动作：切到某个面板。
    *
-   * 窄窗口下侧栏是抽屉：切面板的同时把抽屉拉开，让用户看得见自己切到了哪。
+   * 窄窗口下 tab 在抽屉里，抽屉由右侧边缘把手打开。
    *
    * Switch to a pane. Once the chat moved into the column, "is the chat showing" is
    * "which pane is the column showing", so there is only one action here: switch panes.
    *
-   * Below the breakpoint the column is a drawer: switching a pane also opens the drawer so
-   * the user can see where they landed.
+   * On a narrow window the tabs live inside the drawer, which the edge handle opens.
    */
   function selectSidebarTab(tab) {
     chatState = WebRoomChat.selectTab(chatState, tab);
@@ -1099,6 +1105,7 @@
   function openSidebar() {
     sidebarOpen = true;
     sidebar.classList.add('open');
+    if (btnSidebarOpen) btnSidebarOpen.hidden = true;
   }
 
   /*
@@ -1112,41 +1119,8 @@
   function closeSidebar() {
     sidebarOpen = false;
     sidebar.classList.remove('open');
+    if (btnSidebarOpen) btnSidebarOpen.hidden = false;
     if (chatState.tab === 'chat') selectSidebarTab('people');
-  }
-
-  function openChat() {
-    if (isNarrow()) openSidebar();
-    selectSidebarTab('chat');
-  }
-
-  function closeChat() {
-    if (isNarrow()) {
-      closeSidebar();
-      return;
-    }
-    selectSidebarTab('people');
-  }
-
-  function openPeople() {
-    if (isNarrow()) openSidebar();
-    selectSidebarTab('people');
-  }
-
-  /* 坞里的聊天按钮是个开关：在聊天页上再点一次回到参会者页。 */
-  /* The dock's chat button is a toggle: clicking it again on the chat page goes back to the
-     participants pane. */
-  function toggleChat() {
-    if (isNarrow()) {
-      if (sidebarOpen && chatState.tab === 'chat') {
-        closeSidebar();
-        return;
-      }
-      openChat();
-      return;
-    }
-    if (chatState.tab === 'chat') closeChat();
-    else openChat();
   }
 
   /* 收到一条 datachannel 文本。解析与筛选在 WebRoomChat.parseIncoming（纯函数、有单测），
@@ -2350,19 +2324,6 @@
       muteVideoTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-video'),
         function (button) { return button.dataset.userId || ''; }),
-      /* Host 停别人共享的入口只算看得见的轨和没藏起来的按钮。 */
-      /* The Host's stop-other-share entry counts only a visible rail and a
-         button that is not hidden. */
-      shareStopControls: Array.prototype.map.call(
-        document.querySelectorAll('.tile-rail:not([hidden]) .tile-share-stop:not([hidden])'),
-        function (button) {
-          return {
-            userId: button.dataset.userId || '',
-            disabled: !!button.disabled,
-            label: button.textContent || '',
-            ariaLabel: button.getAttribute('aria-label') || '',
-          };
-        }),
     };
   };
 
@@ -2405,6 +2366,23 @@
       tileLabel: session.shareTile ? session.shareTile.label.textContent : '',
       tileHint: session.shareTile ? session.shareTile.hint.textContent : '',
       inTiles: !!(session.shareTile && session.tiles && session.tiles.share),
+      overlay: (function () {
+        var tile = session.shareTile;
+        if (!tile || !tile.actions) return null;
+        var style = window.getComputedStyle(tile.actions);
+        return {
+          hidden: !!tile.actions.hidden,
+          opacity: style.opacity,
+          pointerEvents: style.pointerEvents,
+          inTile: !!tile.element && tile.element.contains(tile.actions),
+          stopHidden: !tile.stopButton || !!tile.stopButton.hidden,
+          stopText: tile.stopButton ? tile.stopButton.textContent.trim() : '',
+          recordHidden: !tile.recordButton || !!tile.recordButton.hidden,
+          recordText: tile.recordButton ? tile.recordButton.textContent.trim() : '',
+          recordDisabled: !tile.recordButton || !!tile.recordButton.disabled,
+          recordingShown: !!tile.actions.querySelector('.share-overlay-recording'),
+        };
+      })(),
     };
   };
 
@@ -2419,7 +2397,6 @@
       tab: chatState.tab,
       focused: chatState.focused,
       unread: chatState.unread,
-      dotHidden: chatDot.hidden,
       tabDotHidden: chatTabDot.hidden,
       title: document.title,
       panelOpen: !paneChat.hidden,
@@ -2499,27 +2476,11 @@
    */
   window.__webroomTestSidebar = function () {
     if (!session) return null;
-    var shareOwner = effectiveShareOwner();
     return {
       tab: chatState.tab,
       narrow: isNarrow(),
       drawerOpen: sidebarOpen,
       peopleCount: peopleCount.textContent,
-      sharePanel: {
-        hidden: !sharePanel || sharePanel.hidden,
-        owner: shareOwner,
-        self: !!shareOwner && shareOwner === session.userID,
-        resolved: !!session.shareResolved,
-        who: sharePanelWho ? sharePanelWho.textContent : '',
-        state: sharePanelStatus ? sharePanelStatus.textContent : '',
-        stopHidden: !sharePanelStop || sharePanelStop.hidden,
-        stopText: sharePanelStop ? sharePanelStop.textContent.trim() : '',
-        recordHidden: !sharePanelRecord || sharePanelRecord.hidden,
-        recordText: sharePanelRecord ? sharePanelRecord.textContent.trim() : '',
-        recordDisabled: !sharePanelRecord || !!sharePanelRecord.disabled,
-        recording: !!session.recordingShare,
-        recordingShown: !!(sharePanel && sharePanel.querySelector('.share-panel-recording')),
-      },
       rows: Array.prototype.map.call(
         peopleList.querySelectorAll('.people-row'),
         function (row) {
@@ -2922,7 +2883,6 @@
     removeShareElements();
     session = null;
     renderShareButton();
-    renderSharePanel();
   }
 
   function leaveMeeting(reason) {
@@ -2958,7 +2918,7 @@
     panePeople.hidden = false;
     sidebarOpen = false;
     sidebar.classList.remove('open');
-    chatDot.hidden = true;
+    if (btnSidebarOpen) btnSidebarOpen.hidden = false;
     chatTabDot.hidden = true;
     /* 聊天可用性回到默认（可发送）。resetSession 已把 session 置空，canSendChat 因此返回
        可发送；显式调用是为了让输入框与提示复位，不依赖"下次入会时总会重算"这个假设。
@@ -3292,8 +3252,73 @@
       label.className = 'share-label';
       element.appendChild(label);
 
+      /* 共享操作只在共享画面悬浮或焦点进入时出现；文字信息（谁在共享、是否就绪）
+         仍由左下角标签与中央占位承担，不重复一份。 */
+      /* Share actions appear only while the shared picture is hovered or holds focus;
+         the who/ready text stays on the corner label and centre placeholder. */
+      var actions = document.createElement('div');
+      actions.id = 'share-overlay';
+      actions.className = 'share-overlay';
+      actions.hidden = true;
+
+      var stopButton = document.createElement('button');
+      stopButton.type = 'button';
+      stopButton.id = 'share-overlay-stop';
+      stopButton.className = 'share-overlay-stop';
+      stopButton.hidden = true;
+      stopButton.innerHTML = UI_ICONS.stop.replace('<svg ', '<svg class="icon" ') +
+        '<span>停止共享</span>';
+      stopButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session) return;
+        var owner = effectiveShareOwner();
+        if (!owner) return;
+        if (owner === session.userID) {
+          stopOwnShareFromUi();
+          return;
+        }
+        if (!isSessionHost()) return;
+        if (session.shareUserID !== owner) return;
+        var stopTxn = nextShareTxn('host-share-stop-');
+        session.hostShareStopTxn = stopTxn;
+        sendFrame({
+          method: 'host_share_stop',
+          transaction_id: stopTxn,
+          user_id: owner
+        });
+      });
+      actions.appendChild(stopButton);
+
+      var recordButton = document.createElement('button');
+      recordButton.type = 'button';
+      recordButton.id = 'share-overlay-record';
+      recordButton.className = 'share-overlay-record';
+      recordButton.hidden = true;
+      recordButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session || !isSessionHost()) return;
+        if (!session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+        if (session.recordingShare) {
+          if (!session.recordingUserID) return;
+          sendFrame({ method: 'record_stop', user_id: session.recordingUserID });
+          return;
+        }
+        var seq = (session.shareRecordSeq = (session.shareRecordSeq || 0) + 1);
+        var txn = 'share-record-' + seq;
+        session.shareRecordTxn = txn;
+        sendFrame({ method: 'record_start', share: true, transaction_id: txn });
+      });
+      actions.appendChild(recordButton);
+      element.appendChild(actions);
+
       grid.appendChild(element);
-      session.shareTile = { element: element, video: video, hint: hint, label: label, videoStream: null };
+      session.shareTile = {
+        element: element, video: video, hint: hint, label: label,
+        actions: actions, stopButton: stopButton, recordButton: recordButton,
+        videoStream: null
+      };
     }
   }
 
@@ -3402,54 +3427,49 @@
     }
   }
 
-  /* 侧栏「参会者」面板上的屏幕共享块。只在当前有一路共享时出现：先写清是谁的屏幕，
-     再写共享源是否已经就绪；共享者本人有一个「停止共享」，走与底栏相同的停止路径。
-     Host 在这里多一枚「录制共享」/「停止录制」控件，录着这路 Share 时块里还有
-     「录制中」指示，两者都只出现在 Host 页面上，非 Host 的 DOM 里没有它们。 */
-  /* The screen-share block in the participants pane. It appears only while a share
-     exists: it names whose screen it is and whether the source is ready yet, and
-     shows one 「停止共享」 for the sharer through the same stop path as the dock
-     button. The Host gets one 「录制共享」/「停止录制」 control here plus a 「录制中」
-     indicator while this Share is being recorded; both appear only on the Host's
-     page and are absent from a non-Host DOM. */
+  /* 共享画面悬浮层。只在有 Share 且当前页有可执行动作时出现：
+     共享者本人和 Host 能看到「停止共享」；Host 另见「录制共享」/「停止录制」与
+     「录制中」指示。普通观看者没有任何覆盖控件。 */
+  /* The share overlay. It exists only while a Share is active and this page has an
+     action: the sharer and the Host get 「停止共享」; the Host also gets the record
+     control and the recording indicator. A plain viewer gets no overlay controls. */
   function paintShareRecordButton(recording) {
-    if (!sharePanelRecord) return;
+    if (!session || !session.shareTile || !session.shareTile.recordButton) return;
+    var button = session.shareTile.recordButton;
     var text = recording ? '停止录制' : '录制共享';
-    sharePanelRecord.innerHTML = (recording ? UI_ICONS.stop : UI_ICONS.record) +
-      '<span class="share-panel-record-text">' + text + '</span>';
-    sharePanelRecord.classList.toggle('is-recording', !!recording);
-    sharePanelRecord.setAttribute('aria-label', text);
-    sharePanelRecord.title = text;
+    button.innerHTML = (recording ? UI_ICONS.stop : UI_ICONS.record)
+      .replace('<svg ', '<svg class="icon" ') +
+      '<span class="share-overlay-record-text">' + text + '</span>';
+    button.classList.toggle('is-recording', !!recording);
+    button.setAttribute('aria-label', text);
+    button.title = text;
   }
 
-  function renderSharePanel() {
-    if (!sharePanel) return;
-    var owner = session ? effectiveShareOwner() : '';
-    var oldIndicator = sharePanel.querySelector('.share-panel-recording');
+  function renderShareActions() {
+    if (!session || !session.shareTile) return;
+    var tile = session.shareTile;
+    var actions = tile.actions;
+    if (!actions) return;
+    var oldIndicator = actions.querySelector('.share-overlay-recording');
     if (oldIndicator) oldIndicator.remove();
+    var owner = effectiveShareOwner();
     if (!owner) {
-      sharePanel.hidden = true;
-      sharePanelWho.textContent = '';
-      sharePanelStatus.textContent = '';
-      sharePanelStop.hidden = true;
-      if (sharePanelRecord) {
-        sharePanelRecord.hidden = true;
-        sharePanelRecord.classList.remove('is-recording');
-        sharePanelRecord.innerHTML = '';
-        sharePanelRecord.removeAttribute('aria-label');
-        sharePanelRecord.removeAttribute('title');
+      actions.hidden = true;
+      if (tile.stopButton) tile.stopButton.hidden = true;
+      if (tile.recordButton) {
+        tile.recordButton.hidden = true;
+        tile.recordButton.classList.remove('is-recording');
+        tile.recordButton.innerHTML = '';
+        tile.recordButton.removeAttribute('aria-label');
+        tile.recordButton.removeAttribute('title');
       }
-      sharePanelActions.hidden = true;
       return;
     }
     var self = owner === session.userID;
     var host = isSessionHost();
-    sharePanelWho.textContent = self ? '你的屏幕' : owner + '的屏幕';
-    var statusText = session.shareResolved ? '正在共享' : '正在接入共享…';
-    if (sharePanelStatus.textContent !== statusText) sharePanelStatus.textContent = statusText;
-    sharePanelStop.hidden = !self;
-    if (sharePanelRecord) {
-      sharePanelRecord.hidden = !host;
+    tile.stopButton.hidden = !(self || host);
+    if (tile.recordButton) {
+      tile.recordButton.hidden = !host;
       if (host) {
         paintShareRecordButton(!!session.recordingShare);
         /* 未就绪也能点：服务端会回 RECORDING_GATE，页面用会议用语说明；录着时
@@ -3457,20 +3477,20 @@
         /* Clicking while not ready still reaches the server's RECORDING_GATE and
            the page explains it in meeting words; while recording, the stop entry
            always stays available. */
-        sharePanelRecord.disabled = false;
+        tile.recordButton.disabled = false;
       } else {
         /* 非 Host 的页面上连按钮内容都不留：DOM 里看不出是否存在录制入口或正在录。 */
         /* A non-Host page keeps not even the button's content, so the DOM reveals
            neither the recording entry nor whether a recording is active. */
-        sharePanelRecord.classList.remove('is-recording');
-        sharePanelRecord.innerHTML = '';
-        sharePanelRecord.removeAttribute('aria-label');
-        sharePanelRecord.removeAttribute('title');
+        tile.recordButton.classList.remove('is-recording');
+        tile.recordButton.innerHTML = '';
+        tile.recordButton.removeAttribute('aria-label');
+        tile.recordButton.removeAttribute('title');
       }
     }
     if (host && session.recordingShare) {
       var indicator = document.createElement('p');
-      indicator.className = 'share-panel-recording';
+      indicator.className = 'share-overlay-recording';
       var dot = document.createElement('span');
       dot.className = 'recording-dot';
       dot.setAttribute('aria-hidden', 'true');
@@ -3478,10 +3498,9 @@
       label.textContent = '录制中';
       indicator.appendChild(dot);
       indicator.appendChild(label);
-      sharePanel.insertBefore(indicator, sharePanelActions);
+      actions.appendChild(indicator);
     }
-    sharePanelActions.hidden = !(self || host);
-    sharePanel.hidden = false;
+    actions.hidden = !(self || host);
   }
 
   function syncShareTileBadges(owner) {
@@ -3526,14 +3545,13 @@
       removeShareElements();
       syncShareTileBadges('');
       renderShareButton();
-      syncShareStopControls();
       return;
     }
     ensureShareElements();
     syncShareMedia(owner);
     syncShareTileBadges(owner);
     renderShareButton();
-    syncShareStopControls();
+    renderShareActions();
   }
 
   function cleanupLocalShareMedia() {
@@ -3555,6 +3573,7 @@
     session.shareStream = null;
     session.shareVideoTrack = null;
     session.shareAudioTrack = null;
+    session.shareVideoSender = null;
     if (session.sharePc) {
       var pc = session.sharePc;
       session.sharePc = null;
@@ -3646,7 +3665,20 @@
     }
     function constraints(audio) {
       return {
-        video: true,
+        video: {
+          width: {
+            ideal: SHARE_VIDEO_CONSTRAINTS.width.ideal,
+            max: SHARE_VIDEO_CONSTRAINTS.width.max
+          },
+          height: {
+            ideal: SHARE_VIDEO_CONSTRAINTS.height.ideal,
+            max: SHARE_VIDEO_CONSTRAINTS.height.max
+          },
+          frameRate: {
+            ideal: SHARE_VIDEO_CONSTRAINTS.frameRate.ideal,
+            max: SHARE_VIDEO_CONSTRAINTS.frameRate.max
+          }
+        },
         audio: audio,
         selfBrowserSurface: 'exclude',
         surfaceSwitching: 'include',
@@ -3663,6 +3695,33 @@
         if (isShareCancel(err2)) return null;
         throw err2;
       }
+    }
+  }
+
+  /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。失败只记控制台，
+     不结束共享；encodings 尚未生成时留到 share_answer 应用成功后再试一次。 */
+  /* Tune only the share sender, never the meeting camera sender. Failures go to the
+     console only; when encodings are not populated yet, retry after share_answer. */
+  function tuneShareSender(sender) {
+    if (!sender || typeof sender.getParameters !== 'function' ||
+        typeof sender.setParameters !== 'function') return;
+    var params;
+    try {
+      params = sender.getParameters();
+    } catch (err) { return; }
+    if (!params || !params.encodings || !params.encodings.length) return;
+    try {
+      params.degradationPreference = 'maintain-resolution';
+      params.encodings[0].maxBitrate = SHARE_VIDEO_MAX_BITRATE;
+      params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
+      var pending = sender.setParameters(params);
+      if (pending && pending.catch) {
+        pending.catch(function (err) {
+          webroomLog('warn', 'share sender parameters rejected', { message: err && err.message });
+        });
+      }
+    } catch (err) {
+      webroomLog('warn', 'share sender parameters failed', { message: err && err.message });
     }
   }
 
@@ -3716,6 +3775,26 @@
       return;
     }
 
+    /* 共享轨按细节保真编码；最低 5fps 防止静止画面掉到 0Hz 再叠额外延迟，
+       applyConstraints 失败不中断共享。 */
+    /* Mark the share track for detail; keep at least 5fps so a still picture does not
+       fall to 0Hz and add latency. A failed applyConstraints never ends the share. */
+    if ('contentHint' in videoTrack) videoTrack.contentHint = 'detail';
+    if (typeof videoTrack.applyConstraints === 'function') {
+      videoTrack.applyConstraints({
+        frameRate: { min: SHARE_VIDEO_MIN_FRAMERATE, max: SHARE_VIDEO_MAX_FRAMERATE }
+      }).catch(function () { /* 浏览器拒绝最低帧率约束；browser rejected the frame-rate constraint */ });
+    }
+    if (typeof videoTrack.getSettings === 'function') {
+      var captured = videoTrack.getSettings();
+      if (captured && ((captured.width && captured.width > SHARE_VIDEO_MAX_WIDTH) ||
+          (captured.height && captured.height > SHARE_VIDEO_MAX_HEIGHT))) {
+        webroomLog('warn', 'share capture exceeds 1080p', {
+          width: captured.width, height: captured.height
+        });
+      }
+    }
+
     session.shareStream = stream;
     session.shareVideoTrack = videoTrack;
     session.shareAudioTrack = audioTrack;
@@ -3745,7 +3824,9 @@
       return;
     }
     session.sharePc = pc;
-    pc.addTransceiver(videoTrack, { direction: 'sendonly' });
+    var shareVideoSender = pc.addTransceiver(videoTrack, { direction: 'sendonly' }).sender;
+    session.shareVideoSender = shareVideoSender;
+    tuneShareSender(shareVideoSender);
     if (audioTrack) pc.addTransceiver(audioTrack, { direction: 'sendonly' });
 
     var connectionFailed = false;
@@ -4089,10 +4170,10 @@
   }
 
   /* 红点加「录制中」，只画在当前 Host 的页面上，贴在被录的那个人的窗格左上角；
-     录的是 Share 时标记在侧栏共享块的「录制中」里，不贴到共享者摄像头上。 */
+     录的是 Share 时标记在共享画面悬浮层的「录制中」里，不贴到共享者摄像头上。 */
   /* A red dot plus 「录制中」, drawn only on the current Host's page, on the
      recorded person's tile top left; when a Share is being recorded the mark
-     lives in the sidebar block's 「录制中」 and is not put onto the sharer's
+     lives in the share overlay's 「录制中」 and is not put onto the sharer's
      camera tile. */
   function paintRecordingMark() {
     document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
@@ -4139,10 +4220,10 @@
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
       /* 录 Share 时录制槽不是任何人的摄像头 Uplink：所有窗格录制按钮禁用，
-         不把共享者 Tile 显示成「停止」；停录入口在侧栏共享块里。 */
+         不把共享者 Tile 显示成「停止」；停录入口在共享画面悬浮层里。 */
       /* While recording a Share the slot is not anyone's camera Uplink: every
          tile record button is disabled and the sharer's tile never reads
-         "stop"; the stop entry is in the sidebar share block. */
+         "stop"; the stop entry is in the share overlay. */
       var stopping = !!target && !shareRecording && id === target;
       button.disabled = !isHost || (!!target && !stopping);
       /* 录↔停的图标随动作同翻（票 08）：录制＝圆点，停止＝方块停止符。 */
@@ -4151,7 +4232,7 @@
       setRailButtonContent(button, stopping ? UI_ICONS.stop : UI_ICONS.record,
         stopping ? '停止' : '录制', stopping ? '停止录制' : '录制');
     });
-    renderSharePanel();
+    renderShareActions();
   }
 
   /* 只接受信令发来的同源 /record/ 路径。带 secret、file_path 或别的主机的地址不挂上播放器。 */
@@ -4666,28 +4747,9 @@
     var canAct = isSessionHost() && !!userID && userID !== session.userID;
     tile.rail.hidden = !canAct;
     var buttons = tile.rail.querySelectorAll(
-      '.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record, .tile-share-stop');
+      '.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
     Array.prototype.forEach.call(buttons, function (button) {
       button.dataset.userId = userID || '';
-    });
-    syncShareStopControls();
-  }
-
-  /* Host 停别人共享的入口只在当前共享者的远端 Tile 悬停轨上：自己的停止在底栏，
-     不是 Host 或目标不是当前共享者时不显示。共享状态、Host 变化和 Tile 换人都在
-     这里对齐，窄窗口抽屉合上也不影响。 */
-  /* The Host's entry to stop someone else's Share lives only on the current sharer's
-     remote Tile rail: own stop is the dock, and a non-Host or a target who is not the
-     current sharer sees nothing. Share-state, Host, and Tile-occupant changes all align
-     here; a closed sidebar drawer on a narrow window does not hide it. */
-  function syncShareStopControls() {
-    if (!session) return;
-    var isHost = isSessionHost();
-    var sharer = session.shareUserID || '';
-    document.querySelectorAll('.tile-share-stop').forEach(function (button) {
-      var target = button.dataset.userId || '';
-      var show = !!(isHost && sharer && target && target === sharer && target !== session.userID);
-      button.hidden = !show;
     });
   }
 
@@ -4857,26 +4919,6 @@
     }
     railMuteButton('audio');
     railMuteButton('video');
-    var shareStopButton = railButton('tile-share-stop', function (button) {
-      var target = railTarget(button);
-      if (!target) return;
-      if (!isSessionHost()) return;
-      if (session.shareUserID !== target) return;
-      var stopTxn = nextShareTxn('host-share-stop-');
-      session.hostShareStopTxn = stopTxn;
-      sendFrame({
-        method: 'host_share_stop',
-        transaction_id: stopTxn,
-        user_id: target
-      });
-    });
-    /* 停止共享复用现有的停止方块图标，和禁麦按钮并排放在悬停轨上。它只对当前
-       共享者的远端 Tile 显示，可见性由 syncShareStopControls 对齐。 */
-    /* Stop-share reuses the existing stop-square icon beside the mute buttons on the
-       hover rail. It shows only on the current sharer's remote Tile; visibility is
-       aligned by syncShareStopControls. */
-    setRailButtonContent(shareStopButton, UI_ICONS.stop, '停止共享');
-    shareStopButton.hidden = true;
     var transferButton = railButton('tile-transfer', function (button) {
       /* 录制进行中变灰但仍可点。点了只说明原因，不发转让帧。 */
       /* Grey while a recording is active, but still clickable. The click only
@@ -5282,7 +5324,7 @@
     peopleList.textContent = '';
     people.forEach(function (person) { peopleList.appendChild(peopleRow(person)); });
     peopleCount.textContent = String(people.length);
-    renderSharePanel();
+    renderShareActions();
   }
 
   /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
@@ -5419,7 +5461,7 @@
                    capture and share PC credentials stay on this page until stopped or cleaned. */
                 shareUserID: '', shareResolved: false,
                 sharePc: null, shareStream: null,
-                shareVideoTrack: null, shareAudioTrack: null,
+                shareVideoTrack: null, shareAudioTrack: null, shareVideoSender: null,
                 shareLocalActive: false,
                 shareStarting: false, shareStartSent: false,
                 shareStopPending: false,
@@ -5681,7 +5723,13 @@
         var shareMine = session;
         var sharePc = session.sharePc;
         if (!sharePc) break;
-        if (session.shareTxn && msg.transaction_id && msg.transaction_id !== session.shareTxn) break;
+        /* 还没有发出去或已经停掉的尝试没有未完成事务；旧尝试迟到的 answer 不能
+           套到下一次开始的共享 PC 上（否则真正的 answer 会被 stable 状态拒掉）。 */
+        /* No outstanding transaction means this attempt was stopped or has not sent
+           yet; a stale answer must not land on the next share PC (the real answer
+           would then fail in the stable state). */
+        if (!session.shareTxn) break;
+        if (msg.transaction_id && msg.transaction_id !== session.shareTxn) break;
         /* 计时器继续跑到共享连接真正 connected/completed 或超时，answer 到位不等于
            连接已建立。
            Keep the timer running until the share connection is truly
@@ -5691,6 +5739,7 @@
         sharePc.setRemoteDescription(shareDesc).then(function () {
           if (session !== shareMine || session.sharePc !== sharePc) return;
           if (!session.shareLocalActive) return;
+          tuneShareSender(session.shareVideoSender);
           syncShareVisuals();
           if (session.seatsReady) renderLayout();
         }).catch(function () {
@@ -6022,7 +6071,7 @@
   var pipDrag = null;
   document.addEventListener('pointerdown', function (event) {
     var tile = event.target.closest('.pip-float');
-    if (!tile || !session || event.target.closest('.tile-pin, .tile-rail')) return;
+    if (!tile || !session || event.target.closest('.tile-pin, .tile-rail, .share-overlay')) return;
     var rect = tile.getBoundingClientRect();
     pipDrag = {
       pointer: event.pointerId,
@@ -6207,13 +6256,21 @@
     try { localStorage.setItem(key, value); } catch (err) {}
   }
 
+  function syncLabelsButton() {
+    var on = document.documentElement.getAttribute('data-labels') === 'on';
+    btnLabels.setAttribute('aria-pressed', on ? 'true' : 'false');
+    var label = on ? '隐藏按钮文字' : '显示按钮文字';
+    btnLabels.setAttribute('aria-label', label);
+    btnLabels.title = label;
+  }
+
   btnLabels.addEventListener('click', function () {
     var on = document.documentElement.getAttribute('data-labels') !== 'on';
     document.documentElement.setAttribute('data-labels', on ? 'on' : 'off');
-    btnLabels.setAttribute('aria-pressed', on ? 'true' : 'false');
+    syncLabelsButton();
     remember('webroom-labels', on ? 'on' : 'off');
   });
-  btnLabels.setAttribute('aria-pressed', document.documentElement.getAttribute('data-labels') === 'on' ? 'true' : 'false');
+  syncLabelsButton();
 
   btnMicDevice.addEventListener('click', function () { openMenu(btnMicDevice, selectMic); });
   btnCamDevice.addEventListener('click', function () { openMenu(btnCamDevice, selectCam); });
@@ -6246,6 +6303,7 @@
     if (!isNarrow()) {
       sidebarOpen = false;
       sidebar.classList.remove('open');
+      if (btnSidebarOpen) btnSidebarOpen.hidden = false;
     }
     renderLayout();
   });
@@ -6258,15 +6316,12 @@
     leaveMeeting('');
   });
 
-  btnChat.addEventListener('click', function () {
-    if (!session) return;
-    toggleChat();
-  });
-
-  btnPeople.addEventListener('click', function () {
-    if (!session) return;
-    openPeople();
-  });
+  if (btnSidebarOpen) {
+    btnSidebarOpen.addEventListener('click', function () {
+      if (!session) return;
+      openSidebar();
+    });
+  }
 
   tabPeople.addEventListener('click', function () {
     if (!session) return;
@@ -6281,9 +6336,9 @@
   btnSidebarClose.addEventListener('click', function () {
     if (!session) return;
     closeSidebar();
-    /* 焦点回到按钮：抽屉收起后焦点留在已隐藏的输入框里会让键盘用户困住。
-       Return focus to the button: leaving it inside a hidden textarea traps keyboard users. */
-    btnPeople.focus();
+    /* 焦点回到把手：抽屉收起后焦点留在已隐藏的输入框里会让键盘用户困住。
+       Return focus to the handle: leaving it inside a hidden textarea traps keyboard users. */
+    if (btnSidebarOpen) btnSidebarOpen.focus();
   });
 
   /*
@@ -6344,36 +6399,6 @@
         return;
       }
       startShare();
-    });
-  }
-
-  if (sharePanelStop) {
-    sharePanelStop.addEventListener('click', function () {
-      stopOwnShareFromUi();
-    });
-  }
-
-  /* Host 在侧栏共享块里录当前 Share：未录时发 record_start {share:true}，录着时
-     发 record_stop 继续带共享者 user_id，由服务端按槽里的种类选 <共享者>.share。
-     槽已被 Uplink 占用时照常发给服务端，由它回 RECORDING_BUSY 并保持原来的录制。 */
-  /* The Host records the current Share from the sidebar block: idle sends
-     record_start {share:true}; while recording, record_stop still carries the
-     sharer's user_id and the server picks <sharer>.share from the slot's kind.
-     When an Uplink recording occupies the slot the frame still goes out and the
-     server answers RECORDING_BUSY without disturbing that recording. */
-  if (sharePanelRecord) {
-    sharePanelRecord.addEventListener('click', function () {
-      if (!session || !isSessionHost()) return;
-      if (!session.ws || session.ws.readyState !== WebSocket.OPEN) return;
-      if (session.recordingShare) {
-        if (!session.recordingUserID) return;
-        sendFrame({ method: 'record_stop', user_id: session.recordingUserID });
-        return;
-      }
-      var seq = (session.shareRecordSeq = (session.shareRecordSeq || 0) + 1);
-      var txn = 'share-record-' + seq;
-      session.shareRecordTxn = txn;
-      sendFrame({ method: 'record_start', share: true, transaction_id: txn });
     });
   }
 
@@ -6452,7 +6477,7 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail, .share-overlay')) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {

@@ -1071,6 +1071,7 @@ async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
           withAudio: WITH_AUDIO,
           animate: ANIMATE,
           calls: [],
+          applyConstraintsCalls: [],
           lastStream: null,
           videoTrack: null,
           audioTrack: null
@@ -1105,6 +1106,11 @@ async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
           }
           const stream = canvas.captureStream(10);
           const videoTrack = stream.getVideoTracks()[0];
+          videoTrack.applyConstraints = function (constraints) {
+            window.__fakeDisplay.applyConstraintsCalls.push(
+              JSON.parse(JSON.stringify(constraints || {})));
+            return Promise.resolve();
+          };
           if (timer) {
             const origStop = videoTrack.stop.bind(videoTrack);
             videoTrack.stop = function () {
@@ -2591,8 +2597,10 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert state["tab"] == "people", "the participants pane is selected at first: %r" % (state,)
     assert state["narrow"] is False, "a wide window keeps the column docked: %r" % (state,)
     assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
-    assert state["sharePanel"]["hidden"] is True, \
-        "the share block stays hidden while nobody shares: %r" % (state,)
+    no_block = await page.evaluate(
+        "() => document.getElementById('share-panel') === null && "
+        "document.querySelector('#pane-people > :first-child').id === 'people-list'")
+    assert no_block is True, "the participants pane holds only the read-only list"
 
     names = [row["name"] for row in state["rows"]]
     assert len(names) == 3, \
@@ -2718,16 +2726,50 @@ async def test_a_narrow_window_turns_the_column_into_a_drawer(page, stack):
         """() => Math.round(document.getElementById('grid').getBoundingClientRect().width)""")
     assert wide == 800 - 24, "the tile area takes the full width with the drawer closed: %r" % (wide,)
 
-    await page.click("#btn-people")
+    handle = await page.evaluate("""() => {
+      const h = document.getElementById('btn-sidebar-open');
+      const r = h ? h.getBoundingClientRect() : null;
+      const cs = h ? getComputedStyle(h) : null;
+      return {
+        present: !!h,
+        visible: !!(h && !h.hidden && r && r.width > 0 && r.height > 0 &&
+          cs.display !== 'none' && cs.visibility !== 'hidden'),
+      };
+    }""")
+    assert handle["present"] is True and handle["visible"] is True, \
+        "the narrow edge handle opens the drawer: %r" % (handle,)
+
+    await page.click("#btn-sidebar-open")
     await page.wait_for_timeout(150)
-    opened = await page.evaluate("() => window.__webroomTestSidebar()")
-    assert opened["drawerOpen"] is True, "the drawer opens: %r" % (opened,)
+    opened = await page.evaluate("""() => ({
+      state: window.__webroomTestSidebar(),
+      handleHidden: document.getElementById('btn-sidebar-open').hidden,
+    })""")
+    assert opened["state"]["drawerOpen"] is True, "the drawer opens: %r" % (opened,)
+    assert opened["handleHidden"] is True, "the handle hides while open: %r" % (opened,)
 
     await page.click("#btn-sidebar-close")
     await page.wait_for_timeout(150)
-    closed = await page.evaluate("() => window.__webroomTestSidebar()")
-    assert closed["drawerOpen"] is False, "the drawer closes: %r" % (closed,)
-    print("ok a narrow window turns the column into a drawer", flush=True)
+    closed = await page.evaluate("""() => ({
+      state: window.__webroomTestSidebar(),
+      handleHidden: document.getElementById('btn-sidebar-open').hidden,
+      focused: document.activeElement ? document.activeElement.id : '',
+    })""")
+    assert closed["state"]["drawerOpen"] is False, "the drawer closes: %r" % (closed,)
+    assert closed["handleHidden"] is False, "the handle returns when closed: %r" % (closed,)
+    assert closed["focused"] == "btn-sidebar-open", closed
+    # 底栏不再有聊天/参会者按钮。
+    dock = await page.evaluate("""() => ({
+      people: !!document.getElementById('btn-people'),
+      chat: !!document.getElementById('btn-chat'),
+      dockButtons: Array.from(document.querySelectorAll('.meeting-dock .meeting-btn'))
+        .map(b => b.id),
+    })""")
+    assert dock["people"] is False and dock["chat"] is False, dock
+    assert dock["dockButtons"] == [
+        "btn-mic", "btn-cam", "btn-share", "btn-mic-device", "btn-cam-device", "btn-tier",
+    ], dock
+    print("ok a narrow window turns the column into a drawer with an edge handle", flush=True)
 
 
 async def test_clicking_a_grid_tile_pins_it(page, stack):
@@ -2963,7 +3005,7 @@ async def chat_state(page):
 
 
 async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
-    """Assertion: the panel is closed by default, the button opens it, closing collapses it.
+    """Assertion: the panel is closed by default, the sidebar tab opens it and returns.
 
     Also asserts the title carries the room name and no unread prefix at admission, which is
     the baseline the unread assertions depend on.
@@ -2973,24 +3015,20 @@ async def test_chat_panel_starts_closed_and_opens_on_click(page, stack):
 
     assert state["tab"] == "people", "the participants pane must be selected at start: %r" % (state,)
     assert state["panelOpen"] is False, "the chat pane must be hidden at start: %r" % (state,)
-    assert state["dotHidden"] is True, "no dot at start: %r" % (state,)
     assert state["tabDotHidden"] is True, "no dot on the chat tab at start: %r" % (state,)
     assert state["title"] == "e2e-room - 会议", \
         "the title carries the room and no prefix: %r" % (state,)
 
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
     opened = await chat_state(page)
-    assert opened["tab"] == "chat", "clicking the button switches to the chat pane: %r" % (opened,)
+    assert opened["tab"] == "chat", "clicking the tab switches to the chat pane: %r" % (opened,)
     assert opened["panelOpen"] is True, "the chat pane becomes visible: %r" % (opened,)
 
-    # 再点一次收起（票面：再点收起；小标题行的「×」已随票 09 删除，路径只剩这条与 tab）。
-    # Clicking again collapses it (the ticket: toggling collapses; the little title
-    # row's "x" is gone with ticket 09, so this and the tab are the ways back).
-    await page.click("#btn-chat")
+    await page.click("#tab-people")
     closed = await chat_state(page)
-    assert closed["tab"] == "people", "clicking again goes back to the participants pane: %r" % (closed,)
+    assert closed["tab"] == "people", "the people tab goes back to the participants pane: %r" % (closed,)
 
-    print("ok the chat panel starts closed and toggles on click", flush=True)
+    print("ok the chat panel starts closed and opens from the sidebar tab", flush=True)
 
 
 async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
@@ -3002,9 +3040,8 @@ async def test_message_while_closed_sets_dot_and_title_prefix(page, stack):
     state = await chat_state(page)
 
     assert state["unread"] is True, "a message on a closed panel is unread: %r" % (state,)
-    assert state["dotHidden"] is False, "the dot must appear: %r" % (state,)
     assert state["tabDotHidden"] is False, \
-        "the chat tab must carry the dot too: %r" % (state,)
+        "the chat tab must carry the dot: %r" % (state,)
     assert state["title"] == "● e2e-room - 会议", \
         "the title gains the prefix: %r" % (state,)
     assert "1" not in state["title"], "the prefix carries no count: %r" % (state,)
@@ -3031,12 +3068,11 @@ async def test_opening_the_panel_clears_the_dot_and_prefix(page, stack):
     before = await chat_state(page)
     assert before["unread"] is True, "precondition: unread: %r" % (before,)
 
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
     after = await chat_state(page)
 
     assert after["unread"] is False, "opening clears unread: %r" % (after,)
-    assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
-    assert after["tabDotHidden"] is True, "the tab dot goes away too: %r" % (after,)
+    assert after["tabDotHidden"] is True, "the tab dot goes away: %r" % (after,)
     assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
     print("ok opening the panel clears the dot and prefix", flush=True)
 
@@ -3050,7 +3086,7 @@ async def test_message_text_and_sender_are_rendered(page, stack):
     await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob', text: 'a\\nb <script>x</script> & done'
     })""")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
     state = await chat_state(page)
 
     assert len(state["messages"]) == 1, "exactly one message: %r" % (state,)
@@ -3087,7 +3123,7 @@ async def test_a_chat_url_is_clickable_and_copies(page, stack):
     await page.evaluate("""() => window.__webroomTestReceiveChat({
       kind: 'chat', from: 'bob', text: 'javascript:alert(1) 不是链接'
     })""")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
 
     state = await chat_state(page)
     assert len(state["messages"]) == 2, "exactly the two injected messages: %r" % (state,)
@@ -3127,7 +3163,7 @@ async def test_a_chat_url_is_clickable_and_copies(page, stack):
 async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, stack):
     """Assertion: an open panel does not make a message read while the window is unfocused."""
     await join_as(page, stack, USER_ID + "-blur")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
     await page.evaluate("() => window.__webroomTestSetFocus(false)")
 
     await page.evaluate(
@@ -3137,7 +3173,7 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
     assert state["tab"] == "chat", "the chat pane is still showing: %r" % (state,)
     assert state["unread"] is True, \
         "an open but unfocused panel must not swallow the message: %r" % (state,)
-    assert state["dotHidden"] is False, "the dot appears: %r" % (state,)
+    assert state["tabDotHidden"] is False, "the tab dot appears: %r" % (state,)
     assert state["title"] == "● e2e-room - 会议", "the prefix appears: %r" % (state,)
 
     # 切回前台就清掉（票面第 10 条）
@@ -3145,8 +3181,7 @@ async def test_an_open_panel_on_a_blurred_window_still_counts_as_unread(page, st
     await page.evaluate("() => window.__webroomTestSetFocus(true)")
     after = await chat_state(page)
     assert after["unread"] is False, "regaining focus clears it: %r" % (after,)
-    assert after["dotHidden"] is True, "the dot goes away: %r" % (after,)
-    assert after["tabDotHidden"] is True, "the tab dot goes away too: %r" % (after,)
+    assert after["tabDotHidden"] is True, "the tab dot goes away: %r" % (after,)
     assert after["title"] == "e2e-room - 会议", "the prefix goes away: %r" % (after,)
     print("ok an open but blurred panel still counts as unread", flush=True)
 
@@ -3164,7 +3199,7 @@ async def test_a_member_with_no_media_cannot_send_chat(page, stack):
     from breaking on punctuation while still proving the reason reached the user.
     """
     await join_without_media(page, stack, USER_ID + "-nomedia")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
     state = await chat_state(page)
 
     assert state is not None, "the meeting must still start without media"
@@ -3211,7 +3246,7 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
     conference. This checks the enabled state on the fake-camera path the other cases use.
     """
     await join_as(page, stack, USER_ID + "-hasmedia")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
 
     # 生产里通道一两秒内就开；沙箱连不上 ICE，用钩子把通道摆到已开，这条用例测的才是
     # 「有媒体的普通成员入口可用」而不是「通道没开」。
@@ -3233,7 +3268,7 @@ async def test_a_member_with_media_keeps_the_chat_box_enabled(page, stack):
 async def test_blank_message_is_not_sent(page, stack):
     """Assertion: blank input sends nothing and adds no bubble."""
     await join_as(page, stack, USER_ID + "-blank")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
 
     # 沙箱里 ICE 连不完，通道停在 connecting，入口按门控是禁用的；先把通道摆到已开，
     # 这条用例测的才是「空白不发送」而不是「禁用」。
@@ -3261,7 +3296,7 @@ async def test_the_chat_entry_follows_the_data_channel_state(page, stack):
     test_the_send_button_explains_an_unready_channel.
     """
     await join_as(page, stack, USER_ID + "-gated")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
 
     before = await chat_state(page)
     # 前置：沙箱里通道确实停在握手阶段，从未到过 open。
@@ -3313,7 +3348,7 @@ async def test_the_send_button_explains_an_unready_channel(page, stack):
     race, on the real send path.
     """
     await join_as(page, stack, USER_ID + "-unready")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
 
     # 通道摆到「已开」让入口可用；真实通道仍停在 connecting，点发送的瞬间守卫必须自己
     # 拦下并给 toast——这正是门控关不掉的那段空档。
@@ -3379,7 +3414,7 @@ async def test_a_malformed_frame_is_dropped_without_breaking_the_ui(page, stack)
 async def test_enter_sends_and_shift_enter_breaks_the_line(page, stack):
     """Assertion: Enter sends, Shift+Enter inserts a newline instead of sending."""
     await join_as(page, stack, USER_ID + "-enter")
-    await page.click("#btn-chat")
+    await page.click("#tab-chat")
 
     # 同 test_blank_message_is_not_sent：通道摆到已开，输入框才是可编辑的。
     # As in test_blank_message_is_not_sent: the channel goes open first, or the box is not
@@ -3977,10 +4012,67 @@ async def full_room_case(media_binary, signaling_binary, headless):
 
 
 
+async def test_dock_and_top_buttons_have_hover_tooltips(page, stack):
+    """Every dock and top-right control carries a native title hint; stateful controls
+    flip the wording with their state."""
+    await join_as(page, stack, USER_ID + "-tips")
+
+    def read_titles():
+        return page.evaluate("""() => {
+          const ids = ['btn-mic', 'btn-cam', 'btn-share', 'btn-mic-device',
+            'btn-cam-device', 'btn-tier', 'btn-invite', 'btn-view-grid', 'btn-view-focus',
+            'btn-labels', 'btn-leave'];
+          const out = {};
+          ids.forEach(id => {
+            const el = document.getElementById(id);
+            out[id] = el ? el.title : null;
+          });
+          return out;
+        }""")
+
+    titles = await read_titles()
+    assert titles == {
+        "btn-mic": "关闭麦克风",
+        "btn-cam": "关闭摄像头",
+        "btn-share": "共享屏幕",
+        "btn-mic-device": "选择麦克风",
+        "btn-cam-device": "选择摄像头",
+        "btn-tier": "分辨率",
+        "btn-invite": "复制邀请链接",
+        "btn-view-grid": "切换到网格视图",
+        "btn-view-focus": "切换到演讲视图",
+        "btn-labels": "隐藏按钮文字",
+        "btn-leave": "离开会议",
+    }, titles
+    assert await page.evaluate("() => !document.getElementById('btn-people') && "
+                               "!document.getElementById('btn-chat')") is True
+
+    await page.click("#btn-mic")
+    assert (await read_titles())["btn-mic"] == "打开麦克风"
+    await page.click("#btn-mic")
+    assert (await read_titles())["btn-mic"] == "关闭麦克风"
+
+    await page.click("#btn-cam")
+    await page.wait_for_function(
+        "() => document.getElementById('btn-cam').title === '打开摄像头'", timeout=5000)
+    await page.click("#btn-cam")
+    await page.wait_for_function(
+        "() => document.getElementById('btn-cam').title === '关闭摄像头'", timeout=5000)
+
+    await page.click("#btn-labels")
+    labels_off = await read_titles()
+    assert labels_off["btn-labels"] == "显示按钮文字", labels_off
+    assert labels_off["btn-share"] == "共享屏幕", labels_off
+    await page.click("#btn-labels")
+    assert (await read_titles())["btn-labels"] == "隐藏按钮文字"
+    print("ok dock and top-right buttons carry hover titles", flush=True)
+
+
 async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     """The share entry point: beacon icon, accessible name, silent cancel, audio
     downgrade and meeting-worded errors that never use the join-failure prefix."""
     await install_fake_display(page, mode="cancel", with_audio=True)
+    await record_peer_connections(page)
     await join_as(page, stack, USER_ID + "-sh-btn", room_id=ROOM_ID + "-share-btn")
     await await_first_layout(page)
     await page.wait_for_timeout(100)
@@ -4042,7 +4134,13 @@ async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     })""")
     assert len(cancelled["calls"]) == 1, cancelled
     first = cancelled["calls"][0]
-    assert first.get("video") is True and first.get("audio") is True, first
+    expected_video = {
+        "width": {"ideal": 1920, "max": 1920},
+        "height": {"ideal": 1080, "max": 1080},
+        "frameRate": {"ideal": 15, "max": 15},
+    }
+    assert first.get("video") == expected_video, first
+    assert first.get("audio") is True, first
     assert first.get("selfBrowserSurface") == "exclude", first
     assert first.get("surfaceSwitching") == "include", first
     assert first.get("systemAudio") == "include", first
@@ -4072,16 +4170,35 @@ async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     await page.evaluate("() => { window.__fakeDisplay.mode = 'audio-fail'; }")
     await page.click("#btn-share")
     await page.wait_for_function(
-        "() => window.__webroomTestShare() && window.__webroomTestShare().localActive && window.__webroomTestShare().hasTile",
+        """() => {
+          const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasTile && s.pendingTxn === '';
+        }""",
         timeout=10000)
-    fallback = await page.evaluate("""() => ({
-      calls: window.__fakeDisplay.calls,
-      share: window.__webroomTestShare(),
-    })""")
+    fallback = await page.evaluate("""() => {
+      const sharePc = window.__fakePcs[1] ? window.__fakePcs[1].pc : null;
+      const sender = sharePc ? sharePc.getSenders()[0] : null;
+      return {
+        calls: window.__fakeDisplay.calls,
+        applyCalls: window.__fakeDisplay.applyConstraintsCalls,
+        contentHint: window.__fakeDisplay.videoTrack
+          ? window.__fakeDisplay.videoTrack.contentHint : null,
+        senderParams: sender ? sender.getParameters() : null,
+        share: window.__webroomTestShare(),
+      };
+    }""")
     assert len(fallback["calls"]) == 4, fallback
     assert fallback["calls"][2].get("audio") is True, fallback
     assert fallback["calls"][3].get("audio") is False, fallback
+    assert fallback["calls"][2].get("video") == expected_video, fallback
+    assert fallback["calls"][3].get("video") == expected_video, fallback
     assert fallback["calls"][3].get("selfBrowserSurface") == "exclude", fallback
+    assert fallback["contentHint"] == "detail", fallback
+    assert fallback["applyCalls"] == [{"frameRate": {"min": 5, "max": 15}}], fallback
+    params = fallback["senderParams"]
+    assert params["degradationPreference"] == "maintain-resolution", params
+    assert params["encodings"][0]["maxBitrate"] == 2500000, params
+    assert params["encodings"][0]["maxFramerate"] == 15, params
     assert fallback["share"]["localActive"] is True, fallback
     assert fallback["share"]["owner"] == USER_ID + "-sh-btn", fallback
 
@@ -4156,6 +4273,7 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
         label: tile.querySelector('.share-label').textContent,
         hintHidden: tile.querySelector('.tile-hint').hidden,
         controls: tile.querySelectorAll('button, input, select').length,
+        overlay: window.__webroomTestShare().overlay,
         audioExists: !!audio,
         audioHidden: audio ? audio.hidden : null,
         audioHasStream: !!(audio && audio.srcObject),
@@ -4183,7 +4301,10 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
     assert state["objectFit"] == "contain", state
     assert state["label"] == "你的屏幕", state
     assert state["hintHidden"] is True, state
-    assert state["controls"] == 0, state
+    assert state["controls"] == 2, state
+    assert state["overlay"]["hidden"] is False, state
+    assert state["overlay"]["opacity"] == "0", state
+    assert state["overlay"]["stopHidden"] is False and state["overlay"]["recordHidden"] is False, state
     assert state["audioExists"] is True and state["audioHidden"] is True, state
     assert state["audioHasStream"] is False, "the sharer must not hear their own capture: %r" % (state,)
     assert state["btnText"] == "停止共享", state
@@ -4247,18 +4368,12 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     '正在接入共享…', label, view rules, badges and hidden share audio element."""
     await join_as(page, stack, USER_ID + "-sh-view", room_id=ROOM_ID + "-share-view")
     await await_first_layout(page)
-    pre = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
-      return {
-        hidden: panel.hidden,
-        visible: !!(panel.offsetWidth || panel.offsetHeight ||
-          panel.getClientRects().length),
-        who: document.getElementById('share-panel-who').textContent,
-        state: document.getElementById('share-panel-status').textContent,
-      };
-    }""")
-    assert pre["hidden"] is True and pre["visible"] is False, pre
-    assert pre["who"] == "" and pre["state"] == "", pre
+    pre = await page.evaluate("""() => ({
+      panel: document.getElementById('share-panel'),
+      overlay: document.getElementById('share-overlay'),
+      paneKids: Array.from(document.getElementById('pane-people').children).map(el => el.id),
+    })""")
+    assert pre == {"panel": None, "overlay": None, "paneKids": ["people-list"]}, pre
     await page.evaluate("() => { window.__webroomTestDisconnect(); }")
     mids = await page.evaluate("""() => {
       const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
@@ -4301,29 +4416,29 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
         stageViewHidden: view.stageViewHidden,
         viewSegHidden: document.querySelector('.view-seg').hidden,
         inTiles: window.__webroomTestShare().inTiles,
-        sharePanelHidden: document.getElementById('share-panel').hidden,
-        sharePanelWho: document.getElementById('share-panel-who').textContent,
-        sharePanelState: document.getElementById('share-panel-status').textContent,
-        shareStopHidden: document.getElementById('share-panel-stop').hidden,
-        /* Host 在共享者远端 Tile 悬停轨上的「停止共享」是 Host 停共享入口，
-           不算共享块或底栏的停止按钮。 */
-        /* The Host's stop-share control on the sharer's remote Tile rail is the
-           Host-stop entry, not a stop button in the share block or dock. */
-        visibleStopShare: Array.from(document.querySelectorAll('button')).filter(b => {
-          const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
-          if (label.indexOf('停止共享') === -1) return false;
-          if (b.closest('.tile-rail')) return false;
-          const r = b.getBoundingClientRect();
-          const cs = getComputedStyle(b);
-          return !b.hidden && r.width > 0 && r.height > 0 &&
-            cs.visibility !== 'hidden' && cs.display !== 'none';
-        }).length,
+        overlay: window.__webroomTestShare().overlay,
+        overlayInTile: !!document.querySelector('.tile[data-mid="share"] #share-overlay'),
+        tileButtonCount: tile.querySelectorAll('button').length,
+        visibleStopShare: Array.from(document.querySelectorAll('.tile[data-mid="share"] button'))
+          .filter(b => {
+            const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
+            if (label.indexOf('停止共享') === -1) return false;
+            const cs = getComputedStyle(b);
+            return !b.hidden && cs.display !== 'none' && cs.visibility !== 'hidden';
+          }).length,
       };
     }""")
     assert before["label"] == "sharer-x的屏幕", before
     assert before["hint"] == "正在接入共享…" and before["hintHidden"] is False, before
     assert before["videoHidden"] is True, before
-    assert before["controls"] == 0, before
+    assert before["tileButtonCount"] == 2, before
+    assert before["overlayInTile"] is True, before
+    assert before["overlay"]["hidden"] is False, before
+    assert before["overlay"]["opacity"] == "0" and before["overlay"]["pointerEvents"] == "none", before
+    assert before["overlay"]["stopHidden"] is False, before
+    assert before["overlay"]["stopText"] == "停止共享", before
+    assert before["overlay"]["recordHidden"] is False, before
+    assert before["overlay"]["recordText"] == "录制共享", before
     assert before["audioExists"] is True and before["audioHidden"] is True, before
     assert before["tileBadge"] == "共享中", before
     assert "共享中" in before["rowText"], before
@@ -4333,12 +4448,8 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert before["gridHidden"] is True and before["stageViewHidden"] is False, before
     assert before["viewSegHidden"] is False, before
     assert before["inTiles"] is False, before
-    assert before["sharePanelHidden"] is False, before
-    assert before["sharePanelWho"] == "sharer-x的屏幕", before
-    assert before["sharePanelState"] == "正在接入共享…", before
-    assert before["shareStopHidden"] is True, \
-        "a viewer must not get a stop button in the share block: %r" % (before,)
-    assert before["visibleStopShare"] == 0, before
+    assert before["visibleStopShare"] == 1, \
+        "the Host's hover overlay carries the stop-other-share button: %r" % (before,)
 
     # 注入远端共享视频与音频流，源就绪后画面出现、声音挂到隐藏 audio 元素。
     # Inject remote share video and audio, then mark the source ready: the picture shows
@@ -4374,18 +4485,20 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
         audioTracks: audio && audio.srcObject ? audio.srcObject.getAudioTracks().length : 0,
         videoAudioTracks: tile.querySelector('video').srcObject
           ? tile.querySelector('video').srcObject.getAudioTracks().length : 0,
-        sharePanelWho: document.getElementById('share-panel-who').textContent,
-        sharePanelState: document.getElementById('share-panel-status').textContent,
-        shareStopHidden: document.getElementById('share-panel-stop').hidden,
+        overlay: window.__webroomTestShare().overlay,
       };
     }""")
     assert ready["label"] == "sharer-x的屏幕", ready
     assert ready["hintHidden"] is True, ready
     assert ready["videoTracks"] >= 1 and ready["videoAudioTracks"] == 0, ready
     assert ready["audioStream"] is True and ready["audioTracks"] >= 1, ready
-    assert ready["sharePanelWho"] == "sharer-x的屏幕", ready
-    assert ready["sharePanelState"] == "正在共享", ready
-    assert ready["shareStopHidden"] is True, ready
+    assert ready["overlay"]["hidden"] is False and ready["overlay"]["recordText"] == "录制共享", ready
+    # Host 悬浮在共享画面上时看到「停止共享」与「录制共享」。
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.mouse.move(5, 5)
 
     # 点底部条里的人是换上大窗，隐藏 audio 节点不随视图摘掉且仍连着同一条共享声音；
     # 点底部条那一格 Share 或顶栏「演讲」回到 Share，网格里 Share 与其他人等大。
@@ -4486,9 +4599,8 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
         tileBadge: !!document.querySelector('.tile-badge.sharing'),
         rowBadge: !!document.querySelector('.people-share-badge'),
         owner: window.__webroomTestShare().owner,
-        sharePanelHidden: document.getElementById('share-panel').hidden,
-        sharePanelWho: document.getElementById('share-panel-who').textContent,
-        sharePanelState: document.getElementById('share-panel-status').textContent,
+        overlay: document.getElementById('share-overlay'),
+        panel: document.getElementById('share-panel'),
       };
     }""")
     assert ended["pinned"] is None, ended
@@ -4497,8 +4609,7 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert ended["viewSegHidden"] is True, ended
     assert ended["tileBadge"] is False and ended["rowBadge"] is False, ended
     assert ended["owner"] == "", ended
-    assert ended["sharePanelHidden"] is True, ended
-    assert ended["sharePanelWho"] == "" and ended["sharePanelState"] == "", ended
+    assert ended["overlay"] is None and ended["panel"] is None, ended
     print("ok share placeholder, viewer view rules, badges and hidden audio", flush=True)
 
 
@@ -5462,33 +5573,32 @@ async def test_share_bad_offer_ends_only_this_attempt(page, stack):
     assert retried["meeting"] is True and retried["count"] == 1 and retried["btnText"] == "共享屏幕", retried
     print("ok a bad share offer ends only this attempt and the meeting continues", flush=True)
 
-async def test_share_panel_self_in_people_pane(page, stack):
-    """A self share renders the 「屏幕共享」 block above the roster inside the participants
-    pane: it names the sharer, follows share_resolved, hides with the chat pane, and its
-    one stop button ends the share."""
+async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
+    """The share controls live inside the shared picture, shown on hover/focus.
+
+    No block sits in the participants pane. The sharer/Host sees 停止共享 in a hover
+    overlay over the share tile; the Host also sees 录制共享/停止录制 and 录制中; no
+    duplicate who/status text is painted there. Clicking the overlay never pins the
+    tile, and Enter on the focused stop button ends the share.
+    """
     user = USER_ID + "-sh-panel"
-    room = ROOM_ID + "-share-panel"
+    room = ROOM_ID + "-share-overlay"
     await install_fake_display(page, mode="ok", with_audio=True)
     await join_as(page, stack, user, room_id=room)
     await await_first_layout(page)
 
     before = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
       const pane = document.getElementById('pane-people');
-      const list = document.getElementById('people-list');
       return {
-        panelHidden: panel ? panel.hidden : null,
-        panelVisible: !!(panel && (panel.offsetWidth || panel.offsetHeight ||
-          panel.getClientRects().length)),
-        paneHidden: pane.hidden,
-        listThere: !!list,
-        sidebar: window.__webroomTestSidebar(),
+        panel: document.getElementById('share-panel'),
+        overlay: document.getElementById('share-overlay'),
+        paneKids: Array.from(pane.children).map(el => el.id),
+        blockText: pane.textContent,
       };
     }""")
-    assert before["panelHidden"] is True, before
-    assert before["panelVisible"] is False, before
-    assert before["paneHidden"] is False and before["listThere"] is True, before
-    assert before["sidebar"]["sharePanel"]["hidden"] is True, before
+    assert before["panel"] is None and before["overlay"] is None, before
+    assert before["paneKids"] == ["people-list"], before
+    assert "屏幕共享" not in before["blockText"], before
 
     await page.click("#btn-share")
     await page.wait_for_function(
@@ -5511,158 +5621,133 @@ async def test_share_panel_self_in_people_pane(page, stack):
         {"seats": seats, "user": user})
 
     connecting = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
       const pane = document.getElementById('pane-people');
-      const list = document.getElementById('people-list');
-      const stop = document.getElementById('share-panel-stop');
-      const shareTile = document.querySelector('.tile[data-mid="share"]');
-      const rect = panel.getBoundingClientRect();
-      const listRect = list.getBoundingClientRect();
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const overlay = document.getElementById('share-overlay');
+      const stop = document.getElementById('share-overlay-stop');
+      const rec = document.getElementById('share-overlay-record');
+      const s = window.__webroomTestShare();
       return {
-        hidden: panel.hidden,
-        insidePane: pane.contains(panel),
-        beforeList: !!(panel.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING),
-        aboveList: rect.top < listRect.top,
-        title: panel.querySelector('h3') ? panel.querySelector('h3').textContent : '',
-        ariaLabelledby: panel.getAttribute('aria-labelledby'),
-        text: panel.textContent,
-        who: document.getElementById('share-panel-who').textContent,
-        state: document.getElementById('share-panel-status').textContent,
+        insidePane: pane.contains(overlay),
+        insideTile: !!tile && tile.contains(overlay),
+        overlayHidden: overlay.hidden,
+        opacity: getComputedStyle(overlay).opacity,
+        pointerEvents: getComputedStyle(overlay).pointerEvents,
+        overlayText: overlay.textContent,
         stopHidden: stop.hidden,
         stopText: stop.textContent.trim(),
-        stopDisabled: stop.disabled,
-        stopTabIndex: stop.tabIndex,
-        recordHidden: document.getElementById('share-panel-record').hidden,
-        recordText: document.getElementById('share-panel-record').textContent.trim(),
-        recordDisabled: document.getElementById('share-panel-record').disabled,
-        panelButtons: panel.querySelectorAll('button').length,
-        dockText: document.getElementById('btn-share').textContent.trim(),
-        visibleStops: Array.from(document.querySelectorAll('button')).filter(b => {
-          const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
-          if (label.indexOf('停止共享') === -1) return false;
-          const r = b.getBoundingClientRect();
-          const cs = getComputedStyle(b);
-          return !b.hidden && r.width > 0 && r.height > 0 &&
-            cs.visibility !== 'hidden' && cs.display !== 'none';
-        }).map(b => b.id),
-        notInTileArea: !document.querySelector('#grid #share-panel') &&
-          !document.querySelector('#stage-view #share-panel'),
-        tileControls: shareTile ? shareTile.querySelectorAll('button, input, select').length : -1,
-        tileLabel: shareTile && shareTile.querySelector('.share-label')
-          ? shareTile.querySelector('.share-label').textContent : '',
-        sidebar: window.__webroomTestSidebar(),
+        recordHidden: rec.hidden,
+        recordText: rec.textContent.trim(),
+        recordDisabled: rec.disabled,
+        overlay: s.overlay,
       };
     }""")
-    assert connecting["hidden"] is False, connecting
-    assert connecting["insidePane"] is True, connecting
-    assert connecting["beforeList"] is True and connecting["aboveList"] is True, connecting
-    assert connecting["title"] == "屏幕共享", connecting
-    assert connecting["ariaLabelledby"], connecting
-    assert connecting["who"] == "你的屏幕", connecting
-    assert connecting["state"] == "正在接入共享…", connecting
-    assert connecting["stopHidden"] is False, connecting
-    assert connecting["stopText"] == "停止共享", connecting
-    assert connecting["stopDisabled"] is False and connecting["stopTabIndex"] == 0, connecting
-    assert connecting["recordHidden"] is False, \
-        "the Host should see the record-share control in the share block: %r" % (connecting,)
-    assert connecting["recordText"] == "录制共享", connecting
+    assert connecting["insidePane"] is False, connecting
+    assert connecting["insideTile"] is True, connecting
+    assert connecting["overlayHidden"] is False, connecting
+    assert connecting["opacity"] == "0" and connecting["pointerEvents"] == "none", \
+        "the overlay stays hidden until hover or focus: %r" % (connecting,)
+    assert connecting["stopHidden"] is False and connecting["stopText"] == "停止共享", connecting
+    assert connecting["recordHidden"] is False and connecting["recordText"] == "录制共享", connecting
     assert connecting["recordDisabled"] is False, connecting
-    assert connecting["panelButtons"] == 2, connecting
-    assert connecting["dockText"] == "停止共享", connecting
-    assert sorted(connecting["visibleStops"]) == ["btn-share", "share-panel-stop"], \
-        "the sharer has exactly the dock and block stop entries: %r" % (connecting,)
-    assert connecting["notInTileArea"] is True, connecting
-    assert connecting["tileControls"] == 0, \
-        "the stage share tile keeps only its corner label: %r" % (connecting,)
-    assert connecting["tileLabel"] == "你的屏幕", connecting
-    assert connecting["sidebar"]["sharePanel"]["self"] is True, connecting
-    assert connecting["sidebar"]["sharePanel"]["who"] == "你的屏幕", connecting
+    assert "你的屏幕" not in connecting["overlayText"], connecting
+    assert "正在共享" not in connecting["overlayText"] and "正在接入" not in connecting["overlayText"], \
+        connecting
+
+    tile = page.locator('.tile[data-mid="share"]')
+    await tile.hover()
+    await page.wait_for_function(
+        """() => {
+          const o = document.getElementById('share-overlay');
+          const cs = o ? getComputedStyle(o) : null;
+          return !!(o && !o.hidden && cs && cs.opacity === '1' && cs.pointerEvents === 'auto');
+        }""", timeout=3000)
+
+    # 点覆盖层本身不触发窗格 Pin：Pinned 仍是 share。
+    pinned_before = await page.evaluate("() => window.__webroomTestView().pinned")
+    await page.evaluate("() => document.getElementById('share-overlay').click()")
+    pinned_after = await page.evaluate("() => window.__webroomTestView().pinned")
+    assert pinned_before == "share" and pinned_after == "share", (pinned_before, pinned_after)
 
     await page.evaluate(
         """arg => window.__webroomTestSeatUpdate({
           seats: arg.seats, share_user_id: arg.user, share_resolved: true,
         })""",
         {"seats": seats, "user": user})
+    await page.wait_for_function(
+        "() => window.__webroomTestShare().resolved === true", timeout=5000)
+    await tile.hover()
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
     ready = await page.evaluate("""() => ({
-      who: document.getElementById('share-panel-who').textContent,
-      state: document.getElementById('share-panel-status').textContent,
-      stopHidden: document.getElementById('share-panel-stop').hidden,
-      sidebar: window.__webroomTestSidebar().sharePanel,
+      opacity: getComputedStyle(document.getElementById('share-overlay')).opacity,
+      recordText: document.getElementById('share-overlay-record').textContent.trim(),
+      overlayText: document.getElementById('share-overlay').textContent,
     })""")
-    assert ready["who"] == "你的屏幕", ready
-    assert ready["state"] == "正在共享", ready
-    assert ready["stopHidden"] is False, ready
-    assert ready["sidebar"]["resolved"] is True, ready
+    assert ready["opacity"] == "1", ready
+    assert ready["recordText"] == "录制共享", ready
+    assert "正在共享" not in ready["overlayText"], ready
 
-    await page.click("#tab-chat")
-    chat = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
+    # Host 录着这一路 Share 时，悬浮层出现「录制中」，录制按钮变成「停止录制」。
+    await page.evaluate(
+        """arg => window.__webroomTestSeatUpdate({
+          seats: arg.seats, share_user_id: arg.user, share_resolved: true,
+          recording_user_id: arg.user, recording_share: true,
+        })""",
+        {"seats": seats, "user": user})
+    await page.wait_for_function(
+        """() => {
+          const rec = document.getElementById('share-overlay-record');
+          const ind = document.querySelector('.share-overlay-recording');
+          return rec && rec.textContent.trim() === '停止录制' &&
+            ind && ind.textContent.trim() === '录制中';
+        }""", timeout=5000)
+    recording = await page.evaluate("""() => {
+      const rec = document.getElementById('share-overlay-record');
       return {
-        tab: window.__webroomTestSidebar().tab,
-        panePeopleHidden: document.getElementById('pane-people').hidden,
-        paneChatHidden: document.getElementById('pane-chat').hidden,
-        panelHiddenAttr: panel.hidden,
-        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
-          panel.getClientRects().length),
+        recordAria: rec.getAttribute('aria-label'),
+        recordTitle: rec.title,
+        indicatorVisible: !!document.querySelector('.share-overlay-recording'),
       };
     }""")
-    assert chat["tab"] == "chat", chat
-    assert chat["panePeopleHidden"] is True and chat["paneChatHidden"] is False, chat
-    assert chat["panelHiddenAttr"] is False, \
-        "the block is hidden with its pane, not removed: %r" % (chat,)
-    assert chat["panelVisible"] is False, chat
-    assert await page.is_visible("#share-panel") is False, \
-        "the share block must disappear with the chat pane"
+    assert recording["recordAria"] == "停止录制" and recording["recordTitle"] == "停止录制", recording
+    assert recording["indicatorVisible"] is True, recording
 
-    await page.click("#tab-people")
-    restored = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
-      return {
-        panePeopleHidden: document.getElementById('pane-people').hidden,
-        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
-          panel.getClientRects().length),
-        state: document.getElementById('share-panel-status').textContent,
-      };
-    }""")
-    assert restored["panePeopleHidden"] is False and restored["panelVisible"] is True, restored
-    assert restored["state"] == "正在共享", restored
-
-    # 停止按钮可聚焦、键盘可操作：聚焦后按 Enter 结束共享。
-    # The stop button is focusable and keyboard-operable: focus it and press Enter.
-    await page.focus("#share-panel-stop")
+    # 移开鼠标后隐藏；键盘焦点进入覆盖层时重新显示，按 Enter 停掉自己的共享。
+    await page.mouse.move(5, 5)
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '0'",
+        timeout=3000)
+    await page.focus("#share-overlay-stop")
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
     focused = await page.evaluate("() => document.activeElement && document.activeElement.id")
-    assert focused == "share-panel-stop", focused
+    assert focused == "share-overlay-stop", focused
     await page.keyboard.press("Enter")
     await page.wait_for_function(
         """() => !document.querySelector(".tile[data-mid='share']") &&
-          window.__webroomTestShare().owner === ''""",
+          window.__webroomTestShare().owner === '' &&
+          !document.getElementById('share-overlay')""",
         timeout=5000)
-    after = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
-      return {
-        panelHidden: panel.hidden,
-        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
-          panel.getClientRects().length),
-        stopHidden: document.getElementById('share-panel-stop').hidden,
-        btnText: document.getElementById('btn-share').textContent.trim(),
-        btnLive: document.getElementById('btn-share').classList.contains('live'),
-        who: document.getElementById('share-panel-who').textContent,
-        state: document.getElementById('share-panel-status').textContent,
-        sidebar: window.__webroomTestSidebar().sharePanel,
-      };
-    }""")
-    assert after["panelHidden"] is True and after["panelVisible"] is False, after
-    assert after["stopHidden"] is True, after
-    assert after["btnText"] == "共享屏幕" and after["btnLive"] is False, after
-    assert after["who"] == "" and after["state"] == "", after
-    assert after["sidebar"]["hidden"] is True, after
-    print("ok share block in the participants pane, states, chat hide and stop", flush=True)
+    after = await page.evaluate("""() => ({
+      panel: document.getElementById('share-panel'),
+      overlay: document.getElementById('share-overlay'),
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      btnLive: document.getElementById('btn-share').classList.contains('live'),
+      paneKids: Array.from(document.getElementById('pane-people').children).map(el => el.id),
+    })""")
+    assert after == {
+        "panel": None, "overlay": None, "btnText": "共享屏幕", "btnLive": False,
+        "paneKids": ["people-list"],
+    }, after
+    print("ok share overlay hovers inside the share tile and stops the share", flush=True)
 
 
-async def test_share_panel_narrow_drawer_has_no_third_stop_entry(page, stack):
-    """At 800px with the drawer closed the share block is hidden with the sidebar; the dock
-    button is the one stop entry and still ends the share. Opening the drawer shows the
-    block inside the pane without overflowing."""
+async def test_share_overlay_narrow_window_keeps_stop_entry(page, stack):
+    """At 800px the share overlay still works on hover; the edge handle opens the drawer
+    and there is no share block inside the participants pane."""
     user = USER_ID + "-sh-narrow"
     room = ROOM_ID + "-share-narrow"
     await install_fake_display(page, mode="ok", with_audio=True)
@@ -5682,97 +5767,64 @@ async def test_share_panel_narrow_drawer_has_no_third_stop_entry(page, stack):
           seats: [], share_user_id: u, share_resolved: true,
         })""", user)
     await page.wait_for_function(
-        """() => document.getElementById('share-panel-status').textContent === '正在共享'""",
-        timeout=5000)
-    await page.wait_for_timeout(300)
+        "() => window.__webroomTestShare().resolved === true", timeout=5000)
 
     closed = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
       const sidebar = document.getElementById('sidebar');
-      const stop = document.getElementById('share-panel-stop');
-      const visibleStops = Array.from(document.querySelectorAll('button')).filter(b => {
-        const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
-        if (label.indexOf('停止共享') === -1) return false;
-        const r = b.getBoundingClientRect();
-        const cs = getComputedStyle(b);
-        return !b.hidden && r.width > 0 && r.height > 0 &&
-          cs.visibility !== 'hidden' && cs.display !== 'none';
-      }).map(b => b.id);
-      const headerLabels = Array.from(document.querySelectorAll('.meeting-top button')).map(
-        b => (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || ''));
+      const overlay = document.getElementById('share-overlay');
+      const stop = document.getElementById('share-overlay-stop');
+      const handle = document.getElementById('btn-sidebar-open');
+      const hr = handle ? handle.getBoundingClientRect() : null;
       return {
         narrow: window.__webroomTestSidebar().narrow,
         drawerOpen: window.__webroomTestSidebar().drawerOpen,
         sidebarVisibility: getComputedStyle(sidebar).visibility,
-        panelHiddenAttr: panel.hidden,
-        stopHiddenAttr: stop.hidden,
-        visibleStops: visibleStops,
-        headerLabels: headerLabels,
-        btnShareText: document.getElementById('btn-share').textContent.trim(),
-        btnShareLive: document.getElementById('btn-share').classList.contains('live'),
+        overlayHidden: overlay.hidden,
+        opacity: getComputedStyle(overlay).opacity,
+        stopHidden: stop.hidden,
         shareTileControls: document.querySelector('.tile[data-mid="share"]')
           .querySelectorAll('button, input, select').length,
+        panel: document.getElementById('share-panel'),
+        handleVisible: !!(handle && !handle.hidden && hr && hr.width > 0 && hr.height > 0),
+        btnShareText: document.getElementById('btn-share').textContent.trim(),
       };
     }""")
     assert closed["narrow"] is True and closed["drawerOpen"] is False, closed
     assert closed["sidebarVisibility"] == "hidden", closed
-    assert closed["panelHiddenAttr"] is False, \
-        "the block exists but travels with the closed drawer: %r" % (closed,)
-    assert closed["stopHiddenAttr"] is False, closed
-    assert closed["visibleStops"] == ["btn-share"], \
-        "with the drawer closed the dock button is the only stop entry: %r" % (closed,)
-    assert not any("停止共享" in label for label in closed["headerLabels"]), closed
-    assert closed["btnShareText"] == "停止共享" and closed["btnShareLive"] is True, closed
-    assert closed["shareTileControls"] == 0, closed
+    assert closed["panel"] is None, closed
+    assert closed["overlayHidden"] is False and closed["opacity"] == "0", closed
+    assert closed["stopHidden"] is False, closed
+    assert closed["handleVisible"] is True, closed
+    assert closed["btnShareText"] == "停止共享", closed
 
-    await page.click("#btn-people")
-    await page.wait_for_timeout(300)
-    opened = await page.evaluate("""() => {
-      const panel = document.getElementById('share-panel');
-      const stop = document.getElementById('share-panel-stop');
-      const pane = document.getElementById('pane-people');
-      const rect = panel.getBoundingClientRect();
-      const stopRect = stop.getBoundingClientRect();
-      const listRect = document.getElementById('people-list').getBoundingClientRect();
-      return {
-        drawerOpen: window.__webroomTestSidebar().drawerOpen,
-        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
-          panel.getClientRects().length) && getComputedStyle(panel).visibility !== 'hidden',
-        stopVisible: !stop.hidden && stopRect.width > 0 && stopRect.height > 0 &&
-          getComputedStyle(stop).visibility !== 'hidden',
-        insideViewport: rect.left >= 0 && rect.right <= window.innerWidth + 0.5,
-        panelFits: panel.scrollWidth <= panel.clientWidth + 1,
-        paneFits: pane.scrollWidth <= pane.clientWidth + 1,
-        aboveList: rect.top < listRect.top,
-        who: document.getElementById('share-panel-who').textContent,
-        state: document.getElementById('share-panel-status').textContent,
-      };
-    }""")
-    assert opened["drawerOpen"] is True, opened
-    assert opened["panelVisible"] is True and opened["stopVisible"] is True, opened
-    assert opened["insideViewport"] is True, opened
-    assert opened["panelFits"] is True and opened["paneFits"] is True, opened
-    assert opened["aboveList"] is True, opened
-    assert opened["who"] == "你的屏幕" and opened["state"] == "正在共享", opened
-
-    await page.click("#btn-sidebar-close")
-    await page.wait_for_timeout(300)
-    await page.click("#btn-share")
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-stop")
     await page.wait_for_function(
         """() => !document.querySelector(".tile[data-mid='share']") &&
           window.__webroomTestShare().owner === ''""",
         timeout=5000)
     stopped = await page.evaluate("""() => ({
-      panelHidden: document.getElementById('share-panel').hidden,
+      overlay: document.getElementById('share-overlay'),
       btnText: document.getElementById('btn-share').textContent.trim(),
       toast: document.getElementById('meeting-toast-text').textContent,
       meetingVisible: !document.getElementById('meeting-screen').hidden,
     })""")
-    assert stopped["panelHidden"] is True, stopped
-    assert stopped["btnText"] == "共享屏幕", stopped
-    assert stopped["toast"] == "", stopped
-    assert stopped["meetingVisible"] is True, stopped
-    print("ok narrow closed drawer keeps the dock as the only stop entry", flush=True)
+    assert stopped == {
+        "overlay": None, "btnText": "共享屏幕", "toast": "", "meetingVisible": True,
+    }, stopped
+
+    await page.click("#btn-sidebar-open")
+    await page.wait_for_timeout(250)
+    opened = await page.evaluate("""() => ({
+      drawerOpen: window.__webroomTestSidebar().drawerOpen,
+      paneKids: Array.from(document.getElementById('pane-people').children).map(el => el.id),
+    })""")
+    assert opened == {"drawerOpen": True, "paneKids": ["people-list"]}, opened
+    await page.click("#btn-sidebar-close")
+    print("ok narrow closed drawer has the share overlay and the edge handle", flush=True)
 
 
 async def await_remote_camera_picture(page):
@@ -6151,6 +6203,7 @@ async def share_case(media_binary, signaling_binary, headless):
                         seatId: seatId,
                         label: shareTile.querySelector('.share-label').textContent,
                         controls: shareTile.querySelectorAll('button, input, select').length,
+                        overlay: window.__webroomTestShare().overlay,
                         audioExists: !!audio,
                         audioHidden: audio ? audio.hidden : null,
                         cameraTile: !!seatTile,
@@ -6175,7 +6228,10 @@ async def share_case(media_binary, signaling_binary, headless):
                       };
                     }""")
                     assert viewer["label"] == "alice-sc的屏幕", viewer
-                    assert viewer["controls"] == 0, viewer
+                    assert viewer["controls"] == 2, viewer
+                    assert viewer["overlay"]["hidden"] is True, viewer
+                    assert viewer["overlay"]["stopHidden"] is True, viewer
+                    assert viewer["overlay"]["recordHidden"] is True, viewer
                     assert viewer["audioExists"] is True and viewer["audioHidden"] is True, viewer
                     assert viewer["cameraTile"] is True and viewer["cameraName"] == "alice-sc", viewer
                     assert viewer["tileBadge"] == "共享中", viewer
@@ -6501,13 +6557,13 @@ async def share_case(media_binary, signaling_binary, headless):
 async def share_host_stop_case(media_binary, signaling_binary, headless):
     """Three-Member Host-stops-a-share flow in its own Stack (max_peers 3).
 
-    Host + sharer + viewer: the Host sees 停止共享 only on the current sharer's
-    camera Tile rail, still there on a narrow window with the drawer closed; a
-    non-Host never sees it and is refused by the server; Host-muting or restoring
-    the sharer's microphone or camera leaves the Share running; a Host stop
-    request against a non-sharer gets a clear failure; clicking 停止共享 toasts
-    the sharer 「主持人已停止你的共享」, drops the Share on all three pages, and
-    the freed slot starts a new Share.
+    Host + sharer + viewer: the Host gets 停止共享 in the hover overlay over the
+    shared picture, never on the sharer's camera Tile rail; the sharer sees it on
+    their own share overlay, the plain viewer sees none; a non-Host is refused by
+    the server; Host-muting or restoring the sharer's microphone or camera leaves
+    the Share running; a Host stop request against a non-sharer gets a clear
+    failure; clicking 停止共享 toasts the sharer 「主持人已停止你的共享」, drops the
+    Share on all three pages, and the freed slot starts a new Share.
     """
     from playwright.async_api import async_playwright
 
@@ -6582,7 +6638,8 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                                 pendingTxn: share ? (share.pendingTxn || '') : null,
                                 serverUserID: share ? share.serverUserID : null,
                                 shareUserID: view ? view.shareUserID : null,
-                                shareStopControls: view ? view.shareStopControls : null,
+                                overlay: share ? share.overlay : null,
+                                tileShareStopCount: document.querySelectorAll('.tile-share-stop').length,
                                 negotiations: window.__webroomNegotiationCount,
                                 toastVisible: !!(toast && !toast.hidden),
                                 toastText: text ? text.textContent : '',
@@ -6599,25 +6656,28 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                             assert s["negotiations"] == 1, (label, name, s)
                         assert state["sharer"]["localActive"] is True and state["sharer"]["hasPc"] is True, \
                             (label, state["sharer"])
-                        assert len(state["host"]["shareStopControls"]) == 1 and \
-                            state["host"]["shareStopControls"][0]["userId"] == sharer_name, \
-                            (label, state["host"])
-                        assert state["sharer"]["shareStopControls"] == [] and \
-                            state["viewer"]["shareStopControls"] == [], (label, state)
+                        for name, s in state.items():
+                            assert s["tileShareStopCount"] == 0, (label, name, s)
+                        assert state["host"]["overlay"]["hidden"] is False and \
+                            state["host"]["overlay"]["stopHidden"] is False and \
+                            state["host"]["overlay"]["recordHidden"] is False, (label, state["host"])
+                        assert state["sharer"]["overlay"]["hidden"] is False and \
+                            state["sharer"]["overlay"]["stopHidden"] is False and \
+                            state["sharer"]["overlay"]["recordHidden"] is True, (label, state["sharer"])
+                        assert state["viewer"]["overlay"]["hidden"] is True and \
+                            state["viewer"]["overlay"]["stopHidden"] is True and \
+                            state["viewer"]["overlay"]["recordHidden"] is True, (label, state["viewer"])
                         return state
 
                     # 无共享时谁都没有停止共享入口。
                     # With no Share nobody has a stop-share entry.
                     for label, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
-                        idle = await pg.evaluate("""() => {
-                          const v = window.__webroomTestView();
-                          return {
-                            controls: v.shareStopControls,
-                            visible: document.querySelectorAll('.tile-share-stop:not([hidden])').length,
-                          };
-                        }""")
-                        assert idle["controls"] == [], (label, idle)
-                        assert idle["visible"] == 0, (label, idle)
+                        idle = await pg.evaluate("""() => ({
+                          tileShareStop: document.querySelectorAll('.tile-share-stop').length,
+                          overlay: document.getElementById('share-overlay'),
+                        })""")
+                        assert idle["tileShareStop"] == 0, (label, idle)
+                        assert idle["overlay"] is None, (label, idle)
 
                     await sharer.click("#btn-share")
                     for pg in (host, sharer, viewer):
@@ -6628,59 +6688,72 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                             }""",
                             arg=sharer_name, timeout=10000)
 
-                    host_rail = await host.evaluate("""(name) => {
-                      const tiles = Array.from(document.querySelectorAll('.tile[data-seat-id]'));
-                      const tile = tiles.find(
-                        t => (t.querySelector('.tile-name') || {}).textContent === name);
-                      if (!tile) return null;
-                      const rail = tile.querySelector('.tile-rail');
-                      const btn = tile.querySelector('.tile-share-stop');
-                      const rect = btn ? btn.querySelector('svg rect') : null;
-                      const local = document.querySelector('.tile[data-mid="local"]');
-                      const others = tiles.filter(t => t !== tile).map(t => {
-                        const b = t.querySelector('.tile-share-stop');
-                        return b ? !b.hidden : false;
-                      });
+                    host_overlay = await host.evaluate("""(name) => {
+                      const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                        .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                      const shareTile = document.querySelector('.tile[data-mid="share"]');
+                      const overlay = document.getElementById('share-overlay');
+                      const stop = document.getElementById('share-overlay-stop');
+                      const rec = document.getElementById('share-overlay-record');
+                      const stopRect = stop ? stop.querySelector('svg rect') : null;
                       return {
-                        seatId: tile.dataset.seatId,
-                        railHidden: !!(rail && rail.hidden),
-                        hasButton: !!btn,
-                        buttonHidden: btn ? !!btn.hidden : null,
-                        text: btn ? btn.textContent.trim() : '',
-                        aria: btn ? btn.getAttribute('aria-label') : '',
-                        title: btn ? btn.title : '',
-                        stopRect: rect ? {
-                          x: rect.getAttribute('x'), y: rect.getAttribute('y'),
-                          w: rect.getAttribute('width'), h: rect.getAttribute('height'),
+                        seatId: tile ? tile.dataset.seatId : '',
+                        railButtons: tile ? Array.from(tile.querySelectorAll('.tile-rail button'))
+                          .map(b => b.className) : [],
+                        tileShareStop: document.querySelectorAll('.tile-share-stop').length,
+                        overlayInShareTile: !!(shareTile && overlay && shareTile.contains(overlay)),
+                        overlayHidden: overlay ? overlay.hidden : null,
+                        opacity: overlay ? getComputedStyle(overlay).opacity : null,
+                        pointerEvents: overlay ? getComputedStyle(overlay).pointerEvents : null,
+                        stopHidden: stop ? stop.hidden : null,
+                        stopText: stop ? stop.textContent.trim() : '',
+                        recordHidden: rec ? rec.hidden : null,
+                        recordText: rec ? rec.textContent.trim() : '',
+                        stopRect: stopRect ? {
+                          x: stopRect.getAttribute('x'), y: stopRect.getAttribute('y'),
+                          w: stopRect.getAttribute('width'), h: stopRect.getAttribute('height'),
                         } : null,
-                        localHas: !!(local && local.querySelector('.tile-share-stop')),
-                        otherVisible: others.filter(Boolean).length,
-                        controls: window.__webroomTestView().shareStopControls,
                       };
                     }""", sharer_name)
-                    assert host_rail and host_rail["railHidden"] is False, host_rail
-                    assert host_rail["hasButton"] is True and host_rail["buttonHidden"] is False, host_rail
-                    assert host_rail["text"] == "停止共享", host_rail
-                    assert host_rail["aria"] == "停止共享" and host_rail["title"] == "停止共享", host_rail
-                    assert host_rail["stopRect"] == {"x": "7", "y": "7", "w": "10", "h": "10"}, host_rail
-                    assert host_rail["localHas"] is False, host_rail
-                    assert host_rail["otherVisible"] == 0, host_rail
-                    assert len(host_rail["controls"]) == 1 and \
-                        host_rail["controls"][0]["userId"] == sharer_name, host_rail
-                    seat_id = host_rail["seatId"]
+                    assert host_overlay["seatId"], host_overlay
+                    assert host_overlay["tileShareStop"] == 0, host_overlay
+                    assert "tile-share-stop" not in " ".join(host_overlay["railButtons"]), host_overlay
+                    assert host_overlay["overlayInShareTile"] is True, host_overlay
+                    assert host_overlay["overlayHidden"] is False, host_overlay
+                    assert host_overlay["opacity"] == "0" and host_overlay["pointerEvents"] == "none", \
+                        host_overlay
+                    assert host_overlay["stopHidden"] is False and host_overlay["stopText"] == "停止共享", \
+                        host_overlay
+                    assert host_overlay["recordHidden"] is False and \
+                        host_overlay["recordText"] == "录制共享", host_overlay
+                    assert host_overlay["stopRect"] == {"x": "7", "y": "7", "w": "10", "h": "10"}, \
+                        host_overlay
+                    seat_id = host_overlay["seatId"]
+
+                    # Host 把鼠标移到共享画面上才看到停止/录制控件。
+                    await host.hover('.tile[data-mid="share"]')
+                    await host.wait_for_function(
+                        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+                        timeout=3000)
+                    await host.mouse.move(5, 5)
 
                     for label, pg in (("sharer", sharer), ("viewer", viewer)):
                         non_host = await pg.evaluate("""() => {
-                          const v = window.__webroomTestView();
+                          const share = window.__webroomTestShare();
                           return {
-                            controls: v.shareStopControls,
-                            inRail: document.querySelectorAll(
-                              '.tile-rail:not([hidden]) .tile-share-stop:not([hidden])').length,
-                            shown: document.querySelectorAll('.tile-share-stop:not([hidden])').length,
+                            overlay: share ? share.overlay : null,
+                            tileShareStop: document.querySelectorAll('.tile-share-stop').length,
                           };
                         }""")
-                        assert non_host["controls"] == [], (label, non_host)
-                        assert non_host["inRail"] == 0 and non_host["shown"] == 0, (label, non_host)
+                        assert non_host["tileShareStop"] == 0, (label, non_host)
+                        if label == "sharer":
+                            assert non_host["overlay"]["hidden"] is False and \
+                                non_host["overlay"]["stopHidden"] is False and \
+                                non_host["overlay"]["recordHidden"] is True, (label, non_host)
+                        else:
+                            assert non_host["overlay"]["hidden"] is True and \
+                                non_host["overlay"]["stopHidden"] is True and \
+                                non_host["overlay"]["recordHidden"] is True, (label, non_host)
 
                     # 目标端只认指名自己的中继：别的/伪造/缺失的 user_id 都忽略；
                     # 不在共享的人收到指名自己的帧也安全忽略。
@@ -6710,9 +6783,9 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                     assert ignored["owner"] == sharer_name and ignored["localActive"] is False, ignored
                     assert ignored["toast"] != "主持人已停止你的共享", ignored
 
-                    # 窄窗口、抽屉合上：Host 仍在共享者 Tile 上找到并点到这个入口。
-                    # Narrow window with the drawer closed: the Host still finds and clicks
-                    # the entry on the sharer's Tile.
+                    # 窄窗口、抽屉合上：Host 的共享悬停层仍在共享画面上工作。
+                    # Narrow window with the drawer closed: the Host's share overlay still
+                    # works over the shared picture.
                     await host.set_viewport_size({"width": 800, "height": 720})
                     await host.wait_for_function(
                         """() => {
@@ -6720,20 +6793,24 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                           return s && s.narrow === true && s.drawerOpen === false;
                         }""",
                         timeout=5000)
-                    narrow = await host.evaluate("""(name) => {
-                      const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
-                        .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
-                      const btn = tile && tile.querySelector('.tile-share-stop');
-                      const rect = btn ? btn.getBoundingClientRect() : null;
+                    await host.hover('.tile[data-mid="share"]')
+                    await host.wait_for_function(
+                        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+                        timeout=3000)
+                    narrow = await host.evaluate("""() => {
+                      const stop = document.getElementById('share-overlay-stop');
+                      const r = stop ? stop.getBoundingClientRect() : null;
                       return {
-                        tileFound: !!tile,
-                        visible: !!(btn && !btn.hidden && rect && rect.width > 0 && rect.height > 0),
-                        controls: window.__webroomTestView().shareStopControls,
+                        overlayHidden: document.getElementById('share-overlay').hidden,
+                        stopHidden: stop ? stop.hidden : null,
+                        stopRect: r ? { width: r.width, height: r.height } : null,
+                        tileShareStop: document.querySelectorAll('.tile-share-stop').length,
                       };
-                    }""", sharer_name)
-                    assert narrow["tileFound"] is True and narrow["visible"] is True, narrow
-                    assert len(narrow["controls"]) == 1 and \
-                        narrow["controls"][0]["userId"] == sharer_name, narrow
+                    }""")
+                    assert narrow["overlayHidden"] is False and narrow["stopHidden"] is False, narrow
+                    assert narrow["stopRect"]["width"] > 0 and narrow["stopRect"]["height"] > 0, narrow
+                    assert narrow["tileShareStop"] == 0, narrow
+                    await host.mouse.move(5, 5)
 
                     tile_locator = host.locator('.tile[data-seat-id="%s"]' % seat_id)
                     await tile_locator.hover()
@@ -6803,13 +6880,15 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                         timeout=5000)
                     await assert_share_kept("host stop non-sharer error")
 
-                    # Host 点共享者 Tile 悬停条上的停止共享：对方看到提示，三人都失去
-                    # Share，槽位空闲。
-                    # The Host clicks 停止共享 on the sharer's Tile rail: the sharer sees
-                    # the sentence, all three lose the Share, and the slot is free.
-                    await tile_locator.hover()
-                    await host.wait_for_timeout(200)
-                    await tile_locator.locator(".tile-share-stop").click()
+                    # Host 悬浮共享画面并点停止共享：对方看到提示，三人都失去 Share，
+                    # 槽位空闲。
+                    # The Host hovers the shared picture and clicks 停止共享: the sharer
+                    # sees the sentence, all three lose the Share, and the slot is free.
+                    await host.hover('.tile[data-mid="share"]')
+                    await host.wait_for_function(
+                        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+                        timeout=3000)
+                    await host.click("#share-overlay-stop")
                     await sharer.wait_for_function(
                         """() => document.getElementById('meeting-toast-text').textContent ===
                           '主持人已停止你的共享'""",
@@ -6828,7 +6907,7 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                     stopped = await probe_pages()
                     for name, s in stopped.items():
                         assert s["owner"] == "" and s["hasTile"] is False, (name, s)
-                        assert s["shareStopControls"] == [], (name, s)
+                        assert s["overlay"] is None and s["tileShareStopCount"] == 0, (name, s)
                         assert s["negotiations"] == 1, (name, s)
                     assert stopped["sharer"]["toastText"] == "主持人已停止你的共享", stopped["sharer"]
                     assert stopped["sharer"]["localActive"] is False and \
@@ -6851,24 +6930,24 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
                               return s && s.owner === name && s.hasTile && s.serverUserID === name;
                             }""",
                             arg=viewer_name, timeout=10000)
-                    moved = await host.evaluate("""([sharer, viewer]) => {
-                      const tileFor = name => Array.from(document.querySelectorAll('.tile[data-seat-id]'))
-                        .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
-                      const read = name => {
-                        const t = tileFor(name);
-                        const b = t && t.querySelector('.tile-share-stop');
-                        return b ? { hidden: !!b.hidden, userId: b.dataset.userId || '' } : null;
-                      };
+                    moved = await host.evaluate("""() => {
+                      const share = window.__webroomTestShare();
                       return {
-                        sharer: read(sharer),
-                        viewer: read(viewer),
-                        controls: window.__webroomTestView().shareStopControls,
+                        owner: share ? share.owner : '',
+                        overlay: share ? share.overlay : null,
+                        tileShareStop: document.querySelectorAll('.tile-share-stop').length,
                       };
-                    }""", [sharer_name, viewer_name])
-                    assert moved["sharer"] and moved["sharer"]["hidden"] is True, moved
-                    assert moved["viewer"] and moved["viewer"]["hidden"] is False, moved
-                    assert len(moved["controls"]) == 1 and \
-                        moved["controls"][0]["userId"] == viewer_name, moved
+                    }""")
+                    assert moved["owner"] == viewer_name, moved
+                    assert moved["overlay"]["hidden"] is False and \
+                        moved["overlay"]["stopHidden"] is False and \
+                        moved["overlay"]["recordHidden"] is False, moved
+                    assert moved["tileShareStop"] == 0, moved
+                    await host.hover('.tile[data-mid="share"]')
+                    await host.wait_for_function(
+                        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+                        timeout=3000)
+                    await host.mouse.move(5, 5)
                     await viewer.click("#btn-share")
                     for pg in (host, sharer, viewer):
                         await pg.wait_for_function(
@@ -6898,7 +6977,7 @@ async def share_host_stop_case(media_binary, signaling_binary, headless):
         else:
             print("artifacts kept in %s" % work, flush=True)
     if not failures:
-        print("ok host stops another member's share from the tile rail, narrow too", flush=True)
+        print("ok host stops another member's share from the share overlay, narrow too", flush=True)
     for name, exc in failures:
         print("FAIL %s: %s" % (name, exc), flush=True)
     return 1 if failures else 0
@@ -7236,6 +7315,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_a_muted_participant_is_not_highlighted,
                         test_the_quality_dot_is_unknown_before_the_stream,
                         test_each_tile_has_a_hidden_playable_audio_element,
+                        test_dock_and_top_buttons_have_hover_tooltips,
                         test_share_button_icon_cancel_fallback_and_error_text,
                         test_share_local_preview_badges_and_track_ended,
                         test_share_placeholder_view_and_badges_via_snapshot,
@@ -7249,8 +7329,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_start_unnegotiated_is_refused_without_leaving,
                         test_share_bad_offer_ends_only_this_attempt,
 
-                        test_share_panel_self_in_people_pane,
-                        test_share_panel_narrow_drawer_has_no_third_stop_entry,
+                        test_share_overlay_self_host_hover_focus_and_stop,
+                        test_share_overlay_narrow_window_keeps_stop_entry,
                         test_share_viewer_sees_real_share_picture,
                         test_share_viewer_cleanup_and_next_share_via_snapshot,
                         test_share_explicit_leave_cleans_local_capture_and_pc,
@@ -7337,7 +7417,7 @@ async def run(media_binary, signaling_binary, headless):
 
 
 async def host_record_share_case(media_binary, signaling_binary, headless):
-    """Host records the current Share in the participants pane with a real media plane.
+    """Host records the current Share from the hover overlay with a real media plane.
 
     Three real browsers (Host, sharer, viewer) run against a real MediaServer with MP4
     enabled and its record root inside this stack's own temp directory. The fake display
@@ -7371,23 +7451,26 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     return resp.status, len(data)
 
             host_probe_js = """() => {
-              const panel = document.getElementById('share-panel');
-              const rec = document.getElementById('share-panel-record');
-              const ind = document.querySelector('.share-panel-recording');
+              const overlay = document.getElementById('share-overlay');
+              const rec = document.getElementById('share-overlay-record');
+              const ind = document.querySelector('.share-overlay-recording');
               const v = window.__webroomTestView();
-              const s = window.__webroomTestSidebar();
+              const os = overlay ? getComputedStyle(overlay) : null;
+              const share = window.__webroomTestShare();
               return {
                 viewRecording: v.recordingShare,
                 viewRecordingUser: v.recordingUserID,
-                sidebarPanel: s.sharePanel,
-                recordHidden: rec.hidden,
-                recordText: rec.textContent.trim(),
-                recordAria: rec.getAttribute('aria-label'),
-                recordTitle: rec.title,
-                recordVisible: !!(rec.offsetWidth || rec.offsetHeight || rec.getClientRects().length),
+                overlay: share ? share.overlay : null,
+                overlayHidden: overlay ? overlay.hidden : null,
+                overlayOpacity: os ? os.opacity : null,
+                overlayText: overlay ? overlay.textContent : '',
+                recordHidden: !rec || rec.hidden,
+                recordText: rec ? rec.textContent.trim() : '',
+                recordAria: rec ? rec.getAttribute('aria-label') : '',
+                recordTitle: rec ? rec.title : '',
+                recordVisible: !!(rec && !rec.hidden && rec.getClientRects().length),
                 indicatorText: ind ? ind.textContent.trim() : '',
                 indicatorVisible: !!(ind && !ind.hidden && ind.getClientRects().length),
-                panelText: panel.textContent,
                 tileRecordingCount: document.querySelectorAll('.tile-recording').length,
                 recordControls: v.recordControls,
                 transferControls: v.transferControls,
@@ -7397,26 +7480,28 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                 toast: document.getElementById('meeting-toast-text').textContent,
                 meetingVisible: !document.getElementById('meeting-screen').hidden,
                 hostUserID: v.hostUserID,
+                shareLabel: share ? share.tileLabel : '',
               };
             }"""
 
             non_host_probe_js = """() => {
-              const panel = document.getElementById('share-panel');
-              const rec = document.getElementById('share-panel-record');
+              const overlay = document.getElementById('share-overlay');
+              const rec = document.getElementById('share-overlay-record');
               const v = window.__webroomTestView();
-              const s = window.__webroomTestSidebar();
+              const share = window.__webroomTestShare();
               return {
-                owner: window.__webroomTestShare().owner,
+                owner: share ? share.owner : '',
                 viewRecording: v.recordingShare,
                 viewRecordingUser: v.recordingUserID,
-                sidebarPanel: s.sharePanel,
-                recordHidden: rec.hidden,
-                recordText: rec.textContent.trim(),
-                recordVisible: !!(rec.offsetWidth || rec.offsetHeight || rec.getClientRects().length),
-                indicatorCount: document.querySelectorAll('.share-panel-recording').length,
-                indicatorVisible: Array.from(document.querySelectorAll('.share-panel-recording'))
+                overlay: share ? share.overlay : null,
+                overlayHidden: !overlay || overlay.hidden,
+                overlayText: overlay ? overlay.textContent : '',
+                recordHidden: !rec || rec.hidden,
+                recordText: rec ? rec.textContent.trim() : '',
+                recordVisible: !!(rec && !rec.hidden && rec.getClientRects().length),
+                indicatorCount: document.querySelectorAll('.share-overlay-recording').length,
+                indicatorVisible: Array.from(document.querySelectorAll('.share-overlay-recording'))
                   .some(e => !e.hidden && e.getClientRects().length),
-                panelText: panel.textContent,
                 tileRecordingCount: document.querySelectorAll('.tile-recording').length,
                 trayHidden: document.getElementById('record-tray').hidden,
                 toast: document.getElementById('meeting-toast-text').textContent,
@@ -7432,13 +7517,26 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                 assert probe["recordText"] == "", (label, probe)
                 assert probe["indicatorCount"] == 0 and probe["indicatorVisible"] is False, \
                     (label, probe)
-                assert "录制" not in probe["panelText"], \
+                assert "录制" not in probe["overlayText"], \
                     "%s page's DOM reveals the Host-only recording control: %r" % (label, probe)
-                assert probe["sidebarPanel"]["recording"] is False and \
-                    probe["sidebarPanel"]["recordingShown"] is False, (label, probe)
                 assert probe["tileRecordingCount"] == 0 and probe["trayHidden"] is True, \
                     (label, probe)
                 return probe
+
+            async def hover_share(pg):
+                await pg.hover('.tile[data-mid="share"]')
+                await pg.wait_for_function(
+                    "() => { const o = document.getElementById('share-overlay');"
+                    " return !!(o && !o.hidden && getComputedStyle(o).opacity === '1'); }",
+                    timeout=3000)
+
+            async def click_share_record(pg):
+                await hover_share(pg)
+                await pg.click("#share-overlay-record")
+
+            async def click_share_stop(pg):
+                await hover_share(pg)
+                await pg.click("#share-overlay-stop")
 
             async def wait_share_resolved(target_page, resolved=True, timeout=15000):
                 await target_page.wait_for_function(
@@ -7494,17 +7592,6 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                 }""", user_name)
                 assert ok, "could not click the Tile record button for %s" % user_name
 
-            async def click_tile_share_stop(pg, user_name):
-                ok = await pg.evaluate("""(name) => {
-                  const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
-                    .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
-                  const btn = tile && tile.querySelector('.tile-share-stop');
-                  if (!btn || btn.hidden) return false;
-                  btn.click();
-                  return true;
-                }""", user_name)
-                assert ok, "could not click the Tile stop-share button for %s" % user_name
-
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=headless,
@@ -7542,11 +7629,17 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     await await_view_rendered(viewer)
                     await host.wait_for_timeout(500)
 
-                    # 无共享时三边都没有「屏幕共享」块，也没有录制入口。
-                    # With no Share none of the three shows the block or a recording entry.
+                    # 无共享时三边都没有共享块或悬浮层，也没有录制入口。
+                    # With no Share none of the three shows a block, overlay or record entry.
                     for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
-                        panel = await pg.evaluate("() => window.__webroomTestSidebar().sharePanel")
-                        assert panel["hidden"] is True, (name, panel)
+                        idle = await pg.evaluate("""() => ({
+                          panel: document.getElementById('share-panel'),
+                          overlay: document.getElementById('share-overlay'),
+                          paneKids: Array.from(document.getElementById('pane-people').children)
+                            .map(el => el.id),
+                        })""")
+                        assert idle == {"panel": None, "overlay": None,
+                                        "paneKids": ["people-list"]}, (name, idle)
 
                     # 共享者开始共享，真实媒体面把 Share Source 注册为就绪。
                     # The sharer starts sharing and the real media plane registers the
@@ -7560,18 +7653,25 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     await viewer.wait_for_function(
                         "() => window.__webroomTestShare().owner === 'sharer-rs'", timeout=10000)
                     await host.wait_for_function(
-                        "() => document.getElementById('share-panel-status').textContent === '正在共享'",
+                        "() => window.__webroomTestShare().overlay && "
+                        "window.__webroomTestShare().overlay.stopHidden === false",
                         timeout=10000)
 
                     host_ui = await host.evaluate(host_probe_js)
-                    assert host_ui["sidebarPanel"]["hidden"] is False, host_ui
-                    assert host_ui["sidebarPanel"]["who"] == "sharer-rs的屏幕", host_ui
+                    assert host_ui["overlayHidden"] is False, host_ui
+                    assert host_ui["overlayOpacity"] == "0", host_ui
                     assert host_ui["recordHidden"] is False and host_ui["recordVisible"] is True, host_ui
                     assert host_ui["recordText"] == "录制共享", host_ui
                     assert host_ui["recordAria"] == "录制共享" and host_ui["recordTitle"] == "录制共享", host_ui
                     assert host_ui["indicatorText"] == "" and host_ui["indicatorVisible"] is False, host_ui
-                    assert "录制中" not in host_ui["panelText"], host_ui
+                    assert "录制中" not in host_ui["overlayText"], host_ui
+                    assert host_ui["shareLabel"] == "sharer-rs的屏幕", host_ui
                     assert host_ui["viewRecording"] is False, host_ui
+                    await hover_share(host)
+                    hovered_ui = await host.evaluate(host_probe_js)
+                    assert hovered_ui["overlayOpacity"] == "1" and hovered_ui["recordVisible"] is True, \
+                        hovered_ui
+                    await host.mouse.move(5, 5)
                     await assert_non_host_clean(sharer, "sharer")
                     await assert_non_host_clean(viewer, "viewer")
 
@@ -7593,16 +7693,13 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                             unresolved_stable = True
                             break
                     assert unresolved_stable, "could not hold sharer-rs.share unresolved"
-                    await host.wait_for_function(
-                        "() => document.getElementById('share-panel-status').textContent === '正在接入共享…'",
-                        timeout=5000)
-                    await host.click("#share-panel-record")
+                    await wait_share_resolved(host, False, timeout=5000)
+                    await click_share_record(host)
                     await host.wait_for_function(
                         "() => document.getElementById('meeting-toast-text').textContent === '共享尚未就绪，请稍后再试'",
                         timeout=5000)
                     not_ready = await host.evaluate(host_probe_js)
                     assert not_ready["viewRecording"] is False and not_ready["viewRecordingUser"] == "", not_ready
-                    assert not_ready["sidebarPanel"]["recordingShown"] is False, not_ready
                     assert not_ready["indicatorVisible"] is False, not_ready
                     assert not_ready["trayHidden"] is True, not_ready
                     await assert_non_host_clean(sharer, "sharer")
@@ -7617,13 +7714,13 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     # 「录制中」dot, the sharer's camera Tile gets no recording mark, Tile record
                     # buttons disable, transfer greys out with its explanation, and leave is
                     # refused by the page.
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await wait_recording(host, "sharer-rs", True)
                     rec_ui = await host.evaluate(host_probe_js)
-                    assert rec_ui["sidebarPanel"]["recordText"] == "停止录制", rec_ui
+                    assert rec_ui["recordText"] == "停止录制", rec_ui
                     assert rec_ui["recordText"] == "停止录制" and rec_ui["recordAria"] == "停止录制", rec_ui
                     assert rec_ui["indicatorText"] == "录制中" and rec_ui["indicatorVisible"] is True, rec_ui
-                    assert rec_ui["sidebarPanel"]["recordingShown"] is True, rec_ui
+                    assert rec_ui["overlay"]["recordingShown"] is True, rec_ui
                     assert rec_ui["tileRecordingCount"] == 0, \
                         "a Share recording must not paint the sharer's camera Tile: %r" % (rec_ui,)
                     assert all(c["disabled"] is True and c["label"] == "录制"
@@ -7653,13 +7750,13 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     assert (await host.evaluate(host_probe_js))["hostUserID"] == "host-rs"
 
                     await host.wait_for_timeout(900)
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await wait_recording_clear(host)
                     first_preview = await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
                     stop_ui = await host.evaluate(host_probe_js)
-                    assert stop_ui["sidebarPanel"]["recordText"] == "录制共享", stop_ui
+                    assert stop_ui["recordText"] == "录制共享", stop_ui
                     assert stop_ui["indicatorVisible"] is False and stop_ui["viewRecording"] is False, stop_ui
-                    assert stop_ui["sidebarPanel"]["hidden"] is False, stop_ui
+                    assert stop_ui["overlayHidden"] is False, stop_ui
                     await assert_non_host_clean(sharer, "sharer")
                     await assert_non_host_clean(viewer, "viewer")
                     await host.click("#record-tray-close")
@@ -7673,24 +7770,24 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     # server's RECORDING_BUSY toast and leaves the Uplink recording, its
                     # mark and its state untouched; this also regresses the Host's Uplink
                     # recording entry and Tile mark.
-                    assert (await host.evaluate(host_probe_js))["sidebarPanel"]["recordText"] == "录制共享"
+                    assert (await host.evaluate(host_probe_js))["recordText"] == "录制共享"
                     await click_tile_record(host, "sharer-rs")
                     await wait_recording(host, "sharer-rs", False)
                     await host.wait_for_function(
                         "() => document.querySelectorAll('.tile-recording').length === 1",
                         timeout=5000)
                     uplink_ui = await host.evaluate(host_probe_js)
-                    assert uplink_ui["sidebarPanel"]["recordText"] == "录制共享", uplink_ui
+                    assert uplink_ui["recordText"] == "录制共享", uplink_ui
                     assert uplink_ui["indicatorVisible"] is False, uplink_ui
                     assert uplink_ui["trayHidden"] is True, uplink_ui
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await host.wait_for_function(
                         "() => document.getElementById('meeting-toast-text').textContent === '房间里已有一路录制'",
                         timeout=5000)
                     busy_ui = await host.evaluate(host_probe_js)
                     assert busy_ui["viewRecordingUser"] == "sharer-rs" and busy_ui["viewRecording"] is False, busy_ui
                     assert busy_ui["tileRecordingCount"] == 1, busy_ui
-                    assert busy_ui["sidebarPanel"]["recordText"] == "录制共享", busy_ui
+                    assert busy_ui["recordText"] == "录制共享", busy_ui
                     assert busy_ui["indicatorVisible"] is False, busy_ui
                     await assert_non_host_clean(sharer, "sharer")
                     await click_tile_record(host, "sharer-rs")
@@ -7703,7 +7800,7 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     # 共享者自己停止共享：录制自动停，文件交给还在的 Host（托盘可见且可下载）。
                     # The sharer stops their own Share: the recording stops and the file goes
                     # to the Host still present (tray visible and downloadable).
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await wait_recording(host, "sharer-rs", True)
                     await host.wait_for_timeout(800)
                     await sharer.click("#btn-share")
@@ -7717,20 +7814,20 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                     await host.wait_for_function(
                         "() => document.getElementById('record-tray').hidden === true", timeout=5000)
 
-                    # 共享者换成旁观者，Host 用共享者 Tile 上的「停止共享」停掉：目标发回
+                    # 共享者换成旁观者，Host 在共享画面悬浮层点「停止共享」：目标发回
                     # share_stop 后录制自动停，文件交给 Host。
-                    # The viewer shares next and the Host stops their Share from the sharer's
-                    # Tile rail: after the target sends share_stop the recording auto-stops and
+                    # The viewer shares next and the Host stops their Share from the share
+                    # overlay: after the target sends share_stop the recording auto-stops and
                     # the file goes to the Host.
                     await viewer.click("#btn-share")
                     await host.wait_for_function(
                         "() => { const s = window.__webroomTestShare(); return s && s.owner === 'viewer-rs' && s.hasTile; }",
                         timeout=15000)
                     await wait_share_resolved(host, True)
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await wait_recording(host, "viewer-rs", True)
                     await host.wait_for_timeout(800)
-                    await click_tile_share_stop(host, "viewer-rs")
+                    await click_share_stop(host)
                     for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
                         await wait_share_gone(pg, name)
                     await wait_recording_clear(host)
@@ -7749,7 +7846,7 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                         "() => { const s = window.__webroomTestShare(); return s && s.owner === 'sharer-rs' && s.hasTile; }",
                         timeout=15000)
                     await wait_share_resolved(host, True)
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await wait_recording(host, "sharer-rs", True)
                     await host.wait_for_timeout(800)
                     await ctx_sharer.close()
@@ -7778,12 +7875,12 @@ async def host_record_share_case(media_binary, signaling_binary, headless):
                         "() => { const s = window.__webroomTestShare(); return s && s.owner === 'host-rs' && s.resolved === true; }",
                         timeout=15000)
                     own_ui = await host.evaluate(host_probe_js)
-                    assert own_ui["sidebarPanel"]["self"] is True, own_ui
-                    assert own_ui["sidebarPanel"]["who"] == "你的屏幕", own_ui
+                    assert own_ui["shareLabel"] == "你的屏幕", own_ui
+                    assert own_ui["overlayHidden"] is False, own_ui
                     assert own_ui["recordHidden"] is False and own_ui["recordText"] == "录制共享", own_ui
                     await assert_non_host_clean(viewer, "viewer")
 
-                    await host.click("#share-panel-record")
+                    await click_share_record(host)
                     await wait_recording(host, "host-rs", True)
                     own_rec = await host.evaluate(host_probe_js)
                     assert own_rec["recordText"] == "停止录制" and own_rec["recordAria"] == "停止录制", own_rec
