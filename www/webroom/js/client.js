@@ -2808,7 +2808,7 @@
     if (session.ws) {
       session.ws.onclose = null;
       session.ws.onerror = null;
-      try { session.ws.close(); } catch (e) { /* 已关 */ }
+      try { session.ws.close(); } catch (e) { /* 已关；already closed */ }
       session.ws = null;
     }
   };
@@ -3181,6 +3181,7 @@
   }
 
   /* ---------------- 屏幕共享 ---------------- */
+  /* ---------------- Screen share ---------------- */
 
   /* 共享连接是会议之外按需建的第二条短命 RTCPeerConnection：一条视频 sendonly、
      零条或一条音频 sendonly、没有 DataChannel；会议连接不重新协商。共享画面与
@@ -3215,6 +3216,17 @@
     if (!session) return '';
     if (session.shareLocalActive) return session.userID || '';
     return session.shareUserID || '';
+  }
+
+  /* 本页是否正在共享自己的屏幕：本地捕获进行中或服务端快照把自己记为共享者。
+     所有「停止自己的共享」「切换停止按钮」的判断都走这里，不再各写一份。
+     Whether this page is sharing its own screen: local capture is active or
+     the server snapshot names this user as the sharer. Every check for
+     stopping one's own share or switching the stop button goes through here. */
+  function isOwnShareActive() {
+    if (!session) return false;
+    if (session.shareLocalActive) return true;
+    return !!(session.userID && session.shareUserID === session.userID);
   }
 
   /* 从入会 Layout 里取 Share Slot 那对 mid。它 seat_id 为空、kind 为 share，
@@ -3289,13 +3301,13 @@
     if (!session) return;
     if (session.shareTile) {
       if (session.shareTile.video) {
-        try { session.shareTile.video.pause(); } catch (err) { /* 未播放 */ }
+        try { session.shareTile.video.pause(); } catch (err) { /* 未播放；not playing */ }
         session.shareTile.video.srcObject = null;
       }
       session.shareTile.videoStream = null;
     }
     if (session.shareAudio) {
-      try { session.shareAudio.pause(); } catch (err) { /* 未播放 */ }
+      try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
       session.shareAudio.srcObject = null;
     }
     /* 共享画面与声音的远端流属于当前共享者：共享结束或换人时一并摘掉，
@@ -3329,8 +3341,8 @@
     if (!element || !element.paused) return;
     try {
       var played = element.play();
-      if (played && played.catch) played.catch(function () { /* 交给浏览器策略 */ });
-    } catch (err) { /* 播放被拒 */ }
+      if (played && played.catch) played.catch(function () { /* 交给浏览器策略；left to browser policy */ });
+    } catch (err) { /* 播放被拒；play rejected */ }
   }
 
   function syncShareMedia(owner) {
@@ -3385,7 +3397,7 @@
         playIfPaused(session.shareAudio);
       } else {
         if (session.shareAudio.srcObject) session.shareAudio.srcObject = null;
-        try { session.shareAudio.pause(); } catch (err) { /* 未播放 */ }
+        try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
       }
     }
   }
@@ -3485,7 +3497,7 @@
 
   function renderShareButton() {
     if (!btnShare) return;
-    var sharing = !!(session && (session.shareLocalActive || session.shareUserID === session.userID));
+    var sharing = isOwnShareActive();
     var state = sharing ? '1' : '0';
     if (btnShare.dataset.shareState === state) return;
     btnShare.dataset.shareState = state;
@@ -3531,14 +3543,14 @@
     if (session.shareStream && session.shareStream.getTracks) {
       session.shareStream.getTracks().forEach(function (track) {
         track.onended = null;
-        try { track.stop(); } catch (err) { /* 已停 */ }
+        try { track.stop(); } catch (err) { /* 已停；already stopped */ }
       });
     }
     if (session.shareVideoTrack) {
-      try { session.shareVideoTrack.stop(); } catch (err) { /* 已停 */ }
+      try { session.shareVideoTrack.stop(); } catch (err) { /* 已停；already stopped */ }
     }
     if (session.shareAudioTrack) {
-      try { session.shareAudioTrack.stop(); } catch (err) { /* 已停 */ }
+      try { session.shareAudioTrack.stop(); } catch (err) { /* 已停；already stopped */ }
     }
     session.shareStream = null;
     session.shareVideoTrack = null;
@@ -3547,7 +3559,8 @@
       var pc = session.sharePc;
       session.sharePc = null;
       pc.oniceconnectionstatechange = null;
-      try { pc.close(); } catch (err) { /* 已关 */ }
+      pc.onconnectionstatechange = null;
+      try { pc.close(); } catch (err) { /* 已关；already closed */ }
     }
     session.shareLocalActive = false;
     session.shareConfirmed = false;
@@ -3561,7 +3574,7 @@
     session.shareStartSent = false;
     session.shareStopPending = false;
     cleanupLocalShareMedia();
-    if (session.shareUserID === session.userID) {
+    if (isOwnShareActive()) {
       session.shareUserID = '';
       session.shareResolved = false;
     }
@@ -3580,7 +3593,7 @@
 
   function stopShare(sendStop, toastMessage) {
     if (!session) return;
-    var isLocal = !!(session.shareLocalActive || session.shareUserID === session.userID || session.sharePc);
+    var isLocal = !!(isOwnShareActive() || session.sharePc);
     if (!isLocal) return;
     clearShareTimer();
     var sent = false;
@@ -3667,7 +3680,7 @@
     }
     var mine = session;
     if (session.shareStarting) return;
-    if (session.shareLocalActive || session.shareUserID === session.userID) {
+    if (isOwnShareActive()) {
       stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
       return;
     }
@@ -3738,18 +3751,36 @@
     if (audioTrack) pc.addTransceiver(audioTrack, { direction: 'sendonly' });
 
     var connectionFailed = false;
-    pc.oniceconnectionstatechange = function () {
+    /* 连接逻辑状态与 ICE 状态共用一条处理：真正建立（connected/completed）才清
+       除共享超时计时器，失败或断开仍按既有逻辑只结束这一路共享。answer 回来不再
+       提前清计时器，否则 ICE/DTLS 停在非失败状态时会永久挂住。
+       One handler for connection and ICE state: the share timeout is cleared only
+       once the transport is truly established (connected/completed), while
+       failure or disconnect still ends only this share as before. Receiving the
+       answer no longer clears the timer early, or a stuck non-failed ICE/DTLS
+       state would hang forever. */
+    var onShareTransportState = function () {
       if (!session || session !== mine || session.sharePc !== pc) return;
-      var state = pc.iceConnectionState;
-      if (connectionFailed || (state !== 'failed' && state !== 'disconnected')) return;
-      connectionFailed = true;
-      stopShare(!!session.shareStartSent, '共享中断');
+      if (connectionFailed) return;
+      var ice = pc.iceConnectionState;
+      var conn = pc.connectionState;
+      if (ice === 'failed' || ice === 'disconnected') {
+        connectionFailed = true;
+        stopShare(!!session.shareStartSent, '共享中断');
+        return;
+      }
+      if (ice === 'connected' || ice === 'completed' ||
+          conn === 'connected' || conn === 'completed') {
+        clearShareTimer();
+      }
     };
+    pc.oniceconnectionstatechange = onShareTransportState;
+    pc.onconnectionstatechange = onShareTransportState;
 
     if (session.shareTimer) clearTimeout(session.shareTimer);
     session.shareTimer = setTimeout(function () {
       if (!session || session !== mine || session.sharePc !== pc) return;
-      stopShare(!!session.shareStartSent, '共享超时，请重试');
+      stopShare(!!session.shareStartSent, '共享连接超时');
     }, CONNECT_TIMEOUT_MS);
 
     try {
@@ -3778,12 +3809,20 @@
     }
   }
 
+  /* 共享错误码与入会错误码共用同一句的两项，避免两处表各自漂移；其余文案
+     仍按所处场景区分。
+     Codes whose wording is identical in share and join contexts live here so the
+     two tables cannot drift; the rest stay context-specific. */
+  var SHARED_ERROR_TEXT = {
+    SHARE_BUSY: '已经有人在共享',
+    NOT_SHARING: '对方没有在共享'
+  };
+
   function shareErrorText(code) {
+    if (Object.prototype.hasOwnProperty.call(SHARED_ERROR_TEXT, code)) {
+      return SHARED_ERROR_TEXT[code];
+    }
     switch (code) {
-      case 'SHARE_BUSY':
-        return '已经有人在共享';
-      case 'NOT_SHARING':
-        return '对方没有在共享';
       case 'INVALID_ARGUMENT':
         return '共享请求无效，请重试';
       case 'BAD_LAYOUT':
@@ -4270,7 +4309,7 @@
       tile.audio.srcObject = stream;
       if (tile.audio.paused) {
         var played = tile.audio.play();
-        if (played && played.catch) played.catch(function () { /* 交给浏览器策略 */ });
+        if (played && played.catch) played.catch(function () { /* 交给浏览器策略；left to browser policy */ });
       }
     }
 
@@ -5645,7 +5684,10 @@
         var sharePc = session.sharePc;
         if (!sharePc) break;
         if (session.shareTxn && msg.transaction_id && msg.transaction_id !== session.shareTxn) break;
-        clearShareTimer();
+        /* 计时器继续跑到共享连接真正 connected/completed 或超时，answer 到位不等于
+           连接已建立。
+           Keep the timer running until the share connection is truly
+           connected/completed or times out; an answer is not a live connection. */
         session.shareTxn = null;
         var shareDesc = { type: 'answer', sdp: msg.sdp };
         sharePc.setRemoteDescription(shareDesc).then(function () {
@@ -5821,8 +5863,7 @@
            callbacks first so stopping cannot stack a second notice such as
            "共享中断". */
         if (!msg.user_id || !session.userID || msg.user_id !== session.userID) break;
-        var hostStopLocalSharing = !!(session.shareLocalActive ||
-          session.shareUserID === session.userID || session.sharePc);
+        var hostStopLocalSharing = !!(isOwnShareActive() || session.sharePc);
         if (!hostStopLocalSharing) break;
         stopShare(true, '主持人已停止你的共享');
         break;
@@ -5856,6 +5897,9 @@
    * an existing user_id is takeover, so "name taken" never reaches a rejection.
    */
   function rejectText(code, reason) {
+    if (Object.prototype.hasOwnProperty.call(SHARED_ERROR_TEXT, code)) {
+      return SHARED_ERROR_TEXT[code];
+    }
     switch (code) {
       case 'AUTH_FAILED':
         return '房间口令不正确';
@@ -5891,10 +5935,6 @@
         return '视频服务出错，请稍后重试';
       case 'SERVER_RESTARTED':
         return '视频服务已重启，请重新入会';
-      case 'SHARE_BUSY':
-        return '已经有人在共享';
-      case 'NOT_SHARING':
-        return '对方没有在共享';
       default:
         return '入会失败：' + code;
     }
@@ -6290,7 +6330,7 @@
      records you as the sharer. */
   function stopOwnShareFromUi() {
     if (!session) return;
-    if (session.shareLocalActive || session.shareUserID === session.userID) {
+    if (isOwnShareActive()) {
       stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
     }
   }
@@ -6298,7 +6338,7 @@
   if (btnShare) {
     btnShare.addEventListener('click', function () {
       if (!session) return;
-      if (session.shareLocalActive || session.shareUserID === session.userID) {
+      if (isOwnShareActive()) {
         stopOwnShareFromUi();
         return;
       }

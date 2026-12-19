@@ -77,6 +77,15 @@ const (
 // likewise never sees a destroy race a fresh negotiate for the same stream.
 func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 	prior := s.srv.sessionFor(msg.RoomID, msg.UserID)
+	// 接管也要和共享迁移同序：Depose 清共享槽、按清空状态重绑剩余成员整表、
+	// 广播空共享都在同一把按 Room 分片的共享迁移锁内完成，后来开始的共享不会
+	// 被这里的旧空表盖掉，新共享也不会被旧回滚误删。
+	// A takeover also shares the migration order: Depose clearing the share
+	// slot, rebinding remaining Members' whole tables to the cleared state, and
+	// broadcasting the empty share all happen under the per-Room
+	// share-transition lock, so a later share start cannot be overwritten by
+	// this empty table and a new share cannot be deleted by an old rollback.
+	unlockShare := s.srv.lockShare(msg.RoomID)
 	var res room.DeposeResult
 	var ok bool
 	if prior == nil {
@@ -112,6 +121,7 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 		}
 	}
 	if !ok {
+		unlockShare()
 		// Room 已经忘了这个 Member（重启 hook 清了房，或最后一个别的 Member
 		// 离开了）：退回全新入会，而不是拿一份已经不存在的 Layout 应答。
 		// The Room forgot the Member (a restart hook, or the last other
@@ -151,21 +161,55 @@ func (s *session) adoptTakeover(msg protocol.ClientMessage) {
 				msg.RoomID, msg.UserID, err)
 		}
 	}
-	if note != nil {
-		s.mu.Lock()
-		s.pendingRecordNote = note
-		s.mu.Unlock()
+
+	// 清掉活动共享时立即完成其余成员那一半：把他们的整表重绑为空 share 行，
+	// 并把清空后的快照广播出去，不等新连接 offer。仍在线的 Host 若不是被
+	// 接管的新连接，停录预览当场交给他；被接管者就是 Host 自己时新连接还没
+	// offer，预览留在它的 pending 上，等新连接 offer 成功的初始表交给它。
+	// Clearing an active share finishes the remaining Members' half right away:
+	// their whole tables are rebound to empty share rows and the cleared
+	// snapshot is broadcast without waiting for the new connection's offer.
+	// When the Host still present is not the new connection being taken over,
+	// the recording preview is handed to them on the spot; when the deposed
+	// Member is the Host itself the new connection has not offered yet, so the
+	// preview stays on its pending field for its post-offer initial table.
+	announced := false
+	var pendingNote *recordFileNote
+	if res.ShareCleared && res.ShareTransition != nil {
+		tr := res.ShareTransition
+		deliverNote := note
+		if tr.Snapshot != nil && tr.Snapshot.HostUserID == msg.UserID {
+			pendingNote = note
+			deliverNote = nil
+		}
+		s.srv.bindShareTransition(msg.RoomID, "takeover", tr)
+		if tr.Snapshot != nil {
+			logSeatUpdate(msg.RoomID, "takeover", tr.Snapshot)
+			s.srv.broadcastSeatUpdateExceptNote(msg.RoomID, tr.Snapshot, "", deliverNote)
+		}
+		announced = true
+	} else if note != nil {
+		// 没有活动共享却产生了预览不在现有语义内；仍保留在 pending 上，
+		// 不吞掉 Host 的文件。
+		// A preview without an active share does not occur today; keep it on
+		// pending anyway instead of dropping the Host's file.
+		pendingNote = note
 	}
 
-	seat, ok := s.srv.rooms.SeatOf(msg.RoomID, msg.UserID)
-	if !ok {
+	seat, seatOK := s.srv.rooms.SeatOf(msg.RoomID, msg.UserID)
+	s.mu.Lock()
+	s.takeover = true
+	s.takeoverShareAnnounced = announced
+	if pendingNote != nil {
+		s.pendingRecordNote = pendingNote
+	}
+	s.mu.Unlock()
+	unlockShare()
+	if !seatOK {
 		s.rejectJoin(msg, &room.JoinError{Code: protocol.ErrCodeInvalidArgument,
 			Reason: fmt.Sprintf("room %q is gone during takeover", msg.RoomID)})
 		return
 	}
-	s.mu.Lock()
-	s.takeover = true
-	s.mu.Unlock()
 	s.acceptJoin(msg, msg.RoomID, layout.Build(s.srv.rooms.MaxPeers(), seat))
 }
 

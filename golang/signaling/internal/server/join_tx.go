@@ -49,9 +49,14 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 
 	// 结构检查最先做：m-line 数或 mid 集合错（BAD_LAYOUT）、方向错
 	// （BAD_DIRECTION）时媒体面一次都不会被调，不会有建了一半的传输。
+	// 这里的绑定计划只用于取 Layout；真正整表绑定在协商后按锁内最新状态重算，
+	// 协商前抓到的共享行可能已过期。
 	// Structural lint first: a wrong m-line count or mid set (BAD_LAYOUT) or
 	// a wrong direction (BAD_DIRECTION) means the media plane is never
-	// called and no transport can be half-built.
+	// called and no transport can be half-built. This plan only supplies the
+	// Layout; the actual whole-table binds are recomputed after negotiation
+	// from the latest state under the share lock, because share rows captured
+	// before negotiation may already be stale.
 	if lerr := sdp.Lint(msg.SDP, plan.Layout); lerr != nil {
 		s.sendError(msg.TransactionID, lerr.Code, lerr.Reason)
 		return
@@ -74,14 +79,26 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 		return
 	}
 
-	// 在飞 offer 的落点：negotiate 期间这条连接可能已被同 user_id 的重连顶掉，
-	// 凭据也随之被没收。这里回滚自己刚建的传输，不再 bind、不写回。
-	// The in-flight offer's checkpoint: a reconnect with the same user_id may
-	// have displaced this connection while the negotiate was running, and its
-	// credentials were taken then. Roll back the freshly negotiated transport
-	// instead of binding anything or writing credentials back.
+	// 整表绑定、提交与失败回滚和共享状态迁移共用按 Room 分片的共享迁移锁：
+	// 绑定前在锁内重算绑定计划，共享行来自此刻的 Room 状态，旧计划里的共享行
+	// 不会被写回；绑定期间发生的开始/停止会排在这次提交之后或之前，最终媒体面
+	// 与 Room 的共享状态一致。
+	// Whole-table binds, commit, and failure rollback share the per-Room
+	// share-transition lock with share state migrations. The bind plan is
+	// recomputed under the lock right before binding, so share rows reflect the
+	// Room at that moment and stale rows from before negotiation are never
+	// written back. A start/stop racing this commit is ordered before or after
+	// it, leaving the media plane consistent with the Room's share state.
+	unlock := s.srv.lockShare(roomID)
 	if s.deposedNow() {
+		unlock()
 		s.failDeposedOffer(neg, msg.TransactionID)
+		return
+	}
+	fresh, err := s.srv.rooms.PlanJoin(roomID, userID)
+	if err != nil {
+		s.failJoinLocked(neg, nil, msg.TransactionID, err)
+		unlock()
 		return
 	}
 
@@ -90,8 +107,8 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	// Whole-table binding for the newcomer and every existing Member, each
 	// carrying that Member's full Seat table. A touched Member is recorded
 	// before its call: the media plane may have partially applied a table.
-	touched := make([]string, 0, len(plan.Binds))
-	for i, b := range plan.Binds {
+	touched := make([]string, 0, len(fresh.Binds))
+	for i, b := range fresh.Binds {
 		transportID := neg.TransportID
 		if i > 0 {
 			transportID = b.TransportID
@@ -99,7 +116,8 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 		}
 		err := s.srv.media.Bind(transportID, b.Seats)
 		if err != nil {
-			s.failJoin(neg, touched, msg.TransactionID, err)
+			s.failJoinLocked(neg, touched, msg.TransactionID, err)
+			unlock()
 			return
 		}
 	}
@@ -115,12 +133,14 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	s.mu.Lock()
 	if s.deposed {
 		s.mu.Unlock()
+		unlock()
 		s.failDeposedOffer(neg, msg.TransactionID)
 		return
 	}
 	s.srv.rooms.CommitTransport(roomID, userID, neg.TransportID, neg.Token)
 	s.negotiated = true
 	s.mu.Unlock()
+	unlock()
 	s.writeJSON(protocol.Answer{Header: protocol.Header{Method: protocol.MethodAnswer, TransactionID: msg.TransactionID},
 		SDP:         neg.SDP,
 		TransportID: neg.TransportID,
@@ -138,8 +158,20 @@ func (s *session) handleOffer(msg protocol.ClientMessage) {
 	s.mu.Lock()
 	note := s.pendingRecordNote
 	s.pendingRecordNote = nil
+	announced := s.takeoverShareAnnounced
+	s.takeoverShareAnnounced = false
 	s.mu.Unlock()
-	s.srv.publishSeatTables(roomID, userID, s.eventKind(), note)
+	if announced {
+		// 这次接管清空共享时其余成员已经收到并绑定过空共享表，只给新连接
+		// 自己的初始表，避免重复广播和重复预览。
+		// When this takeover cleared a share, the other Members already
+		// received and bound the empty-share table; send only the new
+		// connection's own initial table, avoiding duplicate broadcast or
+		// preview.
+		s.srv.publishOwnSeatTable(roomID, userID, s.eventKind(), note)
+	} else {
+		s.srv.publishSeatTables(roomID, userID, s.eventKind(), note)
+	}
 }
 
 // deposedNow 报告这条连接是否已被 takeover 顶掉，读取走锁。
@@ -216,6 +248,18 @@ func (s *session) eventKind() string {
 // their pre-join tables re-pushed as whole-table declarations, which simply
 // overwrite anything partially applied.
 func (s *session) failJoin(neg *media.NegotiateResult, touched []string, txn string, cause error) {
+	unlock := s.srv.lockShare(s.roomID)
+	defer unlock()
+	s.failJoinLocked(neg, touched, txn, cause)
+}
+
+// failJoinLocked 是持有共享迁移锁时的入会回滚：删除新建传输、还原 Room 与
+// 被触碰 Member 的整表声明并广播。调用方必须持有该 Room 的共享迁移锁。
+// failJoinLocked is the join rollback under the share-transition lock: it
+// deletes the fresh transport, restores the Room and touched Members' whole
+// tables, and broadcasts. The caller must hold the Room's share-transition
+// lock.
+func (s *session) failJoinLocked(neg *media.NegotiateResult, touched []string, txn string, cause error) {
 	if cause != nil {
 		cause = &media.Error{Msg: media.RedactQuerySecrets(cause.Error())}
 	}

@@ -224,14 +224,37 @@ func (s *server) publishSeatTables(roomID, userID, reason string, note *recordFi
 		return
 	}
 	logSeatUpdate(roomID, reason, snap)
-	me := memberOf(snap.Members, userID)
-	if me == nil {
+	if !sendSeatTableToSelf(snap, s.sessionFor, roomID, userID, note) {
 		return
 	}
-	if sess := s.sessionFor(roomID, userID); sess != nil {
+	s.broadcastSeatUpdateExceptNote(roomID, snap, userID, note)
+}
+
+// publishOwnSeatTable 只把入会后的快照发给新连接自己，不广播给其他 Member。
+// 接管清空共享时其他 Member 已经收到即时更新，新连接 offer 成功后只需要自己
+// 的那份初始表。
+// publishOwnSeatTable sends the post-entry snapshot only to the new connection
+// itself without broadcasting to other Members. When a takeover clears a share
+// the others already received the immediate update, so after the new
+// connection's offer succeeds only its own initial table is needed.
+func (s *server) publishOwnSeatTable(roomID, userID, reason string, note *recordFileNote) {
+	snap := s.rooms.RoomState(roomID)
+	if snap == nil {
+		return
+	}
+	logSeatUpdate(roomID, reason, snap)
+	sendSeatTableToSelf(snap, s.sessionFor, roomID, userID, note)
+}
+
+func sendSeatTableToSelf(snap *room.Snapshot, sessionFor func(string, string) *session, roomID, userID string, note *recordFileNote) bool {
+	me := memberOf(snap.Members, userID)
+	if me == nil {
+		return false
+	}
+	if sess := sessionFor(roomID, userID); sess != nil {
 		sess.sendSeatUpdate(snap, me.Seat, note)
 	}
-	s.broadcastSeatUpdateExceptNote(roomID, snap, userID, note)
+	return true
 }
 
 // logSeatUpdate 把一次 seat_update 的原因与整张表写进日志：每个座位按

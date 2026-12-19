@@ -4821,6 +4821,496 @@ async def test_share_ice_disconnect_and_button_stop(page, stack):
     print("ok share ICE failure toasts 共享中断 and button stop restores", flush=True)
 
 
+async def test_share_connect_timeout_ends_only_this_share(page, stack):
+    """A share PC whose ICE never connects after share_answer times out: only this share
+    ends, the meeting stays, the meeting negotiation count stays 1, and a new share can
+    start afterwards."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await page.add_init_script("""
+      (() => {
+        const Native = window.RTCPeerConnection;
+        let created = 0;
+        function Wrapped(config) {
+          const pc = new Native(config);
+          created += 1;
+          /* 第二连接开始卡在非 connected 状态，模拟 answer 已回但 ICE/DTLS 一直没连上。 */
+          /* Starting with the second connection, pin state to a non-connected value to
+             simulate share_answer delivered while ICE/DTLS never connects. */
+          if (created >= 2) {
+            Object.defineProperty(pc, 'iceConnectionState', {
+              configurable: true,
+              get: () => 'checking',
+            });
+            Object.defineProperty(pc, 'connectionState', {
+              configurable: true,
+              get: () => 'connecting',
+            });
+          }
+          return pc;
+        }
+        Wrapped.prototype = Native.prototype;
+        window.RTCPeerConnection = Wrapped;
+      })();
+    """)
+    user = USER_ID + "-sh-timeout"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-timeout")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """u => {
+          const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasPc && s.hasTile &&
+            s.serverUserID === u && s.pendingTxn === '';
+        }""", arg=user, timeout=10000)
+
+    # answer 已回且应用完，但共享连接没到 connected：10 秒后只结束这一路共享。
+    # The answer arrived and applied, but the share connection never reached connected:
+    # after 10 seconds only this share ends.
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          const t = document.getElementById('meeting-toast-text');
+          return s && !s.localActive && s.owner === '' && !s.hasPc && !s.hasTile &&
+            !document.querySelector('.tile[data-mid="share"]') &&
+            t && t.textContent === '共享连接超时';
+        }""", timeout=15000)
+    timed_out = await page.evaluate("""() => ({
+      toast: document.getElementById('meeting-toast-text').textContent,
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      joinHidden: document.getElementById('join-screen').hidden,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      btnLive: document.getElementById('btn-share').classList.contains('live'),
+      count: window.__webroomNegotiationCount,
+      share: window.__webroomTestShare(),
+      captureState: window.__fakeDisplay.videoTrack
+        ? window.__fakeDisplay.videoTrack.readyState : null,
+      media: window.__webroomTestMediaState(),
+    })""")
+    assert timed_out["toast"] == "共享连接超时", timed_out
+    assert timed_out["meetingVisible"] is True and timed_out["joinHidden"] is True, timed_out
+    assert timed_out["btnText"] == "共享屏幕" and timed_out["btnLive"] is False, timed_out
+    assert timed_out["count"] == 1, timed_out
+    assert timed_out["share"]["localActive"] is False and timed_out["share"]["hasPc"] is False, timed_out
+    assert timed_out["captureState"] == "ended", timed_out
+    assert timed_out["media"]["videoTrack"] == "live",         "the meeting camera must keep running after the share times out: %r" % (timed_out,)
+
+    # 仍在会议里，可以再次发起共享；随后用底栏按钮结束。
+    # Still in the meeting: a new share can start, then stop from the dock.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasPc && s.hasTile;
+        }""", timeout=10000)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          return s && !s.localActive && s.owner === '' && !s.hasPc &&
+            !document.querySelector('.tile[data-mid="share"]');
+        }""", timeout=5000)
+    final = await page.evaluate("""() => ({
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      count: window.__webroomNegotiationCount,
+    })""")
+    assert final == {"meetingVisible": True, "count": 1}, final
+    print("ok share connect timeout ends only the share and allows sharing again", flush=True)
+
+
+async def test_share_survives_own_mic_camera_toggle(page, stack, context, browser):
+    """共享者自己关/开麦克风和摄像头时 Share 保持：共享 PC、捕获流、大窗与观看端
+    的共享远端视频和声音都不中断，主连接不重新协商。
+
+    While the sharer toggles their own microphone and camera, the Share keeps
+    running: the share PC, capture stream, big window, and the viewer's remote
+    share video and audio all stay intact, and the meeting never renegotiates.
+    """
+    room = ROOM_ID + "-share-toggle"
+    sharer = USER_ID + "-sh-toggle-a"
+    viewer = USER_ID + "-sh-toggle-b"
+    await install_fake_display(page, mode="ok", with_audio=True, animate=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, sharer, room_id=room)
+    await await_view_rendered(page)
+
+    viewer_ctx = await browser.new_context()
+    try:
+        viewer_page = await viewer_ctx.new_page()
+        await install_fake_display(viewer_page, mode="ok", with_audio=True)
+        await join_as(viewer_page, stack, viewer, room_id=room)
+        await await_view_rendered(viewer_page)
+        await page.wait_for_timeout(150)
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasPc && s.hasTile &&
+                s.serverUserID === u && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile;
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.resolved === true; }",
+            timeout=15000)
+
+        # 观看端注入确定性的共享远端视频与声音，并记住节点与流，之后断言原样保持。
+        # Inject deterministic remote share video and audio on the viewer and
+        # remember nodes and streams so later assertions can check they stay intact.
+        await viewer_page.evaluate("""() => {
+          const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
+          const videoMid = (mids.find(m => m.type === 'video') || {}).mid;
+          const audioMid = (mids.find(m => m.type === 'audio') || {}).mid;
+          const canvas = document.createElement('canvas');
+          canvas.width = 160; canvas.height = 90;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#246';
+          ctx.fillRect(0, 0, 160, 90);
+          const vstream = canvas.captureStream(5);
+          const ac = new (window.AudioContext || window.webkitAudioContext)();
+          const dest = ac.createMediaStreamDestination();
+          const osc = ac.createOscillator();
+          osc.connect(dest);
+          osc.start();
+          window.__reviewShareMedia = { video: vstream, audio: dest.stream };
+          window.__webroomTestRemoteStream(videoMid, vstream);
+          window.__webroomTestRemoteStream(audioMid, dest.stream);
+        }""")
+        await viewer_page.wait_for_function(
+            """() => {
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const audio = document.querySelector('audio[data-share-audio]');
+              return tile && !tile.querySelector('video').hidden &&
+                audio && audio.srcObject;
+            }""", timeout=5000)
+        await page.evaluate("""() => {
+          window.__reviewShareSnapshot = {
+            pc: window.__fakePcs[1].pc,
+            stream: window.__fakeDisplay.lastStream,
+            videoTrack: window.__fakeDisplay.videoTrack,
+            audioTrack: window.__fakeDisplay.audioTrack,
+            tile: document.querySelector('.tile[data-mid="share"]'),
+            videoNode: document.querySelector('.tile[data-mid="share"] video'),
+          };
+        }""")
+        await viewer_page.evaluate("""() => {
+          const tile = document.querySelector('.tile[data-mid="share"]');
+          const video = tile.querySelector('video');
+          const audio = document.querySelector('audio[data-share-audio]');
+          window.__reviewViewerSnapshot = {
+            tile: tile,
+            videoNode: video,
+            audioNode: audio,
+            videoStream: video.srcObject,
+            audioStream: audio.srcObject,
+            videoTrack: video.srcObject.getVideoTracks()[0],
+            audioTrack: audio.srcObject.getAudioTracks()[0],
+          };
+        }""")
+
+        async def assert_share_intact(label):
+            for pg, role in ((page, "sharer"), (viewer_page, "viewer")):
+                if role == "sharer":
+                    state = await pg.evaluate("""() => {
+                      const s = window.__webroomTestShare();
+                      const v = window.__webroomTestView();
+                      const snap = window.__reviewShareSnapshot;
+                      const tile = document.querySelector('.tile[data-mid="share"]');
+                      return {
+                        localActive: s.localActive, hasPc: s.hasPc, hasTile: s.hasTile,
+                        owner: s.owner, tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                        stageIDs: v.stageIDs, pinned: v.pinned,
+                        count: window.__webroomNegotiationCount,
+                        samePc: snap.pc === window.__fakePcs[1].pc,
+                        pcClosed: snap.pc.signalingState === 'closed',
+                        sameStream: snap.stream === window.__fakeDisplay.lastStream,
+                        sameVideoTrack: snap.videoTrack === window.__fakeDisplay.videoTrack,
+                        captureState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                        captureAudioState: snap.audioTrack ? snap.audioTrack.readyState : null,
+                        sameTile: snap.tile === tile,
+                        sameVideoNode: snap.videoNode === (tile && tile.querySelector('video')),
+                        videoHasStream: !!(tile && tile.querySelector('video').srcObject),
+                      };
+                    }""")
+                    assert state["localActive"] is True and state["hasPc"] is True, (label, state)
+                    assert state["hasTile"] is True and state["owner"] == sharer, (label, state)
+                    assert state["tileLabel"] == "你的屏幕" and state["videoHidden"] is False, (label, state)
+                    assert state["stageIDs"] == ["share"] and state["pinned"] == "share", (label, state)
+                    assert state["count"] == 1, (label, state)
+                    assert state["samePc"] is True and state["pcClosed"] is False, (label, state)
+                    assert state["sameStream"] is True and state["sameVideoTrack"] is True, (label, state)
+                    assert state["captureState"] == "live", (label, state)
+                    assert state["captureAudioState"] in (None, "live"), (label, state)
+                    assert state["sameTile"] is True and state["sameVideoNode"] is True, (label, state)
+                    assert state["videoHasStream"] is True, (label, state)
+                else:
+                    state = await pg.evaluate("""() => {
+                      const s = window.__webroomTestShare();
+                      const v = window.__webroomTestView();
+                      const snap = window.__reviewViewerSnapshot;
+                      const tile = document.querySelector('.tile[data-mid="share"]');
+                      const video = tile && tile.querySelector('video');
+                      const audio = document.querySelector('audio[data-share-audio]');
+                      return {
+                        owner: s.owner, resolved: s.resolved, hasTile: s.hasTile,
+                        tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                        stageIDs: v.stageIDs, pinned: v.pinned,
+                        count: window.__webroomNegotiationCount,
+                        sameTile: snap.tile === tile,
+                        sameVideoNode: snap.videoNode === video,
+                        sameAudioNode: snap.audioNode === audio,
+                        sameVideoStream: !!video && video.srcObject === snap.videoStream,
+                        sameAudioStream: !!audio && audio.srcObject === snap.audioStream,
+                        videoTrackState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                        audioTrackState: snap.audioTrack ? snap.audioTrack.readyState : null,
+                        audioHidden: audio ? audio.hidden : null,
+                        audioMuted: audio ? audio.muted : null,
+                      };
+                    }""")
+                    assert state["owner"] == sharer and state["resolved"] is True, (label, state)
+                    assert state["hasTile"] is True and state["tileLabel"] == sharer + "的屏幕", (label, state)
+                    assert state["videoHidden"] is False, (label, state)
+                    assert state["stageIDs"] == ["share"] and state["pinned"] == "share", (label, state)
+                    assert state["count"] == 1, (label, state)
+                    assert state["sameTile"] is True and state["sameVideoNode"] is True, (label, state)
+                    assert state["sameAudioNode"] is True, (label, state)
+                    assert state["sameVideoStream"] is True and state["sameAudioStream"] is True, (label, state)
+                    assert state["videoTrackState"] == "live" and state["audioTrackState"] == "live", (label, state)
+                    assert state["audioHidden"] is True and state["audioMuted"] is False, (label, state)
+
+        await assert_share_intact("before toggles")
+
+        # 共享中自己关麦克风、关摄像头：会议轨变化，但共享捕获与共享连接原样保留。
+        # Turn own mic and camera off while sharing: meeting tracks change, while
+        # the share capture and share connection stay exactly as they were.
+        await page.click("#btn-mic")
+        await page.wait_for_function(
+            "() => window.__webroomTestMediaState().micOn === false", timeout=5000)
+        await page.click("#btn-cam")
+        await page.wait_for_function(
+            "() => { const m = window.__webroomTestMediaState(); return m.camOn === false && m.videoTrack !== 'live'; }",
+            timeout=15000)
+        off = await page.evaluate("""() => ({
+          media: window.__webroomTestMediaState(),
+          share: window.__webroomTestShare(),
+          videoHidden: document.querySelector('.tile[data-mid="local"] video').hidden,
+        })""")
+        assert off["media"]["micOn"] is False and off["media"]["camOn"] is False, off
+        assert off["media"]["audioTrack"] == "live", off
+        assert off["videoHidden"] is True, off
+        assert off["share"]["localActive"] is True and off["share"]["hasPc"] is True, off
+        await assert_share_intact("both off")
+
+        # 再打开麦克风和摄像头：Share 仍保持同一连接、同一捕获流与同一画面。
+        # Turn the mic and camera back on: Share still keeps the same connection,
+        # capture stream, and picture.
+        await page.click("#btn-mic")
+        await page.wait_for_function(
+            "() => window.__webroomTestMediaState().micOn === true", timeout=5000)
+        await page.click("#btn-cam")
+        await page.wait_for_function(
+            """() => {
+              const m = window.__webroomTestMediaState();
+              return m.camOn === true && document.querySelector('.tile[data-mid="local"] video').hidden === false;
+            }""", timeout=20000)
+        await assert_share_intact("toggled back on")
+        print("ok share survives own mic and camera toggles", flush=True)
+    finally:
+        await viewer_ctx.close()
+
+
+async def test_share_survives_camera_tier_switch(page, stack, context, browser):
+    """共享中切换摄像头分辨率档位只影响摄像头轨：共享捕获流、共享 PC、观看端
+    共享远端视频和声音以及画面都不变，主连接不重新协商。
+
+    Switching the camera resolution tier while sharing changes only the camera
+    track: the share capture stream, share PC, the viewer's remote share video
+    and audio, and the picture all stay intact, and the meeting never renegotiates.
+    """
+    room = ROOM_ID + "-share-tier"
+    sharer = USER_ID + "-sh-tier-a"
+    viewer = USER_ID + "-sh-tier-b"
+    await install_fake_display(page, mode="ok", with_audio=True, animate=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, sharer, room_id=room)
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    viewer_ctx = await browser.new_context()
+    try:
+        viewer_page = await viewer_ctx.new_page()
+        # 观看者只需要收共享，不占假摄像头设备，切档时升到 1080p 才有设备可用。
+        # The viewer only watches the share and does not occupy the fake camera
+        # device, leaving it free for the tier switch up to 1080p.
+        await join_without_media(viewer_page, stack, viewer, room_id=room)
+        await page.wait_for_timeout(150)
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasPc && s.hasTile &&
+                s.serverUserID === u && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile && s.resolved === true;
+            }""", arg=sharer, timeout=15000)
+
+        await viewer_page.evaluate("""() => {
+          const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
+          const videoMid = (mids.find(m => m.type === 'video') || {}).mid;
+          const audioMid = (mids.find(m => m.type === 'audio') || {}).mid;
+          const canvas = document.createElement('canvas');
+          canvas.width = 160; canvas.height = 90;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#264';
+          ctx.fillRect(0, 0, 160, 90);
+          const vstream = canvas.captureStream(5);
+          const ac = new (window.AudioContext || window.webkitAudioContext)();
+          const dest = ac.createMediaStreamDestination();
+          const osc = ac.createOscillator();
+          osc.connect(dest);
+          osc.start();
+          window.__webroomTestRemoteStream(videoMid, vstream);
+          window.__webroomTestRemoteStream(audioMid, dest.stream);
+        }""")
+        await viewer_page.wait_for_function(
+            """() => {
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const audio = document.querySelector('audio[data-share-audio]');
+              return tile && !tile.querySelector('video').hidden &&
+                audio && audio.srcObject;
+            }""", timeout=5000)
+
+        await page.evaluate("""() => {
+          window.__reviewShareSnapshot = {
+            pc: window.__fakePcs[1].pc,
+            stream: window.__fakeDisplay.lastStream,
+            videoTrack: window.__fakeDisplay.videoTrack,
+            audioTrack: window.__fakeDisplay.audioTrack,
+            tile: document.querySelector('.tile[data-mid="share"]'),
+            videoNode: document.querySelector('.tile[data-mid="share"] video'),
+          };
+        }""")
+        await viewer_page.evaluate("""() => {
+          const tile = document.querySelector('.tile[data-mid="share"]');
+          const video = tile.querySelector('video');
+          const audio = document.querySelector('audio[data-share-audio]');
+          window.__reviewViewerSnapshot = {
+            tile: tile,
+            videoNode: video,
+            audioNode: audio,
+            videoStream: video.srcObject,
+            audioStream: audio.srcObject,
+            videoTrack: video.srcObject.getVideoTracks()[0],
+            audioTrack: audio.srcObject.getAudioTracks()[0],
+          };
+        }""")
+        devices_before = await page.evaluate("() => window.__webroomTestDevices()")
+
+        async def assert_share_intact(label):
+            sharer_state = await page.evaluate("""() => {
+              const s = window.__webroomTestShare();
+              const v = window.__webroomTestView();
+              const m = window.__webroomTestMediaState();
+              const snap = window.__reviewShareSnapshot;
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              return {
+                localActive: s.localActive, hasPc: s.hasPc, hasTile: s.hasTile,
+                owner: s.owner, tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                stageIDs: v.stageIDs, pinned: v.pinned,
+                count: window.__webroomNegotiationCount,
+                tier: m.tier, camOn: m.camOn, mediaVideoState: m.videoTrack,
+                settings: m.track_settings,
+                samePc: snap.pc === window.__fakePcs[1].pc,
+                pcClosed: snap.pc.signalingState === 'closed',
+                sameStream: snap.stream === window.__fakeDisplay.lastStream,
+                sameVideoTrack: snap.videoTrack === window.__fakeDisplay.videoTrack,
+                sameAudioTrack: snap.audioTrack === window.__fakeDisplay.audioTrack,
+                captureState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                captureAudioState: snap.audioTrack ? snap.audioTrack.readyState : null,
+                sameTile: snap.tile === tile,
+                sameVideoNode: snap.videoNode === (tile && tile.querySelector('video')),
+                videoHasStream: !!(tile && tile.querySelector('video').srcObject),
+              };
+            }""")
+            assert sharer_state["localActive"] is True and sharer_state["hasPc"] is True, (label, sharer_state)
+            assert sharer_state["hasTile"] is True and sharer_state["owner"] == sharer, (label, sharer_state)
+            assert sharer_state["tileLabel"] == "你的屏幕" and sharer_state["videoHidden"] is False, (label, sharer_state)
+            assert sharer_state["stageIDs"] == ["share"] and sharer_state["pinned"] == "share", (label, sharer_state)
+            assert sharer_state["count"] == 1, (label, sharer_state)
+            assert sharer_state["samePc"] is True and sharer_state["pcClosed"] is False, (label, sharer_state)
+            assert sharer_state["sameStream"] is True and sharer_state["sameVideoTrack"] is True, (label, sharer_state)
+            assert sharer_state["sameAudioTrack"] is True, (label, sharer_state)
+            assert sharer_state["captureState"] == "live", (label, sharer_state)
+            assert sharer_state["captureAudioState"] in (None, "live"), (label, sharer_state)
+            assert sharer_state["sameTile"] is True and sharer_state["sameVideoNode"] is True, (label, sharer_state)
+            assert sharer_state["videoHasStream"] is True, (label, sharer_state)
+
+            viewer_state = await viewer_page.evaluate("""() => {
+              const s = window.__webroomTestShare();
+              const v = window.__webroomTestView();
+              const snap = window.__reviewViewerSnapshot;
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const video = tile && tile.querySelector('video');
+              const audio = document.querySelector('audio[data-share-audio]');
+              return {
+                owner: s.owner, resolved: s.resolved, hasTile: s.hasTile,
+                tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                stageIDs: v.stageIDs, pinned: v.pinned,
+                count: window.__webroomNegotiationCount,
+                sameTile: snap.tile === tile,
+                sameVideoNode: snap.videoNode === video,
+                sameAudioNode: snap.audioNode === audio,
+                sameVideoStream: !!video && video.srcObject === snap.videoStream,
+                sameAudioStream: !!audio && audio.srcObject === snap.audioStream,
+                videoTrackState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                audioTrackState: snap.audioTrack ? snap.audioTrack.readyState : null,
+              };
+            }""")
+            assert viewer_state["owner"] == sharer and viewer_state["resolved"] is True, (label, viewer_state)
+            assert viewer_state["hasTile"] is True and viewer_state["tileLabel"] == sharer + "的屏幕", (label, viewer_state)
+            assert viewer_state["videoHidden"] is False, (label, viewer_state)
+            assert viewer_state["stageIDs"] == ["share"] and viewer_state["pinned"] == "share", (label, viewer_state)
+            assert viewer_state["count"] == 1, (label, viewer_state)
+            assert viewer_state["sameTile"] is True and viewer_state["sameVideoNode"] is True, (label, viewer_state)
+            assert viewer_state["sameAudioNode"] is True, (label, viewer_state)
+            assert viewer_state["sameVideoStream"] is True and viewer_state["sameAudioStream"] is True, (label, viewer_state)
+            assert viewer_state["videoTrackState"] == "live" and viewer_state["audioTrackState"] == "live", (label, viewer_state)
+
+        for tier, min_edge in (("1080", 1080), ("480", 480)):
+            await page.select_option("#select-tier", tier)
+            await page.wait_for_function(
+                """arg => {
+                  const tier = arg[0];
+                  const minEdge = arg[1];
+                  const sel = document.querySelector('#select-tier');
+                  if (!sel || sel.value !== tier || sel.disabled) return false;
+                  const v = document.querySelector('.tile[data-mid="local"] video');
+                  const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+                  if (!tr || tr.readyState !== 'live') return false;
+                  const s = tr.getSettings();
+                  return s && Math.min(s.width, s.height) >= minEdge * 0.9;
+                }""", arg=[tier, min_edge], timeout=25000)
+            media = await page.evaluate("() => window.__webroomTestMediaState()")
+            assert media["tier"] == tier, (tier, media)
+            assert media["camOn"] is True and media["videoTrack"] == "live", (tier, media)
+            assert await page.evaluate("() => window.__webroomNegotiationCount") == 1, tier
+            await assert_share_intact("tier " + tier)
+        devices_after = await page.evaluate("() => window.__webroomTestDevices()")
+        assert devices_after == devices_before, (devices_before, devices_after)
+        print("ok camera tier switch changes only the camera track while share stays intact", flush=True)
+    finally:
+        await viewer_ctx.close()
+
+
 async def test_share_error_before_admission_stays_in_meeting(page, stack):
     """A share-transaction error that arrives before local admission only toasts; it must
     not read as a join failure or send the page back to the join screen."""
@@ -6591,6 +7081,9 @@ async def run(media_binary, signaling_binary, headless):
                     executable_path=os.environ.get("webroom_CHROME") or None,
                     args=CHROME_ARGS)
                 try:
+                    # 每个条目接受 (page, stack) 或 (page, stack, context, browser)。
+                    # 多浏览器用例需要自己的第二个上下文，因此会拿到浏览器句柄；
+                    # 只用一套签名会逼每个单页用例接受它用不到的参数。
                     # Each entry takes (page, stack) or (page, stack, context, browser).
                     # The multi-browser ones need their own second context, so they get
                     # the browser handle; keeping one signature for both would force
@@ -6660,6 +7153,9 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_view_pin_lifecycle_and_departure,
                         test_share_solo_view_switch_and_equal_grid,
                         test_share_ice_disconnect_and_button_stop,
+                        test_share_connect_timeout_ends_only_this_share,
+                        test_share_survives_own_mic_camera_toggle,
+                        test_share_survives_camera_tier_switch,
                         test_share_error_before_admission_stays_in_meeting,
                         test_share_start_unnegotiated_is_refused_without_leaving,
                         test_share_bad_offer_ends_only_this_attempt,
@@ -6708,26 +7204,31 @@ async def run(media_binary, signaling_binary, headless):
             print("FAIL %s: %s" % (name, exc), flush=True)
         return 1
 
+    # 共享流程需要三名 Member，单独起一个 Stack（max_peers 3）。
     # Share flow needs three Members → its own Stack (max_peers 3).
     share_status = await share_case(media_binary, signaling_binary, headless)
     if share_status != 0:
         return share_status
 
+    # Host 停别人共享需要三名 Member，单独起一个 Stack（max_peers 3）。
     # Host stopping another Member's Share needs three Members → its own Stack.
     host_stop_status = await share_host_stop_case(media_binary, signaling_binary, headless)
     if host_stop_status != 0:
         return host_stop_status
 
+    # 共享者离开与接管需要三名 Member，单独起一个 Stack（max_peers 3）。
     # Share leave/takeover needs three Members → its own Stack (max_peers 3).
     leave_takeover_status = await share_leave_takeover_case(media_binary, signaling_binary, headless)
     if leave_takeover_status != 0:
         return leave_takeover_status
 
+    # Host 录共享需要三名 Member 和 MP4 → 单独起一个 Stack（max_peers 3）。
     # Host recording the Share needs three Members and MP4 → its own Stack (max_peers 3).
     record_share_status = await host_record_share_case(media_binary, signaling_binary, headless)
     if record_share_status != 0:
         return record_share_status
 
+    # Host 禁麦/摄像头隔离需要三名 Member → 单独起一个 Stack（max_peers 3）。
     # Host-mute isolation needs three Members → its own Stack (max_peers 3).
     iso_status = await host_mute_isolation_case(media_binary, signaling_binary, headless)
     if iso_status != 0:

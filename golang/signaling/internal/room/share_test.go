@@ -311,7 +311,7 @@ func TestRollbackShareStartIsNarrowAndGenerationGuarded(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg.ReleaseShareClaim("room-a", "alice", genA)
-	if tr := reg.RollbackShareStart("room-a", "alice", genA); tr != nil {
+	if tr, _ := reg.RollbackShareStartState("room-a", "alice", genA); tr != nil {
 		t.Fatalf("stale rollback = %+v, want nil", tr)
 	}
 	if user, _, _ := reg.ShareOwner("room-a"); user != "bob" {
@@ -326,14 +326,14 @@ func TestRollbackShareStartIsNarrowAndGenerationGuarded(t *testing.T) {
 	if _, ok := reg.CommitShare("room-a", "bob", genB, "share-b", "tok-b"); !ok {
 		t.Fatal("CommitShare failed for bob")
 	}
-	tr := reg.RollbackShareStart("room-a", "bob", genB)
+	tr, _ := reg.RollbackShareStartState("room-a", "bob", genB)
 	if tr == nil || tr.Snapshot.ShareUserID != "" {
 		t.Fatalf("owner rollback = %+v, want cleared snapshot", tr)
 	}
 	if reg.ShareOwned("room-a", "bob", genB) {
 		t.Error("bob still owns the share after rollback")
 	}
-	if tr2 := reg.RollbackShareStart("room-a", "bob", genB); tr2 != nil {
+	if tr2, _ := reg.RollbackShareStartState("room-a", "bob", genB); tr2 != nil {
 		t.Errorf("second rollback = %+v, want nil", tr2)
 	}
 }
@@ -390,7 +390,7 @@ func TestLeaveSharerClearsShareSlotAndRestoresEmptyBindRow(t *testing.T) {
 	if reg.ShareOwned("room-a", "alice", gen) {
 		t.Error("departed sharer still owns the share slot")
 	}
-	if tr := reg.RollbackShareStart("room-a", "alice", gen); tr != nil {
+	if tr, _ := reg.RollbackShareStartState("room-a", "alice", gen); tr != nil {
 		t.Errorf("departed sharer rollback = %+v, want nil", tr)
 	}
 	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
@@ -479,12 +479,12 @@ func TestLeaveLastSharerDestroysRoomAndClearsShare(t *testing.T) {
 func TestDeposeSharerClearsShareSlotAndFreesIt(t *testing.T) {
 	reg, gen := shareReadyRoom(t)
 
-	transportID, token, ok := reg.Depose("room-a", "alice")
+	res, ok := reg.DeposeWithShare("room-a", "alice")
 	if !ok {
-		t.Fatal("Depose returned false for a present Member")
+		t.Fatal("DeposeWithShare returned false for a present Member")
 	}
-	if transportID != "transport-1" || token != "token-1" {
-		t.Errorf("deposed meeting credentials = %q/%q, want transport-1/token-1", transportID, token)
+	if res.TransportID != "transport-1" || res.Token != "token-1" {
+		t.Errorf("deposed meeting credentials = %q/%q, want transport-1/token-1", res.TransportID, res.Token)
 	}
 	if user, resolved, ok := reg.ShareOwner("room-a"); !ok || user != "" || resolved {
 		t.Errorf("share owner after Depose = %q/%v/%v, want empty/false/true", user, resolved, ok)
@@ -492,7 +492,7 @@ func TestDeposeSharerClearsShareSlotAndFreesIt(t *testing.T) {
 	if reg.ShareOwned("room-a", "alice", gen) {
 		t.Error("deposed sharer still owns the share slot")
 	}
-	if tr := reg.RollbackShareStart("room-a", "alice", gen); tr != nil {
+	if tr, _ := reg.RollbackShareStartState("room-a", "alice", gen); tr != nil {
 		t.Errorf("deposed stale rollback = %+v, want nil", tr)
 	}
 	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
@@ -536,9 +536,9 @@ func TestDeposeWithShareReturnsAndClearsShareCredentials(t *testing.T) {
 func TestDeposeNonSharerKeepsShareIntact(t *testing.T) {
 	reg, _ := shareReadyRoom(t)
 
-	transportID, token, ok := reg.Depose("room-a", "bob")
-	if !ok || transportID != "transport-2" || token != "token-2" {
-		t.Fatalf("Depose bob = %q/%q/%v, want transport-2/token-2/true", transportID, token, ok)
+	res, ok := reg.DeposeWithShare("room-a", "bob")
+	if !ok || res.TransportID != "transport-2" || res.Token != "token-2" {
+		t.Fatalf("DeposeWithShare bob = %q/%q/%v, want transport-2/token-2/true", res.TransportID, res.Token, ok)
 	}
 	if user, _, _ := reg.ShareOwner("room-a"); user != "alice" {
 		t.Errorf("share owner after non-sharer Depose = %q, want alice", user)
@@ -630,9 +630,9 @@ func assertStoppedShareRecording(t *testing.T, stopped *StoppedRecording) {
 
 func TestRollbackShareStartStopsShareRecording(t *testing.T) {
 	reg, gen := shareRecordingRoom(t)
-	tr := reg.RollbackShareStart("room-a", "bob", gen)
+	tr, _ := reg.RollbackShareStartState("room-a", "bob", gen)
 	if tr == nil {
-		t.Fatal("RollbackShareStart returned nil for the current claim")
+		t.Fatal("RollbackShareStartState returned nil for the current claim")
 	}
 	assertStoppedShareRecording(t, tr.StoppedRecording)
 	if tr.Snapshot.ShareUserID != "" || tr.Snapshot.ShareResolved {

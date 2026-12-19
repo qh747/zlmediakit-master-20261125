@@ -90,6 +90,14 @@ type session struct {
 	// finishes its offer bind and publishes its setup table (the new connection
 	// itself when the deposed Member was the Host).
 	pendingRecordNote *recordFileNote
+	// takeoverShareAnnounced 表示这次接管清掉活动共享时已经把剩余成员的空共享
+	// 重绑与广播立即做完了；新连接 offer 成功后只给自己发初始表，不再重复广播
+	// 或重复预览。
+	// takeoverShareAnnounced marks a takeover that cleared an active share and
+	// already rebound and broadcast the remaining Members' empty share state
+	// immediately; once the new connection's offer succeeds only its own
+	// initial table is sent, with no duplicate broadcast or preview.
+	takeoverShareAnnounced bool
 }
 
 // joinedNow 报告这条连接当前是否持有 Membership，读取走锁。

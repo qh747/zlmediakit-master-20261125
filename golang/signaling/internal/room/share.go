@@ -72,6 +72,29 @@ func (r *Room) stopRecordingForShareEndLocked(userID string) *StoppedRecording {
 	return &StoppedRecording{UserID: userID, Share: true, DeliverPreview: deliver}
 }
 
+// clearShareSlotLocked 清掉 userID 占着的共享槽：记录指向它的录制需要停，
+// 清掉 Member 的共享传输凭据与槽位、就绪标志和代数。调用方须确认 userID 正是
+// 当前共享者；不是时返回 nil 且不改任何状态。
+// clearShareSlotLocked clears the share slot held by userID: it records the
+// recording that must stop when pointing at it, and clears the Member's share
+// transport credentials plus the slot, ready flag, and generation. The caller
+// must have verified userID is the current sharer; otherwise it changes
+// nothing and returns nil.
+func (r *Room) clearShareSlotLocked(userID string) *StoppedRecording {
+	if r.shareUserID == "" || r.shareUserID != userID {
+		return nil
+	}
+	stopped := r.stopRecordingForShareEndLocked(userID)
+	if m := r.members[userID]; m != nil {
+		m.ShareTransportID = ""
+		m.ShareToken = ""
+	}
+	r.shareUserID = ""
+	r.shareResolved = false
+	r.shareGen++
+	return stopped
+}
+
 // shareTransitionLocked 在当前共享状态下为每个持有传输的 Member 构建整表
 // 绑定。调用方已持有 r.mu。
 // shareTransitionLocked builds every transport-holding Member's whole-table
@@ -147,10 +170,7 @@ func (reg *Registry) ReleaseShareClaim(roomID, userID string, gen uint64) *Share
 	if r.shareUserID != userID || r.shareGen != gen {
 		return nil
 	}
-	stopped := r.stopRecordingForShareEndLocked(userID)
-	r.shareUserID = ""
-	r.shareResolved = false
-	r.shareGen++
+	stopped := r.clearShareSlotLocked(userID)
 	tr := r.shareTransitionLocked()
 	tr.StoppedRecording = stopped
 	return tr
@@ -240,28 +260,22 @@ func (reg *Registry) EmptyShareTransition(roomID string) (*ShareTransition, bool
 	return r.shareTransitionLocked(), true
 }
 
-// RollbackShareStart 把一次已经协商过的开始窄回滚到占槽之前：仍归这次占槽
-// 者时清掉槽、就绪标志与该 Member 的共享传输凭据，并返回空共享行的整表
-// 重绑计划；拓扑与会议传输不动。已经不属于这次占槽者时返回 nil，不碰并发
-// 期间别人建立的共享。
-// RollbackShareStart narrows an already-negotiated start back to the
+// RollbackShareStartState 把一次已经协商过的开始窄回滚到占槽之前：仍归这次
+// 占槽者时清掉槽、就绪标志与该 Member 的共享传输凭据，并返回空共享行的整表
+// 重绑计划；另外报告回滚前共享就绪标志是否已经翻成 true，调用方据此决定要
+// 不要把已经对外可见的共享状态清回去，而不是在读取标志与回滚之间留下竞态。
+// 拓扑与会议传输不动；已经不属于这次占槽者时返回 nil/false，不碰并发期间
+// 别人建立的共享。
+// RollbackShareStartState narrows an already-negotiated start back to the
 // pre-claim state: while the slot still belongs to this claim it clears the
 // slot, the resolved flag, and that Member's share transport credentials, and
-// returns the restore binds with an empty share row; membership and meeting
-// transports stay untouched. Once the claim no longer owns the slot it
-// answers nil and never touches a share someone else established meanwhile.
-func (reg *Registry) RollbackShareStart(roomID, userID string, gen uint64) *ShareTransition {
-	tr, _ := reg.RollbackShareStartState(roomID, userID, gen)
-	return tr
-}
-
-// RollbackShareStartState 与 RollbackShareStart 相同，另外报告回滚前共享
-// 就绪标志是否已经翻成 true：调用方据此决定要不要把已经对外可见的共享状态
-// 清回去，而不是在读取标志与回滚之间留下竞态。
-// RollbackShareStartState is RollbackShareStart plus whether the share-ready
-// flag had already flipped to true before the rollback: callers decide from
-// that whether externally visible share state needs clearing, instead of
-// leaving a race between reading the flag and rolling back.
+// returns the restore binds with an empty share row; it also reports whether
+// the share-ready flag had already flipped to true before the rollback, so
+// callers decide from that whether externally visible share state needs
+// clearing instead of leaving a race between reading the flag and rolling
+// back. Membership and meeting transports stay untouched; once the claim no
+// longer owns the slot it answers nil/false and never touches a share someone
+// else established meanwhile.
 func (reg *Registry) RollbackShareStartState(roomID, userID string, gen uint64) (*ShareTransition, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
@@ -275,14 +289,7 @@ func (reg *Registry) RollbackShareStartState(roomID, userID string, gen uint64) 
 		return nil, false
 	}
 	wasResolved := r.shareResolved
-	stopped := r.stopRecordingForShareEndLocked(userID)
-	if m := r.members[userID]; m != nil {
-		m.ShareTransportID = ""
-		m.ShareToken = ""
-	}
-	r.shareUserID = ""
-	r.shareResolved = false
-	r.shareGen++
+	stopped := r.clearShareSlotLocked(userID)
 	tr := r.shareTransitionLocked()
 	tr.StoppedRecording = stopped
 	return tr, wasResolved
@@ -315,11 +322,7 @@ func (reg *Registry) StopShare(roomID, userID string) (*ShareTransition, string,
 		return nil, "", "", &JoinError{Code: protocol.ErrCodeNotSharing, Reason: "user is not sharing"}
 	}
 	transportID, token := m.ShareTransportID, m.ShareToken
-	m.ShareTransportID, m.ShareToken = "", ""
-	stopped := r.stopRecordingForShareEndLocked(userID)
-	r.shareUserID = ""
-	r.shareResolved = false
-	r.shareGen++
+	stopped := r.clearShareSlotLocked(userID)
 	tr := r.shareTransitionLocked()
 	tr.StoppedRecording = stopped
 	return tr, transportID, token, nil

@@ -332,6 +332,7 @@ test('orderStrip does not mutate its inputs', () => {
 });
 
 /* ---------------- 共享期间的视图 ---------------- */
+/* ---------------- View while sharing ---------------- */
 
 test('with a share and no pinned Member the stage is the Share', () => {
   // 有 Share 且没有 Pinned Member 时，大窗是 Share，其他人进底部条。

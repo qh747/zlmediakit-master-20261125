@@ -68,7 +68,7 @@ golang/signaling/scripts/run.sh -c /etc/sigConf.ini
 | `on_room_join` | 空 | 必配 `http://127.0.0.1:8080/hook/on_room_join`。分机写成 `http://<信令主机>:8080/hook/on_room_join?hook_secret=<与 hook.secret 相同>`。入会鉴权 |
 | `on_stream_changed` | 空 | 必配 `http://127.0.0.1:8080/hook/on_stream_changed`。分机同样加上 `hook_secret`。翻转 `resolved`。留空则座位一直 `resolved=false` |
 | `on_server_started` | 空 | 必配 `http://127.0.0.1:8080/hook/on_server_started`。分机同样加上 `hook_secret`。媒体面重启后让信令服务清空房间 |
-| `[http] maxReqSize` | `131072` | offer 正文的缓冲上限。超过则连接被关掉，没有 HTTP 错误。满员 offer 大约几十 KB，旧的 `40960` 会把 9 人入会掐断。`conf/config.ini:445` |
+| `[http] maxReqSize` | `131072` | offer 正文的缓冲上限。超过则连接被关掉，没有 HTTP 错误。满员 offer 大约几十 KB，旧的 `40960` 会把 9 人入会掐断。`conf/config.ini:422` |
 | `[api] secret` | 样本里有一把 | `webRoomBinding`、`startRecord`、`stopRecord` 要它。必须和 `sigConf.ini` 的 `media.secret` 相同 |
 | `[rtc] datachannel_echo` | `1` | `type=room` 不读这个开关。会议 DataChannel 走房间中继 |
 | `[rtsp] directProxy` | `1` | `0` 时上行源的环不走同一条写路径。座位仍按全局 RTSP 表查找。见 [ADR 0003](../../adr/0003-webroom-seat-source-resolution.md) |
