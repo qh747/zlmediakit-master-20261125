@@ -153,6 +153,10 @@
             <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 11l6-3v8l-6-3"/></svg>
             <span class="meeting-btn-text">摄像头</span>
           </button>
+          <button id="btn-share" type="button" class="meeting-btn" aria-pressed="false" aria-label="共享屏幕" title="共享屏幕">
+            <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16.5V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5"/><path d="M3 20.5h.01"/><path d="M3 17.5a3.5 3.5 0 0 1 3.5 3.5"/><path d="M3 14a7 7 0 0 1 7 7"/></svg>
+            <span class="meeting-btn-text">共享屏幕</span>
+          </button>
           <button id="btn-people" type="button" class="meeting-btn chat-btn"
                   aria-expanded="false" aria-controls="pane-people">
             <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
@@ -227,10 +231,29 @@
           <button id="btn-sidebar-close" type="button" class="sidebar-close" aria-label="收起侧栏">×</button>
         </div>
 
-        <!-- 参会者面板。只读：名字、麦克风状态、网络质量、本地那个标「你」。 -->
-        <!-- The participants pane. Read-only: names, mute state, connection quality, and a
-             "you" mark on the local one. -->
+        <!-- 参会者面板。名单只读：名字、麦克风状态、网络质量、本地那个标「你」。
+             名单上面是屏幕共享状态块，有 Share 时才出现；操作区放共享者自己的
+             停止共享和 Host 录这一路 Share 的按钮。 -->
+        <!-- The participants pane. The list is read-only: names, mute state, connection
+             quality, and a "you" mark on the local one. Above it sits the screen-share
+             status block, shown only while a Share exists; its action row holds the
+             sharer's own stop-share button and the Host's record-this-Share control. -->
         <div id="pane-people" class="sidebar-pane" role="tabpanel" aria-labelledby="tab-people">
+          <section id="share-panel" class="share-panel" aria-labelledby="share-panel-title" hidden>
+            <h3 id="share-panel-title" class="share-panel-title">屏幕共享</h3>
+            <p id="share-panel-who" class="share-panel-who"></p>
+            <p id="share-panel-status" class="share-panel-status" role="status" aria-live="polite"></p>
+            <div id="share-panel-actions" class="share-panel-actions" hidden>
+              <button id="share-panel-stop" type="button" class="share-panel-stop" hidden>
+                <svg class="icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
+                <span>停止共享</span>
+              </button>
+              <button id="share-panel-record" type="button" class="share-panel-record" hidden>
+                <svg class="icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/></svg>
+                <span class="share-panel-record-text">录制共享</span>
+              </button>
+            </div>
+          </section>
           <ul id="people-list" class="people-list"></ul>
         </div>
 

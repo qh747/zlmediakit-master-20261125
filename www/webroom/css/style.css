@@ -325,7 +325,8 @@ html[data-labels="off"] .tile-rail .rail-text,
 html[data-labels="off"] .badge-text { display: none; }
 html[data-labels="off"] .tile-transfer,
 html[data-labels="off"] .tile-record,
-html[data-labels="off"] .tile-mute { padding: 0 8px; }
+html[data-labels="off"] .tile-mute,
+html[data-labels="off"] .tile-share-stop { padding: 0 8px; }
 html[data-labels="off"] .icon-eye { display: none; }
 html[data-labels="on"] .icon-eye-off { display: none; }
 
@@ -804,6 +805,100 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+/* 屏幕共享状态块。只在有 Share 时出现，位于参会者名单上方；窄屏收成抽屉时随侧栏
+   一起移出视野。边框与底色沿用侧栏的中性按钮色，标题与状态用弱化文字。 */
+/* The screen-share block. It appears only while a Share exists, above the participants
+   list; on a narrow window it moves off screen with the sidebar drawer. Its border and
+   background reuse the sidebar's neutral button tokens, with the title and status in
+   muted text. */
+.share-panel {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin: 8px 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--btn);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.share-panel-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.share-panel-who {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.share-panel-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.share-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.share-panel-stop,
+.share-panel-record {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--btn);
+  color: var(--text);
+  font-size: 12px;
+  transition: background 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.share-panel-stop:hover,
+.share-panel-record:hover { background: var(--btn-hover); }
+.share-panel-stop .icon { color: var(--live); }
+/* Host 的录制共享按钮：未录是红点，正在录这一个 Share 时文字换成停止录制，
+   与块里的录制中指示一起只出现在 Host 的页面上。 */
+/* The Host's record-share button: a red dot while idle, changing to stop-recording
+   while this Share is being recorded; together with the in-block recording
+   indicator it appears only on the Host's page. */
+.share-panel-record .icon { color: var(--live); }
+.share-panel-record.is-recording { border-color: var(--live); }
+.share-panel-record.is-recording .icon { color: var(--live); }
+.share-panel-stop:focus-visible,
+.share-panel-record:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.share-panel-recording {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--live);
+}
+
+.share-panel-recording .recording-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--live);
 }
 
 /* 参会者列表。只读。
@@ -1330,13 +1425,15 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 }
 
 .tile-rail[hidden],
+.tile-share-stop[hidden],
 .host-badge[hidden] {
   display: none;
 }
 
 .tile-transfer,
 .tile-record,
-.tile-mute {
+.tile-mute,
+.tile-share-stop {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
@@ -1353,7 +1450,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 .tile-transfer svg,
 .tile-record svg,
-.tile-mute svg {
+.tile-mute svg,
+.tile-share-stop svg {
   flex: none;
 }
 
@@ -1368,15 +1466,80 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   .tile-rail .rail-text { display: none; }
   .tile-transfer,
   .tile-record,
-  .tile-mute { padding: 0 8px; }
+  .tile-mute,
+  .tile-share-stop { padding: 0 8px; }
 }
 
 .tile-transfer:hover:not([aria-disabled="true"]),
 .tile-mute:hover,
+.tile-share-stop:hover,
 .tile-record:hover:not(:disabled) { background: var(--btn-hover); }
 
 .tile-record:disabled,
 .tile-transfer[aria-disabled="true"] {
   opacity: .4;
   cursor: not-allowed;
+}
+
+/* ---------------- 屏幕共享 ---------------- */
+/* ---------------- Screen share ---------------- */
+
+/* 共享画面独立于座位窗格：内容按比例留白，不被裁切也不镜像；本地预览和远端画面
+   共用这一个节点。左下角只有一行低对比标签，没有别的控件。 */
+/* The share picture is independent of Seat tiles: fit inside the frame, never cropped
+   or mirrored, shared by local preview and remote picture. Only one low-contrast line
+   sits bottom-left, with no other controls. */
+.tile.share-tile {
+  background: #05070b;
+}
+
+.tile.share-tile video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #05070b;
+  transform: none;
+}
+
+.share-tile .share-label {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(10, 13, 19, .55);
+  color: #93a2b9;
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.share-tile .share-hint {
+  position: absolute;
+  inset: 0;
+  bottom: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px;
+  font-size: 14px;
+  color: #93a2b9;
+}
+
+/* 「共享中」徽标与名单行标签跟 Host 徽标同一套视觉语言，颜色用强调色区分状态。 */
+/* The 「共享中」 badge on the share tile and the participant row use the Host badge's
+   language, with the accent colour naming the state. */
+.tile-badge.sharing,
+.people-share-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(91, 157, 255, .18);
+  color: #8fbaff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
 }

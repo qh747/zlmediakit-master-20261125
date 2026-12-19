@@ -75,8 +75,20 @@ A Member's own pair of `m=` sections (audio + video) carrying their published st
 _Avoid_: 上行座位
 
 **Layout**
-The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink plus the Room's downlink Seats. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
+The full `m=` inventory a Member receives at join and that never changes afterwards: the Member's Uplink, the Room's downlink Seats, and a tail **Share Slot** pair that belongs to no Seat. Every Seat in the Room appears whether or not it is occupied, so the only Seat a Layout omits is the Member's own. `mid` values are **contiguous** (`0, 1, 2, …`) and carry no Seat meaning — they must be, because a browser assigns `mid`s sequentially in transceiver creation order and can only produce a hole by munging the SDP text, which the specification forbids. A Seat is identified by `seat_id` alone; a Member's own Seat is the one `seat_id` in `1..max_peers` that no `m=` section names. See ADR 0005.
 _Avoid_: offer 模板, Layout Slot, 视觉布局（屏幕上的排布叫「视图」；前端 `client.js` 里那个 `renderLayout()` 是旧名遗留）
+
+**Share**
+A presentation that at most one **Member** in a **Room** shows to everyone at a time: a screen, window, or tab they pick for the moment. A Room allows only one Share at a time: the unique Share Slot is claimed before the media plane negotiates, and a second start while it is occupied — including the current sharer starting again — is refused without disturbing the meeting or the active Share. It travels over an on-demand second transport beside the meeting transport and does not renegotiate the meeting connection. Any joined, negotiated Member can start one. It ends when the sharer stops, leaves or disconnects, or is replaced by a **Takeover** of their `userId`; the slot then becomes free for another Member. See ADR 0015.
+_Avoid_: 投屏, 屏幕共享流
+
+**Share Slot**
+The pair of `recvonly` m-line sections at the tail of every Member's **Layout**, reserved for whichever Member is sharing: video first, then audio, with `seat_id` empty (JSON `null`). It belongs to no **Seat**, is not listed in a seat roster, and stays fixed for the whole meeting.
+_Avoid_: 共享座位, 屏幕座位
+
+**Share Source**
+The `MediaSource` one active **Share** publishes, named `<userId>.share` (the sharer's `user_id` plus `.share`). Viewing Members read it through the **Share Slot**; the sharer's own viewing connection never subscribes to their own Share Source. A Share Source registering or deregistering flips only the Share-ready flag, never the sharer's **Seat Resolution**.
+_Avoid_: 共享流座位, 屏幕源
 
 **Occupant**
 The Member currently bound to a Seat.
@@ -91,15 +103,15 @@ _Avoid_: bound, 绑定成功 (both conflate declaration with resolution)
 A Seat Declaration and its Resolution are orthogonal: `bound` reports the former, `resolved` the latter.
 
 **Member**
-A conference participant: a `userId` in a Room, with one transport and at most one occupied Seat.
+A conference participant: a `userId` in a Room, with a meeting transport and, while sharing, one additional short-lived share transport; holds at most one occupied Seat.
 _Avoid_: 参会者对象, peer
 
 **Host**
-The single **Member** an occupied **Room** holds responsible for recording and for **Host-muted**. The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
+The single **Member** an occupied **Room** holds responsible for recording one **Member**'s **Uplink** or the current **Share Source**, for **Host-muted**, and for stopping another Member's **Share** (the stop request is relayed to the target connection only; the target ends the Share itself). The first Member becomes Host; leave passes it to the next Member still present, in join order; the Host may transfer it to another Member in the Room; **Takeover** keeps it with the same Member; an empty Room has no Host.
 _Avoid_: 主持人, moderator, owner
 
 **Recording**
-The **Host**'s capture of one **Member**'s **Uplink**. Only the **Host** is told it is happening. It ends when the **Host** stops it, when the recorded **Member** leaves, or when the **Host** leaves; it does not pass to the next **Host**.
+The **Host**'s capture of either one **Member**'s **Uplink** or the current **Share Source**. Only the **Host** is told it is happening. A **Room** has one Recording at a time; a second start is refused and does not switch targets. It ends when the **Host** stops it, when the recorded target ends (the Member leaves, or the **Share** ends), or when the **Host** leaves; it does not pass to the next **Host**. When a **Share** ends while the Recording points at it, the file goes to the **Host** still present.
 _Avoid_: 录制标识, 混流
 
 **Host-muted**
@@ -111,7 +123,7 @@ A line of text one **Member** addresses to the other **Members** of the same **R
 _Avoid_: 消息
 
 **Takeover**
-A Member reconnecting with a `userId` that is still recorded in the Room: their previous transport is deleted, and they are re-joined into the same Seat rather than refused. Takeover is what makes a dropped connection recoverable without leaking a Seat.
+A Member reconnecting with a `userId` that is still recorded in the Room: their previous meeting transport and, when they were sharing, share transport are deleted, the share slot and Share are cleared, and they are re-joined into the same Seat rather than refused. The new page starts from an empty share row and does not resume the previous capture. Takeover is what makes a dropped connection recoverable without leaking a Seat.
 _Avoid_: 重连, DUPLICATE_USER
 
 **Signaling Service**
@@ -151,7 +163,7 @@ The column on the right of the meeting screen, holding the participants list and
 _Avoid_: 右栏
 
 **Pinned**:
-The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own.
+The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.
 _Avoid_: pin, 置顶, 焦点
 
 ## Naming notes

@@ -41,16 +41,31 @@ type LeaveEvent struct {
 	// negotiated: there is no transport to delete.
 	TransportID string
 	Token       string
+	// ShareTransportID 与 ShareToken 是离开者占着共享槽时那条共享传输的
+	// 凭据，同样交给 DELETE /index/api/delete_webrtc；从来没协商出共享传输
+	// 或离开者不是共享者时为空。
+	// ShareTransportID and ShareToken are the credentials of the share
+	// transport when the leaver held the share slot, also handed to
+	// DELETE /index/api/delete_webrtc; empty when no share transport was
+	// negotiated or the leaver was not the sharer.
+	ShareTransportID string
+	ShareToken       string
 
 	// 离开的是 Room 里最后一人。
 	// the departing Member was the Room's last.
 	RoomGone bool
-	// StopRecordUserID 是这次离开要停掉的那条上行。离开者是被录的人，或离开者
-	// 是正在录制的 Host 时都要停。为空表示这次离开不停止录制。
-	// StopRecordUserID is the uplink this departure must stop. That happens
-	// when the leaver is the recorded Member, or when the leaver is the Host
-	// of an active recording. Empty means this departure does not stop one.
+	// StopRecordUserID 是这次离开要停掉的那路录制目标。离开者是被录的人，或
+	// 离开者是正在录制的 Host 时都要停。为空表示这次离开不停止录制。
+	// StopRecordUserID is the recording target this departure must stop. That
+	// happens when the leaver is the recorded target, or when the leaver is
+	// the Host of an active recording. Empty means this departure does not
+	// stop one.
 	StopRecordUserID string
+	// StopRecordShare 表示 StopRecordUserID 那条录制指向 Share Source，流名是
+	// <StopRecordUserID>.share；否则是目标的 Uplink。
+	// StopRecordShare marks StopRecordUserID as recording the Share Source
+	// (stream <StopRecordUserID>.share); otherwise it is the target's Uplink.
+	StopRecordShare bool
 	// DeliverRecordPreview 为真时，把停录后的预览交给还在的 Host。Host 自己
 	// 离开时为假：录制结束，文件不交给下一位。
 	// DeliverRecordPreview is set when the preview after the stop goes to the
@@ -68,18 +83,34 @@ type LeaveEvent struct {
 
 // BuildSeatTable 把 Member 的 Layout 加 Room 的占用表变成整表绑定声明：
 // Layout 的每个下行 Seat（除 Member 自己的座位）一行，Occupant 的 user id
-// 同时作 rtp_id 与 stream，空座位给一条空声明。本服务没有途径写出错误的
-// 流名：stream 永远是 user id。
+// 同时作 rtp_id 与 stream，空座位给一条空声明；末尾另加一行保留的
+// seat_id:"share"，对应 Layout 尾部的 Share Slot。有共享且查看者不是共享
+// 者时，这一行声明 <shareUserID>.share 流；无共享或查看者就是共享者本人
+// 时它是空声明，所以共享者的观看连接不订阅自己的源。本服务不产生别的流名。
 // BuildSeatTable turns a Member's Layout plus the Room's occupancy into the
 // whole-table bind declaration: one row per downlink Seat of the Layout (every
 // Seat but the Member's own), with the Occupant's user id as both rtp_id and
-// stream, and an empty declaration for a vacant Seat. The service has no way
-// to produce a wrong stream name: stream is always the user id.
-func BuildSeatTable(l layout.Layout, occupants map[int]string) []media.BindSeat {
+// stream, and an empty declaration for a vacant Seat. A reserved row with
+// seat_id "share" is appended for the Layout's tail Share Slot. When a share is
+// active and the viewer is not its sharer, that row declares the
+// <shareUserID>.share stream; with no share, or when the viewer is the sharer,
+// it is an empty declaration, so the sharer's viewing connection never
+// subscribes to their own source. The service produces no other stream name.
+func BuildSeatTable(l layout.Layout, occupants map[int]string, shareUserID, viewerUserID string) []media.BindSeat {
 	rows := make(map[int]*media.BindSeat)
 	order := make([]int, 0, len(l.Mids)/2)
+	shareVideoMid := ""
+	shareAudioMid := ""
 	for _, m := range l.Mids {
 		if m.SeatID == nil {
+			if m.Kind == layout.KindShare {
+				switch m.Type {
+				case layout.TypeVideo:
+					shareVideoMid = m.Mid
+				case layout.TypeAudio:
+					shareAudioMid = m.Mid
+				}
+			}
 			continue
 		}
 		seat, err := strconv.Atoi(*m.SeatID)
@@ -105,10 +136,33 @@ func BuildSeatTable(l layout.Layout, occupants map[int]string) []media.BindSeat 
 			row.AudioMid = m.Mid
 		}
 	}
-	out := make([]media.BindSeat, 0, len(order))
+	out := make([]media.BindSeat, 0, len(order)+1)
 	for _, seat := range order {
 		out = append(out, *rows[seat])
 	}
+	// Layout 尾部有一对 Share Slot，它不属于任何 Seat 却也要占一行绑定声明，
+	// 所以这里保留 seat_id:"share" 的行；它不是 Seat，不进座位名单。有共享
+	// 时，非共享者的这一行声明当前共享者的 .share 流；共享者自己的行和无
+	// 共享时都是空声明（rtp_id 与 stream 为 null），媒体面拿到一条不接源的
+	// 声明，整张表的形状保持不变。
+	// The Layout ends with a Share Slot pair that belongs to no Seat yet still
+	// needs a row in the bind declaration, so a reserved row with seat_id
+	// "share" is kept here; it is not a Seat and never enters the seat list.
+	// With an active share, a non-sharer's row declares the current sharer's
+	// .share stream; the sharer's own row and a Room with no share are empty
+	// declarations (rtp_id and stream null), so the media plane receives a
+	// declaration that binds no source and the table shape stays fixed.
+	shareRow := media.BindSeat{
+		SeatID:   ShareSeatID,
+		VideoMid: shareVideoMid,
+		AudioMid: shareAudioMid,
+	}
+	if shareUserID != "" && viewerUserID != shareUserID {
+		stream := ShareStream(shareUserID)
+		shareRow.RTPID = &stream
+		shareRow.Stream = &stream
+	}
+	out = append(out, shareRow)
 	return out
 }
 
@@ -126,18 +180,21 @@ func OccupantsOf(seats map[int]SeatState) map[int]string {
 }
 
 // PublishGate 给一对 (app, stream) 出 on_room_join 的裁决：空串放行发布，非空
-// 即拒绝理由。流名就是 user id——本服务从不产生别的流名。发布当且仅当其
-// stream 是该 Room 已声明 Member 的 user id；其余一律拒绝：Room 不存在、
-// Room 从未声明过的用户，或——Room 连一个可能容纳发布者的 Seat 都没有时——
-// 已满的 Room。裁决只按 Room 状态计算，回答快，不碰媒体面。
+// 即拒绝理由。发布当且仅当流名是 Room 里一位已声明 Member 自己的 user id，
+// 或当前占着共享槽的那位 Member 的 <userId>.share；其余一律拒绝：Room 不
+// 存在、Room 从未声明过的用户、不是当前共享者的 .share，或——Room 连一个可
+// 能容纳发布者的 Seat 都没有时——已满的 Room。user id 字符集不含点，所以
+// .share 冒充不了任何 Member。裁决只按 Room 状态计算，回答快，不碰媒体面。
 // PublishGate is the on_room_join verdict for one (app, stream) pair: an empty
-// verdict allows the publish, a non-empty one is the rejection reason. The
-// stream name is the user id — the service never produces another. A publish
-// is allowed exactly when its stream is the user id of a declared Member of
-// that Room; anything else is rejected: an unknown Room, a user the Room never
-// declared, or — when the Room has no Seat that could ever fit the publisher —
-// a Room at capacity. The verdict is computed from Room state alone, so the
-// gate answers fast and never touches the media plane.
+// verdict allows the publish, a non-empty one is the rejection reason. A
+// publish is allowed exactly when the stream is the user id of a declared
+// Member of that Room, or the <userId>.share of the Member currently occupying
+// the share slot; anything else is rejected: an unknown Room, a user the Room
+// never declared, a .share that is not the current sharer's, or — when the
+// Room has no Seat that could ever fit the publisher — a Room at capacity. The
+// user id character set has no dot, so a .share cannot impersonate any Member.
+// The verdict is computed from Room state alone, so the gate answers fast and
+// never touches the media plane.
 func (reg *Registry) PublishGate(app, stream string) string {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
@@ -151,6 +208,19 @@ func (reg *Registry) PublishGate(app, stream string) string {
 		// Room 声明过的 Member 在发自己的流，放行。
 		// the Room's declared Member publishing their own stream.
 		return ""
+	}
+	if IsShareStream(stream) {
+		// 占槽者必须仍然是这间房的 Member：离开后残留的槽不能继续放行一个
+		// 不在房里的 user_id。
+		// The slot holder must still be a Member of the Room: a stale slot
+		// after departure cannot keep allowing a user_id who is no longer here.
+		if r.shareUserID != "" && r.members[r.shareUserID] != nil && stream == ShareStream(r.shareUserID) {
+			// 当前占着共享槽的 Member 在发自己的共享源，放行。
+			// the Member currently holding the share slot publishing their
+			// own share source.
+			return ""
+		}
+		return fmt.Sprintf("stream %q is not the active share of room %q", stream, app)
 	}
 	if len(r.members) >= r.maxPeers {
 		return fmt.Sprintf("room %q is at capacity", app)

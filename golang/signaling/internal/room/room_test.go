@@ -168,8 +168,8 @@ func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(alice.Mids); got != 6 {
-		t.Fatalf("alice got %d mids, want 6", got)
+	if got := len(alice.Mids); got != 2*3+2 {
+		t.Fatalf("alice got %d mids, want %d", got, 2*3+2)
 	}
 	// Seat 3 没人坐却照样有自己的一对 m-line：占没占人从来不影响 Layout。mid
 	// 值早已不含座位含义，所以这里检查的是出现了哪些 seat_id。
@@ -187,6 +187,19 @@ func TestRoomLayoutHasEveryRemoteSlot(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Errorf("alice's layout names %d seats, want 2 (own seat excluded): %v", len(got), alice.Mids)
+	}
+	// 尾部 Share Slot 不属于任何 Seat：seat_id 留空，不会混进座位集合。
+	// The tail Share Slot belongs to no Seat: its seat_id is empty and it
+	// never joins the seat set.
+	shareVideo := alice.Mids[len(alice.Mids)-2]
+	if shareVideo.Kind != layout.KindShare || shareVideo.SeatID != nil ||
+		shareVideo.Type != layout.TypeVideo || shareVideo.Direction != layout.DirectionRecvonly {
+		t.Errorf("alice's tail share video = %+v, want video recvonly share slot with null seat_id", shareVideo)
+	}
+	shareAudio := alice.Mids[len(alice.Mids)-1]
+	if shareAudio.Kind != layout.KindShare || shareAudio.SeatID != nil ||
+		shareAudio.Type != layout.TypeAudio || shareAudio.Direction != layout.DirectionRecvonly {
+		t.Errorf("alice's tail share audio = %+v, want audio recvonly share slot with null seat_id", shareAudio)
 	}
 	// mid 值从 0 连续编号，浏览器才写得出来。
 	// mid values run contiguously from 0, which is what a browser can build.

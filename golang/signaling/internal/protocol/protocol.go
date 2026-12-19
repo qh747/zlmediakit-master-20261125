@@ -41,13 +41,32 @@ const (
 	// report is what the rest of the Room sees. It exists so a Host-initiated
 	// mute is reversible from the same rail that started it.
 	MethodHostUnmute = "host_unmute"
-	MethodPing       = "ping"
-	MethodJoinAccept = "join_accept"
-	MethodJoinReject = "join_reject"
-	MethodAnswer     = "answer"
-	MethodSeatUpdate = "seat_update"
-	MethodError      = "error"
-	MethodPong       = "pong"
+	// MethodShareStart 是共享者发起的共享连接 offer。MethodShareAnswer 把
+	// 共享连接的应答交回共享者，形状与 answer 相同；MethodShareStop 是共享
+	// 者自己结束这次共享。
+	// MethodShareStart carries the sharer's share-connection offer.
+	// MethodShareAnswer hands the share-connection answer back to the sharer in
+	// the same shape as answer; MethodShareStop ends the share from its owner.
+	MethodShareStart  = "share_start"
+	MethodShareAnswer = "share_answer"
+	MethodShareStop   = "share_stop"
+	// MethodHostShareStop 是 Host 停掉别人共享的请求，也是目标连接收到的同一方法
+	// 中继帧。校验之后信令只把一帧转给目标连接，不保存、不广播；目标端收到后
+	// 自己结束共享并发 share_stop，服务端到那时才清槽并广播快照。
+	// MethodHostShareStop is the Host's request to stop another Member's share,
+	// and also the relay frame the target connection receives under the same
+	// method. After validation signaling writes one frame to the target
+	// connection only, stores nothing, and broadcasts nothing; the target ends
+	// its share and sends share_stop, which is when the slot is cleared and the
+	// snapshot broadcast.
+	MethodHostShareStop = "host_share_stop"
+	MethodPing          = "ping"
+	MethodJoinAccept    = "join_accept"
+	MethodJoinReject    = "join_reject"
+	MethodAnswer        = "answer"
+	MethodSeatUpdate    = "seat_update"
+	MethodError         = "error"
+	MethodPong          = "pong"
 )
 
 // join_reject 与 error 帧携带的错误码。字符串本身就是线上契约：一旦对外发出
@@ -105,18 +124,22 @@ const (
 	// ErrCodeInvalidArgument instead: there is no password to mismatch yet.
 	ErrCodeAuthFailed = "AUTH_FAILED"
 	// ErrCodeNotHost 拒绝非 Host 的 Member 发起的 Host 专属动作（转让、host_mute、
-	// host_unmute、录制）。
+	// host_unmute、host_share_stop、录制）。
 	// ErrCodeNotHost rejects a Host-only action (transfer, host_mute,
-	// host_unmute, or record) from a Member who is not the Host.
+	// host_unmute, host_share_stop, or record) from a Member who is not the
+	// Host.
 	ErrCodeNotHost = "NOT_HOST"
 	// ErrCodeRecordingBusy 拒绝房间已有录制未停时的第二次开始录制。
 	// ErrCodeRecordingBusy rejects a second start while the Room already has
 	// one recording.
 	ErrCodeRecordingBusy = "RECORDING_BUSY"
-	// ErrCodeRecordingGate 拒绝目标 Seat 未解析、或最新状态自报里麦克风/摄像头
-	// 不是全部打开的开始录制。
+	// ErrCodeRecordingGate 拒绝目标 Seat 未解析、最新状态自报里麦克风/摄像头
+	// 不是全部打开的开始录制，或当前 Share 不存在、Share Source 还没就绪的录
+	// 共享请求。录共享不看共享者的麦克风与摄像头。
 	// ErrCodeRecordingGate rejects a start whose target Seat is unresolved or
-	// whose latest self-report does not have both mic and camera unmuted.
+	// whose latest self-report does not have both mic and camera unmuted, or a
+	// share recording request with no active Share or an unresolved Share
+	// Source. Recording a share does not check the sharer's mic or camera.
 	ErrCodeRecordingGate = "RECORDING_GATE"
 	// ErrCodeRecordingDisabled 拒绝被媒体面以「录制功能未开启」驳回的开始录制。
 	// 不悄悄当作成功。
@@ -149,6 +172,19 @@ const (
 	// is expected back on the join screen, not stranded on a connection
 	// whose offers and joins are all refused.
 	ErrCodeServerRestarted = "SERVER_RESTARTED"
+	// ErrCodeShareBusy 拒绝房间已经有人共享时（包括当前共享者自己重复开始
+	// 的）第二次 share_start。房间状态不变，会议继续。
+	// ErrCodeShareBusy rejects a second share_start while the Room already
+	// has a share, including a repeat by the current sharer. The Room is
+	// unchanged and the conference goes on.
+	ErrCodeShareBusy = "SHARE_BUSY"
+	// ErrCodeNotSharing 拒绝停止一个并没有在共享的人：share_stop 的调用者不是
+	// 当前共享者，或 host_share_stop 的目标不是当前共享者，包括房间里没人共享。
+	// ErrCodeNotSharing rejects a share stop for someone who is not currently
+	// sharing: the caller of share_stop is not the current sharer, or the
+	// target of host_share_stop is not the current sharer, including when the
+	// Room has no share at all.
+	ErrCodeNotSharing = "NOT_SHARING"
 )
 
 // ClientMessage 是入站信封：各方法专用的字段都摊在这一个结构上（join 带
@@ -185,6 +221,14 @@ type ClientMessage struct {
 	// and a Host restore names what it restores.
 	MuteAudio bool `json:"audio,omitempty"`
 	MuteVideo bool `json:"video,omitempty"`
+	// Share 只属于 record_start。为真时把房间唯一的录制槽指向当前 Share
+	// Source，忽略 user_id；目标不存在或 Share Source 未就绪回 RECORDING_GATE。
+	// Slot 已被占用时无论录哪种目标都回 RECORDING_BUSY。
+	// Share belongs only to record_start. True points the Room's one recording
+	// slot at the active Share Source and ignores user_id; a missing Share or
+	// unresolved Share Source answers RECORDING_GATE. A busy slot answers
+	// RECORDING_BUSY regardless of which kind of target is requested.
+	Share bool `json:"share,omitempty"`
 }
 
 // Header 为所有出站消息共用，回带 transaction_id。
@@ -285,4 +329,17 @@ type HostUnmute struct {
 	UserID string `json:"user_id"`
 	Audio  bool   `json:"audio"`
 	Video  bool   `json:"video"`
+}
+
+// HostShareStop 是目标 Member 收到的停共享中继：带着目标 user_id 供目标确认
+// 这一帧确实是给自己的。信令不保存这次请求，也不广播给其他人；目标端收到后
+// 自己走停止流程并发 share_stop，服务端到那时才清掉共享槽并广播座位快照。
+// HostShareStop is the stop-share relay a target Member receives, carrying
+// the target user_id so the target can confirm the frame is its own. Signaling
+// stores nothing and broadcasts to no one: the target runs its own stop and
+// sends share_stop, and the share slot is cleared and the seat snapshot
+// broadcast at that point.
+type HostShareStop struct {
+	Header
+	UserID string `json:"user_id"`
 }

@@ -331,6 +331,136 @@ test('orderStrip does not mutate its inputs', () => {
   assert.deepStrictEqual(front, ['bob']);
 });
 
+/* ---------------- 共享期间的视图 ---------------- */
+/* ---------------- View while sharing ---------------- */
+
+test('with a share and no pinned Member the stage is the Share', () => {
+  // 有 Share 且没有 Pinned Member 时，大窗是 Share，其他人进底部条。
+  // With a share and no pinned Member, the big window is the Share and everyone else
+  // goes to the strip.
+  const ids = ['local', 'alice', 'share'];
+  const viewingShare = layout.planView(ids, 'share', true);
+  assert.strictEqual(viewingShare.stage, 'share');
+  assert.strictEqual(viewingShare.pinned, 'share');
+  assert.deepStrictEqual(viewingShare.strip, ['local', 'alice']);
+  assert.strictEqual(viewingShare.grid, false);
+
+  // 共享开始或换成另一位共享者都清掉旧 Pin，大窗变成 Share；同一共享者的快照不动 Pin。
+  // Starting a share or switching to another sharer clears the old pin so Share takes the
+  // stage; a snapshot from the same sharer leaves the pin alone.
+  assert.strictEqual(layout.pinnedOnShareChange('alice', '', 'bob'), 'share');
+  assert.strictEqual(layout.pinnedOnShareChange('alice', 'bob', 'carol'), 'share');
+  assert.strictEqual(layout.pinnedOnShareChange('alice', 'bob', 'bob'), 'alice');
+
+  // 钉住某位 Member 时大窗是该 Member，Share 在底部条。
+  // Pinning a Member puts that Member on the stage and keeps Share in the strip.
+  const pinnedMember = layout.planView(ids, 'alice', true);
+  assert.strictEqual(pinnedMember.stage, 'alice');
+  assert.deepStrictEqual(pinnedMember.strip, ['local', 'share']);
+  assert.strictEqual(pinnedMember.grid, false);
+
+  // 被钉的人离开后没有 Pinned Member 了，大窗回到 Share，而不是留在空网格。
+  // When the pinned person leaves there is no pinned Member left, so Share takes the stage
+  // instead of leaving an empty grid.
+  const departed = layout.planView(ids, 'ghost', true);
+  assert.strictEqual(departed.stage, 'share');
+  assert.deepStrictEqual(departed.strip, ['local', 'alice']);
+});
+
+test('two visible tiles with a share never collapse into the two-person pip', () => {
+  // 有 Share 时两格也走大窗加底条；「网格 / 演讲」在 solo + Share 时也保持可见可用。
+  // Two tiles with a share still use the stage plus strip, and the view switch stays
+  // visible and usable even for a solo sharer.
+  const soloShare = layout.planView(['local', 'share'], 'share', true);
+  assert.strictEqual(soloShare.stage, 'share');
+  assert.deepStrictEqual(soloShare.strip, ['local']);
+  assert.strictEqual(soloShare.pip, false);
+  assert.strictEqual(soloShare.switchHidden, false);
+  assert.strictEqual(soloShare.focusPressed, true);
+  assert.strictEqual(soloShare.gridPressed, false);
+
+  const grid = layout.planView(['local', 'share'], null, true);
+  assert.strictEqual(grid.grid, true);
+  assert.strictEqual(grid.pip, false);
+  assert.strictEqual(grid.switchHidden, false);
+  assert.deepStrictEqual(grid.strip, ['local', 'share']);
+  assert.strictEqual(grid.gridPressed, true);
+  assert.strictEqual(grid.focusPressed, false);
+
+  const memberStage = layout.planView(['local', 'share'], 'local', true);
+  assert.strictEqual(memberStage.stage, 'local');
+  assert.deepStrictEqual(memberStage.strip, ['share']);
+  assert.strictEqual(memberStage.pip, false);
+  assert.strictEqual(memberStage.switchHidden, false);
+
+  // 没有 Share 的两人房保持今天的角落小窗与隐藏的切换按钮。
+  // A two-person room without a share keeps today's corner pip and hidden switch.
+  const plainTwo = layout.planView(['local', 'alice'], null, false);
+  assert.strictEqual(plainTwo.pip, true);
+  assert.strictEqual(plainTwo.switchHidden, true);
+  assert.strictEqual(plainTwo.stage, 'alice');
+  assert.deepStrictEqual(plainTwo.strip, ['local']);
+  assert.strictEqual(plainTwo.pinned, null, 'the two-person default is not stored as a pin');
+});
+
+test('grid counts Share as an equal tile and clicking it returns to the Share stage', () => {
+  // 网格里 Share 与其他人一样是一个 16:9 均等窗格；点 Share 格或「演讲」都回到 Share 大窗。
+  // In the grid Share is an equal 16:9 tile like everyone else; clicking it or 演讲 returns
+  // to the Share stage.
+  const ids = ['local', 'alice', 'share'];
+  const grid = layout.planView(ids, null, true);
+  assert.strictEqual(grid.grid, true);
+  assert.strictEqual(grid.stage, null);
+  assert.deepStrictEqual(grid.strip, ids, 'every tile including Share belongs to the grid');
+  assert.strictEqual(grid.switchHidden, false);
+
+  const geometry = layout.gridFor(ids.length, WIDE.width, WIDE.height);
+  assert.ok(geometry.columns * geometry.rows >= ids.length,
+    'the grid geometry must cover Share like any other tile');
+
+  assert.strictEqual(layout.nextPinForClick(ids, null, 'share', true), 'share');
+  assert.strictEqual(
+    layout.planView(ids, layout.nextPinForClick(ids, null, 'share', true), true).stage,
+    'share');
+
+  // solo + Share：网格里点本地点自己上大窗，点 Share 回 Share；演讲按钮同样回 Share。
+  // Solo plus share: clicking the local tile stages it, clicking Share returns to Share, and
+  // the speaker button returns to Share as well.
+  const solo = ['local', 'share'];
+  assert.strictEqual(layout.nextPinForClick(solo, null, 'local', true), 'local');
+  assert.strictEqual(layout.nextPinForClick(solo, null, 'share', true), 'share');
+  assert.strictEqual(layout.nextPinForClick(solo, 'local', 'share', true), 'share');
+  assert.strictEqual(layout.nextPinForClick(solo, 'share', 'share', true), null,
+    'clicking the stage unpins back to the grid');
+
+  // 两人无共享时点哪格换谁上大窗的既有行为保持不动。
+  // The existing two-person toggle without a share stays unchanged.
+  const two = ['local', 'alice'];
+  assert.strictEqual(layout.nextPinForClick(two, null, 'alice', false), 'local');
+  assert.strictEqual(layout.nextPinForClick(two, null, 'local', false), 'local');
+  assert.strictEqual(layout.nextPinForClick(two, 'local', 'alice', false), 'alice');
+});
+
+test('ending a share clears the pin and returns to the plain view', () => {
+  // Share 结束时清掉共享期间看的那个人，不恢复共享开始前的 Pin；三人及以上回网格，两人回小窗。
+  // Ending a share clears whoever was pinned during it and does not restore the pre-share pin;
+  // three or more return to the grid and two return to the pip.
+  assert.strictEqual(layout.pinnedOnShareChange('alice', 'bob', ''), null);
+  assert.strictEqual(layout.pinnedOnShareChange('alice', '', ''), 'alice',
+    'a snapshot without a share does not disturb an unrelated local pin');
+
+  const three = layout.planView(['local', 'alice', 'bob'], null, false);
+  assert.strictEqual(three.grid, true);
+  assert.strictEqual(three.pinned, null);
+  assert.strictEqual(three.switchHidden, false);
+
+  const two = layout.planView(['local', 'alice'], null, false);
+  assert.strictEqual(two.pip, true);
+  assert.strictEqual(two.pinned, null);
+  assert.strictEqual(two.switchHidden, true);
+  assert.strictEqual(two.grid, false);
+});
+
 test('viewFor does not mutate its input', () => {
   // 输入是渲染层持有的数组；改动它会让下一次重排基于被污染的数据。
   // The input is the array the renderer holds; mutating it would poison the next relayout.

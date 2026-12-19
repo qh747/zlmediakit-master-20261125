@@ -119,12 +119,14 @@ func TestLeaveDeletesTransportAndClearsFreedSeatDeclaration(t *testing.T) {
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webRoomBinding")
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
-		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":"carol","stream":"carol"}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":"carol","stream":"carol"},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 	fakeplane.AssertRequest(t, reqs[2], "POST", "/index/api/webRoomBinding")
 	fakeplane.BodyIsJSON(t, reqs[2], `{"id":"transport-3","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
-		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"}
+		{"seat_id":"2","video_mid":"4","audio_mid":"5","rtp_id":"bob","stream":"bob"},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 }
 
@@ -155,7 +157,7 @@ func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
 	if len(bobMsgs) != 1 {
 		t.Fatalf("bob got %d messages before the pong, want exactly 1 seat_update: %s", len(bobMsgs), bobMsgs)
 	}
-	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","seats":[
+	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","share_resolved":false,"seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
 		{"seat_id":"3","user_id":"carol","stream":"carol","resolved":false}
 	]}`)
@@ -166,7 +168,7 @@ func TestLeaveBroadcastsSeatUpdateToRemainingMembers(t *testing.T) {
 	if len(carolMsgs) != 1 {
 		t.Fatalf("carol got %d messages before the pong, want exactly 1 seat_update: %s", len(carolMsgs), carolMsgs)
 	}
-	fakeplane.JSONEqual(t, carolMsgs[0], `{"method":"seat_update","host_user_id":"bob","seats":[
+	fakeplane.JSONEqual(t, carolMsgs[0], `{"method":"seat_update","host_user_id":"bob","share_resolved":false,"seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
 		{"seat_id":"2","user_id":"bob","stream":"bob","resolved":false}
 	]}`)
@@ -216,7 +218,8 @@ func TestLeaveDeleteFailureStillFreesSeatAndUpdatesMembers(t *testing.T) {
 		t.Fatalf("got %d binds, want 1 (the delete failure must not skip it): %+v", len(binds), binds)
 	}
 	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-2","seats":[
-		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 	]}`)
 	// ……客户端也仍拿到更新后的表。
 	// ... and the client still gets the updated table.
@@ -224,7 +227,7 @@ func TestLeaveDeleteFailureStillFreesSeatAndUpdatesMembers(t *testing.T) {
 	if len(bobMsgs) != 1 {
 		t.Fatalf("bob got %d messages, want exactly 1 seat_update: %s", len(bobMsgs), bobMsgs)
 	}
-	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","seats":[
+	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","share_resolved":false,"seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
 	]}`)
 
@@ -317,7 +320,7 @@ func TestWebSocketDeathGoesThroughTheSameLeavePath(t *testing.T) {
 	// the read blocks until the update arrives).
 	var raw json.RawMessage
 	readMsg(t, bob, &raw)
-	fakeplane.JSONEqual(t, raw, `{"method":"seat_update","host_user_id":"bob","seats":[
+	fakeplane.JSONEqual(t, raw, `{"method":"seat_update","host_user_id":"bob","share_resolved":false,"seats":[
 		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
 	]}`)
 	if msgs := collectUntilPong(t, bob, "sync-bob"); len(msgs) != 0 {
@@ -334,7 +337,8 @@ func TestWebSocketDeathGoesThroughTheSameLeavePath(t *testing.T) {
 	}
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webRoomBinding")
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
-		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 	]}`)
 }
 
@@ -428,5 +432,248 @@ func TestFreedSeatReusedBeforeHigherFreeSeat(t *testing.T) {
 	}
 	if _, got := joinSeat("eve"); got != 3 {
 		t.Errorf("eve seat = %d, want 3", got)
+	}
+}
+
+// assertDeletePair 检查请求日志里恰有两条 delete_webrtc，分别带着给定 id/token，
+// 并返回这两条在日志里的位置。
+// assertDeletePair checks the request log holds exactly two delete_webrtc calls
+// carrying the given id/token pairs, and returns their indices.
+func assertDeletePair(t *testing.T, reqs []fakeplane.Request, want [][2]string) []int {
+	t.Helper()
+	deletes := fakeplane.Filter(reqs, "DELETE", "/index/api/delete_webrtc")
+	if len(deletes) != len(want) {
+		t.Fatalf("got %d deletes, want %d: %+v", len(deletes), len(want), deletes)
+	}
+	got := map[[2]string]bool{}
+	positions := map[[2]string]int{}
+	for i, r := range reqs {
+		if r.Method != "DELETE" || r.Path != "/index/api/delete_webrtc" {
+			continue
+		}
+		q := r.Query
+		key := [2]string{q.Get("id"), q.Get("token")}
+		got[key] = true
+		positions[key] = i
+	}
+	out := make([]int, 0, len(want))
+	for _, pair := range want {
+		if !got[pair] {
+			t.Errorf("missing delete for id=%s token=%s; got %+v", pair[0], pair[1], deletes)
+			continue
+		}
+		out = append(out, positions[pair])
+	}
+	return out
+}
+
+func TestShareLeaveDeletesBothTransportsClearsSlotAndRebinds(t *testing.T) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	collectUntilPong(t, alice, "drain-alice")
+	collectUntilPong(t, bob, "drain-bob")
+
+	// alice 先占住共享槽并协商出 transport-3，bob 观看。
+	// alice takes the share slot and negotiates transport-3 while bob watches.
+	writeMsg(t, alice, shareOfferMsg("tx-share", shareOfferSDP()))
+	var ans protocol.Answer
+	readMsg(t, alice, &ans)
+	if ans.Method != protocol.MethodShareAnswer || ans.TransportID != "transport-3" {
+		t.Fatalf("alice share_start got %+v, want share_answer transport-3", ans)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, bob))
+
+	fake.ResetRequests()
+	leaveAndSync(t, alice)
+
+	// 会议传输 transport-1 与共享传输 transport-3 都要用各自凭据删除。
+	// Both the meeting transport-1 and the share transport-3 are deleted
+	// with their own credentials.
+	reqs := fake.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("media plane got %d requests, want 3 (2 deletes + 1 rebind): %+v", len(reqs), reqs)
+	}
+	assertDeletePair(t, reqs, [][2]string{
+		{"transport-1", "token-1"},
+		{"transport-3", "token-3"},
+	})
+	binds := fakeplane.Filter(reqs, "POST", "/index/api/webRoomBinding")
+	if len(binds) != 1 {
+		t.Fatalf("got %d binds, want 1 for bob: %+v", len(binds), binds)
+	}
+	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-2","seats":[
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+	]}`)
+
+	// bob 收到带新 Host、没有 share_user_id 的快照；共享槽已空。
+	// bob gets the snapshot with the new Host and no share_user_id; the slot is free.
+	bobMsgs := collectUntilPong(t, bob, "sync-bob")
+	if len(bobMsgs) != 1 {
+		t.Fatalf("bob got %d messages after alice left, want 1 seat_update: %s", len(bobMsgs), bobMsgs)
+	}
+	fakeplane.JSONEqual(t, bobMsgs[0], `{"method":"seat_update","host_user_id":"bob","share_resolved":false,"seats":[
+		{"seat_id":"1","user_id":null,"stream":null,"resolved":false},
+		{"seat_id":"3","user_id":null,"stream":null,"resolved":false}
+	]}`)
+	if user, resolved, ok := srv.rooms.ShareOwner("room-a"); !ok || user != "" || resolved {
+		t.Errorf("share owner after alice left = %q/%v/%v, want empty/false/true", user, resolved, ok)
+	}
+	if verdict := srv.rooms.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("alice.share publish still allowed after alice left")
+	}
+
+	// 重复 leave 幂等：不再碰媒体面，也不再广播。
+	// A repeated leave is idempotent: no more media calls and no more broadcasts.
+	fake.ResetRequests()
+	leaveAndSync(t, alice)
+	if again := fake.Requests(); len(again) != 0 {
+		t.Fatalf("repeated leave hit the media plane, want no-op: %+v", again)
+	}
+	if msgs := collectUntilPong(t, bob, "sync-bob-repeat"); len(msgs) != 0 {
+		t.Fatalf("repeated leave broadcast %s, want nothing", msgs)
+	}
+
+	// 槽空出来了：bob 可以开始新的共享。
+	// The slot is free: bob can start a new share.
+	fake.ResetRequests()
+	writeMsg(t, bob, shareOfferMsg("tx-bob-share", shareOfferSDP()))
+	var bobAns protocol.Answer
+	readMsg(t, bob, &bobAns)
+	if bobAns.Method != protocol.MethodShareAnswer || bobAns.TransportID != "transport-4" {
+		t.Fatalf("bob share_start after alice left got %+v, want share_answer transport-4", bobAns)
+	}
+	upd := readShareSeatUpdate(t, firstMessage(t, bob))
+	if upd.ShareUserID != "bob" || upd.ShareResolved {
+		t.Errorf("bob share start seat_update = %+v, want bob/false", upd)
+	}
+}
+
+func TestShareSocketDeathClearsSlotAndDeletesBothTransports(t *testing.T) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 2
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	collectUntilPong(t, alice, "drain-alice")
+	collectUntilPong(t, bob, "drain-bob")
+
+	writeMsg(t, alice, shareOfferMsg("tx-share", shareOfferSDP()))
+	var ans protocol.Answer
+	readMsg(t, alice, &ans)
+	if ans.Method != protocol.MethodShareAnswer || ans.TransportID != "transport-3" {
+		t.Fatalf("alice share_start got %+v, want share_answer transport-3", ans)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, bob))
+
+	fake.ResetRequests()
+	// 套接字死掉，没有 leave 帧：走同一条离开路径，删两条传输、清槽、通知 bob。
+	// The socket dies without a leave frame: the same leave path deletes both
+	// transports, clears the slot, and tells bob.
+	alice.Close()
+
+	// bob 的 seat_update 与显式 leave 相同：Host 交给他，share 消失。服务端
+	// 异步察觉死连接，所以阻塞读到帧为止。
+	// bob's seat_update matches an explicit leave: Host passes to him and the
+	// share is gone. The server notices the dead connection asynchronously, so
+	// the read blocks until the frame arrives.
+	var raw json.RawMessage
+	readMsg(t, bob, &raw)
+	fakeplane.JSONEqual(t, raw, `{"method":"seat_update","host_user_id":"bob","share_resolved":false,"seats":[
+		{"seat_id":"1","user_id":null,"stream":null,"resolved":false}
+	]}`)
+	if msgs := collectUntilPong(t, bob, "sync-bob"); len(msgs) != 0 {
+		t.Fatalf("bob got extra frames after the seat_update: %s", msgs)
+	}
+
+	reqs := fake.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("media plane got %d requests, want 3 (2 deletes + 1 rebind): %+v", len(reqs), reqs)
+	}
+	assertDeletePair(t, reqs, [][2]string{
+		{"transport-1", "token-1"},
+		{"transport-3", "token-3"},
+	})
+	binds := fakeplane.Filter(reqs, "POST", "/index/api/webRoomBinding")
+	if len(binds) != 1 {
+		t.Fatalf("got %d binds, want 1: %+v", len(binds), binds)
+	}
+	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-2","seats":[
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
+	]}`)
+	if user, resolved, ok := srv.rooms.ShareOwner("room-a"); !ok || user != "" || resolved {
+		t.Errorf("share owner after socket death = %q/%v/%v, want empty/false/true", user, resolved, ok)
+	}
+	// 槽空闲后 bob 能重新开始共享。
+	// Once free, bob can start a new share.
+	writeMsg(t, bob, shareOfferMsg("tx-bob-share", shareOfferSDP()))
+	var bobAns protocol.Answer
+	readMsg(t, bob, &bobAns)
+	if bobAns.Method != protocol.MethodShareAnswer || bobAns.TransportID != "transport-4" {
+		t.Fatalf("bob share_start after alice's socket died got %+v, want share_answer transport-4", bobAns)
+	}
+}
+
+func TestLastSharerLeaveDeletesBothTransportsAndDestroysRoom(t *testing.T) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 2
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	collectUntilPong(t, alice, "drain-alice")
+
+	writeMsg(t, alice, shareOfferMsg("tx-share", shareOfferSDP()))
+	var ans protocol.Answer
+	readMsg(t, alice, &ans)
+	if ans.Method != protocol.MethodShareAnswer || ans.TransportID != "transport-2" {
+		t.Fatalf("alice share_start got %+v, want share_answer transport-2", ans)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+
+	fake.ResetRequests()
+	leaveAndSync(t, alice)
+
+	// 最后一人同时是共享者：会议与共享两条传输都删，没有可重绑的 Member。
+	// The last Member is also the sharer: both meeting and share transports
+	// are deleted and there is no remaining Member to rebind.
+	reqs := fake.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("media plane got %d requests, want 2 deletes only: %+v", len(reqs), reqs)
+	}
+	assertDeletePair(t, reqs, [][2]string{
+		{"transport-1", "token-1"},
+		{"transport-2", "token-2"},
+	})
+	if _, _, ok := srv.rooms.ShareOwner("room-a"); ok {
+		t.Error("Room survived the last sharer's leave")
+	}
+	if verdict := srv.rooms.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("destroyed Room's alice.share still allowed")
+	}
+
+	// 房间销毁后的新入会是全新房间，共享槽也空着，可以开始共享。
+	// A join after room destruction starts a fresh Room with an empty share
+	// slot that can be claimed.
+	bob, bobAcc := joinAndNegotiate(t, ts, "room-a", "bob")
+	if got := testkit.SeatFromLayout(t, bobAcc.Layout); got != 1 {
+		t.Errorf("bob seat = %d, want 1 (fresh room)", got)
+	}
+	writeMsg(t, bob, shareOfferMsg("tx-bob-share", shareOfferSDP()))
+	var bobAns protocol.Answer
+	readMsg(t, bob, &bobAns)
+	if bobAns.Method != protocol.MethodShareAnswer || bobAns.TransportID != "transport-4" {
+		t.Fatalf("bob share_start in fresh room got %+v, want share_answer transport-4", bobAns)
 	}
 }

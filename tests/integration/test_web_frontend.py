@@ -97,11 +97,11 @@ secret=e2e
 [http]
 port={http_port}
 sslport=0
-# 满员用例的实测值（chromium 159，沙箱无 ICE 候选）是 ~52.8KB，默认 40960 直接拒收
-# （Http body size is too huge: 52861 > 40960），九个 offer 全灭、bind/seat_update 全无。
+# 满员用例的实测值（chromium 159，沙箱无 ICE 候选）是 ~57.4KB（58778 字节），默认 40960 直接拒收
+# （Http body size is too huge），九个 offer 全灭、bind/seat_update 全无。
 # 断言本来就是按 128KB 余量设计的（offer*2 < 131072），这里把余量真正配上。
-# The full-room offer measures ~52.8KB (chromium 159, no ICE candidates in the sandbox),
-# and the default 40960 rejects it outright ("Http body size is too huge: 52861 > 40960"):
+# The full-room offer measures ~57.4KB (58778 bytes, chromium 159, no ICE candidates in the sandbox),
+# and the default 40960 rejects it outright ("Http body size is too huge"):
 # all nine offers die, no bind, no seat_update. The assert was already designed around
 # 128KB headroom (offer*2 < 131072); this is where that headroom gets configured.
 maxReqSize=131072
@@ -194,7 +194,7 @@ max_file_size=256
 class Stack:
     """A real MediaServer plus a real Signaling Service, wired together."""
 
-    def __init__(self, media_binary, signaling_binary, work, max_peers=MAX_PEERS):
+    def __init__(self, media_binary, signaling_binary, work, max_peers=MAX_PEERS, enable_mp4=False):
         self.work = work
         # 满员测试要 9 个座位，而普通用例只需 2 个。做成参数而不是另一个 Stack 子类：
         # 两者除这一个数之外完全相同，重复一份启动逻辑只会让以后改配置漏掉一处。
@@ -202,6 +202,12 @@ class Stack:
         # rather than a Stack subclass: the two differ only in this number, and duplicating the
         # startup logic would mean a future config change misses one copy.
         self.max_peers = max_peers
+        # 录 Share 的浏览器用例要让真实媒体面收 MP4；录制落盘放到本栈自己的目录，
+        # 并把该目录同时写进 downloadRoot，绝不写进二进制旁边的工作区。
+        # The browser case that records a Share enables MP4 on the real media plane;
+        # recordings land in this stack's own directory, which is also added to
+        # downloadRoot, never into the workspace beside the binary.
+        self.enable_mp4 = enable_mp4
         self.media_port = free_port()
         self.rtsp_port = free_port()
         self.rtmp_port = free_port()
@@ -227,6 +233,13 @@ class Stack:
             rtp_proxy_port=self.rtp_proxy_port,
             hook=self.hook_base,
         )
+        if self.enable_mp4:
+            record_root = (self.work / "record-root").resolve()
+            record_root.mkdir(parents=True, exist_ok=True)
+            cfg = cfg.replace("enable_mp4=0", "enable_mp4=1\nmp4_save_path=%s" % record_root)
+            cfg = cfg.replace(
+                "[api]\napiDebug=1\nsecret=e2e\n",
+                "[api]\napiDebug=1\nsecret=e2e\ndownloadRoot=%s\n" % record_root)
         cfg_path = self.work / "config.ini"
         cfg_path.write_text(cfg)
 
@@ -457,11 +470,15 @@ async def test_correct_password_enters_with_one_local_preview(page, stack):
     count = await page.evaluate("() => window.__webroomNegotiationCount")
     assert count == 1, "expected exactly 1 negotiation, got %r" % count
 
-    # The offer the browser produced must carry the Layout's mids in order plus one
-    # application m-line. The server lints this, so asserting it here names the
-    # contract at the place it is created rather than at the place it is rejected.
+    # 浏览器产出的 offer 必须按顺序带上 Layout 的所有 mid（Uplink、远端 Seat、
+    # Share Slot），再加一条 application m-line。服务端会 lint 这份 offer，所以
+    # 在这里断言的是创建处的契约，而不是被拒绝处的表现。
+    # The offer the browser produced must carry the Layout's mids in order
+    # (Uplink, remote Seat, Share Slot) plus one application m-line. The server
+    # lints this, so asserting it here names the contract at the place it is
+    # created rather than at the place it is rejected.
     info = await page.evaluate("() => window.__webroomTrackInfo")
-    assert info["offerMids"] == ["0", "1", "2", "3"], \
+    assert info["offerMids"] == ["0", "1", "2", "3", "4", "5"], \
         "unexpected Layout mids: %r" % (info["offerMids"],)
 
     # A vacant Seat must not produce a tile at all. Seat tiles are keyed by seat_id,
@@ -1015,6 +1032,150 @@ async def await_first_layout(page):
     await page.wait_for_function(
         "() => window.__webroomTestView() && window.__webroomTestView().gridHidden === false",
         timeout=10000)
+
+
+async def await_view_rendered(page):
+    """Wait until either the grid or the stage view is on screen.
+
+    await_first_layout waits for gridHidden false, which only the solo and 3+ grids
+    have: two Members use the PiP stage with gridHidden true, and a pinned share also
+    puts the stage up. Multi-browser cases wait on this instead.
+    """
+    await page.wait_for_function(
+        """() => {
+          const v = window.__webroomTestView();
+          return v && (v.gridHidden === false || v.stageViewHidden === false);
+        }""",
+        timeout=10000)
+
+
+async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
+    """Replace getDisplayMedia with a controllable canvas capture stream.
+
+    mode is "ok", "cancel" (NotAllowedError), "abort" (AbortError) or "audio-fail"
+    (the audio request fails; a video-only request succeeds). The test can switch
+    window.__fakeDisplay.mode later and inspect calls, the returned stream and its
+    video track (to simulate the browser's stop bar ending the track).
+
+    animate makes the canvas repaint a few times a second. A static canvas
+    produces no frames, so a real media plane never registers the Share Source
+    and share_resolved stays false; the recording case needs moving frames.
+    """
+    await page.add_init_script("""
+      (() => {
+        const MODE = __MODE__;
+        const WITH_AUDIO = __WITH_AUDIO__;
+        const ANIMATE = __ANIMATE__;
+        window.__fakeDisplay = {
+          mode: MODE,
+          withAudio: WITH_AUDIO,
+          animate: ANIMATE,
+          calls: [],
+          lastStream: null,
+          videoTrack: null,
+          audioTrack: null
+        };
+        navigator.mediaDevices.getDisplayMedia = function (constraints) {
+          window.__fakeDisplay.calls.push(JSON.parse(JSON.stringify(constraints || {})));
+          const mode = window.__fakeDisplay.mode;
+          if (mode === 'cancel') {
+            return Promise.reject(new DOMException('cancel', 'NotAllowedError'));
+          }
+          if (mode === 'abort') {
+            return Promise.reject(new DOMException('abort', 'AbortError'));
+          }
+          if (mode === 'audio-fail' && constraints && constraints.audio) {
+            return Promise.reject(new DOMException('audio unsupported', 'NotSupportedError'));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = 320;
+          canvas.height = 180;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#234';
+          ctx.fillRect(0, 0, 320, 180);
+          let timer = null;
+          if (window.__fakeDisplay.animate) {
+            let n = 0;
+            timer = setInterval(function () {
+              ctx.fillStyle = (n % 2) ? '#234' : '#432';
+              ctx.fillRect(0, 0, 320, 180);
+              ctx.fillStyle = '#fff';
+              ctx.fillText('frame ' + (++n), 10 + (n % 50), 50);
+            }, 100);
+          }
+          const stream = canvas.captureStream(10);
+          const videoTrack = stream.getVideoTracks()[0];
+          if (timer) {
+            const origStop = videoTrack.stop.bind(videoTrack);
+            videoTrack.stop = function () {
+              clearInterval(timer);
+              timer = null;
+              origStop();
+            };
+          }
+          const allowAudio = window.__fakeDisplay.withAudio && mode !== 'audio-fail';
+          if (allowAudio) {
+            try {
+              const AC = window.AudioContext || window.webkitAudioContext;
+              const ac = new AC();
+              const dest = ac.createMediaStreamDestination();
+              const osc = ac.createOscillator();
+              osc.connect(dest);
+              osc.start();
+              stream.addTrack(dest.stream.getAudioTracks()[0]);
+              window.__fakeDisplay.audioTrack = stream.getAudioTracks()[0];
+            } catch (err) { /* audio is optional for the share tests */ }
+          }
+          window.__fakeDisplay.lastStream = stream;
+          window.__fakeDisplay.videoTrack = videoTrack;
+          return Promise.resolve(stream);
+        };
+      })();
+    """.replace("__MODE__", json.dumps(mode))
+       .replace("__WITH_AUDIO__", "true" if with_audio else "false")
+       .replace("__ANIMATE__", "true" if animate else "false"))
+
+
+async def record_peer_connections(page):
+    """Record every RTCPeerConnection so a test can inspect config and drive ICE state."""
+    await page.add_init_script("""
+      (() => {
+        const Native = window.RTCPeerConnection;
+        window.__fakePcs = [];
+        function Wrapped(config) {
+          const pc = new Native(config);
+          window.__fakePcs.push({ pc: pc, config: config || {} });
+          return pc;
+        }
+        Wrapped.prototype = Native.prototype;
+        window.RTCPeerConnection = Wrapped;
+      })();
+    """)
+
+
+async def capture_signaling_ws(page):
+    """Keep the page's signaling WebSocket on window.__webroomTestWs before load.
+
+    The Host-stop case needs to send one raw protocol frame over a real member
+    connection (a non-Host asking to stop a share, and a Host asking to stop a
+    non-sharer) without adding a production hook that writes arbitrary frames.
+    """
+    await page.add_init_script("""
+      (() => {
+        const Native = window.WebSocket;
+        function Wrapped(url, protocols) {
+          const ws = protocols === undefined ? new Native(url) : new Native(url, protocols);
+          window.__webroomTestWs = ws;
+          return ws;
+        }
+        Wrapped.prototype = Native.prototype;
+        Wrapped.CONNECTING = Native.CONNECTING;
+        Wrapped.OPEN = Native.OPEN;
+        Wrapped.CLOSING = Native.CLOSING;
+        Wrapped.CLOSED = Native.CLOSED;
+        window.WebSocket = Wrapped;
+      })();
+    """)
 
 
 async def join_without_media(page, stack, user_id, room_id=ROOM_ID):
@@ -2420,7 +2581,8 @@ async def test_the_sidebar_lists_the_members(page, stack):
 
     The list is read-only, so what it has to show is the name, the mute state and a marker
     for the local one. A Host badge follows the snapshot and is not invented for a Seat
-    this page fabricated. There is still no screen-sharing marker.
+    this page fabricated. With no Share active, neither the 「共享中」 badge nor the
+    「屏幕共享」 block appears.
     """
     await join_as(page, stack, USER_ID + "-sidebar")
     await seed_seats(page, ["801", "802"])
@@ -2429,6 +2591,8 @@ async def test_the_sidebar_lists_the_members(page, stack):
     assert state["tab"] == "people", "the participants pane is selected at first: %r" % (state,)
     assert state["narrow"] is False, "a wide window keeps the column docked: %r" % (state,)
     assert state["drawerOpen"] is False, "the drawer is only for narrow windows: %r" % (state,)
+    assert state["sharePanel"]["hidden"] is True, \
+        "the share block stays hidden while nobody shares: %r" % (state,)
 
     names = [row["name"] for row in state["rows"]]
     assert len(names) == 3, \
@@ -2459,12 +2623,12 @@ async def test_the_sidebar_lists_the_members(page, stack):
         "both remote Members are listed: %r" % (state,)
 
     # 主持徽标只属于快照点名的 Host。这里的远端座位是页面自己塞进去的，没有 host_user_id，
-    # 不能带徽标。共享屏幕仍然没有。
+    # 不能带徽标。没有共享时，名单行也不该出现「共享中」。
     # The Host badge belongs only to the Host named by the snapshot. The remote Seats
     # here were fabricated by the page and carry no host_user_id, so they get no badge.
-    # There is still no screen-sharing marker.
+    # With no share active, no row carries the 「共享中」 badge either.
     for row in state["rows"]:
-        assert "共享" not in row["text"], "no invented sharing badge: %r" % (state,)
+        assert "共享中" not in row["text"], "no sharing badge without a share: %r" % (state,)
         assert "cameraOff" in row, "each row reports the camera: %r" % (state,)
         if row["id"] != "local":
             assert not row.get("host"), "a fabricated Seat is not Host: %r" % (state,)
@@ -3587,8 +3751,12 @@ async def test_the_device_fallback_is_visible_and_reaches_the_dropdown(page, sta
 async def full_room_case(media_binary, signaling_binary, headless):
     """The 9-seat full-room check, in its own Stack because it needs max_peers 9.
 
-    Nine browser contexts that all negotiate a 20-m-line offer is the one case that stresses the
-    request-body limit: a full-room offer is roughly 48KB against the 40960 default. Running it
+    九个浏览器上下文各自协商 21 条 m-line 的 offer，是唯一会压到请求体上限的
+    用例：满员 offer 约 57KB，超过默认的 40960。运行在共享 Stack 里会让所有
+    其他用例都面对九个 Seat。
+
+    Nine browser contexts that all negotiate a 21-m-line offer is the one case that stresses the
+    request-body limit: a full-room offer is roughly 57KB against the 40960 default. Running it
     in the shared Stack would give every other case nine Seats to reason about.
 
     A separate function rather than an entry in run()'s list because the Stack differs, not just
@@ -3769,9 +3937,9 @@ async def full_room_case(media_binary, signaling_binary, headless):
                     }""")
                     print("offer bytes: %r (9 seats; %r m-lines, %r candidates gathered)"
                           % (offer["bytes"], offer["mlines"], offer["candidates"]), flush=True)
-                    assert offer["mlines"] == 2 * total + 1, \
-                        "a full room's offer must carry two m-lines per Seat plus one data " \
-                        "channel, got %r" % (offer,)
+                    assert offer["mlines"] == 2 * total + 2 + 1, \
+                        "a full room's offer must carry two m-lines per Seat, one Share Slot " \
+                        "pair, and one data channel, got %r" % (offer,)
                     # 请求体上限必须显著大于实测值。40960 的余量只剩几 KB，而真机的 ICE 候选
                     # 与更多 codec 参数会把 SDP 推高，没有余量就等于下次满员才崩。
                     # The body cap must be well above the measured size. 40960 leaves only a few
@@ -3808,6 +3976,3097 @@ async def full_room_case(media_binary, signaling_binary, headless):
     return 1 if failures else 0
 
 
+
+async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
+    """The share entry point: beacon icon, accessible name, silent cancel, audio
+    downgrade and meeting-worded errors that never use the join-failure prefix."""
+    await install_fake_display(page, mode="cancel", with_audio=True)
+    await join_as(page, stack, USER_ID + "-sh-btn", room_id=ROOM_ID + "-share-btn")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    shape = await page.evaluate("""() => {
+      const cam = document.getElementById('btn-cam');
+      const share = document.getElementById('btn-share');
+      const btn = share;
+      return {
+        afterCam: !!(cam && share && cam.nextElementSibling === share),
+        text: btn ? btn.textContent.trim() : null,
+        aria: btn ? btn.getAttribute('aria-label') : null,
+        title: btn ? btn.title : null,
+        pressed: btn ? btn.getAttribute('aria-pressed') : null,
+        paths: btn ? Array.from(btn.querySelectorAll('svg path')).map(p => p.getAttribute('d')) : [],
+      };
+    }""")
+    assert shape["afterCam"] is True, "#btn-share must follow #btn-cam in the dock: %r" % (shape,)
+    assert shape["text"] == "共享屏幕", shape
+    assert shape["aria"] == "共享屏幕" and shape["title"] == "共享屏幕", shape
+    assert shape["pressed"] == "false", shape
+    assert shape["paths"] == [
+        "M3 16.5V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5",
+        "M3 20.5h.01",
+        "M3 17.5a3.5 3.5 0 0 1 3.5 3.5",
+        "M3 14a7 7 0 0 1 7 7",
+    ], "the share icon paths must match the prototype: %r" % (shape,)
+
+    # 关掉按钮文字后图标按钮仍有无障碍名称，文字本身被藏起来。
+    # With labels off the icon-only button keeps its accessible name while the text hides.
+    await page.click("#btn-labels")
+    labelled = await page.evaluate("""() => {
+      const btn = document.getElementById('btn-share');
+      const text = btn.querySelector('.meeting-btn-text');
+      return {
+        labels: document.documentElement.getAttribute('data-labels'),
+        display: text ? getComputedStyle(text).display : null,
+        aria: btn.getAttribute('aria-label'),
+        title: btn.title,
+      };
+    }""")
+    assert labelled["labels"] == "off", labelled
+    assert labelled["display"] == "none", labelled
+    assert labelled["aria"] == "共享屏幕" and labelled["title"] == "共享屏幕", labelled
+    await page.click("#btn-labels")
+
+    # NotAllowedError 取消：静默返回，不改会议、不弹提示。
+    # Cancelled with NotAllowedError: silent, meeting unchanged, no toast.
+    await page.click("#btn-share")
+    await page.wait_for_timeout(300)
+    cancelled = await page.evaluate("""() => ({
+      calls: window.__fakeDisplay.calls,
+      toast: document.getElementById('meeting-toast-text').textContent,
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      tile: !!document.querySelector('.tile[data-mid="share"]'),
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      count: window.__webroomNegotiationCount,
+      share: window.__webroomTestShare(),
+    })""")
+    assert len(cancelled["calls"]) == 1, cancelled
+    first = cancelled["calls"][0]
+    assert first.get("video") is True and first.get("audio") is True, first
+    assert first.get("selfBrowserSurface") == "exclude", first
+    assert first.get("surfaceSwitching") == "include", first
+    assert first.get("systemAudio") == "include", first
+    assert cancelled["toast"] == "", cancelled
+    assert cancelled["meetingVisible"] is True, cancelled
+    assert cancelled["tile"] is False, cancelled
+    assert cancelled["btnText"] == "共享屏幕", cancelled
+    assert cancelled["count"] == 1, cancelled
+    assert cancelled["share"]["owner"] == "" and cancelled["share"]["hasTile"] is False, cancelled
+
+    # AbortError 同样静默。
+    # AbortError is silent too.
+    await page.evaluate("() => { window.__fakeDisplay.mode = 'abort'; }")
+    await page.click("#btn-share")
+    await page.wait_for_timeout(250)
+    aborted = await page.evaluate("""() => ({
+      calls: window.__fakeDisplay.calls.length,
+      toast: document.getElementById('meeting-toast-text').textContent,
+      share: window.__webroomTestShare(),
+    })""")
+    assert aborted["calls"] == 2, aborted
+    assert aborted["toast"] == "", aborted
+    assert aborted["share"]["owner"] == "" and aborted["share"]["hasTile"] is False, aborted
+
+    # 浏览器拒绝带声音请求时降级纯画面：纯视频也能共享。
+    # When the audio request is refused the video-only retry succeeds.
+    await page.evaluate("() => { window.__fakeDisplay.mode = 'audio-fail'; }")
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => window.__webroomTestShare() && window.__webroomTestShare().localActive && window.__webroomTestShare().hasTile",
+        timeout=10000)
+    fallback = await page.evaluate("""() => ({
+      calls: window.__fakeDisplay.calls,
+      share: window.__webroomTestShare(),
+    })""")
+    assert len(fallback["calls"]) == 4, fallback
+    assert fallback["calls"][2].get("audio") is True, fallback
+    assert fallback["calls"][3].get("audio") is False, fallback
+    assert fallback["calls"][3].get("selfBrowserSurface") == "exclude", fallback
+    assert fallback["share"]["localActive"] is True, fallback
+    assert fallback["share"]["owner"] == USER_ID + "-sh-btn", fallback
+
+    # 底部按钮停止，恢复默认状态。
+    # The dock button stops the share and restores the default state.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=5000)
+    stopped = await page.evaluate("""() => ({
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      btnLive: document.getElementById('btn-share').classList.contains('live'),
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      count: window.__webroomNegotiationCount,
+    })""")
+    assert stopped == {"btnText": "共享屏幕", "btnLive": False,
+                       "meetingVisible": True, "count": 1}, stopped
+
+    # 共享相关错误用会议里的话说明，不落到「入会失败：」默认前缀。
+    # Share-related errors speak in meeting words and never fall to the join-failed prefix.
+    for code, expected in [
+        ("SHARE_BUSY", "已经有人在共享"),
+        ("NOT_SHARING", "对方没有在共享"),
+        ("INVALID_ARGUMENT", "请求不合法，请检查填写内容"),
+        ("BAD_LAYOUT", "连接参数不正确"),
+        ("BAD_DIRECTION", "连接参数不正确"),
+        ("ZLM_ERROR", "视频服务出错，请稍后重试"),
+    ]:
+        await page.evaluate(
+            "code => window.__webroomTestSignal({method:'error', code: code, reason:'', transaction_id:'inject-x'})",
+            code)
+        toast = await page.evaluate("() => document.getElementById('meeting-toast-text').textContent")
+        assert toast == expected, (code, toast, expected)
+        assert not toast.startswith("入会失败："), (code, toast)
+        still_here = await page.evaluate("() => !document.getElementById('meeting-screen').hidden")
+        assert still_here is True, code
+    print("ok share button icon, cancel, audio fallback and error wording", flush=True)
+
+
+async def test_share_local_preview_badges_and_track_ended(page, stack):
+    """Local preview: immediate, muted, unmirrored, contain; live stop-square button;
+    share badge on tile and roster; ended track stops the share and restores the view."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    user = USER_ID + "-sh-local"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-local")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.videoHidden === false; }",
+        timeout=10000)
+
+    state = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const video = tile.querySelector('video');
+      const audio = document.querySelector('audio[data-share-audio]');
+      const btn = document.getElementById('btn-share');
+      const icon = btn.querySelector('svg');
+      const view = window.__webroomTestView();
+      const badge = document.querySelector('.tile[data-mid="local"] .tile-badge.sharing');
+      const peopleBadge = document.querySelector('.people-share-badge');
+      return {
+        videoHidden: video.hidden,
+        videoMuted: video.muted,
+        videoTracks: video.srcObject ? video.srcObject.getVideoTracks().length : 0,
+        videoAudioTracks: video.srcObject && video.srcObject.getAudioTracks
+          ? video.srcObject.getAudioTracks().length : 0,
+        mirrored: tile.classList.contains('mirrored'),
+        transform: getComputedStyle(video).transform,
+        objectFit: getComputedStyle(video).objectFit,
+        label: tile.querySelector('.share-label').textContent,
+        hintHidden: tile.querySelector('.tile-hint').hidden,
+        controls: tile.querySelectorAll('button, input, select').length,
+        audioExists: !!audio,
+        audioHidden: audio ? audio.hidden : null,
+        audioHasStream: !!(audio && audio.srcObject),
+        btnText: btn.textContent.trim(),
+        btnLive: btn.classList.contains('live'),
+        btnAria: btn.getAttribute('aria-label'),
+        btnTitle: btn.title,
+        stopRect: !!btn.querySelector('svg rect'),
+        iconColor: icon ? getComputedStyle(icon).color : '',
+        badge: badge ? badge.textContent : '',
+        peopleBadge: peopleBadge ? peopleBadge.textContent : '',
+        stageIDs: view.stageIDs,
+        stripIDs: view.stripIDs,
+        viewSegHidden: document.querySelector('.view-seg').hidden,
+        inTiles: window.__webroomTestShare().inTiles,
+        pcs: window.__fakePcs.map(x => x.config.iceServers || []),
+        calls: window.__fakeDisplay.calls,
+        count: window.__webroomNegotiationCount,
+      };
+    }""")
+    assert state["videoHidden"] is False, state
+    assert state["videoMuted"] is True, state
+    assert state["videoTracks"] >= 1 and state["videoAudioTracks"] == 0, state
+    assert state["mirrored"] is False and state["transform"] == "none", state
+    assert state["objectFit"] == "contain", state
+    assert state["label"] == "你的屏幕", state
+    assert state["hintHidden"] is True, state
+    assert state["controls"] == 0, state
+    assert state["audioExists"] is True and state["audioHidden"] is True, state
+    assert state["audioHasStream"] is False, "the sharer must not hear their own capture: %r" % (state,)
+    assert state["btnText"] == "停止共享", state
+    assert state["btnLive"] is True, state
+    assert state["btnAria"] == "停止共享" and state["btnTitle"] == "停止共享", state
+    assert state["stopRect"] is True, "sharing must reuse the stop square: %r" % (state,)
+    assert state["iconColor"] == "rgb(47, 158, 95)", state
+    assert state["badge"] == "共享中" and state["peopleBadge"] == "共享中", state
+    assert state["stageIDs"] == ["share"], state
+    assert "local" in state["stripIDs"], state
+    assert state["viewSegHidden"] is False, "share keeps the view switch usable solo: %r" % (state,)
+    assert state["inTiles"] is False, "the share tile must not live in session.tiles: %r" % (state,)
+    assert len(state["pcs"]) == 2, state
+    assert state["pcs"][1] == state["pcs"][0], "share PC must reuse join ice_servers: %r" % (state,)
+    assert len(state["calls"]) == 1 and state["calls"][0].get("audio") is True, state
+    assert state["count"] == 1, state
+
+    # 浏览器停止条/关闭被共享窗口：视频轨 ended 触发自动停止与清理。
+    # The browser stop bar or closing the shared surface ends the video track: auto stop
+    # and cleanup, without leaving the meeting.
+    await page.evaluate("""() => {
+      const track = window.__fakeDisplay.videoTrack;
+      const ev = new Event('ended');
+      if (track) track.dispatchEvent(ev);
+    }""")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    after = await page.evaluate("""() => {
+      const btn = document.getElementById('btn-share');
+      const view = window.__webroomTestView();
+      return {
+        btnText: btn.textContent.trim(),
+        btnLive: btn.classList.contains('live'),
+        paths: btn.querySelectorAll('svg path').length,
+        stopRect: !!btn.querySelector('svg rect'),
+        badge: !!document.querySelector('.tile-badge.sharing'),
+        peopleBadge: !!document.querySelector('.people-share-badge'),
+        audio: !!document.querySelector('audio[data-share-audio]'),
+        gridHidden: view.gridHidden,
+        stageViewHidden: view.stageViewHidden,
+        viewSegHidden: document.querySelector('.view-seg').hidden,
+        meetingVisible: !document.getElementById('meeting-screen').hidden,
+        count: window.__webroomNegotiationCount,
+        share: window.__webroomTestShare(),
+      };
+    }""")
+    assert after["btnText"] == "共享屏幕" and after["btnLive"] is False, after
+    assert after["paths"] == 4 and after["stopRect"] is False, after
+    assert after["badge"] is False and after["peopleBadge"] is False, after
+    assert after["audio"] is False, after
+    assert after["gridHidden"] is False and after["stageViewHidden"] is True, after
+    assert after["viewSegHidden"] is True, after
+    assert after["meetingVisible"] is True and after["count"] == 1, after
+    assert after["share"]["localActive"] is False and after["share"]["hasStream"] is False, after
+    print("ok share local preview, badges, live button and track-ended stop", flush=True)
+
+
+async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
+    """Viewer-side share rendering through the real seat_update shape: placeholder
+    '正在接入共享…', label, view rules, badges and hidden share audio element."""
+    await join_as(page, stack, USER_ID + "-sh-view", room_id=ROOM_ID + "-share-view")
+    await await_first_layout(page)
+    pre = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      return {
+        hidden: panel.hidden,
+        visible: !!(panel.offsetWidth || panel.offsetHeight ||
+          panel.getClientRects().length),
+        who: document.getElementById('share-panel-who').textContent,
+        state: document.getElementById('share-panel-status').textContent,
+      };
+    }""")
+    assert pre["hidden"] is True and pre["visible"] is False, pre
+    assert pre["who"] == "" and pre["state"] == "", pre
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+    mids = await page.evaluate("""() => {
+      const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
+      return {
+        video: (mids.find(m => m.type === 'video') || {}).mid,
+        audio: (mids.find(m => m.type === 'audio') || {}).mid,
+      };
+    }""")
+    assert mids["video"] is not None and mids["audio"] is not None, mids
+    seats = [{"seat_id": "101", "user_id": "sharer-x", "resolved": True}]
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-x', share_resolved: false})",
+        seats)
+    await page.wait_for_function(
+        "() => !!document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestView().stageIDs.includes('share')",
+        timeout=5000)
+
+    before = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const audio = document.querySelector('audio[data-share-audio]');
+      const tileBadge = document.querySelector('.tile[data-seat-id="101"] .tile-badge.sharing');
+      const rowBadge = Array.from(document.querySelectorAll('.people-row'))
+        .find(r => r.dataset.id === '101');
+      const view = window.__webroomTestView();
+      return {
+        label: tile.querySelector('.share-label').textContent,
+        hint: tile.querySelector('.tile-hint').textContent,
+        hintHidden: tile.querySelector('.tile-hint').hidden,
+        videoHidden: tile.querySelector('video').hidden,
+        controls: tile.querySelectorAll('button, input, select').length,
+        audioExists: !!audio,
+        audioHidden: audio ? audio.hidden : null,
+        audioStream: !!(audio && audio.srcObject),
+        tileBadge: tileBadge ? tileBadge.textContent : '',
+        rowText: rowBadge ? rowBadge.textContent : '',
+        pinned: view.pinned,
+        stageIDs: view.stageIDs,
+        stripIDs: view.stripIDs,
+        gridHidden: view.gridHidden,
+        stageViewHidden: view.stageViewHidden,
+        viewSegHidden: document.querySelector('.view-seg').hidden,
+        inTiles: window.__webroomTestShare().inTiles,
+        sharePanelHidden: document.getElementById('share-panel').hidden,
+        sharePanelWho: document.getElementById('share-panel-who').textContent,
+        sharePanelState: document.getElementById('share-panel-status').textContent,
+        shareStopHidden: document.getElementById('share-panel-stop').hidden,
+        /* Host 在共享者远端 Tile 悬停轨上的「停止共享」是 Host 停共享入口，
+           不算共享块或底栏的停止按钮。 */
+        /* The Host's stop-share control on the sharer's remote Tile rail is the
+           Host-stop entry, not a stop button in the share block or dock. */
+        visibleStopShare: Array.from(document.querySelectorAll('button')).filter(b => {
+          const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
+          if (label.indexOf('停止共享') === -1) return false;
+          if (b.closest('.tile-rail')) return false;
+          const r = b.getBoundingClientRect();
+          const cs = getComputedStyle(b);
+          return !b.hidden && r.width > 0 && r.height > 0 &&
+            cs.visibility !== 'hidden' && cs.display !== 'none';
+        }).length,
+      };
+    }""")
+    assert before["label"] == "sharer-x的屏幕", before
+    assert before["hint"] == "正在接入共享…" and before["hintHidden"] is False, before
+    assert before["videoHidden"] is True, before
+    assert before["controls"] == 0, before
+    assert before["audioExists"] is True and before["audioHidden"] is True, before
+    assert before["tileBadge"] == "共享中", before
+    assert "共享中" in before["rowText"], before
+    assert before["pinned"] == "share", before
+    assert before["stageIDs"] == ["share"], before
+    assert "local" in before["stripIDs"] and "101" in before["stripIDs"], before
+    assert before["gridHidden"] is True and before["stageViewHidden"] is False, before
+    assert before["viewSegHidden"] is False, before
+    assert before["inTiles"] is False, before
+    assert before["sharePanelHidden"] is False, before
+    assert before["sharePanelWho"] == "sharer-x的屏幕", before
+    assert before["sharePanelState"] == "正在接入共享…", before
+    assert before["shareStopHidden"] is True, \
+        "a viewer must not get a stop button in the share block: %r" % (before,)
+    assert before["visibleStopShare"] == 0, before
+
+    # 注入远端共享视频与音频流，源就绪后画面出现、声音挂到隐藏 audio 元素。
+    # Inject remote share video and audio, then mark the source ready: the picture shows
+    # and the hidden audio element carries the sound.
+    await page.evaluate("""mids => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 36;
+      canvas.getContext('2d').fillRect(0, 0, 64, 36);
+      const vstream = canvas.captureStream(5);
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const dest = ac.createMediaStreamDestination();
+      const osc = ac.createOscillator();
+      osc.connect(dest); osc.start();
+      window.__shareStreams = { video: vstream, audio: dest.stream };
+      window.__webroomTestRemoteStream(mids.video, vstream);
+      window.__webroomTestRemoteStream(mids.audio, dest.stream);
+    }""", mids)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-x', share_resolved: true})",
+        seats)
+    await page.wait_for_function(
+        "() => { const t = document.querySelector('.tile[data-mid=\"share\"]'); return t && !t.querySelector('video').hidden; }",
+        timeout=5000)
+    ready = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const audio = document.querySelector('audio[data-share-audio]');
+      return {
+        label: tile.querySelector('.share-label').textContent,
+        hintHidden: tile.querySelector('.tile-hint').hidden,
+        videoTracks: tile.querySelector('video').srcObject
+          ? tile.querySelector('video').srcObject.getVideoTracks().length : 0,
+        audioStream: !!(audio && audio.srcObject),
+        audioTracks: audio && audio.srcObject ? audio.srcObject.getAudioTracks().length : 0,
+        videoAudioTracks: tile.querySelector('video').srcObject
+          ? tile.querySelector('video').srcObject.getAudioTracks().length : 0,
+        sharePanelWho: document.getElementById('share-panel-who').textContent,
+        sharePanelState: document.getElementById('share-panel-status').textContent,
+        shareStopHidden: document.getElementById('share-panel-stop').hidden,
+      };
+    }""")
+    assert ready["label"] == "sharer-x的屏幕", ready
+    assert ready["hintHidden"] is True, ready
+    assert ready["videoTracks"] >= 1 and ready["videoAudioTracks"] == 0, ready
+    assert ready["audioStream"] is True and ready["audioTracks"] >= 1, ready
+    assert ready["sharePanelWho"] == "sharer-x的屏幕", ready
+    assert ready["sharePanelState"] == "正在共享", ready
+    assert ready["shareStopHidden"] is True, ready
+
+    # 点底部条里的人是换上大窗，隐藏 audio 节点不随视图摘掉且仍连着同一条共享声音；
+    # 点底部条那一格 Share 或顶栏「演讲」回到 Share，网格里 Share 与其他人等大。
+    # Clicking a strip member pins them while the hidden audio node stays attached and keeps
+    # the same share sound stream; clicking the strip's Share tile or 演讲 returns to Share,
+    # and the grid makes Share an equal tile.
+    await page.evaluate(
+        "() => { window.__shareAudioNode = document.querySelector('audio[data-share-audio]'); }")
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
+    pinned_member = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const audio = document.querySelector('audio[data-share-audio]');
+      return {
+        pinned: v.pinned,
+        stageIDs: v.stageIDs,
+        stripIDs: v.stripIDs,
+        audioSameNode: audio === window.__shareAudioNode,
+        audioConnected: !!(audio && audio.isConnected),
+        audioHidden: !!(audio && audio.hidden),
+        audioHasStream: !!(audio && audio.srcObject),
+        audioTracks: audio && audio.srcObject ? audio.srcObject.getAudioTracks().length : 0,
+        audioPaused: audio ? audio.paused : null,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert pinned_member["pinned"] == "101", pinned_member
+    assert pinned_member["stageIDs"] == ["101"], pinned_member
+    assert "share" in pinned_member["stripIDs"], pinned_member
+    assert pinned_member["audioSameNode"] is True, pinned_member
+    assert pinned_member["audioConnected"] is True and pinned_member["audioHidden"] is True, pinned_member
+    assert pinned_member["audioHasStream"] is True, pinned_member
+    assert pinned_member["audioTracks"] >= 1, pinned_member
+    assert pinned_member["audioPaused"] is False, pinned_member
+    assert pinned_member["pipCount"] == 0, pinned_member
+
+    assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
+
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
+    await page.evaluate(
+        "() => { const t = document.querySelector('.tile[data-seat-id=\"101\"]'); if (t) t.classList.add('is-speaking'); }")
+    await page.click("#btn-view-focus")
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
+    focus_state = await page.evaluate("() => window.__webroomTestView()")
+    assert focus_state["pinned"] == "share", focus_state
+
+    await page.click("#btn-view-grid")
+    await page.wait_for_function("() => window.__webroomTestView().gridHidden === false", timeout=5000)
+    grid = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const shareTile = document.querySelector('.tile[data-mid="share"]');
+      const memberTile = document.querySelector('.tile[data-seat-id="101"]');
+      const sr = shareTile.getBoundingClientRect();
+      const mr = memberTile.getBoundingClientRect();
+      return {
+        gridIDs: v.gridIDs,
+        pinned: v.pinned,
+        shareWidth: sr.width,
+        shareHeight: sr.height,
+        memberWidth: mr.width,
+        memberHeight: mr.height,
+        shareRatio: sr.height > 0 ? sr.width / sr.height : 0,
+        shareObjectFit: getComputedStyle(shareTile.querySelector('video')).objectFit,
+        segHidden: document.querySelector('.view-seg').hidden,
+      };
+    }""")
+    assert set(grid["gridIDs"]) == {"local", "share", "101"}, grid
+    assert grid["pinned"] is None, grid
+    assert abs(grid["shareWidth"] - grid["memberWidth"]) <= 1.0, grid
+    assert abs(grid["shareHeight"] - grid["memberHeight"]) <= 1.0, grid
+    assert abs(grid["shareRatio"] - (16 / 9)) < 0.05, grid
+    assert grid["shareObjectFit"] == "contain", grid
+    assert grid["segHidden"] is False, grid
+    assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
+
+    # 共享结束且当时钉着人：清掉 pinned，回到两人无共享的 PiP 视图；徽标与节点都被清理。
+    # Ending the share while a Member is pinned clears the pin and returns to the two-person
+    # PiP view; badges and nodes are removed.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: '', share_resolved: false})",
+        seats)
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && !document.querySelector('audio[data-share-audio]')",
+        timeout=5000)
+    ended = await page.evaluate("""() => {
+      const view = window.__webroomTestView();
+      return {
+        pinned: view.pinned,
+        stageIDs: view.stageIDs,
+        gridHidden: view.gridHidden,
+        stageViewHidden: view.stageViewHidden,
+        viewSegHidden: document.querySelector('.view-seg').hidden,
+        tileBadge: !!document.querySelector('.tile-badge.sharing'),
+        rowBadge: !!document.querySelector('.people-share-badge'),
+        owner: window.__webroomTestShare().owner,
+        sharePanelHidden: document.getElementById('share-panel').hidden,
+        sharePanelWho: document.getElementById('share-panel-who').textContent,
+        sharePanelState: document.getElementById('share-panel-status').textContent,
+      };
+    }""")
+    assert ended["pinned"] is None, ended
+    assert set(ended["stageIDs"]) == {"local", "101"}, ended
+    assert ended["gridHidden"] is True and ended["stageViewHidden"] is False, ended
+    assert ended["viewSegHidden"] is True, ended
+    assert ended["tileBadge"] is False and ended["rowBadge"] is False, ended
+    assert ended["owner"] == "", ended
+    assert ended["sharePanelHidden"] is True, ended
+    assert ended["sharePanelWho"] == "" and ended["sharePanelState"] == "", ended
+    print("ok share placeholder, viewer view rules, badges and hidden audio", flush=True)
+
+
+async def test_share_view_pin_lifecycle_and_departure(page, stack):
+    """Share view rules through real seat_update snapshots: starting a share or switching
+    sharers clears the old pin, same-sharer snapshots keep the watched Member, a departed
+    pinned Member falls back to Share, and ending the share clears the pin without restoring
+    the pre-share one (three people return to the grid)."""
+    await join_as(page, stack, USER_ID + "-sh-pin", room_id=ROOM_ID + "-share-pin")
+    await await_first_layout(page)
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+    seats = [
+        {"seat_id": "101", "user_id": "alice-pin", "resolved": True},
+        {"seat_id": "102", "user_id": "bob-pin", "resolved": True},
+    ]
+    await page.evaluate("s => window.__webroomTestSeatUpdate({seats: s})", seats)
+    await page.wait_for_function(
+        "() => document.querySelectorAll('.tile[data-seat-id]').length === 2",
+        timeout=5000)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+
+    # 共享开始前先钉住 101；共享开始后清掉它，大窗是 Share。
+    # Pin 101 before the share starts; starting the share clears it and puts Share on stage.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === '101'", timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-pin', share_resolved: true})",
+        seats)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === 'share' && window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    started = await page.evaluate("() => window.__webroomTestView()")
+    assert started["pinned"] == "share", started
+    assert started["stageIDs"] == ["share"], started
+    assert set(started["stripIDs"]) == {"local", "101", "102"}, started
+    assert started["gridHidden"] is True, started
+
+    # 同一共享者的快照不动正在看的人；换一位共享者清掉旧 Pin，大窗变成新 Share。
+    # A snapshot from the same sharer keeps the watched Member; a new sharer clears the old
+    # pin and puts the new Share on stage.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'",
+        timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-pin', share_resolved: false})",
+        seats)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === '101' && window.__webroomTestView().stageIDs[0] === '101'",
+        timeout=5000)
+    same = await page.evaluate("() => window.__webroomTestView()")
+    assert "share" in same["stripIDs"], same
+
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-two', share_resolved: true})",
+        seats)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === 'share' && window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    switched = await page.evaluate("""() => ({
+      view: window.__webroomTestView(),
+      label: document.querySelector('.tile[data-mid="share"] .share-label').textContent,
+    })""")
+    assert switched["label"] == "sharer-two的屏幕", switched
+    assert switched["view"]["pinned"] == "share", switched
+    assert switched["view"]["stageIDs"] == ["share"], switched
+    assert set(switched["view"]["stripIDs"]) == {"local", "101", "102"}, switched
+
+    # 被钉的人离开：共享者没换，但没有 Pinned Member 了，大窗回到 Share。
+    # The pinned Member leaves: the sharer did not change, but there is no pinned Member
+    # left, so the stage returns to Share.
+    assert await page.evaluate("() => window.__webroomTestClickTile('102')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '102'",
+        timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-two', share_resolved: true})",
+        [seats[0]])
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === 'share' && window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    departed = await page.evaluate("() => window.__webroomTestView()")
+    assert departed["stageIDs"] == ["share"], departed
+    assert set(departed["stripIDs"]) == {"local", "101"}, departed
+
+    # 共享结束且当时钉着人：清掉 Pin，三人及以上回到网格，不恢复共享前的 Pin。
+    # Ending the share while a Member is pinned clears the pin: three people return to the
+    # grid, and the pre-share pin is not restored.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'",
+        timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: '', share_resolved: false})",
+        seats)
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestView().gridHidden === false",
+        timeout=5000)
+    ended = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        gridIDs: v.gridIDs,
+        segHidden: document.querySelector('.view-seg').hidden,
+      };
+    }""")
+    assert ended["pinned"] is None, ended
+    assert ended["gridHidden"] is False and ended["stageViewHidden"] is True, ended
+    assert set(ended["gridIDs"]) == {"local", "101", "102"}, ended
+    assert ended["segHidden"] is False, ended
+    print("ok share view pin lifecycle, sharer switch and departure fallback", flush=True)
+
+
+async def test_share_solo_view_switch_and_equal_grid(page, stack):
+    """A solo sharer can toggle grid / speaker: two visible tiles still use the stage plus
+    strip (no two-person pip), the view switch stays usable, and the grid makes the Share
+    an equal 16:9 tile that clicking returns to the Share stage."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await join_as(page, stack, USER_ID + "-sh-solo", room_id=ROOM_ID + "-share-solo")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.videoHidden === false; }",
+        timeout=10000)
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+        timeout=5000)
+    started = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        stageIDs: v.stageIDs,
+        stripIDs: v.stripIDs,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+        stripHidden: document.getElementById('strip').hidden,
+        segHidden: document.querySelector('.view-seg').hidden,
+        gridText: document.getElementById('btn-view-grid').textContent.trim(),
+        focusText: document.getElementById('btn-view-focus').textContent.trim(),
+        focusPressed: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+        gridPressed: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+      };
+    }""")
+    assert started["pinned"] == "share", started
+    assert started["stageIDs"] == ["share"], started
+    assert started["stripIDs"] == ["local"], started
+    assert started["gridHidden"] is True and started["stageViewHidden"] is False, started
+    assert started["pipCount"] == 0, started
+    assert started["stripHidden"] is False, started
+    assert started["segHidden"] is False, "solo + share keeps the view switch usable: %r" % (started,)
+    assert started["gridText"] == "网格" and started["focusText"] == "演讲", started
+    assert started["focusPressed"] == "true" and started["gridPressed"] == "false", started
+
+    await page.click("#btn-view-grid")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+    grid = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const shareTile = document.querySelector('.tile[data-mid="share"]');
+      const localTile = document.querySelector('.tile[data-mid="local"]');
+      const sr = shareTile.getBoundingClientRect();
+      const lr = localTile.getBoundingClientRect();
+      return {
+        pinned: v.pinned,
+        gridIDs: v.gridIDs,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        segHidden: document.querySelector('.view-seg').hidden,
+        gridPressed: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+        focusPressed: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+        shareWidth: sr.width,
+        shareHeight: sr.height,
+        localWidth: lr.width,
+        localHeight: lr.height,
+        shareRatio: sr.height > 0 ? sr.width / sr.height : 0,
+        shareObjectFit: getComputedStyle(shareTile.querySelector('video')).objectFit,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert grid["pinned"] is None, grid
+    assert set(grid["gridIDs"]) == {"local", "share"}, grid
+    assert grid["gridHidden"] is False and grid["stageViewHidden"] is True, grid
+    assert grid["segHidden"] is False, grid
+    assert grid["gridPressed"] == "true" and grid["focusPressed"] == "false", grid
+    assert grid["pipCount"] == 0, grid
+    assert abs(grid["shareWidth"] - grid["localWidth"]) <= 1.0, grid
+    assert abs(grid["shareHeight"] - grid["localHeight"]) <= 1.0, grid
+    assert abs(grid["shareRatio"] - (16 / 9)) < 0.05, grid
+    assert grid["shareObjectFit"] == "contain", grid
+
+    # 网格里点 Share 格回到 Share 大窗（solo + 两格也不能走两人交换分支）。
+    # Clicking the Share grid tile returns to the Share stage; two visible tiles must not
+    # take the two-person swap branch.
+    assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+        timeout=5000)
+    back = await page.evaluate("() => window.__webroomTestView()")
+    assert back["pinned"] == "share" and back["stripIDs"] == ["local"], back
+
+    # 网格里点本地点自己上大窗，Share 进底条；「演讲」回到 Share。
+    # In the grid, clicking the local tile stages it and sends Share to the strip; 演讲
+    # returns to Share.
+    await page.click("#btn-view-grid")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+    assert await page.evaluate("() => window.__webroomTestClickTile('local')") is True
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'local'; }",
+        timeout=5000)
+    local_stage = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        stageIDs: v.stageIDs,
+        stripIDs: v.stripIDs,
+        segHidden: document.querySelector('.view-seg').hidden,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert local_stage["pinned"] == "local", local_stage
+    assert local_stage["stageIDs"] == ["local"], local_stage
+    assert local_stage["stripIDs"] == ["share"], local_stage
+    assert local_stage["segHidden"] is False and local_stage["pipCount"] == 0, local_stage
+
+    await page.click("#btn-view-focus")
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+        timeout=5000)
+    focus_back = await page.evaluate("() => window.__webroomTestView()")
+    assert focus_back["pinned"] == "share" and focus_back["stripIDs"] == ["local"], focus_back
+
+    # 停止共享：回到单人格子，切换按钮重新藏起来。
+    # Stopping the share returns to the solo tile and hides the view switch again.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    ended = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        order: v.order,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        segHidden: document.querySelector('.view-seg').hidden,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert ended["pinned"] is None and ended["order"] == ["local"], ended
+    assert ended["gridHidden"] is False and ended["stageViewHidden"] is True, ended
+    assert ended["segHidden"] is True, ended
+    assert ended["pipCount"] == 0, ended
+    print("ok solo share view switch and equal grid tile", flush=True)
+
+
+async def test_share_ice_disconnect_and_button_stop(page, stack):
+    """Share PC ICE failure stops only the share and toasts 「共享中断」; the dock button
+    stops cleanly too, leaving the meeting and negotiation count untouched."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, USER_ID + "-sh-ice", room_id=ROOM_ID + "-share-ice")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasPc; }",
+        timeout=10000)
+    assert await page.evaluate("() => window.__fakePcs.length") == 2
+    await page.evaluate("""() => {
+      const pc = window.__fakePcs[1].pc;
+      Object.defineProperty(pc, 'iceConnectionState', { configurable: true, get: () => 'failed' });
+      if (typeof pc.oniceconnectionstatechange === 'function') pc.oniceconnectionstatechange();
+    }""")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=5000)
+    interrupted = await page.evaluate("""() => ({
+      toast: document.getElementById('meeting-toast-text').textContent,
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      btnLive: document.getElementById('btn-share').classList.contains('live'),
+      count: window.__webroomNegotiationCount,
+      view: window.__webroomTestView(),
+      share: window.__webroomTestShare(),
+    })""")
+    assert interrupted["toast"] == "共享中断", interrupted
+    assert interrupted["meetingVisible"] is True, interrupted
+    assert interrupted["btnText"] == "共享屏幕" and interrupted["btnLive"] is False, interrupted
+    assert interrupted["count"] == 1, interrupted
+    assert interrupted["view"]["gridHidden"] is False and interrupted["view"]["stageViewHidden"] is True, interrupted
+    assert interrupted["share"]["owner"] == "" and interrupted["share"]["hasPc"] is False, interrupted
+
+    # 再次开始后用底栏按钮停止，仍留在会议里。
+    # Start again and stop with the dock button, still in the meeting.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => window.__webroomTestShare() && window.__webroomTestShare().localActive && window.__webroomTestShare().hasTile",
+        timeout=10000)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    stopped = await page.evaluate("""() => ({
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      count: window.__webroomNegotiationCount,
+      view: window.__webroomTestShare(),
+    })""")
+    assert stopped["btnText"] == "共享屏幕" and stopped["meetingVisible"] is True, stopped
+    assert stopped["count"] == 1, stopped
+    assert stopped["view"]["localActive"] is False and stopped["view"]["hasPc"] is False, stopped
+    print("ok share ICE failure toasts 共享中断 and button stop restores", flush=True)
+
+
+async def test_share_connect_timeout_ends_only_this_share(page, stack):
+    """A share PC whose ICE never connects after share_answer times out: only this share
+    ends, the meeting stays, the meeting negotiation count stays 1, and a new share can
+    start afterwards."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await page.add_init_script("""
+      (() => {
+        const Native = window.RTCPeerConnection;
+        let created = 0;
+        function Wrapped(config) {
+          const pc = new Native(config);
+          created += 1;
+          /* 第二连接开始卡在非 connected 状态，模拟 answer 已回但 ICE/DTLS 一直没连上。 */
+          /* Starting with the second connection, pin state to a non-connected value to
+             simulate share_answer delivered while ICE/DTLS never connects. */
+          if (created >= 2) {
+            Object.defineProperty(pc, 'iceConnectionState', {
+              configurable: true,
+              get: () => 'checking',
+            });
+            Object.defineProperty(pc, 'connectionState', {
+              configurable: true,
+              get: () => 'connecting',
+            });
+          }
+          return pc;
+        }
+        Wrapped.prototype = Native.prototype;
+        window.RTCPeerConnection = Wrapped;
+      })();
+    """)
+    user = USER_ID + "-sh-timeout"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-timeout")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """u => {
+          const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasPc && s.hasTile &&
+            s.serverUserID === u && s.pendingTxn === '';
+        }""", arg=user, timeout=10000)
+
+    # answer 已回且应用完，但共享连接没到 connected：10 秒后只结束这一路共享。
+    # The answer arrived and applied, but the share connection never reached connected:
+    # after 10 seconds only this share ends.
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          const t = document.getElementById('meeting-toast-text');
+          return s && !s.localActive && s.owner === '' && !s.hasPc && !s.hasTile &&
+            !document.querySelector('.tile[data-mid="share"]') &&
+            t && t.textContent === '共享连接超时';
+        }""", timeout=15000)
+    timed_out = await page.evaluate("""() => ({
+      toast: document.getElementById('meeting-toast-text').textContent,
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      joinHidden: document.getElementById('join-screen').hidden,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      btnLive: document.getElementById('btn-share').classList.contains('live'),
+      count: window.__webroomNegotiationCount,
+      share: window.__webroomTestShare(),
+      captureState: window.__fakeDisplay.videoTrack
+        ? window.__fakeDisplay.videoTrack.readyState : null,
+      media: window.__webroomTestMediaState(),
+    })""")
+    assert timed_out["toast"] == "共享连接超时", timed_out
+    assert timed_out["meetingVisible"] is True and timed_out["joinHidden"] is True, timed_out
+    assert timed_out["btnText"] == "共享屏幕" and timed_out["btnLive"] is False, timed_out
+    assert timed_out["count"] == 1, timed_out
+    assert timed_out["share"]["localActive"] is False and timed_out["share"]["hasPc"] is False, timed_out
+    assert timed_out["captureState"] == "ended", timed_out
+    assert timed_out["media"]["videoTrack"] == "live",         "the meeting camera must keep running after the share times out: %r" % (timed_out,)
+
+    # 仍在会议里，可以再次发起共享；随后用底栏按钮结束。
+    # Still in the meeting: a new share can start, then stop from the dock.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasPc && s.hasTile;
+        }""", timeout=10000)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          return s && !s.localActive && s.owner === '' && !s.hasPc &&
+            !document.querySelector('.tile[data-mid="share"]');
+        }""", timeout=5000)
+    final = await page.evaluate("""() => ({
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      count: window.__webroomNegotiationCount,
+    })""")
+    assert final == {"meetingVisible": True, "count": 1}, final
+    print("ok share connect timeout ends only the share and allows sharing again", flush=True)
+
+
+async def test_share_survives_own_mic_camera_toggle(page, stack, context, browser):
+    """共享者自己关/开麦克风和摄像头时 Share 保持：共享 PC、捕获流、大窗与观看端
+    的共享远端视频和声音都不中断，主连接不重新协商。
+
+    While the sharer toggles their own microphone and camera, the Share keeps
+    running: the share PC, capture stream, big window, and the viewer's remote
+    share video and audio all stay intact, and the meeting never renegotiates.
+    """
+    room = ROOM_ID + "-share-toggle"
+    sharer = USER_ID + "-sh-toggle-a"
+    viewer = USER_ID + "-sh-toggle-b"
+    await install_fake_display(page, mode="ok", with_audio=True, animate=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, sharer, room_id=room)
+    await await_view_rendered(page)
+
+    viewer_ctx = await browser.new_context()
+    try:
+        viewer_page = await viewer_ctx.new_page()
+        await install_fake_display(viewer_page, mode="ok", with_audio=True)
+        await join_as(viewer_page, stack, viewer, room_id=room)
+        await await_view_rendered(viewer_page)
+        await page.wait_for_timeout(150)
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasPc && s.hasTile &&
+                s.serverUserID === u && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile;
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.resolved === true; }",
+            timeout=15000)
+
+        # 观看端注入确定性的共享远端视频与声音，并记住节点与流，之后断言原样保持。
+        # Inject deterministic remote share video and audio on the viewer and
+        # remember nodes and streams so later assertions can check they stay intact.
+        await viewer_page.evaluate("""() => {
+          const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
+          const videoMid = (mids.find(m => m.type === 'video') || {}).mid;
+          const audioMid = (mids.find(m => m.type === 'audio') || {}).mid;
+          const canvas = document.createElement('canvas');
+          canvas.width = 160; canvas.height = 90;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#246';
+          ctx.fillRect(0, 0, 160, 90);
+          const vstream = canvas.captureStream(5);
+          const ac = new (window.AudioContext || window.webkitAudioContext)();
+          const dest = ac.createMediaStreamDestination();
+          const osc = ac.createOscillator();
+          osc.connect(dest);
+          osc.start();
+          window.__reviewShareMedia = { video: vstream, audio: dest.stream };
+          window.__webroomTestRemoteStream(videoMid, vstream);
+          window.__webroomTestRemoteStream(audioMid, dest.stream);
+        }""")
+        await viewer_page.wait_for_function(
+            """() => {
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const audio = document.querySelector('audio[data-share-audio]');
+              return tile && !tile.querySelector('video').hidden &&
+                audio && audio.srcObject;
+            }""", timeout=5000)
+        await page.evaluate("""() => {
+          window.__reviewShareSnapshot = {
+            pc: window.__fakePcs[1].pc,
+            stream: window.__fakeDisplay.lastStream,
+            videoTrack: window.__fakeDisplay.videoTrack,
+            audioTrack: window.__fakeDisplay.audioTrack,
+            tile: document.querySelector('.tile[data-mid="share"]'),
+            videoNode: document.querySelector('.tile[data-mid="share"] video'),
+          };
+        }""")
+        await viewer_page.evaluate("""() => {
+          const tile = document.querySelector('.tile[data-mid="share"]');
+          const video = tile.querySelector('video');
+          const audio = document.querySelector('audio[data-share-audio]');
+          window.__reviewViewerSnapshot = {
+            tile: tile,
+            videoNode: video,
+            audioNode: audio,
+            videoStream: video.srcObject,
+            audioStream: audio.srcObject,
+            videoTrack: video.srcObject.getVideoTracks()[0],
+            audioTrack: audio.srcObject.getAudioTracks()[0],
+          };
+        }""")
+
+        async def assert_share_intact(label):
+            for pg, role in ((page, "sharer"), (viewer_page, "viewer")):
+                if role == "sharer":
+                    state = await pg.evaluate("""() => {
+                      const s = window.__webroomTestShare();
+                      const v = window.__webroomTestView();
+                      const snap = window.__reviewShareSnapshot;
+                      const tile = document.querySelector('.tile[data-mid="share"]');
+                      return {
+                        localActive: s.localActive, hasPc: s.hasPc, hasTile: s.hasTile,
+                        owner: s.owner, tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                        stageIDs: v.stageIDs, pinned: v.pinned,
+                        count: window.__webroomNegotiationCount,
+                        samePc: snap.pc === window.__fakePcs[1].pc,
+                        pcClosed: snap.pc.signalingState === 'closed',
+                        sameStream: snap.stream === window.__fakeDisplay.lastStream,
+                        sameVideoTrack: snap.videoTrack === window.__fakeDisplay.videoTrack,
+                        captureState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                        captureAudioState: snap.audioTrack ? snap.audioTrack.readyState : null,
+                        sameTile: snap.tile === tile,
+                        sameVideoNode: snap.videoNode === (tile && tile.querySelector('video')),
+                        videoHasStream: !!(tile && tile.querySelector('video').srcObject),
+                      };
+                    }""")
+                    assert state["localActive"] is True and state["hasPc"] is True, (label, state)
+                    assert state["hasTile"] is True and state["owner"] == sharer, (label, state)
+                    assert state["tileLabel"] == "你的屏幕" and state["videoHidden"] is False, (label, state)
+                    assert state["stageIDs"] == ["share"] and state["pinned"] == "share", (label, state)
+                    assert state["count"] == 1, (label, state)
+                    assert state["samePc"] is True and state["pcClosed"] is False, (label, state)
+                    assert state["sameStream"] is True and state["sameVideoTrack"] is True, (label, state)
+                    assert state["captureState"] == "live", (label, state)
+                    assert state["captureAudioState"] in (None, "live"), (label, state)
+                    assert state["sameTile"] is True and state["sameVideoNode"] is True, (label, state)
+                    assert state["videoHasStream"] is True, (label, state)
+                else:
+                    state = await pg.evaluate("""() => {
+                      const s = window.__webroomTestShare();
+                      const v = window.__webroomTestView();
+                      const snap = window.__reviewViewerSnapshot;
+                      const tile = document.querySelector('.tile[data-mid="share"]');
+                      const video = tile && tile.querySelector('video');
+                      const audio = document.querySelector('audio[data-share-audio]');
+                      return {
+                        owner: s.owner, resolved: s.resolved, hasTile: s.hasTile,
+                        tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                        stageIDs: v.stageIDs, pinned: v.pinned,
+                        count: window.__webroomNegotiationCount,
+                        sameTile: snap.tile === tile,
+                        sameVideoNode: snap.videoNode === video,
+                        sameAudioNode: snap.audioNode === audio,
+                        sameVideoStream: !!video && video.srcObject === snap.videoStream,
+                        sameAudioStream: !!audio && audio.srcObject === snap.audioStream,
+                        videoTrackState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                        audioTrackState: snap.audioTrack ? snap.audioTrack.readyState : null,
+                        audioHidden: audio ? audio.hidden : null,
+                        audioMuted: audio ? audio.muted : null,
+                      };
+                    }""")
+                    assert state["owner"] == sharer and state["resolved"] is True, (label, state)
+                    assert state["hasTile"] is True and state["tileLabel"] == sharer + "的屏幕", (label, state)
+                    assert state["videoHidden"] is False, (label, state)
+                    assert state["stageIDs"] == ["share"] and state["pinned"] == "share", (label, state)
+                    assert state["count"] == 1, (label, state)
+                    assert state["sameTile"] is True and state["sameVideoNode"] is True, (label, state)
+                    assert state["sameAudioNode"] is True, (label, state)
+                    assert state["sameVideoStream"] is True and state["sameAudioStream"] is True, (label, state)
+                    assert state["videoTrackState"] == "live" and state["audioTrackState"] == "live", (label, state)
+                    assert state["audioHidden"] is True and state["audioMuted"] is False, (label, state)
+
+        await assert_share_intact("before toggles")
+
+        # 共享中自己关麦克风、关摄像头：会议轨变化，但共享捕获与共享连接原样保留。
+        # Turn own mic and camera off while sharing: meeting tracks change, while
+        # the share capture and share connection stay exactly as they were.
+        await page.click("#btn-mic")
+        await page.wait_for_function(
+            "() => window.__webroomTestMediaState().micOn === false", timeout=5000)
+        await page.click("#btn-cam")
+        await page.wait_for_function(
+            "() => { const m = window.__webroomTestMediaState(); return m.camOn === false && m.videoTrack !== 'live'; }",
+            timeout=15000)
+        off = await page.evaluate("""() => ({
+          media: window.__webroomTestMediaState(),
+          share: window.__webroomTestShare(),
+          videoHidden: document.querySelector('.tile[data-mid="local"] video').hidden,
+        })""")
+        assert off["media"]["micOn"] is False and off["media"]["camOn"] is False, off
+        assert off["media"]["audioTrack"] == "live", off
+        assert off["videoHidden"] is True, off
+        assert off["share"]["localActive"] is True and off["share"]["hasPc"] is True, off
+        await assert_share_intact("both off")
+
+        # 再打开麦克风和摄像头：Share 仍保持同一连接、同一捕获流与同一画面。
+        # Turn the mic and camera back on: Share still keeps the same connection,
+        # capture stream, and picture.
+        await page.click("#btn-mic")
+        await page.wait_for_function(
+            "() => window.__webroomTestMediaState().micOn === true", timeout=5000)
+        await page.click("#btn-cam")
+        await page.wait_for_function(
+            """() => {
+              const m = window.__webroomTestMediaState();
+              return m.camOn === true && document.querySelector('.tile[data-mid="local"] video').hidden === false;
+            }""", timeout=20000)
+        await assert_share_intact("toggled back on")
+        print("ok share survives own mic and camera toggles", flush=True)
+    finally:
+        await viewer_ctx.close()
+
+
+async def test_share_survives_camera_tier_switch(page, stack, context, browser):
+    """共享中切换摄像头分辨率档位只影响摄像头轨：共享捕获流、共享 PC、观看端
+    共享远端视频和声音以及画面都不变，主连接不重新协商。
+
+    Switching the camera resolution tier while sharing changes only the camera
+    track: the share capture stream, share PC, the viewer's remote share video
+    and audio, and the picture all stay intact, and the meeting never renegotiates.
+    """
+    room = ROOM_ID + "-share-tier"
+    sharer = USER_ID + "-sh-tier-a"
+    viewer = USER_ID + "-sh-tier-b"
+    await install_fake_display(page, mode="ok", with_audio=True, animate=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, sharer, room_id=room)
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    viewer_ctx = await browser.new_context()
+    try:
+        viewer_page = await viewer_ctx.new_page()
+        # 观看者只需要收共享，不占假摄像头设备，切档时升到 1080p 才有设备可用。
+        # The viewer only watches the share and does not occupy the fake camera
+        # device, leaving it free for the tier switch up to 1080p.
+        await join_without_media(viewer_page, stack, viewer, room_id=room)
+        await page.wait_for_timeout(150)
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasPc && s.hasTile &&
+                s.serverUserID === u && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile && s.resolved === true;
+            }""", arg=sharer, timeout=15000)
+
+        await viewer_page.evaluate("""() => {
+          const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
+          const videoMid = (mids.find(m => m.type === 'video') || {}).mid;
+          const audioMid = (mids.find(m => m.type === 'audio') || {}).mid;
+          const canvas = document.createElement('canvas');
+          canvas.width = 160; canvas.height = 90;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#264';
+          ctx.fillRect(0, 0, 160, 90);
+          const vstream = canvas.captureStream(5);
+          const ac = new (window.AudioContext || window.webkitAudioContext)();
+          const dest = ac.createMediaStreamDestination();
+          const osc = ac.createOscillator();
+          osc.connect(dest);
+          osc.start();
+          window.__webroomTestRemoteStream(videoMid, vstream);
+          window.__webroomTestRemoteStream(audioMid, dest.stream);
+        }""")
+        await viewer_page.wait_for_function(
+            """() => {
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const audio = document.querySelector('audio[data-share-audio]');
+              return tile && !tile.querySelector('video').hidden &&
+                audio && audio.srcObject;
+            }""", timeout=5000)
+
+        await page.evaluate("""() => {
+          window.__reviewShareSnapshot = {
+            pc: window.__fakePcs[1].pc,
+            stream: window.__fakeDisplay.lastStream,
+            videoTrack: window.__fakeDisplay.videoTrack,
+            audioTrack: window.__fakeDisplay.audioTrack,
+            tile: document.querySelector('.tile[data-mid="share"]'),
+            videoNode: document.querySelector('.tile[data-mid="share"] video'),
+          };
+        }""")
+        await viewer_page.evaluate("""() => {
+          const tile = document.querySelector('.tile[data-mid="share"]');
+          const video = tile.querySelector('video');
+          const audio = document.querySelector('audio[data-share-audio]');
+          window.__reviewViewerSnapshot = {
+            tile: tile,
+            videoNode: video,
+            audioNode: audio,
+            videoStream: video.srcObject,
+            audioStream: audio.srcObject,
+            videoTrack: video.srcObject.getVideoTracks()[0],
+            audioTrack: audio.srcObject.getAudioTracks()[0],
+          };
+        }""")
+        devices_before = await page.evaluate("() => window.__webroomTestDevices()")
+
+        async def assert_share_intact(label):
+            sharer_state = await page.evaluate("""() => {
+              const s = window.__webroomTestShare();
+              const v = window.__webroomTestView();
+              const m = window.__webroomTestMediaState();
+              const snap = window.__reviewShareSnapshot;
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              return {
+                localActive: s.localActive, hasPc: s.hasPc, hasTile: s.hasTile,
+                owner: s.owner, tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                stageIDs: v.stageIDs, pinned: v.pinned,
+                count: window.__webroomNegotiationCount,
+                tier: m.tier, camOn: m.camOn, mediaVideoState: m.videoTrack,
+                settings: m.track_settings,
+                samePc: snap.pc === window.__fakePcs[1].pc,
+                pcClosed: snap.pc.signalingState === 'closed',
+                sameStream: snap.stream === window.__fakeDisplay.lastStream,
+                sameVideoTrack: snap.videoTrack === window.__fakeDisplay.videoTrack,
+                sameAudioTrack: snap.audioTrack === window.__fakeDisplay.audioTrack,
+                captureState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                captureAudioState: snap.audioTrack ? snap.audioTrack.readyState : null,
+                sameTile: snap.tile === tile,
+                sameVideoNode: snap.videoNode === (tile && tile.querySelector('video')),
+                videoHasStream: !!(tile && tile.querySelector('video').srcObject),
+              };
+            }""")
+            assert sharer_state["localActive"] is True and sharer_state["hasPc"] is True, (label, sharer_state)
+            assert sharer_state["hasTile"] is True and sharer_state["owner"] == sharer, (label, sharer_state)
+            assert sharer_state["tileLabel"] == "你的屏幕" and sharer_state["videoHidden"] is False, (label, sharer_state)
+            assert sharer_state["stageIDs"] == ["share"] and sharer_state["pinned"] == "share", (label, sharer_state)
+            assert sharer_state["count"] == 1, (label, sharer_state)
+            assert sharer_state["samePc"] is True and sharer_state["pcClosed"] is False, (label, sharer_state)
+            assert sharer_state["sameStream"] is True and sharer_state["sameVideoTrack"] is True, (label, sharer_state)
+            assert sharer_state["sameAudioTrack"] is True, (label, sharer_state)
+            assert sharer_state["captureState"] == "live", (label, sharer_state)
+            assert sharer_state["captureAudioState"] in (None, "live"), (label, sharer_state)
+            assert sharer_state["sameTile"] is True and sharer_state["sameVideoNode"] is True, (label, sharer_state)
+            assert sharer_state["videoHasStream"] is True, (label, sharer_state)
+
+            viewer_state = await viewer_page.evaluate("""() => {
+              const s = window.__webroomTestShare();
+              const v = window.__webroomTestView();
+              const snap = window.__reviewViewerSnapshot;
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const video = tile && tile.querySelector('video');
+              const audio = document.querySelector('audio[data-share-audio]');
+              return {
+                owner: s.owner, resolved: s.resolved, hasTile: s.hasTile,
+                tileLabel: s.tileLabel, videoHidden: s.videoHidden,
+                stageIDs: v.stageIDs, pinned: v.pinned,
+                count: window.__webroomNegotiationCount,
+                sameTile: snap.tile === tile,
+                sameVideoNode: snap.videoNode === video,
+                sameAudioNode: snap.audioNode === audio,
+                sameVideoStream: !!video && video.srcObject === snap.videoStream,
+                sameAudioStream: !!audio && audio.srcObject === snap.audioStream,
+                videoTrackState: snap.videoTrack ? snap.videoTrack.readyState : null,
+                audioTrackState: snap.audioTrack ? snap.audioTrack.readyState : null,
+              };
+            }""")
+            assert viewer_state["owner"] == sharer and viewer_state["resolved"] is True, (label, viewer_state)
+            assert viewer_state["hasTile"] is True and viewer_state["tileLabel"] == sharer + "的屏幕", (label, viewer_state)
+            assert viewer_state["videoHidden"] is False, (label, viewer_state)
+            assert viewer_state["stageIDs"] == ["share"] and viewer_state["pinned"] == "share", (label, viewer_state)
+            assert viewer_state["count"] == 1, (label, viewer_state)
+            assert viewer_state["sameTile"] is True and viewer_state["sameVideoNode"] is True, (label, viewer_state)
+            assert viewer_state["sameAudioNode"] is True, (label, viewer_state)
+            assert viewer_state["sameVideoStream"] is True and viewer_state["sameAudioStream"] is True, (label, viewer_state)
+            assert viewer_state["videoTrackState"] == "live" and viewer_state["audioTrackState"] == "live", (label, viewer_state)
+
+        for tier, min_edge in (("1080", 1080), ("480", 480)):
+            await page.select_option("#select-tier", tier)
+            await page.wait_for_function(
+                """arg => {
+                  const tier = arg[0];
+                  const minEdge = arg[1];
+                  const sel = document.querySelector('#select-tier');
+                  if (!sel || sel.value !== tier || sel.disabled) return false;
+                  const v = document.querySelector('.tile[data-mid="local"] video');
+                  const tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+                  if (!tr || tr.readyState !== 'live') return false;
+                  const s = tr.getSettings();
+                  return s && Math.min(s.width, s.height) >= minEdge * 0.9;
+                }""", arg=[tier, min_edge], timeout=25000)
+            media = await page.evaluate("() => window.__webroomTestMediaState()")
+            assert media["tier"] == tier, (tier, media)
+            assert media["camOn"] is True and media["videoTrack"] == "live", (tier, media)
+            assert await page.evaluate("() => window.__webroomNegotiationCount") == 1, tier
+            await assert_share_intact("tier " + tier)
+        devices_after = await page.evaluate("() => window.__webroomTestDevices()")
+        assert devices_after == devices_before, (devices_before, devices_after)
+        print("ok camera tier switch changes only the camera track while share stays intact", flush=True)
+    finally:
+        await viewer_ctx.close()
+
+
+async def test_share_error_before_admission_stays_in_meeting(page, stack):
+    """A share-transaction error that arrives before local admission only toasts; it must
+    not read as a join failure or send the page back to the join screen."""
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => new Promise(() => {});")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID + "-share-prejoin", USER_ID + "-sh-prejoin", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => !!window.__webroomTestSignal", timeout=10000)
+    await page.evaluate(
+        "() => window.__webroomTestSignal({ method: 'error', code: 'INVALID_ARGUMENT', "
+        "reason: 'share_start requires a joined, negotiated connection', "
+        "transaction_id: 'share-start-1' })")
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '共享请求无效，请重试'",
+        timeout=5000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      toast: document.getElementById('meeting-toast-text').textContent,
+    })""")
+    assert state["meeting"] is True and state["join"] is False, state
+    assert state["toast"] == "共享请求无效，请重试", state
+    assert "入会失败" not in state["toast"], state
+    assert "请求不合法" not in state["status"], state
+    print("ok a share error before admission stays in the meeting", flush=True)
+
+
+async def test_share_start_unnegotiated_is_refused_without_leaving(page, stack):
+    """A raw share_start sent while the meeting connection has not negotiated is refused
+    by the server as INVALID_ARGUMENT; the client toasts meeting wording and stays put."""
+    await page.add_init_script("""(() => {
+      const original = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'offer') {
+            window.__droppedOffer = true;
+            return;
+          }
+        } catch (err) { /* 不是 JSON 就原样发 */ }
+        return original.call(this, data);
+      };
+    })();""")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID + "-share-unneg", USER_ID + "-sh-unneg", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function(
+        "() => window.__droppedOffer === true && window.__webroomTestMediaState() && "
+        "window.__webroomTestMediaState().videoTrack === 'live'",
+        timeout=30000)
+    sent = await page.evaluate(
+        "() => window.__webroomTestSend({ method: 'share_start', "
+        "transaction_id: 'share-start-777', sdp: 'v=0\\r\\n' })")
+    assert sent is True, sent
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '共享请求无效，请重试'",
+        timeout=5000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      toast: document.getElementById('meeting-toast-text').textContent,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      count: window.__webroomNegotiationCount,
+      media: window.__webroomTestMediaState(),
+      share: window.__webroomTestShare(),
+    })""")
+    assert state["meeting"] is True and state["join"] is False, state
+    assert state["toast"] == "共享请求无效，请重试", state
+    assert "入会失败" not in state["toast"], state
+    assert state["btnText"] == "共享屏幕", state
+    assert state["count"] == 1, state
+    assert state["share"]["localActive"] is False and state["share"]["hasPc"] is False, state
+    assert state["media"]["micOn"] is True and state["media"]["camOn"] is True, state
+    assert state["media"]["audioTrack"] == "live" and state["media"]["videoTrack"] == "live", state
+    print("ok unnegotiated share_start is refused without leaving the meeting", flush=True)
+
+
+async def test_share_bad_offer_ends_only_this_attempt(page, stack):
+    """A refused share offer (bad SDP -> BAD_LAYOUT) tears down only this attempt: the
+    meeting, camera/mic and main negotiation stay, and a later start works."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, USER_ID + "-sh-bad", room_id=ROOM_ID + "-share-bad")
+    await await_first_layout(page)
+    await page.wait_for_timeout(150)
+
+    await page.evaluate("""() => {
+      const original = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'share_start') {
+            frame.sdp = 'v=0\\r\\n';
+            data = JSON.stringify(frame);
+          }
+        } catch (err) { /* 不是 JSON 就原样发 */ }
+        return original.call(this, data);
+      };
+      window.__webroomRestoreShareSend = () => { WebSocket.prototype.send = original; };
+    }""")
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '共享连接参数不正确' && "
+        "!window.__webroomTestShare().localActive && !document.querySelector('.tile[data-mid=\"share\"]')",
+        timeout=10000)
+    failed = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      toast: document.getElementById('meeting-toast-text').textContent,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      count: window.__webroomNegotiationCount,
+      pcs: window.__fakePcs.length,
+      media: window.__webroomTestMediaState(),
+      share: window.__webroomTestShare(),
+    })""")
+    assert failed["meeting"] is True and failed["join"] is False, failed
+    assert failed["toast"] == "共享连接参数不正确", failed
+    assert "入会失败" not in failed["toast"], failed
+    assert failed["btnText"] == "共享屏幕", failed
+    assert failed["count"] == 1 and failed["pcs"] == 2, failed
+    assert failed["share"]["localActive"] is False and failed["share"]["hasPc"] is False, failed
+    assert failed["media"]["micOn"] is True and failed["media"]["camOn"] is True, failed
+    assert failed["media"]["audioTrack"] == "live" and failed["media"]["videoTrack"] == "live", failed
+
+    # 复原发帧后再次开始可以正常协商成功，证明确实只结束了上一次尝试。
+    # After restoring sends a retry negotiates successfully, proving only the
+    # previous attempt ended.
+    await page.evaluate("() => window.__webroomRestoreShareSend()")
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); "
+        "return s && s.localActive && s.hasPc && s.hasTile && s.pendingTxn === ''; }",
+        timeout=10000)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    retried = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      count: window.__webroomNegotiationCount,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+    })""")
+    assert retried["meeting"] is True and retried["count"] == 1 and retried["btnText"] == "共享屏幕", retried
+    print("ok a bad share offer ends only this attempt and the meeting continues", flush=True)
+
+async def test_share_panel_self_in_people_pane(page, stack):
+    """A self share renders the 「屏幕共享」 block above the roster inside the participants
+    pane: it names the sharer, follows share_resolved, hides with the chat pane, and its
+    one stop button ends the share."""
+    user = USER_ID + "-sh-panel"
+    room = ROOM_ID + "-share-panel"
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await join_as(page, stack, user, room_id=room)
+    await await_first_layout(page)
+
+    before = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      const pane = document.getElementById('pane-people');
+      const list = document.getElementById('people-list');
+      return {
+        panelHidden: panel ? panel.hidden : null,
+        panelVisible: !!(panel && (panel.offsetWidth || panel.offsetHeight ||
+          panel.getClientRects().length)),
+        paneHidden: pane.hidden,
+        listThere: !!list,
+        sidebar: window.__webroomTestSidebar(),
+      };
+    }""")
+    assert before["panelHidden"] is True, before
+    assert before["panelVisible"] is False, before
+    assert before["paneHidden"] is False and before["listThere"] is True, before
+    assert before["sidebar"]["sharePanel"]["hidden"] is True, before
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """u => { const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasTile && s.serverUserID === u; }""",
+        arg=user, timeout=10000)
+    # 等共享开始真正发到服务端后再停掉推送，避免 send 竞态把刚开始的共享关掉。
+    # Stop server pushes only after the start reached the server, so a send race cannot
+    # tear down the share that just began.
+    await page.evaluate("() => window.__webroomTestDisconnect()")
+    seats = await page.evaluate("""() => [...document.querySelectorAll('.tile[data-seat-id]')].map(el => ({
+      seat_id: el.dataset.seatId,
+      user_id: (el.querySelector('.tile-name') || {}).textContent || '',
+      resolved: true,
+    }))""")
+    await page.evaluate(
+        """arg => window.__webroomTestSeatUpdate({
+          seats: arg.seats, share_user_id: arg.user, share_resolved: false,
+        })""",
+        {"seats": seats, "user": user})
+
+    connecting = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      const pane = document.getElementById('pane-people');
+      const list = document.getElementById('people-list');
+      const stop = document.getElementById('share-panel-stop');
+      const shareTile = document.querySelector('.tile[data-mid="share"]');
+      const rect = panel.getBoundingClientRect();
+      const listRect = list.getBoundingClientRect();
+      return {
+        hidden: panel.hidden,
+        insidePane: pane.contains(panel),
+        beforeList: !!(panel.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING),
+        aboveList: rect.top < listRect.top,
+        title: panel.querySelector('h3') ? panel.querySelector('h3').textContent : '',
+        ariaLabelledby: panel.getAttribute('aria-labelledby'),
+        text: panel.textContent,
+        who: document.getElementById('share-panel-who').textContent,
+        state: document.getElementById('share-panel-status').textContent,
+        stopHidden: stop.hidden,
+        stopText: stop.textContent.trim(),
+        stopDisabled: stop.disabled,
+        stopTabIndex: stop.tabIndex,
+        recordHidden: document.getElementById('share-panel-record').hidden,
+        recordText: document.getElementById('share-panel-record').textContent.trim(),
+        recordDisabled: document.getElementById('share-panel-record').disabled,
+        panelButtons: panel.querySelectorAll('button').length,
+        dockText: document.getElementById('btn-share').textContent.trim(),
+        visibleStops: Array.from(document.querySelectorAll('button')).filter(b => {
+          const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
+          if (label.indexOf('停止共享') === -1) return false;
+          const r = b.getBoundingClientRect();
+          const cs = getComputedStyle(b);
+          return !b.hidden && r.width > 0 && r.height > 0 &&
+            cs.visibility !== 'hidden' && cs.display !== 'none';
+        }).map(b => b.id),
+        notInTileArea: !document.querySelector('#grid #share-panel') &&
+          !document.querySelector('#stage-view #share-panel'),
+        tileControls: shareTile ? shareTile.querySelectorAll('button, input, select').length : -1,
+        tileLabel: shareTile && shareTile.querySelector('.share-label')
+          ? shareTile.querySelector('.share-label').textContent : '',
+        sidebar: window.__webroomTestSidebar(),
+      };
+    }""")
+    assert connecting["hidden"] is False, connecting
+    assert connecting["insidePane"] is True, connecting
+    assert connecting["beforeList"] is True and connecting["aboveList"] is True, connecting
+    assert connecting["title"] == "屏幕共享", connecting
+    assert connecting["ariaLabelledby"], connecting
+    assert connecting["who"] == "你的屏幕", connecting
+    assert connecting["state"] == "正在接入共享…", connecting
+    assert connecting["stopHidden"] is False, connecting
+    assert connecting["stopText"] == "停止共享", connecting
+    assert connecting["stopDisabled"] is False and connecting["stopTabIndex"] == 0, connecting
+    assert connecting["recordHidden"] is False, \
+        "the Host should see the record-share control in the share block: %r" % (connecting,)
+    assert connecting["recordText"] == "录制共享", connecting
+    assert connecting["recordDisabled"] is False, connecting
+    assert connecting["panelButtons"] == 2, connecting
+    assert connecting["dockText"] == "停止共享", connecting
+    assert sorted(connecting["visibleStops"]) == ["btn-share", "share-panel-stop"], \
+        "the sharer has exactly the dock and block stop entries: %r" % (connecting,)
+    assert connecting["notInTileArea"] is True, connecting
+    assert connecting["tileControls"] == 0, \
+        "the stage share tile keeps only its corner label: %r" % (connecting,)
+    assert connecting["tileLabel"] == "你的屏幕", connecting
+    assert connecting["sidebar"]["sharePanel"]["self"] is True, connecting
+    assert connecting["sidebar"]["sharePanel"]["who"] == "你的屏幕", connecting
+
+    await page.evaluate(
+        """arg => window.__webroomTestSeatUpdate({
+          seats: arg.seats, share_user_id: arg.user, share_resolved: true,
+        })""",
+        {"seats": seats, "user": user})
+    ready = await page.evaluate("""() => ({
+      who: document.getElementById('share-panel-who').textContent,
+      state: document.getElementById('share-panel-status').textContent,
+      stopHidden: document.getElementById('share-panel-stop').hidden,
+      sidebar: window.__webroomTestSidebar().sharePanel,
+    })""")
+    assert ready["who"] == "你的屏幕", ready
+    assert ready["state"] == "正在共享", ready
+    assert ready["stopHidden"] is False, ready
+    assert ready["sidebar"]["resolved"] is True, ready
+
+    await page.click("#tab-chat")
+    chat = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      return {
+        tab: window.__webroomTestSidebar().tab,
+        panePeopleHidden: document.getElementById('pane-people').hidden,
+        paneChatHidden: document.getElementById('pane-chat').hidden,
+        panelHiddenAttr: panel.hidden,
+        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
+          panel.getClientRects().length),
+      };
+    }""")
+    assert chat["tab"] == "chat", chat
+    assert chat["panePeopleHidden"] is True and chat["paneChatHidden"] is False, chat
+    assert chat["panelHiddenAttr"] is False, \
+        "the block is hidden with its pane, not removed: %r" % (chat,)
+    assert chat["panelVisible"] is False, chat
+    assert await page.is_visible("#share-panel") is False, \
+        "the share block must disappear with the chat pane"
+
+    await page.click("#tab-people")
+    restored = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      return {
+        panePeopleHidden: document.getElementById('pane-people').hidden,
+        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
+          panel.getClientRects().length),
+        state: document.getElementById('share-panel-status').textContent,
+      };
+    }""")
+    assert restored["panePeopleHidden"] is False and restored["panelVisible"] is True, restored
+    assert restored["state"] == "正在共享", restored
+
+    # 停止按钮可聚焦、键盘可操作：聚焦后按 Enter 结束共享。
+    # The stop button is focusable and keyboard-operable: focus it and press Enter.
+    await page.focus("#share-panel-stop")
+    focused = await page.evaluate("() => document.activeElement && document.activeElement.id")
+    assert focused == "share-panel-stop", focused
+    await page.keyboard.press("Enter")
+    await page.wait_for_function(
+        """() => !document.querySelector(".tile[data-mid='share']") &&
+          window.__webroomTestShare().owner === ''""",
+        timeout=5000)
+    after = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      return {
+        panelHidden: panel.hidden,
+        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
+          panel.getClientRects().length),
+        stopHidden: document.getElementById('share-panel-stop').hidden,
+        btnText: document.getElementById('btn-share').textContent.trim(),
+        btnLive: document.getElementById('btn-share').classList.contains('live'),
+        who: document.getElementById('share-panel-who').textContent,
+        state: document.getElementById('share-panel-status').textContent,
+        sidebar: window.__webroomTestSidebar().sharePanel,
+      };
+    }""")
+    assert after["panelHidden"] is True and after["panelVisible"] is False, after
+    assert after["stopHidden"] is True, after
+    assert after["btnText"] == "共享屏幕" and after["btnLive"] is False, after
+    assert after["who"] == "" and after["state"] == "", after
+    assert after["sidebar"]["hidden"] is True, after
+    print("ok share block in the participants pane, states, chat hide and stop", flush=True)
+
+
+async def test_share_panel_narrow_drawer_has_no_third_stop_entry(page, stack):
+    """At 800px with the drawer closed the share block is hidden with the sidebar; the dock
+    button is the one stop entry and still ends the share. Opening the drawer shows the
+    block inside the pane without overflowing."""
+    user = USER_ID + "-sh-narrow"
+    room = ROOM_ID + "-share-narrow"
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await join_as(page, stack, user, room_id=room)
+    await await_first_layout(page)
+    await page.set_viewport_size({"width": 800, "height": 720})
+    await page.wait_for_timeout(250)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """u => { const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasTile && s.serverUserID === u; }""",
+        arg=user, timeout=10000)
+    await page.evaluate("() => window.__webroomTestDisconnect()")
+    await page.evaluate(
+        """u => window.__webroomTestSeatUpdate({
+          seats: [], share_user_id: u, share_resolved: true,
+        })""", user)
+    await page.wait_for_function(
+        """() => document.getElementById('share-panel-status').textContent === '正在共享'""",
+        timeout=5000)
+    await page.wait_for_timeout(300)
+
+    closed = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      const sidebar = document.getElementById('sidebar');
+      const stop = document.getElementById('share-panel-stop');
+      const visibleStops = Array.from(document.querySelectorAll('button')).filter(b => {
+        const label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
+        if (label.indexOf('停止共享') === -1) return false;
+        const r = b.getBoundingClientRect();
+        const cs = getComputedStyle(b);
+        return !b.hidden && r.width > 0 && r.height > 0 &&
+          cs.visibility !== 'hidden' && cs.display !== 'none';
+      }).map(b => b.id);
+      const headerLabels = Array.from(document.querySelectorAll('.meeting-top button')).map(
+        b => (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || ''));
+      return {
+        narrow: window.__webroomTestSidebar().narrow,
+        drawerOpen: window.__webroomTestSidebar().drawerOpen,
+        sidebarVisibility: getComputedStyle(sidebar).visibility,
+        panelHiddenAttr: panel.hidden,
+        stopHiddenAttr: stop.hidden,
+        visibleStops: visibleStops,
+        headerLabels: headerLabels,
+        btnShareText: document.getElementById('btn-share').textContent.trim(),
+        btnShareLive: document.getElementById('btn-share').classList.contains('live'),
+        shareTileControls: document.querySelector('.tile[data-mid="share"]')
+          .querySelectorAll('button, input, select').length,
+      };
+    }""")
+    assert closed["narrow"] is True and closed["drawerOpen"] is False, closed
+    assert closed["sidebarVisibility"] == "hidden", closed
+    assert closed["panelHiddenAttr"] is False, \
+        "the block exists but travels with the closed drawer: %r" % (closed,)
+    assert closed["stopHiddenAttr"] is False, closed
+    assert closed["visibleStops"] == ["btn-share"], \
+        "with the drawer closed the dock button is the only stop entry: %r" % (closed,)
+    assert not any("停止共享" in label for label in closed["headerLabels"]), closed
+    assert closed["btnShareText"] == "停止共享" and closed["btnShareLive"] is True, closed
+    assert closed["shareTileControls"] == 0, closed
+
+    await page.click("#btn-people")
+    await page.wait_for_timeout(300)
+    opened = await page.evaluate("""() => {
+      const panel = document.getElementById('share-panel');
+      const stop = document.getElementById('share-panel-stop');
+      const pane = document.getElementById('pane-people');
+      const rect = panel.getBoundingClientRect();
+      const stopRect = stop.getBoundingClientRect();
+      const listRect = document.getElementById('people-list').getBoundingClientRect();
+      return {
+        drawerOpen: window.__webroomTestSidebar().drawerOpen,
+        panelVisible: !!(panel.offsetWidth || panel.offsetHeight ||
+          panel.getClientRects().length) && getComputedStyle(panel).visibility !== 'hidden',
+        stopVisible: !stop.hidden && stopRect.width > 0 && stopRect.height > 0 &&
+          getComputedStyle(stop).visibility !== 'hidden',
+        insideViewport: rect.left >= 0 && rect.right <= window.innerWidth + 0.5,
+        panelFits: panel.scrollWidth <= panel.clientWidth + 1,
+        paneFits: pane.scrollWidth <= pane.clientWidth + 1,
+        aboveList: rect.top < listRect.top,
+        who: document.getElementById('share-panel-who').textContent,
+        state: document.getElementById('share-panel-status').textContent,
+      };
+    }""")
+    assert opened["drawerOpen"] is True, opened
+    assert opened["panelVisible"] is True and opened["stopVisible"] is True, opened
+    assert opened["insideViewport"] is True, opened
+    assert opened["panelFits"] is True and opened["paneFits"] is True, opened
+    assert opened["aboveList"] is True, opened
+    assert opened["who"] == "你的屏幕" and opened["state"] == "正在共享", opened
+
+    await page.click("#btn-sidebar-close")
+    await page.wait_for_timeout(300)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """() => !document.querySelector(".tile[data-mid='share']") &&
+          window.__webroomTestShare().owner === ''""",
+        timeout=5000)
+    stopped = await page.evaluate("""() => ({
+      panelHidden: document.getElementById('share-panel').hidden,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      toast: document.getElementById('meeting-toast-text').textContent,
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+    })""")
+    assert stopped["panelHidden"] is True, stopped
+    assert stopped["btnText"] == "共享屏幕", stopped
+    assert stopped["toast"] == "", stopped
+    assert stopped["meetingVisible"] is True, stopped
+    print("ok narrow closed drawer keeps the dock as the only stop entry", flush=True)
+
+
+async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
+    """Viewer-side cleanup when a share disappears in seat_update: share tile, hidden
+    audio, badges and Pinned go away; a later share by someone else does not inherit
+    the old sharer's video or audio streams."""
+    await join_as(page, stack, USER_ID + "-sh-clean", room_id=ROOM_ID + "-share-clean")
+    await await_first_layout(page)
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+    mids = await page.evaluate("""() => {
+      const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
+      return {
+        video: (mids.find(m => m.type === 'video') || {}).mid,
+        audio: (mids.find(m => m.type === 'audio') || {}).mid,
+      };
+    }""")
+    assert mids["video"] is not None and mids["audio"] is not None, mids
+    seats_x = [{"seat_id": "101", "user_id": "sharer-x", "resolved": True}]
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-x', share_resolved: false})",
+        seats_x)
+    await page.wait_for_function(
+        "() => !!document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestView().stageIDs.includes('share')",
+        timeout=5000)
+    await page.evaluate("""mids => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 36;
+      canvas.getContext('2d').fillRect(0, 0, 64, 36);
+      const vstream = canvas.captureStream(5);
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const dest = ac.createMediaStreamDestination();
+      const osc = ac.createOscillator();
+      osc.connect(dest); osc.start();
+      window.__shareStreamsX = { video: vstream, audio: dest.stream };
+      window.__webroomTestRemoteStream(mids.video, vstream);
+      window.__webroomTestRemoteStream(mids.audio, dest.stream);
+    }""", mids)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-x', share_resolved: true})",
+        seats_x)
+    await page.wait_for_function(
+        "() => { const t = document.querySelector('.tile[data-mid=\"share\"]'); return t && !t.querySelector('video').hidden; }",
+        timeout=5000)
+    shared = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const audio = document.querySelector('audio[data-share-audio]');
+      return {
+        videoTracks: tile.querySelector('video').srcObject
+          ? tile.querySelector('video').srcObject.getVideoTracks().length : 0,
+        audioStream: !!(audio && audio.srcObject),
+      };
+    }""")
+    assert shared["videoTracks"] >= 1 and shared["audioStream"] is True, shared
+
+    # 共享者离开：座位清空、share 字段消失。观看者的共享节点、隐藏音频、
+    # 徽标与 Pinned 全部清掉，回到单人网格。
+    # The sharer leaves: the seat clears and the share fields disappear. The
+    # viewer loses the share node, hidden audio, badges and Pinned, returning
+    # to the solo grid.
+    vacant = [{"seat_id": "101", "user_id": "", "resolved": False}]
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: '', share_resolved: false})",
+        vacant)
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && "
+        "!document.querySelector('audio[data-share-audio]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    after = await page.evaluate("""() => {
+      const view = window.__webroomTestView();
+      const share = window.__webroomTestShare();
+      return {
+        pinned: view.pinned,
+        stageIDs: view.stageIDs,
+        gridIDs: view.gridIDs,
+        gridHidden: view.gridHidden,
+        stageViewHidden: view.stageViewHidden,
+        share: share,
+        tileBadge: !!document.querySelector('.tile-badge.sharing'),
+        rowBadge: !!document.querySelector('.people-share-badge'),
+        audio: !!document.querySelector('audio[data-share-audio]'),
+      };
+    }""")
+    assert after["pinned"] is None and after["stageIDs"] == [], after
+    assert after["gridHidden"] is False and after["stageViewHidden"] is True, after
+    assert after["share"]["owner"] == "" and after["share"]["hasTile"] is False, after
+    assert after["share"]["hasAudio"] is False and after["share"]["audioHasStream"] is False, after
+    assert after["share"]["hasStream"] is False and after["share"]["hasPc"] is False, after
+    assert after["tileBadge"] is False and after["rowBadge"] is False, after
+    assert after["audio"] is False, after
+
+    # 另一位新人开始共享且源已就绪，但新画面还没到：不能把上一位的旧视频或
+    # 旧声音当成新共享的画面与声音，只能显示「正在接入共享…」。
+    # A new sharer starts with the source ready before any new picture arrives:
+    # the old sharer's video and audio must not be shown as the new share; it
+    # shows 「正在接入共享…」 instead.
+    seats_y = [{"seat_id": "101", "user_id": "sharer-y", "resolved": True}]
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-y', share_resolved: true})",
+        seats_y)
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return !!document.querySelector('.tile[data-mid=\"share\"]') && s.owner === 'sharer-y'; }",
+        timeout=5000)
+    ghost = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const audio = document.querySelector('audio[data-share-audio]');
+      return {
+        videoHidden: tile.querySelector('video').hidden,
+        videoTracks: tile.querySelector('video').srcObject
+          ? tile.querySelector('video').srcObject.getVideoTracks().length : 0,
+        hint: tile.querySelector('.tile-hint').textContent,
+        hintHidden: tile.querySelector('.tile-hint').hidden,
+        audioExists: !!audio,
+        audioHasStream: !!(audio && audio.srcObject),
+      };
+    }""")
+    assert ghost["videoHidden"] is True and ghost["videoTracks"] == 0, ghost
+    assert ghost["hint"] == "正在接入共享…" and ghost["hintHidden"] is False, ghost
+    assert ghost["audioExists"] is True and ghost["audioHasStream"] is False, ghost
+
+    # 新共享的真正流到达后仍能正常显示。
+    # Once the new share's own streams arrive it displays normally.
+    await page.evaluate("""mids => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 36;
+      canvas.getContext('2d').fillRect(0, 0, 64, 36);
+      const vstream = canvas.captureStream(5);
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const dest = ac.createMediaStreamDestination();
+      const osc = ac.createOscillator();
+      osc.connect(dest); osc.start();
+      window.__webroomTestRemoteStream(mids.video, vstream);
+      window.__webroomTestRemoteStream(mids.audio, dest.stream);
+    }""", mids)
+    await page.wait_for_function(
+        "() => { const t = document.querySelector('.tile[data-mid=\"share\"]'); const a = document.querySelector('audio[data-share-audio]'); return t && !t.querySelector('video').hidden && a && !!a.srcObject; }",
+        timeout=5000)
+    print("ok viewer share cleanup and next-share isolation", flush=True)
+
+
+async def test_share_explicit_leave_cleans_local_capture_and_pc(page, stack):
+    """The sharer leaving from the dock stops capture tracks, closes the share PC,
+    removes share nodes and returns to the join screen."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, USER_ID + "-sh-leave", room_id=ROOM_ID + "-share-leave-local")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.hasPc; }",
+        timeout=10000)
+    assert await page.evaluate("() => window.__fakePcs.length") == 2
+
+    await page.click("#btn-leave")
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+    after = await page.evaluate("""() => ({
+      meetingHidden: document.getElementById('meeting-screen').hidden,
+      videoState: window.__fakeDisplay.videoTrack ? window.__fakeDisplay.videoTrack.readyState : null,
+      audioState: window.__fakeDisplay.audioTrack ? window.__fakeDisplay.audioTrack.readyState : null,
+      sharePcState: window.__fakePcs[1] ? window.__fakePcs[1].pc.signalingState : null,
+      shareTile: !!document.querySelector('.tile[data-mid="share"]'),
+      shareAudio: !!document.querySelector('audio[data-share-audio]'),
+      shareHook: window.__webroomTestShare(),
+      btnText: document.getElementById('btn-share').textContent.trim(),
+    })""")
+    assert after["meetingHidden"] is True, after
+    assert after["videoState"] == "ended" and after["audioState"] == "ended", after
+    assert after["sharePcState"] == "closed", after
+    assert after["shareTile"] is False and after["shareAudio"] is False, after
+    assert after["shareHook"] is None, after
+    assert after["btnText"] == "共享屏幕", after
+    print("ok explicit leave cleans local share capture and PC", flush=True)
+
+
+async def test_share_media_restart_returns_to_join_and_cleans_local_share(page, stack):
+    """A media-plane restart clears rooms and closes joined sockets; a sharing page
+    returns to the join screen with its local capture tracks stopped and share PC closed."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, USER_ID + "-sh-restart", room_id=ROOM_ID + "-share-restart")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.hasPc; }",
+        timeout=10000)
+    assert await page.evaluate("() => window.__fakePcs.length") == 2
+
+    req = urllib.request.Request(
+        stack.hook_base + "/hook/on_server_started",
+        data=b'{"mediaServerId":"id-1","general.mediaServerId":"id-1"}',
+        headers={"Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        resp.read()
+    await page.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+    after = await page.evaluate("""() => ({
+      meetingHidden: document.getElementById('meeting-screen').hidden,
+      videoState: window.__fakeDisplay.videoTrack ? window.__fakeDisplay.videoTrack.readyState : null,
+      audioState: window.__fakeDisplay.audioTrack ? window.__fakeDisplay.audioTrack.readyState : null,
+      sharePcState: window.__fakePcs[1] ? window.__fakePcs[1].pc.signalingState : null,
+      shareTile: !!document.querySelector('.tile[data-mid="share"]'),
+      shareAudio: !!document.querySelector('audio[data-share-audio]'),
+      shareHook: window.__webroomTestShare(),
+    })""")
+    assert after["meetingHidden"] is True, after
+    assert after["videoState"] == "ended" and after["audioState"] == "ended", after
+    assert after["sharePcState"] == "closed", after
+    assert after["shareTile"] is False and after["shareAudio"] is False, after
+    assert after["shareHook"] is None, after
+    print("ok media restart returns to join screen and cleans local share", flush=True)
+
+
+async def share_case(media_binary, signaling_binary, headless):
+    """Two- and three-Member share flow in its own Stack (max_peers 3).
+
+    Covers the viewer stage/label/audio, a late joiner seeing the active share, same-sharer
+    snapshots not stealing a pinned Member, 演讲 returning to Share, grid mode, stop
+    restoration to the three-person grid and back to the two-person PiP view.
+    """
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-share-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            settle_startup_hook_retry()
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    room = ROOM_ID + "-share-flow"
+                    ctx_a = await browser.new_context()
+                    page_a = await ctx_a.new_page()
+                    await install_fake_display(page_a, mode="ok", with_audio=True)
+                    await record_peer_connections(page_a)
+                    contexts.append(ctx_a)
+                    await join_as(page_a, stack, "alice-sc", room_id=room)
+
+                    ctx_b = await browser.new_context()
+                    page_b = await ctx_b.new_page()
+                    await install_fake_display(page_b, mode="ok", with_audio=True)
+                    contexts.append(ctx_b)
+                    await join_as(page_b, stack, "bob-sc", room_id=room)
+                    await await_view_rendered(page_a)
+                    await await_view_rendered(page_b)
+
+                    # 两人无共享时仍是今天的小窗视图，切换隐藏。
+                    # Two people with no share keep today's PiP view and hidden switch.
+                    pre = await page_b.evaluate("""() => ({
+                      view: window.__webroomTestView(),
+                      segHidden: document.querySelector('.view-seg').hidden,
+                      pipCount: document.querySelectorAll('.tile.pip-float').length,
+                      stripHidden: document.getElementById('strip').hidden,
+                    })""")
+                    assert pre["view"]["stageViewHidden"] is False and pre["view"]["gridHidden"] is True, pre
+                    assert pre["segHidden"] is True, pre
+                    assert len(pre["view"]["stageIDs"]) == 2, pre
+                    assert pre["pipCount"] == 1, pre
+                    assert pre["stripHidden"] is True, pre
+
+                    await page_a.click("#btn-share")
+                    await page_a.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile; }",
+                        timeout=10000)
+                    await page_b.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'alice-sc' && s.hasTile; }",
+                        timeout=10000)
+                    await page_b.wait_for_function(
+                        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+                        timeout=10000)
+
+                    viewer = await page_b.evaluate("""() => {
+                      const shareTile = document.querySelector('.tile[data-mid="share"]');
+                      const seatTile = document.querySelector('.tile[data-seat-id]');
+                      const seatId = seatTile ? seatTile.dataset.seatId : '';
+                      const audio = document.querySelector('audio[data-share-audio]');
+                      const row = Array.from(document.querySelectorAll('.people-row'))
+                        .find(r => r.textContent.includes('alice-sc'));
+                      const view = window.__webroomTestView();
+                      return {
+                        seatId: seatId,
+                        label: shareTile.querySelector('.share-label').textContent,
+                        controls: shareTile.querySelectorAll('button, input, select').length,
+                        audioExists: !!audio,
+                        audioHidden: audio ? audio.hidden : null,
+                        cameraTile: !!seatTile,
+                        cameraName: seatTile ? seatTile.querySelector('.tile-name').textContent : '',
+                        tileBadge: (() => {
+                          const b = seatTile && seatTile.querySelector('.tile-badge.sharing');
+                          return b ? b.textContent : '';
+                        })(),
+                        rowText: row ? row.textContent : '',
+                        pinned: view.pinned,
+                        stageIDs: view.stageIDs,
+                        stripIDs: view.stripIDs,
+                        gridHidden: view.gridHidden,
+                        stageViewHidden: view.stageViewHidden,
+                        segHidden: document.querySelector('.view-seg').hidden,
+                        focusPressed: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+                        gridPressed: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+                        pipCount: document.querySelectorAll('.tile.pip-float').length,
+                        stripHidden: document.getElementById('strip').hidden,
+                        inTiles: window.__webroomTestShare().inTiles,
+                        count: window.__webroomNegotiationCount,
+                      };
+                    }""")
+                    assert viewer["label"] == "alice-sc的屏幕", viewer
+                    assert viewer["controls"] == 0, viewer
+                    assert viewer["audioExists"] is True and viewer["audioHidden"] is True, viewer
+                    assert viewer["cameraTile"] is True and viewer["cameraName"] == "alice-sc", viewer
+                    assert viewer["tileBadge"] == "共享中", viewer
+                    assert "共享中" in viewer["rowText"], viewer
+                    assert viewer["pinned"] == "share", viewer
+                    assert viewer["stageIDs"] == ["share"], viewer
+                    assert "local" in viewer["stripIDs"] and viewer["seatId"] in viewer["stripIDs"], viewer
+                    assert viewer["gridHidden"] is True and viewer["stageViewHidden"] is False, viewer
+                    assert viewer["segHidden"] is False, "share keeps the switch visible for two people: %r" % (viewer,)
+                    assert viewer["focusPressed"] == "true" and viewer["gridPressed"] == "false", viewer
+                    assert viewer["pipCount"] == 0, "two people with a share never use the pip: %r" % (viewer,)
+                    assert viewer["stripHidden"] is False, viewer
+                    assert viewer["inTiles"] is False, viewer
+                    assert viewer["count"] == 1, viewer
+                    seat_id = viewer["seatId"]
+
+                    # 点底部条里的成员：成员上大窗，Share 留条里；共享者没换时后来的
+                    # seat_update 不抢回大窗；点「演讲」回到 Share。
+                    # Clicking the strip member stages them and leaves Share in the strip;
+                    # a later snapshot for the same sharer must not steal the stage; 演讲
+                    # returns to Share.
+                    await page_b.evaluate(
+                        "() => { window.__shareAudioNode = document.querySelector('audio[data-share-audio]'); }")
+                    assert await page_b.evaluate(
+                        "id => window.__webroomTestClickTile(id)", seat_id) is True
+                    await page_b.wait_for_function(
+                        "id => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === id; }",
+                        arg=seat_id, timeout=5000)
+                    pinned = await page_b.evaluate("""() => {
+                      const v = window.__webroomTestView();
+                      const audio = document.querySelector('audio[data-share-audio]');
+                      return {
+                        pinned: v.pinned,
+                        stageIDs: v.stageIDs,
+                        stripIDs: v.stripIDs,
+                        audioSameNode: audio === window.__shareAudioNode,
+                        audioConnected: !!(audio && audio.isConnected),
+                        audioHidden: !!(audio && audio.hidden),
+                        pipCount: document.querySelectorAll('.tile.pip-float').length,
+                      };
+                    }""")
+                    assert pinned["pinned"] == seat_id, pinned
+                    assert pinned["stageIDs"] == [seat_id], pinned
+                    assert "share" in pinned["stripIDs"], pinned
+                    assert pinned["audioSameNode"] is True, pinned
+                    assert pinned["audioConnected"] is True and pinned["audioHidden"] is True, pinned
+                    assert pinned["pipCount"] == 0, pinned
+
+                    ctx_c = await browser.new_context()
+                    page_c = await ctx_c.new_page()
+                    await install_fake_display(page_c, mode="ok", with_audio=True)
+                    contexts.append(ctx_c)
+                    await join_as(page_c, stack, "carol-sc", room_id=room)
+                    await page_c.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'alice-sc' && s.hasTile; }",
+                        timeout=10000)
+                    await page_c.wait_for_function(
+                        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+                        timeout=10000)
+                    carol = await page_c.evaluate("""() => {
+                      const tile = document.querySelector('.tile[data-mid="share"]');
+                      const view = window.__webroomTestView();
+                      const audio = document.querySelector('audio[data-share-audio]');
+                      const row = Array.from(document.querySelectorAll('.people-row'))
+                        .find(r => r.textContent.includes('alice-sc'));
+                      return {
+                        label: tile ? tile.querySelector('.share-label').textContent : null,
+                        audioHidden: audio ? audio.hidden : null,
+                        rowText: row ? row.textContent : '',
+                        pinned: view.pinned,
+                        stageIDs: view.stageIDs,
+                        stripIDs: view.stripIDs,
+                        order: view.order,
+                        segHidden: document.querySelector('.view-seg').hidden,
+                        count: window.__webroomNegotiationCount,
+                      };
+                    }""")
+                    assert carol["label"] == "alice-sc的屏幕", carol
+                    assert carol["audioHidden"] is True, carol
+                    assert "共享中" in carol["rowText"], carol
+                    assert carol["pinned"] == "share", carol
+                    assert carol["stageIDs"] == ["share"], carol
+                    assert "share" in carol["order"] and "local" in carol["order"], carol
+                    assert carol["segHidden"] is False, carol
+                    assert carol["count"] == 1, carol
+
+                    # 同一共享者的新座位快照没有把 bob 的大窗抢回 Share。
+                    # The same-sharer seat snapshot did not steal bob's pinned stage.
+                    bob_pinned = await page_b.evaluate("""() => {
+                      const v = window.__webroomTestView();
+                      return { pinned: v.pinned, stageIDs: v.stageIDs, stripIDs: v.stripIDs };
+                    }""")
+                    assert bob_pinned["pinned"] == seat_id, bob_pinned
+                    assert bob_pinned["stageIDs"] == [seat_id], bob_pinned
+                    assert "share" in bob_pinned["stripIDs"], bob_pinned
+                    await page_b.click("#btn-view-focus")
+                    await page_b.wait_for_function(
+                        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+                        timeout=5000)
+                    await page_b.click("#btn-view-grid")
+                    await page_b.wait_for_function(
+                        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+                    grid = await page_b.evaluate("() => window.__webroomTestView()")
+                    assert "share" in grid["gridIDs"] and len(grid["gridIDs"]) == 4, grid
+                    assert await page_b.evaluate("() => window.__webroomTestClickTile('share')") is True
+                    await page_b.wait_for_function(
+                        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+                        timeout=5000)
+
+                    # 第二位 Member 点共享被拒绝，提示「已经有人在共享」且不碰会议。
+                    # A second Member is refused with 「已经有人在共享」 and the meeting stays.
+                    calls_before = await page_b.evaluate("() => window.__fakeDisplay.calls.length")
+                    await page_b.click("#btn-share")
+                    await page_b.wait_for_timeout(300)
+                    refused = await page_b.evaluate("""() => ({
+                      toast: document.getElementById('meeting-toast-text').textContent,
+                      calls: window.__fakeDisplay.calls.length,
+                      localActive: window.__webroomTestShare().localActive,
+                      owner: window.__webroomTestShare().owner,
+                      meetingVisible: !document.getElementById('meeting-screen').hidden,
+                      count: window.__webroomNegotiationCount,
+                    })""")
+                    assert refused["toast"] == "已经有人在共享", refused
+                    assert refused["calls"] == calls_before, refused
+                    assert refused["localActive"] is False and refused["owner"] == "alice-sc", refused
+                    assert refused["meetingVisible"] is True and refused["count"] == 1, refused
+
+                    # 直接注入一次真实 share_start：服务端在槽上回 SHARE_BUSY，页面用
+                    # 会议里的话提示，自己的摄像头、麦克风与会议屏幕都还在。
+                    # Inject a real share_start as well: the server refuses SHARE_BUSY
+                    # on the slot, the page toasts meeting wording, and the second
+                    # Member's camera, microphone and meeting screen stay alive.
+                    if await page_b.is_visible("#meeting-toast-close"):
+                        await page_b.click("#meeting-toast-close")
+                    bob_media_before = await page_b.evaluate("() => window.__webroomTestMediaState()")
+                    assert bob_media_before["micOn"] is True and bob_media_before["camOn"] is True, bob_media_before
+                    assert bob_media_before["audioTrack"] == "live" and bob_media_before["videoTrack"] == "live", bob_media_before
+                    sent_busy = await page_b.evaluate(
+                        "() => window.__webroomTestSend({ method: 'share_start', "
+                        "transaction_id: 'raw-share-busy-1', sdp: 'v=0\\r\\n' })")
+                    assert sent_busy is True, sent_busy
+                    await page_b.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '已经有人在共享'",
+                        timeout=5000)
+                    rejected_by_server = await page_b.evaluate("""() => {
+                      const video = document.querySelector('.tile[data-mid="local"] video');
+                      const previewTracks = video && video.srcObject
+                        ? video.srcObject.getTracks().map(t => t.readyState) : [];
+                      const pc = window.__webroomTestPc();
+                      const senderTracks = pc && pc.getSenders
+                        ? pc.getSenders().map(s => s.track ? s.track.readyState : 'none') : [];
+                      return {
+                        toast: document.getElementById('meeting-toast-text').textContent,
+                        meetingVisible: !document.getElementById('meeting-screen').hidden,
+                        joinHidden: document.getElementById('join-screen').hidden,
+                        count: window.__webroomNegotiationCount,
+                        media: window.__webroomTestMediaState(),
+                        share: window.__webroomTestShare(),
+                        previewTracks: previewTracks,
+                        senderTracks: senderTracks,
+                      };
+                    }""")
+                    assert rejected_by_server["toast"] == "已经有人在共享", rejected_by_server
+                    assert rejected_by_server["meetingVisible"] is True and rejected_by_server["joinHidden"] is True, rejected_by_server
+                    assert rejected_by_server["count"] == 1, rejected_by_server
+                    assert rejected_by_server["share"]["localActive"] is False, rejected_by_server
+                    assert rejected_by_server["share"]["owner"] == "alice-sc", rejected_by_server
+                    assert rejected_by_server["media"]["micOn"] is True and rejected_by_server["media"]["camOn"] is True, rejected_by_server
+                    assert rejected_by_server["media"]["audioTrack"] == "live", rejected_by_server
+                    assert rejected_by_server["media"]["videoTrack"] == "live", rejected_by_server
+                    assert "live" in rejected_by_server["previewTracks"], rejected_by_server
+                    assert "live" in rejected_by_server["senderTracks"], rejected_by_server
+
+                    # 共享者自己绕过按钮再发一次 share_start：同样 SHARE_BUSY，原共享
+                    # 继续，页面仍显示「停止共享」和本地画面。
+                    # The active sharer bypasses the button with another share_start:
+                    # SHARE_BUSY again, the original share keeps running, and the page
+                    # still shows 「停止共享」 and the local capture.
+                    if await page_a.is_visible("#meeting-toast-close"):
+                        await page_a.click("#meeting-toast-close")
+                    alice_before_dup = await page_a.evaluate("""() => ({
+                      media: window.__webroomTestMediaState(),
+                      share: window.__webroomTestShare(),
+                    })""")
+                    assert alice_before_dup["share"]["localActive"] is True and alice_before_dup["share"]["hasPc"] is True, alice_before_dup
+                    assert alice_before_dup["media"]["audioTrack"] == "live" and alice_before_dup["media"]["videoTrack"] == "live", alice_before_dup
+                    sent_dup = await page_a.evaluate(
+                        "() => window.__webroomTestSend({ method: 'share_start', "
+                        "transaction_id: 'share-start-dup-1', sdp: 'v=0\\r\\n' })")
+                    assert sent_dup is True, sent_dup
+                    await page_a.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '已经有人在共享'",
+                        timeout=5000)
+                    alice_after_dup = await page_a.evaluate("""() => ({
+                      toast: document.getElementById('meeting-toast-text').textContent,
+                      meetingVisible: !document.getElementById('meeting-screen').hidden,
+                      count: window.__webroomNegotiationCount,
+                      btnText: document.getElementById('btn-share').textContent.trim(),
+                      btnLive: document.getElementById('btn-share').classList.contains('live'),
+                      media: window.__webroomTestMediaState(),
+                      share: window.__webroomTestShare(),
+                      displayTrack: window.__fakeDisplay.videoTrack
+                        ? window.__fakeDisplay.videoTrack.readyState : null,
+                    })""")
+                    assert alice_after_dup["toast"] == "已经有人在共享", alice_after_dup
+                    assert alice_after_dup["meetingVisible"] is True and alice_after_dup["count"] == 1, alice_after_dup
+                    assert alice_after_dup["btnText"] == "停止共享" and alice_after_dup["btnLive"] is True, alice_after_dup
+                    assert alice_after_dup["share"]["localActive"] is True, alice_after_dup
+                    assert alice_after_dup["share"]["hasPc"] is True and alice_after_dup["share"]["hasTile"] is True, alice_after_dup
+                    assert alice_after_dup["share"]["owner"] == "alice-sc", alice_after_dup
+                    assert alice_after_dup["share"]["serverUserID"] == "alice-sc", alice_after_dup
+                    assert alice_after_dup["media"]["audioTrack"] == "live" and alice_after_dup["media"]["videoTrack"] == "live", alice_after_dup
+                    assert alice_after_dup["displayTrack"] == "live", alice_after_dup
+                    await page_b.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); "
+                        "return s && s.owner === 'alice-sc' && s.hasTile; }",
+                        timeout=5000)
+
+                    # 共享期间共享者把一位成员钉上大窗；停止共享仍要清掉 Pinned，回到
+                    # 三人网格，而不是留在这个人身上。
+                    # While sharing the sharer pins a Member on stage; stopping the share
+                    # still clears Pinned and returns to the three-person grid rather than
+                    # staying on that Member.
+                    alice_remote = await page_a.evaluate("""() => {
+                      const tile = document.querySelector('.tile[data-seat-id]');
+                      return tile ? tile.dataset.seatId : '';
+                    }""")
+                    assert alice_remote, "alice should have a remote member tile"
+                    assert await page_a.evaluate(
+                        "id => window.__webroomTestClickTile(id)", alice_remote) is True
+                    await page_a.wait_for_function(
+                        """id => {
+                          const v = window.__webroomTestView();
+                          return v.stageIDs.length === 1 && v.stageIDs[0] === id;
+                        }""",
+                        arg=alice_remote, timeout=5000)
+
+                    # 共享者停止：三个人都回到网格，徽标/节点/标签消失。
+                    # The sharer stops: all three return to the grid and badges/nodes/labels
+                    # disappear.
+                    await page_a.click("#btn-share")
+                    for name, pg in [("alice", page_a), ("bob", page_b), ("carol", page_c)]:
+                        await pg.wait_for_function(
+                            "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+                            timeout=10000)
+                        await pg.wait_for_function(
+                            "() => window.__webroomTestView().gridHidden === false", timeout=10000)
+                        stopped = await pg.evaluate("""() => {
+                          const v = window.__webroomTestView();
+                          return {
+                            pinned: v.pinned,
+                            gridHidden: v.gridHidden,
+                            stageViewHidden: v.stageViewHidden,
+                            gridIDs: v.gridIDs,
+                            segHidden: document.querySelector('.view-seg').hidden,
+                            tileBadge: !!document.querySelector('.tile-badge.sharing'),
+                            rowBadge: !!document.querySelector('.people-share-badge'),
+                            audio: !!document.querySelector('audio[data-share-audio]'),
+                            btnText: document.getElementById('btn-share').textContent.trim(),
+                            count: window.__webroomNegotiationCount,
+                          };
+                        }""")
+                        assert stopped["pinned"] is None, (name, stopped)
+                        assert stopped["gridHidden"] is False and stopped["stageViewHidden"] is True, (name, stopped)
+                        assert len(stopped["gridIDs"]) == 3, (name, stopped)
+                        assert stopped["segHidden"] is False, (name, stopped)
+                        assert stopped["tileBadge"] is False and stopped["rowBadge"] is False, (name, stopped)
+                        assert stopped["audio"] is False, (name, stopped)
+                        assert stopped["count"] == 1, (name, stopped)
+                        if name == "alice":
+                            assert stopped["btnText"] == "共享屏幕", (name, stopped)
+
+                    # 回到两人无共享：重新收起切换按钮并回到 PiP。
+                    # Back to two people without a share: the switch hides again and PiP returns.
+                    await ctx_c.close()
+                    contexts.remove(ctx_c)
+                    await page_a.wait_for_function(
+                        """() => {
+                          const v = window.__webroomTestView();
+                          return v && v.gridHidden === true && v.stageViewHidden === false &&
+                            document.querySelector('.view-seg').hidden === true &&
+                            Array.from(document.querySelectorAll('.tile[data-seat-id]')).length === 1;
+                        }""",
+                        timeout=10000)
+                    restored = await page_a.evaluate("""() => {
+                      const v = window.__webroomTestView();
+                      return {
+                        view: v,
+                        pipCount: document.querySelectorAll('.tile.pip-float').length,
+                        stripHidden: document.getElementById('strip').hidden,
+                      };
+                    }""")
+                    assert len(restored["view"]["stageIDs"]) == 2, restored
+                    assert restored["view"]["pinned"] is None, restored
+                    assert restored["pipCount"] == 1, restored
+                    assert restored["stripHidden"] is True, restored
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    except Exception as exc:  # noqa: BLE001 - report every failure
+        failures.append(("share", exc))
+        print("FAIL share flow: %s" % exc, flush=True)
+        import traceback
+        traceback.print_exc()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+    if not failures:
+        print("ok share viewer, late joiner and stop restoration", flush=True)
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
+
+
+async def share_host_stop_case(media_binary, signaling_binary, headless):
+    """Three-Member Host-stops-a-share flow in its own Stack (max_peers 3).
+
+    Host + sharer + viewer: the Host sees 停止共享 only on the current sharer's
+    camera Tile rail, still there on a narrow window with the drawer closed; a
+    non-Host never sees it and is refused by the server; Host-muting or restoring
+    the sharer's microphone or camera leaves the Share running; a Host stop
+    request against a non-sharer gets a clear failure; clicking 停止共享 toasts
+    the sharer 「主持人已停止你的共享」, drops the Share on all three pages, and
+    the freed slot starts a new Share.
+    """
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-host-stop-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            settle_startup_hook_retry()
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    room = ROOM_ID + "-share-host-stop"
+                    host_name = "alice-hs"
+                    sharer_name = "bob-hs"
+                    viewer_name = "carol-hs"
+
+                    host_ctx = await browser.new_context()
+                    contexts.append(host_ctx)
+                    host = await host_ctx.new_page()
+                    await install_fake_display(host, mode="ok", with_audio=True)
+                    await capture_signaling_ws(host)
+                    await join_as(host, stack, host_name, room_id=room)
+
+                    sharer_ctx = await browser.new_context()
+                    contexts.append(sharer_ctx)
+                    sharer = await sharer_ctx.new_page()
+                    await install_fake_display(sharer, mode="ok", with_audio=True)
+                    await capture_signaling_ws(sharer)
+                    await join_as(sharer, stack, sharer_name, room_id=room)
+
+                    viewer_ctx = await browser.new_context()
+                    contexts.append(viewer_ctx)
+                    viewer = await viewer_ctx.new_page()
+                    await install_fake_display(viewer, mode="ok", with_audio=True)
+                    await capture_signaling_ws(viewer)
+                    await join_as(viewer, stack, viewer_name, room_id=room)
+
+                    for pg in (host, sharer, viewer):
+                        await await_view_rendered(pg)
+
+                    async def wait_tile(pg, name):
+                        await pg.wait_for_function(
+                            """(name) => Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                                 .some(t => (t.querySelector('.tile-name') || {}).textContent === name)""",
+                            arg=name, timeout=10000)
+
+                    await wait_tile(host, sharer_name)
+                    await wait_tile(host, viewer_name)
+                    await wait_tile(sharer, host_name)
+                    await wait_tile(sharer, viewer_name)
+                    await wait_tile(viewer, host_name)
+                    await wait_tile(viewer, sharer_name)
+
+                    async def probe_pages():
+                        out = {}
+                        for label, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                            out[label] = await pg.evaluate("""() => {
+                              const share = window.__webroomTestShare();
+                              const view = window.__webroomTestView();
+                              const toast = document.getElementById('meeting-toast');
+                              const text = document.getElementById('meeting-toast-text');
+                              return {
+                                owner: share ? share.owner : null,
+                                localActive: share ? !!share.localActive : null,
+                                hasTile: share ? !!share.hasTile : null,
+                                hasPc: share ? !!share.hasPc : null,
+                                hasStream: share ? !!share.hasStream : null,
+                                pendingTxn: share ? (share.pendingTxn || '') : null,
+                                serverUserID: share ? share.serverUserID : null,
+                                shareUserID: view ? view.shareUserID : null,
+                                shareStopControls: view ? view.shareStopControls : null,
+                                negotiations: window.__webroomNegotiationCount,
+                                toastVisible: !!(toast && !toast.hidden),
+                                toastText: text ? text.textContent : '',
+                              };
+                            }""")
+                        return out
+
+                    async def assert_share_kept(label):
+                        state = await probe_pages()
+                        for name, s in state.items():
+                            assert s["owner"] == sharer_name and s["hasTile"] is True, (label, name, s)
+                            assert s["serverUserID"] == sharer_name and s["shareUserID"] == sharer_name, \
+                                (label, name, s)
+                            assert s["negotiations"] == 1, (label, name, s)
+                        assert state["sharer"]["localActive"] is True and state["sharer"]["hasPc"] is True, \
+                            (label, state["sharer"])
+                        assert len(state["host"]["shareStopControls"]) == 1 and \
+                            state["host"]["shareStopControls"][0]["userId"] == sharer_name, \
+                            (label, state["host"])
+                        assert state["sharer"]["shareStopControls"] == [] and \
+                            state["viewer"]["shareStopControls"] == [], (label, state)
+                        return state
+
+                    # 无共享时谁都没有停止共享入口。
+                    # With no Share nobody has a stop-share entry.
+                    for label, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        idle = await pg.evaluate("""() => {
+                          const v = window.__webroomTestView();
+                          return {
+                            controls: v.shareStopControls,
+                            visible: document.querySelectorAll('.tile-share-stop:not([hidden])').length,
+                          };
+                        }""")
+                        assert idle["controls"] == [], (label, idle)
+                        assert idle["visible"] == 0, (label, idle)
+
+                    await sharer.click("#btn-share")
+                    for pg in (host, sharer, viewer):
+                        await pg.wait_for_function(
+                            """(name) => {
+                              const s = window.__webroomTestShare();
+                              return s && s.owner === name && s.hasTile && s.serverUserID === name;
+                            }""",
+                            arg=sharer_name, timeout=10000)
+
+                    host_rail = await host.evaluate("""(name) => {
+                      const tiles = Array.from(document.querySelectorAll('.tile[data-seat-id]'));
+                      const tile = tiles.find(
+                        t => (t.querySelector('.tile-name') || {}).textContent === name);
+                      if (!tile) return null;
+                      const rail = tile.querySelector('.tile-rail');
+                      const btn = tile.querySelector('.tile-share-stop');
+                      const rect = btn ? btn.querySelector('svg rect') : null;
+                      const local = document.querySelector('.tile[data-mid="local"]');
+                      const others = tiles.filter(t => t !== tile).map(t => {
+                        const b = t.querySelector('.tile-share-stop');
+                        return b ? !b.hidden : false;
+                      });
+                      return {
+                        seatId: tile.dataset.seatId,
+                        railHidden: !!(rail && rail.hidden),
+                        hasButton: !!btn,
+                        buttonHidden: btn ? !!btn.hidden : null,
+                        text: btn ? btn.textContent.trim() : '',
+                        aria: btn ? btn.getAttribute('aria-label') : '',
+                        title: btn ? btn.title : '',
+                        stopRect: rect ? {
+                          x: rect.getAttribute('x'), y: rect.getAttribute('y'),
+                          w: rect.getAttribute('width'), h: rect.getAttribute('height'),
+                        } : null,
+                        localHas: !!(local && local.querySelector('.tile-share-stop')),
+                        otherVisible: others.filter(Boolean).length,
+                        controls: window.__webroomTestView().shareStopControls,
+                      };
+                    }""", sharer_name)
+                    assert host_rail and host_rail["railHidden"] is False, host_rail
+                    assert host_rail["hasButton"] is True and host_rail["buttonHidden"] is False, host_rail
+                    assert host_rail["text"] == "停止共享", host_rail
+                    assert host_rail["aria"] == "停止共享" and host_rail["title"] == "停止共享", host_rail
+                    assert host_rail["stopRect"] == {"x": "7", "y": "7", "w": "10", "h": "10"}, host_rail
+                    assert host_rail["localHas"] is False, host_rail
+                    assert host_rail["otherVisible"] == 0, host_rail
+                    assert len(host_rail["controls"]) == 1 and \
+                        host_rail["controls"][0]["userId"] == sharer_name, host_rail
+                    seat_id = host_rail["seatId"]
+
+                    for label, pg in (("sharer", sharer), ("viewer", viewer)):
+                        non_host = await pg.evaluate("""() => {
+                          const v = window.__webroomTestView();
+                          return {
+                            controls: v.shareStopControls,
+                            inRail: document.querySelectorAll(
+                              '.tile-rail:not([hidden]) .tile-share-stop:not([hidden])').length,
+                            shown: document.querySelectorAll('.tile-share-stop:not([hidden])').length,
+                          };
+                        }""")
+                        assert non_host["controls"] == [], (label, non_host)
+                        assert non_host["inRail"] == 0 and non_host["shown"] == 0, (label, non_host)
+
+                    # 目标端只认指名自己的中继：别的/伪造/缺失的 user_id 都忽略；
+                    # 不在共享的人收到指名自己的帧也安全忽略。
+                    # The target applies only a relay naming itself: another,
+                    # forged, or missing user_id is ignored, and someone who is
+                    # not sharing safely ignores even a frame naming them.
+                    forged = await sharer.evaluate("""(other) => {
+                      window.__webroomTestSignal({ method: 'host_share_stop', user_id: other });
+                      window.__webroomTestSignal({ method: 'host_share_stop' });
+                      const s = window.__webroomTestShare();
+                      return {
+                        owner: s.owner, localActive: !!s.localActive, hasPc: !!s.hasPc,
+                        toast: document.getElementById('meeting-toast-text').textContent,
+                      };
+                    }""", viewer_name)
+                    assert forged["owner"] == sharer_name and forged["localActive"] is True and \
+                        forged["hasPc"] is True, forged
+                    assert "主持人已停止你的共享" not in forged["toast"], forged
+                    ignored = await viewer.evaluate("""(selfName) => {
+                      window.__webroomTestSignal({ method: 'host_share_stop', user_id: selfName });
+                      const s = window.__webroomTestShare();
+                      return {
+                        owner: s.owner, localActive: !!s.localActive,
+                        toast: document.getElementById('meeting-toast-text').textContent,
+                      };
+                    }""", viewer_name)
+                    assert ignored["owner"] == sharer_name and ignored["localActive"] is False, ignored
+                    assert ignored["toast"] != "主持人已停止你的共享", ignored
+
+                    # 窄窗口、抽屉合上：Host 仍在共享者 Tile 上找到并点到这个入口。
+                    # Narrow window with the drawer closed: the Host still finds and clicks
+                    # the entry on the sharer's Tile.
+                    await host.set_viewport_size({"width": 800, "height": 720})
+                    await host.wait_for_function(
+                        """() => {
+                          const s = window.__webroomTestSidebar();
+                          return s && s.narrow === true && s.drawerOpen === false;
+                        }""",
+                        timeout=5000)
+                    narrow = await host.evaluate("""(name) => {
+                      const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                        .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                      const btn = tile && tile.querySelector('.tile-share-stop');
+                      const rect = btn ? btn.getBoundingClientRect() : null;
+                      return {
+                        tileFound: !!tile,
+                        visible: !!(btn && !btn.hidden && rect && rect.width > 0 && rect.height > 0),
+                        controls: window.__webroomTestView().shareStopControls,
+                      };
+                    }""", sharer_name)
+                    assert narrow["tileFound"] is True and narrow["visible"] is True, narrow
+                    assert len(narrow["controls"]) == 1 and \
+                        narrow["controls"][0]["userId"] == sharer_name, narrow
+
+                    tile_locator = host.locator('.tile[data-seat-id="%s"]' % seat_id)
+                    await tile_locator.hover()
+                    await tile_locator.locator(".tile-mute-audio").click()
+                    await sharer.wait_for_function(
+                        """() => {
+                          const h = window.__webroomTestHostMute();
+                          return h && h.hostMutedAudio === true && h.micOn === false;
+                        }""",
+                        timeout=10000)
+                    await assert_share_kept("host_mute audio")
+
+                    await tile_locator.hover()
+                    await tile_locator.locator(".tile-mute-video").click()
+                    await sharer.wait_for_function(
+                        """() => {
+                          const h = window.__webroomTestHostMute();
+                          return h && h.hostMutedVideo === true && h.camOn === false;
+                        }""",
+                        timeout=10000)
+                    await assert_share_kept("host_mute video")
+
+                    await host.evaluate("""(name) => {
+                      window.__webroomTestWs.send(JSON.stringify({
+                        method: 'host_unmute', user_id: name, audio: true, video: false,
+                      }));
+                    }""", sharer_name)
+                    await sharer.wait_for_function(
+                        """() => {
+                          const h = window.__webroomTestHostMute();
+                          return h && h.hostMutedAudio === false && h.micOn === true;
+                        }""",
+                        timeout=10000)
+                    await assert_share_kept("host_unmute audio")
+
+                    # 不是 Host 的人不能停止别人的共享：页面无入口，绕过页面直接
+                    # 发协议帧也被服务端拒绝，Share 保持。
+                    # A non-Host cannot stop someone else's Share: no page entry, and a
+                    # raw protocol frame bypassing the page is refused by the server while
+                    # the Share stays up.
+                    await viewer.evaluate("""(target) => {
+                      window.__webroomTestWs.send(JSON.stringify({
+                        method: 'host_share_stop',
+                        transaction_id: 'raw-viewer-host-stop',
+                        user_id: target,
+                      }));
+                    }""", sharer_name)
+                    await viewer.wait_for_function(
+                        """() => document.getElementById('meeting-toast-text').textContent ===
+                          '只有 Host 可以停止别人的共享'""",
+                        timeout=5000)
+                    await assert_share_kept("non-host raw host_share_stop")
+
+                    # Host 对一个没在共享的人发停止：得到明确的会议用语失败，Share 不动。
+                    # The Host asking to stop someone who is not sharing gets a clear
+                    # meeting-worded failure and the Share is untouched.
+                    await host.evaluate("""(target) => {
+                      window.__webroomTestWs.send(JSON.stringify({
+                        method: 'host_share_stop',
+                        transaction_id: 'raw-host-stop-non-sharer',
+                        user_id: target,
+                      }));
+                    }""", viewer_name)
+                    await host.wait_for_function(
+                        """() => document.getElementById('meeting-toast-text').textContent ===
+                          '对方没有在共享'""",
+                        timeout=5000)
+                    await assert_share_kept("host stop non-sharer error")
+
+                    # Host 点共享者 Tile 悬停条上的停止共享：对方看到提示，三人都失去
+                    # Share，槽位空闲。
+                    # The Host clicks 停止共享 on the sharer's Tile rail: the sharer sees
+                    # the sentence, all three lose the Share, and the slot is free.
+                    await tile_locator.hover()
+                    await host.wait_for_timeout(200)
+                    await tile_locator.locator(".tile-share-stop").click()
+                    await sharer.wait_for_function(
+                        """() => document.getElementById('meeting-toast-text').textContent ===
+                          '主持人已停止你的共享'""",
+                        timeout=5000)
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        await pg.wait_for_function(
+                            """() => {
+                              const s = window.__webroomTestShare();
+                              const v = window.__webroomTestView();
+                              return s && !s.localActive && s.owner === '' && !s.hasTile &&
+                                !s.hasPc && !s.hasStream && s.serverUserID === '' &&
+                                v.shareUserID === '' && !document.querySelector('.tile[data-mid="share"]');
+                            }""",
+                            timeout=10000)
+                    await sharer.wait_for_timeout(300)
+                    stopped = await probe_pages()
+                    for name, s in stopped.items():
+                        assert s["owner"] == "" and s["hasTile"] is False, (name, s)
+                        assert s["shareStopControls"] == [], (name, s)
+                        assert s["negotiations"] == 1, (name, s)
+                    assert stopped["sharer"]["toastText"] == "主持人已停止你的共享", stopped["sharer"]
+                    assert stopped["sharer"]["localActive"] is False and \
+                        stopped["sharer"]["hasPc"] is False, stopped["sharer"]
+                    sharer_btn = await sharer.evaluate("""() => ({
+                      text: document.getElementById('btn-share').textContent.trim(),
+                      aria: document.getElementById('btn-share').getAttribute('aria-label'),
+                    })""")
+                    assert sharer_btn["text"] == "共享屏幕" and sharer_btn["aria"] == "共享屏幕", sharer_btn
+
+                    # 槽位空闲：非 Host 的旁观者可以开始新的一路共享，Host 的停止入口跟着
+                    # 当前共享者走，随后共享者用底栏按钮正常停止。
+                    # The freed slot accepts a new Share from the non-Host viewer; the
+                    # Host entry follows the current sharer, who then stops from the dock.
+                    await viewer.click("#btn-share")
+                    for pg in (host, sharer, viewer):
+                        await pg.wait_for_function(
+                            """(name) => {
+                              const s = window.__webroomTestShare();
+                              return s && s.owner === name && s.hasTile && s.serverUserID === name;
+                            }""",
+                            arg=viewer_name, timeout=10000)
+                    moved = await host.evaluate("""([sharer, viewer]) => {
+                      const tileFor = name => Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                        .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                      const read = name => {
+                        const t = tileFor(name);
+                        const b = t && t.querySelector('.tile-share-stop');
+                        return b ? { hidden: !!b.hidden, userId: b.dataset.userId || '' } : null;
+                      };
+                      return {
+                        sharer: read(sharer),
+                        viewer: read(viewer),
+                        controls: window.__webroomTestView().shareStopControls,
+                      };
+                    }""", [sharer_name, viewer_name])
+                    assert moved["sharer"] and moved["sharer"]["hidden"] is True, moved
+                    assert moved["viewer"] and moved["viewer"]["hidden"] is False, moved
+                    assert len(moved["controls"]) == 1 and \
+                        moved["controls"][0]["userId"] == viewer_name, moved
+                    await viewer.click("#btn-share")
+                    for pg in (host, sharer, viewer):
+                        await pg.wait_for_function(
+                            """() => {
+                              const s = window.__webroomTestShare();
+                              return s && !s.localActive && s.owner === '' && !s.hasTile &&
+                                s.serverUserID === '';
+                            }""",
+                            timeout=10000)
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    except Exception as exc:  # noqa: BLE001 - report every failure
+        failures.append(("share_host_stop", exc))
+        print("FAIL share host stop flow: %s" % exc, flush=True)
+        import traceback
+        traceback.print_exc()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+    if not failures:
+        print("ok host stops another member's share from the tile rail, narrow too", flush=True)
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
+
+
+async def share_leave_takeover_case(media_binary, signaling_binary, headless):
+    """Share disappearance on the sharer leaving/connecting and on same-user takeover.
+
+    A viewer in a three-person room loses the Share stage, strip slot, badges and
+    hidden audio when the sharer's socket dies, returning to the two-person PiP view;
+    the freed slot accepts a new sharer. Re-entering with the same user_id clears the
+    old page's share transport, the viewer loses the old Share, the new page does not
+    start sharing on its own, and the slot is free for someone to start a new share.
+    """
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-share-leave-"))
+    failures = []
+    share_gone_js = """() => {
+      const s = window.__webroomTestShare();
+      return s && s.owner === '' && !document.querySelector('.tile[data-mid="share"]') &&
+        !document.querySelector('audio[data-share-audio]') &&
+        !document.querySelector('.tile-badge.sharing') &&
+        !document.querySelector('.people-share-badge');
+    }"""
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3) as stack:
+            settle_startup_hook_retry()
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    # ---- 1) 共享者断线离开：观看者失去 Share、视图恢复、槽空闲 ----
+                    # ---- 1) sharer disconnects: viewers lose Share, view restores, slot frees ----
+                    room_leave = ROOM_ID + "-share-leave"
+                    ctx_a = await browser.new_context()
+                    page_a = await ctx_a.new_page()
+                    await install_fake_display(page_a, mode="ok", with_audio=True)
+                    contexts.append(ctx_a)
+                    await join_as(page_a, stack, "alice-lv", room_id=room_leave)
+
+                    ctx_b = await browser.new_context()
+                    page_b = await ctx_b.new_page()
+                    await install_fake_display(page_b, mode="ok", with_audio=True)
+                    contexts.append(ctx_b)
+                    await join_as(page_b, stack, "bob-lv", room_id=room_leave)
+
+                    ctx_c = await browser.new_context()
+                    page_c = await ctx_c.new_page()
+                    await install_fake_display(page_c, mode="ok", with_audio=True)
+                    contexts.append(ctx_c)
+                    await join_as(page_c, stack, "carol-lv", room_id=room_leave)
+
+                    for pg in (page_a, page_b, page_c):
+                        await await_view_rendered(pg)
+                    await page_a.wait_for_timeout(150)
+
+                    await page_a.click("#btn-share")
+                    await page_a.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.hasPc; }",
+                        timeout=10000)
+                    for name, pg in (("bob", page_b), ("carol", page_c)):
+                        await pg.wait_for_function(
+                            "() => { const s = window.__webroomTestShare(); return s && s.owner === 'alice-lv' && s.hasTile && !!document.querySelector('audio[data-share-audio]'); }",
+                            timeout=10000)
+                        await pg.wait_for_function(
+                            "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+                            timeout=10000)
+
+                    # 共享者直接关掉页面（WebSocket 断开、没有 leave 帧）。
+                    # The sharer closes the page outright (socket dies, no leave frame).
+                    await ctx_a.close()
+                    contexts.remove(ctx_a)
+
+                    for name, pg in (("bob", page_b), ("carol", page_c)):
+                        await pg.wait_for_function(share_gone_js, timeout=15000)
+                        await pg.wait_for_function(
+                            """() => { const v = window.__webroomTestView();
+                              return v.gridHidden === true && v.stageViewHidden === false &&
+                                v.stageIDs.length === 2 && document.querySelector('.view-seg').hidden === true; }""",
+                            timeout=10000)
+                        gone = await pg.evaluate("""() => {
+                          const view = window.__webroomTestView();
+                          const share = window.__webroomTestShare();
+                          return {
+                            view: view,
+                            share: share,
+                            audio: !!document.querySelector('audio[data-share-audio]'),
+                            tileBadge: !!document.querySelector('.tile-badge.sharing'),
+                            rowBadge: !!document.querySelector('.people-share-badge'),
+                          };
+                        }""")
+                        assert gone["view"]["pinned"] is None, (name, gone)
+                        assert "share" not in gone["view"]["stageIDs"], (name, gone)
+                        assert "share" not in gone["view"]["stripIDs"], (name, gone)
+                        assert gone["share"]["owner"] == "" and gone["share"]["hasTile"] is False, (name, gone)
+                        assert gone["share"]["hasAudio"] is False, (name, gone)
+                        assert gone["share"]["audioHasStream"] is False, (name, gone)
+                        assert gone["share"]["localActive"] is False and gone["share"]["hasPc"] is False, (name, gone)
+                        assert gone["audio"] is False, (name, gone)
+                        assert gone["tileBadge"] is False and gone["rowBadge"] is False, (name, gone)
+
+                    # 槽空闲：剩下的 bob 能开始新共享，carol 看见的是新的共享者。
+                    # The slot is free: remaining bob starts a fresh share and carol sees him.
+                    await page_b.click("#btn-share")
+                    await page_b.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.hasPc; }",
+                        timeout=10000)
+                    await page_c.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'bob-lv' && s.hasTile; }",
+                        timeout=10000)
+                    for ctx in (ctx_b, ctx_c):
+                        await ctx.close()
+                        contexts.remove(ctx)
+
+                    # ---- 2) 同一 userId Takeover：旧共享消失，新页面不自动共享 ----
+                    # ---- 2) same-userId takeover: old share gone, new page not sharing ----
+                    room_takeover = ROOM_ID + "-share-takeover"
+                    ctx_t1 = await browser.new_context()
+                    page_t1 = await ctx_t1.new_page()
+                    await install_fake_display(page_t1, mode="ok", with_audio=True)
+                    await record_peer_connections(page_t1)
+                    contexts.append(ctx_t1)
+                    await join_as(page_t1, stack, "alice-tk", room_id=room_takeover)
+
+                    ctx_t2 = await browser.new_context()
+                    page_t2 = await ctx_t2.new_page()
+                    await install_fake_display(page_t2, mode="ok", with_audio=True)
+                    contexts.append(ctx_t2)
+                    await join_as(page_t2, stack, "bob-tk", room_id=room_takeover)
+
+                    await await_view_rendered(page_t1)
+                    await await_view_rendered(page_t2)
+                    await page_t1.wait_for_timeout(150)
+
+                    await page_t1.click("#btn-share")
+                    await page_t1.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.hasPc; }",
+                        timeout=10000)
+                    await page_t2.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'alice-tk' && s.hasTile && !!document.querySelector('audio[data-share-audio]'); }",
+                        timeout=10000)
+                    await page_t2.wait_for_function(
+                        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+                        timeout=10000)
+
+                    ctx_t1b = await browser.new_context()
+                    page_t1b = await ctx_t1b.new_page()
+                    await install_fake_display(page_t1b, mode="ok", with_audio=True)
+                    contexts.append(ctx_t1b)
+                    await join_as(page_t1b, stack, "alice-tk", room_id=room_takeover)
+
+                    # 观看者：旧 Share 消失、徽标与隐藏音频清理，回到两人 PiP。
+                    # Viewer: old Share, badges and hidden audio disappear, back to two-person PiP.
+                    await page_t2.wait_for_function(share_gone_js, timeout=15000)
+                    await page_t2.wait_for_function(
+                        """() => { const v = window.__webroomTestView();
+                          return v.gridHidden === true && v.stageViewHidden === false &&
+                            v.stageIDs.length === 2 && document.querySelector('.view-seg').hidden === true; }""",
+                        timeout=10000)
+                    viewer_gone = await page_t2.evaluate("""() => {
+                      const view = window.__webroomTestView();
+                      const share = window.__webroomTestShare();
+                      return {
+                        view: view,
+                        share: share,
+                        audio: !!document.querySelector('audio[data-share-audio]'),
+                        tileBadge: !!document.querySelector('.tile-badge.sharing'),
+                        rowBadge: !!document.querySelector('.people-share-badge'),
+                      };
+                    }""")
+                    assert viewer_gone["view"]["pinned"] is None, viewer_gone
+                    assert "share" not in viewer_gone["view"]["stageIDs"], viewer_gone
+                    assert "share" not in viewer_gone["view"]["stripIDs"], viewer_gone
+                    assert viewer_gone["share"]["owner"] == "" and viewer_gone["share"]["hasTile"] is False, viewer_gone
+                    assert viewer_gone["share"]["hasAudio"] is False, viewer_gone
+                    assert viewer_gone["share"]["audioHasStream"] is False, viewer_gone
+                    assert viewer_gone["audio"] is False, viewer_gone
+                    assert viewer_gone["tileBadge"] is False and viewer_gone["rowBadge"] is False, viewer_gone
+
+                    # 新页面：正常完成入会协商，不在共享，也没有调用 getDisplayMedia。
+                    # New page: negotiated normally, not sharing, never called getDisplayMedia.
+                    new_page_state = await page_t1b.evaluate("""() => ({
+                      share: window.__webroomTestShare(),
+                      displayCalls: window.__fakeDisplay.calls.length,
+                      tile: !!document.querySelector('.tile[data-mid="share"]'),
+                      audio: !!document.querySelector('audio[data-share-audio]'),
+                      count: window.__webroomNegotiationCount,
+                    })""")
+                    assert new_page_state["share"]["owner"] == "", new_page_state
+                    assert new_page_state["share"]["localActive"] is False, new_page_state
+                    assert new_page_state["share"]["hasPc"] is False, new_page_state
+                    assert new_page_state["share"]["hasTile"] is False, new_page_state
+                    assert new_page_state["displayCalls"] == 0, new_page_state
+                    assert new_page_state["tile"] is False and new_page_state["audio"] is False, new_page_state
+                    assert new_page_state["count"] == 1, new_page_state
+
+                    # 旧页面：被接管断开后回入会屏，本地捕获轨停止、共享 PC 关闭、节点清掉。
+                    # Old page: displaced and returned to join screen, capture stopped, share PC closed, nodes gone.
+                    await page_t1.wait_for_selector("#join-screen:not([hidden])", timeout=10000)
+                    old_page_state = await page_t1.evaluate("""() => ({
+                      meetingHidden: document.getElementById('meeting-screen').hidden,
+                      videoState: window.__fakeDisplay.videoTrack ? window.__fakeDisplay.videoTrack.readyState : null,
+                      audioState: window.__fakeDisplay.audioTrack ? window.__fakeDisplay.audioTrack.readyState : null,
+                      sharePcState: window.__fakePcs[1] ? window.__fakePcs[1].pc.signalingState : null,
+                      tile: !!document.querySelector('.tile[data-mid="share"]'),
+                      audio: !!document.querySelector('audio[data-share-audio]'),
+                    })""")
+                    assert old_page_state["meetingHidden"] is True, old_page_state
+                    assert old_page_state["videoState"] == "ended", old_page_state
+                    if old_page_state["audioState"] is not None:
+                        assert old_page_state["audioState"] == "ended", old_page_state
+                    assert old_page_state["sharePcState"] == "closed", old_page_state
+                    assert old_page_state["tile"] is False and old_page_state["audio"] is False, old_page_state
+
+                    # 槽空闲：观看者 bob 在接管后能开始新共享，新页面看见它。
+                    # Slot is free: viewer bob starts a fresh share after the takeover and the new page sees it.
+                    await page_t2.click("#btn-share")
+                    await page_t2.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.hasPc; }",
+                        timeout=10000)
+                    await page_t1b.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'bob-tk' && s.hasTile; }",
+                        timeout=10000)
+                    await page_t1b.wait_for_function(
+                        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+                        timeout=10000)
+                    print("ok share leave and takeover clear viewer and new page", flush=True)
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    except Exception as exc:  # noqa: BLE001 - report every failure
+        failures.append(("share_leave_takeover", exc))
+        print("FAIL share leave/takeover: %s" % exc, flush=True)
+        import traceback
+        traceback.print_exc()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+    if not failures:
+        print("ok share leave and takeover flow", flush=True)
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
+
+
 async def run(media_binary, signaling_binary, headless):
     from playwright.async_api import async_playwright
 
@@ -3822,6 +7081,9 @@ async def run(media_binary, signaling_binary, headless):
                     executable_path=os.environ.get("webroom_CHROME") or None,
                     args=CHROME_ARGS)
                 try:
+                    # 每个条目接受 (page, stack) 或 (page, stack, context, browser)。
+                    # 多浏览器用例需要自己的第二个上下文，因此会拿到浏览器句柄；
+                    # 只用一套签名会逼每个单页用例接受它用不到的参数。
                     # Each entry takes (page, stack) or (page, stack, context, browser).
                     # The multi-browser ones need their own second context, so they get
                     # the browser handle; keeping one signature for both would force
@@ -3885,6 +7147,24 @@ async def run(media_binary, signaling_binary, headless):
                         test_a_muted_participant_is_not_highlighted,
                         test_the_quality_dot_is_unknown_before_the_stream,
                         test_each_tile_has_a_hidden_playable_audio_element,
+                        test_share_button_icon_cancel_fallback_and_error_text,
+                        test_share_local_preview_badges_and_track_ended,
+                        test_share_placeholder_view_and_badges_via_snapshot,
+                        test_share_view_pin_lifecycle_and_departure,
+                        test_share_solo_view_switch_and_equal_grid,
+                        test_share_ice_disconnect_and_button_stop,
+                        test_share_connect_timeout_ends_only_this_share,
+                        test_share_survives_own_mic_camera_toggle,
+                        test_share_survives_camera_tier_switch,
+                        test_share_error_before_admission_stays_in_meeting,
+                        test_share_start_unnegotiated_is_refused_without_leaving,
+                        test_share_bad_offer_ends_only_this_attempt,
+
+                        test_share_panel_self_in_people_pane,
+                        test_share_panel_narrow_drawer_has_no_third_stop_entry,
+                        test_share_viewer_cleanup_and_next_share_via_snapshot,
+                        test_share_explicit_leave_cleans_local_capture_and_pc,
+                        test_share_media_restart_returns_to_join_and_cleans_local_share,
                         test_device_switching_does_not_renegotiate,
                         test_failed_mic_switch_stops_the_new_device_and_says_so,
                         test_the_device_fallback_is_visible_and_reaches_the_dropdown,
@@ -3924,6 +7204,31 @@ async def run(media_binary, signaling_binary, headless):
             print("FAIL %s: %s" % (name, exc), flush=True)
         return 1
 
+    # 共享流程需要三名 Member，单独起一个 Stack（max_peers 3）。
+    # Share flow needs three Members → its own Stack (max_peers 3).
+    share_status = await share_case(media_binary, signaling_binary, headless)
+    if share_status != 0:
+        return share_status
+
+    # Host 停别人共享需要三名 Member，单独起一个 Stack（max_peers 3）。
+    # Host stopping another Member's Share needs three Members → its own Stack.
+    host_stop_status = await share_host_stop_case(media_binary, signaling_binary, headless)
+    if host_stop_status != 0:
+        return host_stop_status
+
+    # 共享者离开与接管需要三名 Member，单独起一个 Stack（max_peers 3）。
+    # Share leave/takeover needs three Members → its own Stack (max_peers 3).
+    leave_takeover_status = await share_leave_takeover_case(media_binary, signaling_binary, headless)
+    if leave_takeover_status != 0:
+        return leave_takeover_status
+
+    # Host 录共享需要三名 Member 和 MP4 → 单独起一个 Stack（max_peers 3）。
+    # Host recording the Share needs three Members and MP4 → its own Stack (max_peers 3).
+    record_share_status = await host_record_share_case(media_binary, signaling_binary, headless)
+    if record_share_status != 0:
+        return record_share_status
+
+    # Host 禁麦/摄像头隔离需要三名 Member → 单独起一个 Stack（max_peers 3）。
     # Host-mute isolation needs three Members → its own Stack (max_peers 3).
     iso_status = await host_mute_isolation_case(media_binary, signaling_binary, headless)
     if iso_status != 0:
@@ -3939,6 +7244,492 @@ async def run(media_binary, signaling_binary, headless):
     print("all browser seam assertions passed", flush=True)
     return 0
 
+
+
+async def host_record_share_case(media_binary, signaling_binary, headless):
+    """Host records the current Share in the participants pane with a real media plane.
+
+    Three real browsers (Host, sharer, viewer) run against a real MediaServer with MP4
+    enabled and its record root inside this stack's own temp directory. The fake display
+    animates its canvas so the Share Source really registers on the media plane; nothing
+    is injected for recording state. Covers the Host-only control and state, the
+    unresolved gate, stopping through record_stop with a usable preview link, an Uplink
+    recording blocking a Share recording with RECORDING_BUSY, auto-stop with the file
+    handed to the Host on self-stop / Host-stop-other / sharer disconnect / Host's own
+    share, and that non-Hosts never see the recording entry, state, or tray.
+    """
+    from playwright.async_api import async_playwright
+
+    work = Path(tempfile.mkdtemp(prefix="webroom-web-record-share-"))
+    failures = []
+    try:
+        with Stack(media_binary, signaling_binary, work, max_peers=3, enable_mp4=True) as stack:
+            settle_startup_hook_retry()
+
+            def post_hook(path, body):
+                req = urllib.request.Request(
+                    stack.hook_base + path,
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+
+            def fetch_preview(url):
+                with urllib.request.urlopen(stack.page_url + url, timeout=10) as resp:
+                    data = resp.read()
+                    return resp.status, len(data)
+
+            host_probe_js = """() => {
+              const panel = document.getElementById('share-panel');
+              const rec = document.getElementById('share-panel-record');
+              const ind = document.querySelector('.share-panel-recording');
+              const v = window.__webroomTestView();
+              const s = window.__webroomTestSidebar();
+              return {
+                viewRecording: v.recordingShare,
+                viewRecordingUser: v.recordingUserID,
+                sidebarPanel: s.sharePanel,
+                recordHidden: rec.hidden,
+                recordText: rec.textContent.trim(),
+                recordAria: rec.getAttribute('aria-label'),
+                recordTitle: rec.title,
+                recordVisible: !!(rec.offsetWidth || rec.offsetHeight || rec.getClientRects().length),
+                indicatorText: ind ? ind.textContent.trim() : '',
+                indicatorVisible: !!(ind && !ind.hidden && ind.getClientRects().length),
+                panelText: panel.textContent,
+                tileRecordingCount: document.querySelectorAll('.tile-recording').length,
+                recordControls: v.recordControls,
+                transferControls: v.transferControls,
+                trayHidden: document.getElementById('record-tray').hidden,
+                trayCopy: document.getElementById('record-tray-copy').textContent,
+                trayHref: document.getElementById('record-tray-download').getAttribute('href'),
+                toast: document.getElementById('meeting-toast-text').textContent,
+                meetingVisible: !document.getElementById('meeting-screen').hidden,
+                hostUserID: v.hostUserID,
+              };
+            }"""
+
+            non_host_probe_js = """() => {
+              const panel = document.getElementById('share-panel');
+              const rec = document.getElementById('share-panel-record');
+              const v = window.__webroomTestView();
+              const s = window.__webroomTestSidebar();
+              return {
+                owner: window.__webroomTestShare().owner,
+                viewRecording: v.recordingShare,
+                viewRecordingUser: v.recordingUserID,
+                sidebarPanel: s.sharePanel,
+                recordHidden: rec.hidden,
+                recordText: rec.textContent.trim(),
+                recordVisible: !!(rec.offsetWidth || rec.offsetHeight || rec.getClientRects().length),
+                indicatorCount: document.querySelectorAll('.share-panel-recording').length,
+                indicatorVisible: Array.from(document.querySelectorAll('.share-panel-recording'))
+                  .some(e => !e.hidden && e.getClientRects().length),
+                panelText: panel.textContent,
+                tileRecordingCount: document.querySelectorAll('.tile-recording').length,
+                trayHidden: document.getElementById('record-tray').hidden,
+                toast: document.getElementById('meeting-toast-text').textContent,
+              };
+            }"""
+
+            async def assert_non_host_clean(pg, label):
+                probe = await pg.evaluate(non_host_probe_js)
+                assert probe["viewRecording"] is False and probe["viewRecordingUser"] == "", \
+                    (label, probe)
+                assert probe["recordHidden"] is True and probe["recordVisible"] is False, \
+                    (label, probe)
+                assert probe["recordText"] == "", (label, probe)
+                assert probe["indicatorCount"] == 0 and probe["indicatorVisible"] is False, \
+                    (label, probe)
+                assert "录制" not in probe["panelText"], \
+                    "%s page's DOM reveals the Host-only recording control: %r" % (label, probe)
+                assert probe["sidebarPanel"]["recording"] is False and \
+                    probe["sidebarPanel"]["recordingShown"] is False, (label, probe)
+                assert probe["tileRecordingCount"] == 0 and probe["trayHidden"] is True, \
+                    (label, probe)
+                return probe
+
+            async def wait_share_resolved(target_page, resolved=True, timeout=15000):
+                await target_page.wait_for_function(
+                    "flag => { const s = window.__webroomTestShare(); return s && s.resolved === flag; }",
+                    arg=resolved, timeout=timeout)
+
+            async def wait_recording(target_page, target, share):
+                await target_page.wait_for_function(
+                    """([target, share]) => {
+                      const v = window.__webroomTestView();
+                      return v && v.recordingUserID === target && v.recordingShare === share;
+                    }""", arg=[target, share], timeout=15000)
+
+            async def wait_recording_clear(target_page):
+                await target_page.wait_for_function(
+                    """() => {
+                      const v = window.__webroomTestView();
+                      return v && v.recordingUserID === '' && v.recordingShare === false;
+                    }""", timeout=15000)
+
+            async def wait_share_gone(target_page, label):
+                await target_page.wait_for_function(
+                    """() => {
+                      const s = window.__webroomTestShare();
+                      return s && s.owner === '' && !document.querySelector('.tile[data-mid="share"]');
+                    }""", timeout=15000)
+
+            async def wait_preview(pg, expected_owner, expected_text):
+                await pg.wait_for_function(
+                    "() => document.getElementById('record-tray').hidden === false", timeout=15000)
+                data = await pg.evaluate("""() => ({
+                  copy: document.getElementById('record-tray-copy').textContent,
+                  href: document.getElementById('record-tray-download').getAttribute('href'),
+                  name: document.getElementById('record-tray-download').getAttribute('download'),
+                  videoSrc: document.getElementById('record-tray-video').getAttribute('src'),
+                })""")
+                assert data["href"] and data["href"].startswith("/record/"), data
+                assert "secret" not in data["href"] and "?" not in data["href"], data
+                assert data["copy"] == expected_text, data
+                assert data["videoSrc"] == data["href"], data
+                status, size = await asyncio.to_thread(fetch_preview, data["href"])
+                assert status == 200 and size > 0, (status, size, data)
+                return data
+
+            async def click_tile_record(pg, user_name):
+                ok = await pg.evaluate("""(name) => {
+                  const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                    .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                  const btn = tile && tile.querySelector('.tile-record');
+                  if (!btn || btn.disabled) return false;
+                  btn.click();
+                  return true;
+                }""", user_name)
+                assert ok, "could not click the Tile record button for %s" % user_name
+
+            async def click_tile_share_stop(pg, user_name):
+                ok = await pg.evaluate("""(name) => {
+                  const tile = Array.from(document.querySelectorAll('.tile[data-seat-id]'))
+                    .find(t => (t.querySelector('.tile-name') || {}).textContent === name);
+                  const btn = tile && tile.querySelector('.tile-share-stop');
+                  if (!btn || btn.hidden) return false;
+                  btn.click();
+                  return true;
+                }""", user_name)
+                assert ok, "could not click the Tile stop-share button for %s" % user_name
+
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(
+                    headless=headless,
+                    executable_path=os.environ.get("webroom_CHROME") or None,
+                    args=CHROME_ARGS)
+                contexts = []
+                try:
+                    # Room id 不能含媒体面密钥 "e2e"：媒体面客户端会把返回路径里的密钥
+                    # 字面量抹成 redacted，下载就会找不到文件。
+                    # The room id must not contain the media-plane secret "e2e": the
+                    # client redacts that literal from returned paths, which would make
+                    # the download path point at no file.
+                    room = "record-share-room"
+
+                    ctx_host = await browser.new_context()
+                    contexts.append(ctx_host)
+                    host = await ctx_host.new_page()
+                    await install_fake_display(host, mode="ok", with_audio=True, animate=True)
+                    await join_as(host, stack, "host-rs", room_id=room)
+
+                    ctx_sharer = await browser.new_context()
+                    contexts.append(ctx_sharer)
+                    sharer = await ctx_sharer.new_page()
+                    await install_fake_display(sharer, mode="ok", with_audio=True, animate=True)
+                    await join_as(sharer, stack, "sharer-rs", room_id=room)
+
+                    ctx_viewer = await browser.new_context()
+                    contexts.append(ctx_viewer)
+                    viewer = await ctx_viewer.new_page()
+                    await install_fake_display(viewer, mode="ok", with_audio=True, animate=True)
+                    await join_as(viewer, stack, "viewer-rs", room_id=room)
+
+                    await await_view_rendered(host)
+                    await await_view_rendered(sharer)
+                    await await_view_rendered(viewer)
+                    await host.wait_for_timeout(500)
+
+                    # 无共享时三边都没有「屏幕共享」块，也没有录制入口。
+                    # With no Share none of the three shows the block or a recording entry.
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        panel = await pg.evaluate("() => window.__webroomTestSidebar().sharePanel")
+                        assert panel["hidden"] is True, (name, panel)
+
+                    # 共享者开始共享，真实媒体面把 Share Source 注册为就绪。
+                    # The sharer starts sharing and the real media plane registers the
+                    # Share Source as ready.
+                    await sharer.click("#btn-share")
+                    await host.wait_for_function(
+                        "() => window.__webroomTestShare().owner === 'sharer-rs' && window.__webroomTestShare().resolved === true",
+                        timeout=15000)
+                    await host.wait_for_timeout(500)
+                    await wait_share_resolved(host, True)
+                    await viewer.wait_for_function(
+                        "() => window.__webroomTestShare().owner === 'sharer-rs'", timeout=10000)
+                    await host.wait_for_function(
+                        "() => document.getElementById('share-panel-status').textContent === '正在共享'",
+                        timeout=10000)
+
+                    host_ui = await host.evaluate(host_probe_js)
+                    assert host_ui["sidebarPanel"]["hidden"] is False, host_ui
+                    assert host_ui["sidebarPanel"]["who"] == "sharer-rs的屏幕", host_ui
+                    assert host_ui["recordHidden"] is False and host_ui["recordVisible"] is True, host_ui
+                    assert host_ui["recordText"] == "录制共享", host_ui
+                    assert host_ui["recordAria"] == "录制共享" and host_ui["recordTitle"] == "录制共享", host_ui
+                    assert host_ui["indicatorText"] == "" and host_ui["indicatorVisible"] is False, host_ui
+                    assert "录制中" not in host_ui["panelText"], host_ui
+                    assert host_ui["viewRecording"] is False, host_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+
+                    # Share Source 未就绪：点录共享得到 RECORDING_GATE 的会议用语提示，不能开始。
+                    # Share Source not ready: click gets the RECORDING_GATE meeting wording
+                    # and no recording starts. The real media plane emits one stream-changed
+                    # hook per schema, so wait until the manual unresolved state stays put
+                    # instead of racing a late duplicate regist:true hook.
+                    unresolved_stable = False
+                    for _ in range(12):
+                        post_hook("/hook/on_stream_changed",
+                                  {"regist": False, "app": room, "stream": "sharer-rs.share"})
+                        try:
+                            await wait_share_resolved(host, False, timeout=1000)
+                        except Exception:
+                            continue
+                        await host.wait_for_timeout(300)
+                        if await host.evaluate("() => window.__webroomTestShare().resolved") is False:
+                            unresolved_stable = True
+                            break
+                    assert unresolved_stable, "could not hold sharer-rs.share unresolved"
+                    await host.wait_for_function(
+                        "() => document.getElementById('share-panel-status').textContent === '正在接入共享…'",
+                        timeout=5000)
+                    await host.click("#share-panel-record")
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '共享尚未就绪，请稍后再试'",
+                        timeout=5000)
+                    not_ready = await host.evaluate(host_probe_js)
+                    assert not_ready["viewRecording"] is False and not_ready["viewRecordingUser"] == "", not_ready
+                    assert not_ready["sidebarPanel"]["recordingShown"] is False, not_ready
+                    assert not_ready["indicatorVisible"] is False, not_ready
+                    assert not_ready["trayHidden"] is True, not_ready
+                    await assert_non_host_clean(sharer, "sharer")
+                    post_hook("/hook/on_stream_changed",
+                              {"regist": True, "app": room, "stream": "sharer-rs.share"})
+                    await wait_share_resolved(host, True)
+
+                    # Host 开始录 Share：块里变成「停止录制」并出现红点「录制中」，清空
+                    # 目标窗格的录制红点（不把它当成共享者摄像头 Uplink），窗格录制按钮禁用、
+                    # 转让变灰但可点并解释原因，显式离开被页面挡住。
+                    # The Host records the Share: the block switches to 「停止录制」with the
+                    # 「录制中」dot, the sharer's camera Tile gets no recording mark, Tile record
+                    # buttons disable, transfer greys out with its explanation, and leave is
+                    # refused by the page.
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "sharer-rs", True)
+                    rec_ui = await host.evaluate(host_probe_js)
+                    assert rec_ui["sidebarPanel"]["recordText"] == "停止录制", rec_ui
+                    assert rec_ui["recordText"] == "停止录制" and rec_ui["recordAria"] == "停止录制", rec_ui
+                    assert rec_ui["indicatorText"] == "录制中" and rec_ui["indicatorVisible"] is True, rec_ui
+                    assert rec_ui["sidebarPanel"]["recordingShown"] is True, rec_ui
+                    assert rec_ui["tileRecordingCount"] == 0, \
+                        "a Share recording must not paint the sharer's camera Tile: %r" % (rec_ui,)
+                    assert all(c["disabled"] is True and c["label"] == "录制"
+                               for c in rec_ui["recordControls"]), rec_ui
+                    assert all(c["blocked"] is True and c["disabled"] is False
+                               for c in rec_ui["transferControls"]), rec_ui
+                    assert rec_ui["trayHidden"] is True, rec_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+
+                    await host.click("#btn-leave")
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '正在录制，请先停止再离开'",
+                        timeout=5000)
+                    leave_refused = await host.evaluate(host_probe_js)
+                    assert leave_refused["meetingVisible"] is True and leave_refused["viewRecording"] is True, leave_refused
+                    clicked_transfer = await host.evaluate("""() => {
+                      const b = document.querySelector('.tile-rail:not([hidden]) .tile-transfer');
+                      if (!b) return false;
+                      b.click();
+                      return true;
+                    }""")
+                    assert clicked_transfer, "Host has no visible transfer button"
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '结束录制后才允许转主持'",
+                        timeout=5000)
+                    assert (await host.evaluate(host_probe_js))["hostUserID"] == "host-rs"
+
+                    await host.wait_for_timeout(900)
+                    await host.click("#share-panel-record")
+                    await wait_recording_clear(host)
+                    first_preview = await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    stop_ui = await host.evaluate(host_probe_js)
+                    assert stop_ui["sidebarPanel"]["recordText"] == "录制共享", stop_ui
+                    assert stop_ui["indicatorVisible"] is False and stop_ui["viewRecording"] is False, stop_ui
+                    assert stop_ui["sidebarPanel"]["hidden"] is False, stop_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 已有 Uplink 录制时点「录制共享」：服务端回 RECORDING_BUSY，提示
+                    # 「房间里已有一路录制」，原 Uplink 录制与红点保持不动。同时回归 Host
+                    # 录 Uplink 的窗格入口与红点。
+                    # With an Uplink recording active, clicking record-share gets the
+                    # server's RECORDING_BUSY toast and leaves the Uplink recording, its
+                    # mark and its state untouched; this also regresses the Host's Uplink
+                    # recording entry and Tile mark.
+                    assert (await host.evaluate(host_probe_js))["sidebarPanel"]["recordText"] == "录制共享"
+                    await click_tile_record(host, "sharer-rs")
+                    await wait_recording(host, "sharer-rs", False)
+                    await host.wait_for_function(
+                        "() => document.querySelectorAll('.tile-recording').length === 1",
+                        timeout=5000)
+                    uplink_ui = await host.evaluate(host_probe_js)
+                    assert uplink_ui["sidebarPanel"]["recordText"] == "录制共享", uplink_ui
+                    assert uplink_ui["indicatorVisible"] is False, uplink_ui
+                    assert uplink_ui["trayHidden"] is True, uplink_ui
+                    await host.click("#share-panel-record")
+                    await host.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '房间里已有一路录制'",
+                        timeout=5000)
+                    busy_ui = await host.evaluate(host_probe_js)
+                    assert busy_ui["viewRecordingUser"] == "sharer-rs" and busy_ui["viewRecording"] is False, busy_ui
+                    assert busy_ui["tileRecordingCount"] == 1, busy_ui
+                    assert busy_ui["sidebarPanel"]["recordText"] == "录制共享", busy_ui
+                    assert busy_ui["indicatorVisible"] is False, busy_ui
+                    await assert_non_host_clean(sharer, "sharer")
+                    await click_tile_record(host, "sharer-rs")
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 共享者自己停止共享：录制自动停，文件交给还在的 Host（托盘可见且可下载）。
+                    # The sharer stops their own Share: the recording stops and the file goes
+                    # to the Host still present (tray visible and downloadable).
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "sharer-rs", True)
+                    await host.wait_for_timeout(800)
+                    await sharer.click("#btn-share")
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    await assert_non_host_clean(sharer, "sharer")
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 共享者换成旁观者，Host 用共享者 Tile 上的「停止共享」停掉：目标发回
+                    # share_stop 后录制自动停，文件交给 Host。
+                    # The viewer shares next and the Host stops their Share from the sharer's
+                    # Tile rail: after the target sends share_stop the recording auto-stops and
+                    # the file goes to the Host.
+                    await viewer.click("#btn-share")
+                    await host.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'viewer-rs' && s.hasTile; }",
+                        timeout=15000)
+                    await wait_share_resolved(host, True)
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "viewer-rs", True)
+                    await host.wait_for_timeout(800)
+                    await click_tile_share_stop(host, "viewer-rs")
+                    for name, pg in (("host", host), ("sharer", sharer), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "viewer-rs", "viewer-rs 的录像")
+                    assert (await viewer.evaluate(non_host_probe_js))["toast"] == "主持人已停止你的共享"
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # 共享者断线离开：录制自动停，文件交给仍在的 Host，不随主持权交接。
+                    # The sharer's page closes: the recording auto-stops and the file goes to
+                    # the Host still there, not to the next Host.
+                    await sharer.click("#btn-share")
+                    await host.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'sharer-rs' && s.hasTile; }",
+                        timeout=15000)
+                    await wait_share_resolved(host, True)
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "sharer-rs", True)
+                    await host.wait_for_timeout(800)
+                    await ctx_sharer.close()
+                    contexts.remove(ctx_sharer)
+                    for name, pg in (("host", host), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "sharer-rs", "sharer-rs 的录像")
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.click("#record-tray-close")
+                    await host.wait_for_function(
+                        "() => document.getElementById('record-tray').hidden === true", timeout=5000)
+
+                    # Host 自己共享并录自己的 Share：侧栏块里出现「录制共享」，共享者就是
+                    # Host 本人；停止自己的共享后录制自动停，文件交给 Host 自己。
+                    # The Host shares and records their own Share: the block shows the record
+                    # control with 「你的屏幕」, and stopping it auto-stops the recording and
+                    # hands the file to the Host themselves.
+                    await host.click("#btn-share")
+                    await host.wait_for_function(
+                        """() => {
+                          const s = window.__webroomTestShare();
+                          return s && s.localActive && s.serverUserID === 'host-rs' && s.resolved === true;
+                        }""", timeout=15000)
+                    await viewer.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'host-rs' && s.resolved === true; }",
+                        timeout=15000)
+                    own_ui = await host.evaluate(host_probe_js)
+                    assert own_ui["sidebarPanel"]["self"] is True, own_ui
+                    assert own_ui["sidebarPanel"]["who"] == "你的屏幕", own_ui
+                    assert own_ui["recordHidden"] is False and own_ui["recordText"] == "录制共享", own_ui
+                    await assert_non_host_clean(viewer, "viewer")
+
+                    await host.click("#share-panel-record")
+                    await wait_recording(host, "host-rs", True)
+                    own_rec = await host.evaluate(host_probe_js)
+                    assert own_rec["recordText"] == "停止录制" and own_rec["recordAria"] == "停止录制", own_rec
+                    assert own_rec["indicatorText"] == "录制中" and own_rec["indicatorVisible"] is True, own_rec
+                    assert own_rec["tileRecordingCount"] == 0, own_rec
+                    await assert_non_host_clean(viewer, "viewer")
+                    await host.wait_for_timeout(800)
+                    await host.click("#btn-share")
+                    for name, pg in (("host", host), ("viewer", viewer)):
+                        await wait_share_gone(pg, name)
+                    await wait_recording_clear(host)
+                    await wait_preview(host, "host-rs", "host-rs 的录像")
+                    await assert_non_host_clean(viewer, "viewer")
+                    print("ok Host records Share with Host-only controls, auto-stop and previews", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(("host_record_share", exc))
+                    print("FAIL Host records Share: %s" % exc, flush=True)
+                    import traceback
+                    traceback.print_exc()
+                finally:
+                    for context in contexts:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await browser.close()
+            if failures:
+                stack.dump_logs()
+    finally:
+        if not failures:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print("artifacts kept in %s" % work, flush=True)
+    for name, exc in failures:
+        print("FAIL %s: %s" % (name, exc), flush=True)
+    return 1 if failures else 0
 
 async def host_mute_isolation_case(media_binary, signaling_binary, headless):
     """Three-Member Host-mute camera isolation, in its own Stack (max_peers 3)."""

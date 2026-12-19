@@ -31,19 +31,21 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 	if acc.RoomID != "room-a" || acc.UserID != "alice" {
 		t.Errorf("room_id/user_id = %q/%q, want room-a/alice", acc.RoomID, acc.UserID)
 	}
-	if got := len(acc.Layout.Mids); got != 2*3 {
-		t.Errorf("alice got %d m-lines, want %d", got, 2*3)
+	if got := len(acc.Layout.Mids); got != 2*3+2 {
+		t.Errorf("alice got %d m-lines, want %d", got, 2*3+2)
 	}
 	aliceSeat := testkit.SeatFromLayout(t, acc.Layout)
 	if aliceSeat != 1 {
 		t.Errorf("alice seat = %d, want 1 (lowest free)", aliceSeat)
 	}
 	// alice 在 3 座房间里坐 Seat 1：Uplink 占 mids 0,1，两个远端 Seat 占 2,3
-	// 与 4,5。无论坐哪个座位 mid 都连续，因为浏览器按顺序分配、写不出洞。
-	// alice holds Seat 1 in a 3-Seat Room: Uplink takes mids 0,1 and the two
-	// remote Seats take 2,3 and 4,5. mid values are contiguous whatever the
-	// Seat, because a browser assigns them sequentially and cannot write holes.
-	assertMidSet(t, acc.Layout, []string{"0", "1", "2", "3", "4", "5"})
+	// 与 4,5，尾部 Share Slot 占 6,7。无论坐哪个座位 mid 都连续，因为浏览器
+	// 按顺序分配、写不出洞。
+	// alice holds Seat 1 in a 3-Seat Room: Uplink takes mids 0,1, the two
+	// remote Seats take 2,3 and 4,5, and the tail Share Slot takes 6,7. mid
+	// values are contiguous whatever the Seat, because a browser assigns them
+	// sequentially and cannot write holes.
+	assertMidSet(t, acc.Layout, []string{"0", "1", "2", "3", "4", "5", "6", "7"})
 
 	bob := dialWS(t, ts)
 	writeMsg(t, bob, joinMsg("tx-bob", "room-a", "bob"))
@@ -56,11 +58,11 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 	if bobSeat != 2 {
 		t.Errorf("bob seat = %d, want 2", bobSeat)
 	}
-	// bob 坐 Seat 2：mids 仍是 0..5，但 Seat 1 与 Seat 3 那两对携带的
+	// bob 坐 Seat 2：mids 仍是 0..7，但 Seat 1 与 Seat 3 那两对携带的
 	// seat_id 与 alice 的 Layout 不同。
-	// bob holds Seat 2: still mids 0..5, but Seat 1's pair and Seat 3's pair
+	// bob holds Seat 2: still mids 0..7, but Seat 1's pair and Seat 3's pair
 	// carry different seat_ids than in alice's Layout.
-	assertMidSet(t, bobAcc.Layout, []string{"0", "1", "2", "3", "4", "5"})
+	assertMidSet(t, bobAcc.Layout, []string{"0", "1", "2", "3", "4", "5", "6", "7"})
 
 	// 自己的座位不编进 mid 值里，所以必须只凭 seat_ids 就能找回——与前端用的
 	// 是同一个推导。
@@ -81,6 +83,14 @@ func TestWSJoinTwoClientsGetDistinctSeats(t *testing.T) {
 		}
 		if g := l.Mids[1]; g.Mid != "1" || g.Kind != "uplink" || g.Type != "video" || g.Direction != "sendonly" {
 			t.Errorf("%s uplink mid 1 = %+v", name, g)
+		}
+		// 尾部 Share Slot：先视频后音频，seat_id 留空，都是 recvonly。
+		// The tail Share Slot: video then audio, null seat_id, both recvonly.
+		if g := l.Mids[len(l.Mids)-2]; g.Mid != "6" || g.Kind != "share" || g.SeatID != nil || g.Type != "video" || g.Direction != "recvonly" {
+			t.Errorf("%s share video mid = %+v, want mid 6 video recvonly with null seat_id", name, g)
+		}
+		if g := l.Mids[len(l.Mids)-1]; g.Mid != "7" || g.Kind != "share" || g.SeatID != nil || g.Type != "audio" || g.Direction != "recvonly" {
+			t.Errorf("%s share audio mid = %+v, want mid 7 audio recvonly with null seat_id", name, g)
 		}
 	}
 }

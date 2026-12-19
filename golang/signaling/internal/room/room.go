@@ -61,6 +61,13 @@ type Member struct {
 	// "unmuted": recording refuses the target until both are present and false.
 	audioMuted *bool
 	videoMuted *bool
+	// ShareTransportID 与 ShareToken 是共享连接协商后留下的凭据：共享传输
+	// 与会议传输分开，停止共享时按它们删除。
+	// ShareTransportID and ShareToken are the credentials retained after the
+	// share connection negotiates: the share transport is separate from the
+	// meeting transport and stopped shares are deleted with them.
+	ShareTransportID string
+	ShareToken       string
 }
 
 // Room 是一场会议：从 1 编号的 MaxPeers 个 Seat。最后一个 Member 离开时
@@ -77,11 +84,11 @@ type Room struct {
 	// field is the media-plane delete token.
 	password string
 
-	// mu 守着 members、password、joinOrder、hostUserID、recordingUserID 与各
-	// Member 的 publish_state 标志。加锁顺序永远是先 registry mu 后 room mu。
-	// mu guards members, password, joinOrder, hostUserID, recordingUserID, and
-	// each Member's publish_state flags. Lock order is always registry mu,
-	// then room mu.
+	// mu 守着 members、password、joinOrder、hostUserID、recordingUserID、共享槽
+	// 与各 Member 的 publish_state 标志。加锁顺序永远是先 registry mu 后 room mu。
+	// mu guards members, password, joinOrder, hostUserID, recordingUserID, the
+	// share slot, and each Member's publish_state flags. Lock order is always
+	// registry mu, then room mu.
 	mu sync.Mutex
 	// members 按 user_id 索引。
 	// keyed by user_id.
@@ -97,12 +104,31 @@ type Room struct {
 	// hostUserID is the Room's one Host. Empty when the Room has no Member.
 	// Takeover keeps it, because Takeover does not remove the Member.
 	hostUserID string
-	// recordingUserID 是正在录的那条上行流（Uplink）的主人，空表示没在录。
-	// Takeover 不清它：Member 还留在 Room 里。Host 离开会清掉它，录制不交给下一位。
-	// recordingUserID is the one uplink being recorded, or empty. Takeover
-	// does not clear it: the Member stays in the Room. The Host leaving clears
-	// it, and the recording is not handed to the next Host.
+	// recordingUserID 是正在录的那一路的目标：Uplink 是 Member 的 user_id，
+	// recordingShare 为真时是 Share Source 的共享者 user_id（流名 .share 后缀）。
+	// 空表示没在录。Takeover 不清它：Member 还留在 Room 里。Host 离开会清掉它，
+	// 录制不交给下一位。
+	// recordingUserID is the target of the one active recording: a Member's
+	// user_id for an Uplink, or the sharer's user_id when recordingShare is
+	// true (stream name has the .share suffix). Empty means nothing is being
+	// recorded. Takeover does not clear it: the Member stays in the Room. The
+	// Host leaving clears it, and the recording is not handed to the next Host.
 	recordingUserID string
+	// recordingShare 表示录制槽指向的是当前 Share Source 而不是目标的 Uplink。
+	// recordingShare marks the recording slot as targeting the active Share
+	// Source rather than the target's Uplink.
+	recordingShare bool
+	// shareUserID 是当前占着唯一共享槽的 Member，空表示没有共享。
+	// shareResolved 是 Share Source 是否已登记（流事件驱动）。shareGen 在共享
+	// 槽每次变化时递增，用来让锁外飞行的协商与绑定识别过期的那一次开始。
+	// shareUserID is the Member currently occupying the single share slot,
+	// empty when no share is active. shareResolved is whether the Share Source
+	// has registered (driven by stream events). shareGen increments on every
+	// share-slot change so in-flight negotiation and binding outside the locks
+	// can recognize a stale start.
+	shareUserID   string
+	shareResolved bool
+	shareGen      uint64
 }
 
 // Registry 把 room_id 映到 Room。registry 的锁守映射本身；每个 Room 有自己
@@ -210,41 +236,98 @@ func (reg *Registry) Join(roomID, userID, token string) (string, layout.Layout, 
 	return id, layout.Build(r.maxPeers, seat), nil
 }
 
-// Depose 是 Leave 在接管路径上的对应物：userID 的 Seat 与声明留在 Room 里，
-// 但传输凭据清空并交回调用方去做 DELETE /index/api/delete_webrtc。Seat 与
-// 声明比断线活得久，因为重连的 Member 马上要认领它们——按 leave 处理会把
+// DeposeResult 是接管没收的凭据：会议传输，加上（若被接管者当时占着共享槽）
+// 共享传输的 id 与删除 token、清空后的整表重绑计划与需要停掉的共享录制。
+// 任何一项为空都表示没有那条传输可删。
+// DeposeResult is the credentials a takeover takes: the meeting transport plus,
+// when the deposed Member held the share slot, the share transport's id and
+// delete token, the whole-table rebind plan for the cleared state, and the
+// share recording that must stop. An empty pair means that transport does not
+// exist.
+type DeposeResult struct {
+	TransportID      string
+	Token            string
+	ShareTransportID string
+	ShareToken       string
+	// ShareCleared 表示被接管者原先占着共享槽，槽与录制槽已在这里清掉；
+	// ShareTransition 是清空后的快照与剩余有传输 Member 的空共享整表重绑计划。
+	// ShareCleared reports the deposed Member held the share slot and the slot
+	// and recording slot were cleared here; ShareTransition carries the cleared
+	// snapshot and the empty-share whole-table rebind plan for the remaining
+	// Members holding transports.
+	ShareCleared    bool
+	ShareTransition *ShareTransition
+	// StoppedRecording 非 nil 表示被接管者占着共享槽且录制槽正指向这路 Share：
+	// 槽与录制一起清掉了，调用方要先停录，并在 Host 还在时把预览交给他（Host
+	// 自身被接管也算 Host 还在，由新连接收下）。
+	// StoppedRecording is non-nil when the deposed Member held the share slot
+	// and the recording slot pointed at that Share: both were cleared, and the
+	// caller must stop the recording first and hand the preview to the Host
+	// still present (a deposed Host still counts as present and receives it on
+	// the new connection).
+	StoppedRecording *StoppedRecording
+}
+
+// DeposeWithShare 是 Leave 在接管路径上的对应物：userID 的 Seat 与声明留在
+// Room 里，但传输凭据清空并交回调用方去做 DELETE /index/api/delete_webrtc。
+// 若被接管者正占着共享槽，共享槽、就绪标志与共享传输凭据也一起清空，交回调用
+// 方删除上一条共享传输，并带出空共享整表重绑计划；旧代数随槽清空作废。Seat
+// 与声明比断线活得久，因为重连的 Member 马上要认领它们——按 leave 处理会把
 // Seat 释放掉，重连就成了最低空闲位上的全新入会，而不是接管。
 //
 // Room 或 Member 已经不在时返回 false：没有可顶替的东西，调用方就此停下。
-// Depose is the takeover counterpart of Leave: it keeps userID's Seat and
-// declaration in the Room but clears the transport credentials, returning them
-// to the caller for DELETE /index/api/delete_webrtc. The Seat and its
+// DeposeWithShare is the takeover counterpart of Leave: it keeps userID's Seat
+// and declaration in the Room but clears the transport credentials, returning
+// them to the caller for DELETE /index/api/delete_webrtc. If the deposed Member
+// holds the share slot, the slot, the share-ready flag, and the share transport
+// credentials are cleared too, returning the previous share transport for the
+// caller to delete along with the empty-share whole-table rebind plan;
+// clearing the slot retires the old share generation. The Seat and its
 // declaration outlive the disconnect because the reconnecting Member is about
 // to claim them again — a leave would free the Seat and the reconnect would
 // become a new entry at the lowest free Seat instead of a takeover.
 //
 // It reports false when the Room or Member is gone, in which case there is
 // nothing to depose and the caller stops.
-func (reg *Registry) Depose(roomID, userID string) (transportID, token string, ok bool) {
+func (reg *Registry) DeposeWithShare(roomID, userID string) (DeposeResult, bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
 	if r == nil {
-		return "", "", false
+		return DeposeResult{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m := r.members[userID]
 	if m == nil {
-		return "", "", false
+		return DeposeResult{}, false
 	}
-	transportID, token = m.TransportID, m.Token
+	res := DeposeResult{
+		TransportID:      m.TransportID,
+		Token:            m.Token,
+		ShareTransportID: m.ShareTransportID,
+		ShareToken:       m.ShareToken,
+	}
 	m.TransportID, m.Token = "", ""
+	m.ShareTransportID, m.ShareToken = "", ""
 	// 源正在销毁，Seat 重新变回未解析，直到重连 Member 自己的源注册上来。
 	// The source is being destroyed, so the Seat is unresolved again until
 	// the reconnecting Member's own source registers.
 	m.Resolved = false
-	return transportID, token, true
+	// 共享槽随被接管者一起消失，旧代数作废：上一条连接迟到的开始或停止不能
+	// 清掉新连接之后建立的新共享。清空后立刻生成本轮剩余成员的整表重绑计划。
+	// The share slot goes with the deposed Member and the old generation is
+	// retired, so a late start or stop from the previous connection cannot
+	// clear a share the new connection establishes later. The cleared state's
+	// rebind plan for the remaining Members is built immediately.
+	if r.shareUserID == userID {
+		res.StoppedRecording = r.clearShareSlotLocked(userID)
+		res.ShareCleared = true
+		tr := r.shareTransitionLocked()
+		tr.StoppedRecording = res.StoppedRecording
+		res.ShareTransition = tr
+	}
+	return res, true
 }
 
 // SeatOf 报告 userID 此刻在 roomID 里坐的 Seat。
@@ -293,19 +376,29 @@ func (reg *Registry) Leave(roomID, userID string) *LeaveEvent {
 		TransportID: me.TransportID,
 		Token:       me.Token,
 	}
-	// 离开的人是被录的人，或是正在录制的 Host。调用方要先停那条上行再删传输：
-	// stopRecord 要按源查找，先删的话媒体面会说流已经没了。
-	// The leaver is the recorded Member, or the Host of an active recording.
-	// The caller stops that uplink before deleting the transport: stopRecord
-	// looks the source up, and deleting first can make the media plane say
-	// the stream is already gone.
-	ev.StopRecordUserID, ev.DeliverRecordPreview = r.removeMemberLocked(userID)
+	if r.shareUserID == userID {
+		ev.ShareTransportID = me.ShareTransportID
+		ev.ShareToken = me.ShareToken
+	}
+	// 离开的人是被录的人，或是正在录制的 Host；录制槽也可以正指向 Share
+	// Source。调用方要先停那条流再删传输：stopRecord 要按源查找，先删的话
+	// 媒体面会说流已经没了。这里把会议与共享两条凭据都带出去，让调用方按
+	// 同一顺序先停录、再删传输。
+	// The leaver is the recorded Member, or the Host of an active recording;
+	// the recording slot may also point at a Share Source. The caller stops
+	// that stream before deleting the transport: stopRecord looks the source
+	// up, and deleting first can make the media plane say the stream is
+	// already gone. Both credential pairs are carried out so the caller can
+	// finish in that order: stop recording first, then delete the transports.
+	ev.StopRecordUserID, ev.StopRecordShare, ev.DeliverRecordPreview = r.removeMemberLocked(userID)
 	snap := r.snapshotLocked()
 	if len(r.members) == 0 {
 		delete(reg.rooms, roomID)
 		ev.RoomGone = true
 		snap.HostUserID = ""
 		snap.RecordingUserID = ""
+		snap.ShareUserID = ""
+		snap.ShareResolved = false
 	}
 	ev.Snapshot = *snap
 	return ev
@@ -378,12 +471,18 @@ func (reg *Registry) ReportPublishState(roomID, userID string, audioMuted, video
 }
 
 // BeginRecording 在调用方是 Host 且目标确实可录时，把 Room 唯一的录制槽预
-// 留给 targetID。媒体面调用在返回之后才发生；那次调用失败就用
-// EndRecording 撤销预留。
-// BeginRecording reserves the Room's one recording slot for targetID when the
-// caller is Host and the target can actually be recorded. The media call
-// happens after this returns; Abort it with EndRecording if that call fails.
-func (reg *Registry) BeginRecording(roomID, callerID, targetID string) (*Snapshot, error) {
+// 留给目标。share 为真时目标固定为当前共享者并要求 Share Source 已就绪，
+// 不检查共享者的麦、摄像头或 Seat 解析；否则目标必须是 Member、Seat 已解析
+// 且最近自报里麦和摄像头都开着。媒体面调用在返回之后才发生；那次调用失败就
+// 用 EndRecording 撤销预留。
+// BeginRecording reserves the Room's one recording slot for the target when the
+// caller is Host and the target can actually be recorded. With share true the
+// target is the current sharer and requires the Share Source to be resolved,
+// without checking the sharer's mic, camera, or Seat resolution; otherwise the
+// target must be a Member with a resolved Seat and both mic and camera unmuted.
+// The media call happens after this returns; Abort it with EndRecording if that
+// call fails.
+func (reg *Registry) BeginRecording(roomID, callerID, targetID string, share bool) (*Snapshot, error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
@@ -402,6 +501,15 @@ func (reg *Registry) BeginRecording(roomID, callerID, targetID string) (*Snapsho
 		return nil, &JoinError{Code: protocol.ErrCodeRecordingBusy, Reason: "the Room already has a recording"}
 	}
 
+	if share {
+		if r.shareUserID == "" || !r.shareResolved {
+			return nil, &JoinError{Code: protocol.ErrCodeRecordingGate, Reason: "the Share Source is not ready"}
+		}
+		r.recordingUserID = r.shareUserID
+		r.recordingShare = true
+		return r.snapshotLocked(), nil
+	}
+
 	target := r.members[targetID]
 	if targetID == "" || target == nil {
 		return nil, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "record target must be a Member in the Room"}
@@ -416,36 +524,39 @@ func (reg *Registry) BeginRecording(roomID, callerID, targetID string) (*Snapsho
 	}
 
 	r.recordingUserID = targetID
+	r.recordingShare = false
 	return r.snapshotLocked(), nil
 }
 
-// RecordingTarget 报告当前录制目标的 user id。调用方必须是 Host。没在录的
-// Room 是参数错误，不是悄悄成功。
-// RecordingTarget reports the active recording's user id. The caller must be
-// Host. An idle Room is an invalid argument, not a silent success.
-func (reg *Registry) RecordingTarget(roomID, callerID string) (string, error) {
+// RecordingTarget 报告当前录制目标：目标 user_id 与是否录的是 Share Source。
+// 调用方必须是 Host。没在录的 Room 是参数错误，不是悄悄成功。
+// RecordingTarget reports the active recording's target: the target user_id
+// and whether it records the Share Source. The caller must be Host. An idle
+// Room is an invalid argument, not a silent success.
+func (reg *Registry) RecordingTarget(roomID, callerID string) (string, bool, error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
 	if r == nil {
-		return "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
+		return "", false, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: fmt.Sprintf("room %q is gone", roomID)}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.requireHostLocked(callerID, "only the Host can record"); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if r.recordingUserID == "" {
-		return "", &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "the Room has no recording"}
+		return "", false, &JoinError{Code: protocol.ErrCodeInvalidArgument, Reason: "the Room has no recording"}
 	}
-	return r.recordingUserID, nil
+	return r.recordingUserID, r.recordingShare, nil
 }
 
-// EndRecording 在槽位仍记在 targetID 名下时清掉它，返回用于扇出的快照。
-// 快照为 nil 表示 Room 已经不在。
-// EndRecording clears the slot when it still names targetID and returns the
-// snapshot to broadcast. A nil snapshot means the Room is already gone.
-func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
+// EndRecording 在槽位仍记在 targetID 名下且种类相同时清掉它，返回用于扇出的
+// 快照。快照为 nil 表示 Room 已经不在。
+// EndRecording clears the slot when it still names targetID with the same kind
+// and returns the snapshot to broadcast. A nil snapshot means the Room is
+// already gone.
+func (reg *Registry) EndRecording(roomID, targetID string, share bool) *Snapshot {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
@@ -454,26 +565,28 @@ func (reg *Registry) EndRecording(roomID, targetID string) *Snapshot {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if targetID != "" && r.recordingUserID == targetID {
+	if targetID != "" && r.recordingUserID == targetID && r.recordingShare == share {
 		r.recordingUserID = ""
+		r.recordingShare = false
 	}
 	return r.snapshotLocked()
 }
 
-// RecordingStillTarget 报告录制槽此刻是否仍然记在 targetID 名下；Room 已经
-// 不在也算失配。record_start 的媒体调用在两把房间锁之外飞行，期间目标可能
-// 已经离开：离开会清掉槽位、甚至带走整个 Room，而媒体面那边录制却真的开了
-// 起来。调用方在 startRecord 落地后用这个复核，失配就立即停掉刚开的录。这
+// RecordingStillTarget 报告录制槽此刻是否仍然记在 targetID 名下且种类相同；
+// Room 已经不在也算失配。record_start 的媒体调用在两把房间锁之外飞行，期间
+// 目标可能已经离开：离开会清掉槽位、甚至带走整个 Room，而媒体面那边录制却真的
+// 开了起来。调用方在 startRecord 落地后用这个复核，失配就立即停掉刚开的录。这
 // 里只读不改：槽位此刻若已归另一场录制，那是别人的，不能动。
 // RecordingStillTarget reports whether the recording slot still names targetID
-// right now; a Room that is already gone counts as a mismatch too. The
-// record_start media call flies outside both room locks, and the target can
-// leave while it is in flight: the leave clears the slot or even takes the
-// whole Room with it while the media plane has genuinely begun recording. The
-// caller re-checks with this once startRecord lands and stops the recording it
-// just started on a mismatch. Read-only on purpose: if the slot already belongs
-// to another recording by then, that one is not ours to touch.
-func (reg *Registry) RecordingStillTarget(roomID, targetID string) bool {
+// with the same kind right now; a Room that is already gone counts as a
+// mismatch too. The record_start media call flies outside both room locks, and
+// the target can leave while it is in flight: the leave clears the slot or even
+// takes the whole Room with it while the media plane has genuinely begun
+// recording. The caller re-checks with this once startRecord lands and stops
+// the recording it just started on a mismatch. Read-only on purpose: if the
+// slot already belongs to another recording by then, that one is not ours to
+// touch.
+func (reg *Registry) RecordingStillTarget(roomID, targetID string, share bool) bool {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	r := reg.rooms[roomID]
@@ -482,7 +595,7 @@ func (reg *Registry) RecordingStillTarget(roomID, targetID string) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.recordingUserID == targetID
+	return r.recordingUserID == targetID && r.recordingShare == share
 }
 
 // RecordingBlocksLeave 报告 userID 的显式离开是否必须拒绝。只有现任 Host、
@@ -552,19 +665,28 @@ func (r *Room) joinLocked(userID string) (int, error) {
 // Host，Host 移交给 joinOrder 里仍在的下一位。空房没有 Host。这里不看
 // Seat 号：复用出来的更小 Seat 属于后入会的人，他不能插队。离开者是被录的
 // 人，或是正在录制的 Host 时，槽位就地清空，并返回要 stopRecord 的 user id。
-// 预览只在 Host 还在时交给他。
+// 预览只在 Host 还在时交给他。离开者若正占着共享槽，槽、就绪标志与该 Member
+// 的共享传输凭据一并清空，旧代数作废，空出来的槽可被别人重新开始。
 // removeMemberLocked drops userID from membership and from the join order.
 // If they were Host, Host passes to the next user_id still in joinOrder.
 // An empty Room has no Host. Seat numbers are not consulted: a reused lower
 // Seat belongs to whoever joined later, and that person does not jump the queue.
 // When the leaver is the recorded Member, or the Host of an active recording,
 // the slot is cleared and the returned user id is the one to stopRecord.
-// The preview is delivered only while the Host is still here.
-func (r *Room) removeMemberLocked(userID string) (stopRecordUserID string, deliverPreview bool) {
+// The preview is delivered only while the Host is still here. When the leaver
+// holds the share slot, the slot, ready flag, and the Member's share transport
+// credentials are cleared too, the old generation is retired, and the freed
+// slot can be claimed again.
+func (r *Room) removeMemberLocked(userID string) (stopRecordUserID string, stopRecordShare, deliverPreview bool) {
 	if r.recordingUserID != "" && (r.hostUserID == userID || r.recordingUserID == userID) {
 		stopRecordUserID = r.recordingUserID
+		stopRecordShare = r.recordingShare
 		r.recordingUserID = ""
+		r.recordingShare = false
 		deliverPreview = r.hostUserID != userID
+	}
+	if r.shareUserID == userID {
+		_ = r.clearShareSlotLocked(userID)
 	}
 	delete(r.members, userID)
 	kept := make([]string, 0, len(r.joinOrder))
@@ -577,16 +699,17 @@ func (r *Room) removeMemberLocked(userID string) (stopRecordUserID string, deliv
 	if len(r.members) == 0 {
 		r.hostUserID = ""
 		r.recordingUserID = ""
-		return stopRecordUserID, deliverPreview
+		r.recordingShare = false
+		return stopRecordUserID, stopRecordShare, deliverPreview
 	}
 	if _, still := r.members[r.hostUserID]; !still {
 		if len(r.joinOrder) == 0 {
 			r.hostUserID = ""
-			return stopRecordUserID, deliverPreview
+			return stopRecordUserID, stopRecordShare, deliverPreview
 		}
 		r.hostUserID = r.joinOrder[0]
 	}
-	return stopRecordUserID, deliverPreview
+	return stopRecordUserID, stopRecordShare, deliverPreview
 }
 
 // lowestFreeSeatLocked 挑最低的空闲 Seat，让离开者释放的 Seat 先于任何更大
@@ -665,6 +788,12 @@ type Snapshot struct {
 	Members         []MemberState
 	HostUserID      string
 	RecordingUserID string
+	// RecordingShare 表示录制槽指向当前 Share Source。
+	// RecordingShare marks the recording slot as targeting the active Share
+	// Source.
+	RecordingShare bool
+	ShareUserID    string
+	ShareResolved  bool
 }
 
 // snapshotLocked 拷贝 Room 的扇出状态。调用方已持有 r.mu。
@@ -676,6 +805,9 @@ func (r *Room) snapshotLocked() *Snapshot {
 		Members:         r.memberStatesLocked(),
 		HostUserID:      r.hostUserID,
 		RecordingUserID: r.recordingUserID,
+		RecordingShare:  r.recordingShare,
+		ShareUserID:     r.shareUserID,
+		ShareResolved:   r.shareResolved,
 	}
 }
 
@@ -713,6 +845,22 @@ func (reg *Registry) SetResolution(roomID, userID string, resolved bool) *Snapsh
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 流名以 .share 结尾时，这是 Share Source 的注册/注销事件：只翻共享
+	// 就绪标志，不碰该 Member 的 Seat 解析状态。只有当前共享者的 .share
+	// 能翻，旧共享迟到的注销事件不会污染新共享。
+	// When the stream name ends in .share this is a Share Source
+	// register/deregister event: only the share-ready flag flips and the
+	// Member's Seat Resolution is untouched. Only the current sharer's .share
+	// can flip it, so a late deregistration from an old share cannot pollute a
+	// new one.
+	if IsShareStream(userID) {
+		sharer := strings.TrimSuffix(userID, ".share")
+		if r.shareUserID == "" || r.shareUserID != sharer || r.members[sharer] == nil || r.shareResolved == resolved {
+			return nil
+		}
+		r.shareResolved = resolved
+		return r.snapshotLocked()
+	}
 	m := r.members[userID]
 	if m == nil || m.Resolved == resolved {
 		return nil
@@ -767,7 +915,7 @@ func (reg *Registry) PlanJoin(roomID, userID string) (*JoinPlan, error) {
 	plan := &JoinPlan{Layout: layout.Build(r.maxPeers, me.Seat)}
 	plan.Binds = append(plan.Binds, PlannedBind{
 		UserID: userID,
-		Seats:  BuildSeatTable(plan.Layout, occupants),
+		Seats:  BuildSeatTable(plan.Layout, occupants, r.shareUserID, userID),
 	})
 	for _, m := range r.membersBySeatLocked() {
 		if m.UserID == userID || m.TransportID == "" {
@@ -776,7 +924,7 @@ func (reg *Registry) PlanJoin(roomID, userID string) (*JoinPlan, error) {
 		plan.Binds = append(plan.Binds, PlannedBind{
 			UserID:      m.UserID,
 			TransportID: m.TransportID,
-			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants),
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants, r.shareUserID, m.UserID),
 		})
 	}
 	return plan, nil
@@ -827,7 +975,7 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 		// Same departure rules as Leave: a rolled-back Host passes to the
 		// next Member still in join order, and the last Member clears Host
 		// by destroying the Room.
-		_, _ = r.removeMemberLocked(userID)
+		_, _, _ = r.removeMemberLocked(userID)
 		if len(r.members) == 0 {
 			delete(reg.rooms, roomID)
 			return nil
@@ -844,7 +992,7 @@ func (reg *Registry) RollbackJoin(roomID, userID string, touched []string) []Pla
 		out = append(out, PlannedBind{
 			UserID:      m.UserID,
 			TransportID: m.TransportID,
-			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants),
+			Seats:       BuildSeatTable(layout.Build(r.maxPeers, m.Seat), occupants, r.shareUserID, m.UserID),
 		})
 	}
 	return out
@@ -866,12 +1014,12 @@ func (reg *Registry) generateRoomIDLocked() string {
 }
 
 // IDPattern 是 room_id 与 user_id 允许的字符集：字母、数字、'-' 与 '_'，
-// 保证它们始终是合法的 URL 路径段（将来开录制时也是合法目录名）。
+// 保证它们始终是合法的 URL 路径段，也是录制目录名使用的字符集。
 //
 // Room 口令不用这个模式。'-' 与 '_' 在 id 里合法，在口令里被禁止。
 // IDPattern is the permitted character set for room_id and user_id: letters,
-// digits, '-' and '_' only, so they stay valid URL path segments (and valid
-// directory names if recording is ever enabled).
+// digits, '-' and '_' only, so they stay valid URL path segments and the
+// character set recording directory names use.
 //
 // The Room password does not use this pattern. '-' and '_' are legal in ids
 // and forbidden in passwords.

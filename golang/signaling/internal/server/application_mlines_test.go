@@ -36,8 +36,8 @@ func TestOfferWithApplicationMLineIsAccepted(t *testing.T) {
 	// 自带独立 mid 的 m-line。
 	// Build the offer the way the browser does: mirror the Layout section for
 	// section, then append the data channel's m-line with a mid of its own.
-	offer := testkit.OfferForWithDataChannel(acc.Layout, "6")
-	fake.AnswerSDP = testkit.AnswerForWithDataChannel(acc.Layout, "6")
+	offer := testkit.OfferForWithDataChannel(acc.Layout, "8")
+	fake.AnswerSDP = testkit.AnswerForWithDataChannel(acc.Layout, "8")
 
 	fake.ResetRequests()
 	writeMsg(t, alice, offerMsg("tx-offer", offer))
@@ -60,7 +60,8 @@ func TestOfferWithApplicationMLineIsAccepted(t *testing.T) {
 	}
 	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-1","seats":[
 		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
-		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 }
 

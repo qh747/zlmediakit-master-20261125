@@ -18,6 +18,7 @@
 - [ADR 0012](../../adr/0012-webroom-hook-loopback-auth.md)。hook 正文限长 131072 字节。只认回环、不引入共享密钥已被 ADR 0013 取代。
 - [ADR 0013](../../adr/0013-webroom-hook-secret.md)。分机 hook 用 hook secret。回环免检。密钥为空时仍只认回环。
 - [ADR 0014](../../adr/0014-webroom-names.md)。类、插件键、页面文档、信令进程各用各的名字。
+- [ADR 0015](../../adr/0015-webroom-screen-share.md)。屏幕共享按需再建一条短命第二传输；会议连接不重协商。单共享槽、Layout 尾部 Share Slot、整表保留 `share` 行、`.share` 流名与窄回滚。
 
 术语表是仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md)。
 
@@ -25,7 +26,7 @@
 
 - 媒体面传输是 `webrtc/WebRtcRoomPeer.h` 与 `webrtc/WebRtcRoomPeer.cpp`。插件注册在 `webrtc/WebRtcTransport.cpp` 的 `room_plugin`。
 - HTTP 路由在 `server/WebApi.cpp`。`on_room_join` 的 HTTP hook 在 `server/WebHook.cpp`。
-- 信令模块根是 `golang/signaling/`。线协议在 `internal/protocol`。Layout 在 `internal/layout`。房间在 `internal/room`。HTTP 客户端在 `internal/media`。事务在 `internal/server`。
+- 信令模块根是 `golang/signaling/`。线协议在 `internal/protocol`。Layout 在 `internal/layout`。房间与共享状态在 `internal/room`（`room.go`、`seat.go`、`share.go`）。HTTP 客户端在 `internal/media`。事务在 `internal/server`（含 `share_tx.go`）。
 - 会议页在 `www/webroom/`。入口脚本是 `js/client.js`。
 - 配置模板是 `conf/config.ini` 和 `golang/signaling/conf/sigConf.ini`。
 

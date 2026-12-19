@@ -26,8 +26,8 @@ import (
 
 func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	fake := fakeplane.New(t)
-	// 任意 6 条 m-line 的 answer 都行：这里只核对条数。
-	// any 6-m-line answer: only the count is checked.
+	// 用 Layout 构造一份 answer：这里只核对条数。
+	// A Layout-shaped answer: only the count is checked here.
 	answer := testkit.AnswerFor(layout.Build(3, 1))
 	fake.AnswerSDP = answer
 	ts := newTestServer(t, func(c *config.Config) {
@@ -77,13 +77,17 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	}
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webRoomBinding")
 	// alice 坐 Seat 1：她的表是 Seat 2 与 3，都空着，按空声明携带而不是整行
-	// 省略。mid 值按座位顺序连续，所以 Seat 2 占 2,3、Seat 3 占 4,5。
+	// 省略；尾部还有一行保留的 share，没有共享时也是空声明。mid 值按座位
+	// 顺序连续，所以 Seat 2 占 2,3、Seat 3 占 4,5，Share Slot 占 6,7。
 	// alice holds Seat 1: her table is Seats 2 and 3, both vacant, carried
-	// as empty declarations rather than skipped. mid values are contiguous in
-	// seat order, so Seat 2 takes 2,3 and Seat 3 takes 4,5.
+	// as empty declarations rather than skipped; the tail also carries a
+	// reserved share row, an empty declaration while no share exists. mid
+	// values are contiguous in seat order, so Seat 2 takes 2,3, Seat 3 takes
+	// 4,5, and the Share Slot takes 6,7.
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-1","seats":[
 		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
-		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 
 	// bob 入会并发 offer：现在每个 Member 的表都被绑定，新来者也在内。
@@ -118,14 +122,16 @@ func TestOfferNegotiatesBindsAndAnswers(t *testing.T) {
 	fakeplane.AssertRequest(t, reqs[1], "POST", "/index/api/webRoomBinding")
 	fakeplane.BodyIsJSON(t, reqs[1], `{"id":"transport-2","seats":[
 		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"alice","stream":"alice"},
-		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 	// 然后是既有 Member 的整张表，走他自己的传输。
 	// Then the existing Member's whole table on their own transport.
 	fakeplane.AssertRequest(t, reqs[2], "POST", "/index/api/webRoomBinding")
 	fakeplane.BodyIsJSON(t, reqs[2], `{"id":"transport-1","seats":[
 		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
-		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
 	]}`)
 }
 
@@ -347,7 +353,8 @@ func TestOfferRollbackMatrix(t *testing.T) {
 					// declaration, not skipped.
 					restore := binds[len(binds)-1]
 					fakeplane.BodyIsJSON(t, restore, `{"id":"transport-1","seats":[
-						{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null}
+						{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":null,"stream":null},
+						{"seat_id":"share","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 					]}`)
 					if attempt > 1 && restore.Body != lastRestore {
 						t.Errorf("attempt %d: restore body = %s, want the identical pre-join snapshot %s",
@@ -379,7 +386,8 @@ func TestOfferRollbackMatrix(t *testing.T) {
 			}
 			binds := fakeplane.Filter(fake.Requests(), "POST", "/index/api/webRoomBinding")
 			fakeplane.BodyIsJSON(t, binds[len(binds)-1], `{"id":"transport-1","seats":[
-				{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"}
+				{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
+				{"seat_id":"share","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null}
 			]}`)
 		})
 	}
