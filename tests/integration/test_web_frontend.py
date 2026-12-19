@@ -1049,7 +1049,8 @@ async def await_view_rendered(page):
         timeout=10000)
 
 
-async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
+async def install_fake_display(page, mode="ok", with_audio=True, animate=False,
+                               reported_width=0, reported_height=0):
     """Replace getDisplayMedia with a controllable canvas capture stream.
 
     mode is "ok", "cancel" (NotAllowedError), "abort" (AbortError) or "audio-fail"
@@ -1060,16 +1061,24 @@ async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
     animate makes the canvas repaint a few times a second. A static canvas
     produces no frames, so a real media plane never registers the Share Source
     and share_resolved stays false; the recording case needs moving frames.
+
+    reported_width/reported_height override the track's getSettings() dimensions
+    when non-zero, simulating Chrome ignoring getDisplayMedia width/height caps on
+    a large display while the canvas stays small.
     """
     await page.add_init_script("""
       (() => {
         const MODE = __MODE__;
         const WITH_AUDIO = __WITH_AUDIO__;
         const ANIMATE = __ANIMATE__;
+        const REPORTED_WIDTH = __REPORTED_WIDTH__;
+        const REPORTED_HEIGHT = __REPORTED_HEIGHT__;
         window.__fakeDisplay = {
           mode: MODE,
           withAudio: WITH_AUDIO,
           animate: ANIMATE,
+          reportedWidth: REPORTED_WIDTH,
+          reportedHeight: REPORTED_HEIGHT,
           calls: [],
           applyConstraintsCalls: [],
           lastStream: null,
@@ -1106,6 +1115,15 @@ async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
           }
           const stream = canvas.captureStream(10);
           const videoTrack = stream.getVideoTracks()[0];
+          if (window.__fakeDisplay.reportedWidth > 0 && window.__fakeDisplay.reportedHeight > 0) {
+            const origGetSettings = videoTrack.getSettings.bind(videoTrack);
+            videoTrack.getSettings = function () {
+              return Object.assign({}, origGetSettings(), {
+                width: window.__fakeDisplay.reportedWidth,
+                height: window.__fakeDisplay.reportedHeight,
+              });
+            };
+          }
           videoTrack.applyConstraints = function (constraints) {
             window.__fakeDisplay.applyConstraintsCalls.push(
               JSON.parse(JSON.stringify(constraints || {})));
@@ -1139,7 +1157,9 @@ async def install_fake_display(page, mode="ok", with_audio=True, animate=False):
       })();
     """.replace("__MODE__", json.dumps(mode))
        .replace("__WITH_AUDIO__", "true" if with_audio else "false")
-       .replace("__ANIMATE__", "true" if animate else "false"))
+       .replace("__ANIMATE__", "true" if animate else "false")
+       .replace("__REPORTED_WIDTH__", str(reported_width))
+       .replace("__REPORTED_HEIGHT__", str(reported_height)))
 
 
 async def record_peer_connections(page):
@@ -4072,7 +4092,8 @@ async def test_dock_and_top_buttons_have_hover_tooltips(page, stack):
 async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     """The share entry point: beacon icon, accessible name, silent cancel, audio
     downgrade and meeting-worded errors that never use the join-failure prefix."""
-    await install_fake_display(page, mode="cancel", with_audio=True)
+    await install_fake_display(page, mode="cancel", with_audio=True,
+                               reported_width=3840, reported_height=2088)
     await record_peer_connections(page)
     await join_as(page, stack, USER_ID + "-sh-btn", room_id=ROOM_ID + "-share-btn")
     await await_first_layout(page)
@@ -4200,6 +4221,8 @@ async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     assert params["degradationPreference"] == "maintain-resolution", params
     assert params["encodings"][0]["maxBitrate"] == 2500000, params
     assert params["encodings"][0]["maxFramerate"] == 15, params
+    assert abs(params["encodings"][0]["scaleResolutionDownBy"] - 2.0) < 1e-6, \
+        "a 3840x2088 capture must be scaled by 2 to fit under 1920x1080: %r" % (params,)
     assert fallback["share"]["localActive"] is True, fallback
     assert fallback["share"]["owner"] == USER_ID + "-sh-btn", fallback
 
@@ -4283,6 +4306,19 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
         btnAria: btn.getAttribute('aria-label'),
         btnTitle: btn.title,
         stopRect: !!btn.querySelector('svg rect'),
+        stopIcon: (() => {
+          const svg = btn.querySelector('svg');
+          const rect = svg ? svg.querySelector('rect') : null;
+          return {
+            width: svg ? svg.getAttribute('width') : null,
+            height: svg ? svg.getAttribute('height') : null,
+            rect: rect ? {
+              x: rect.getAttribute('x'), y: rect.getAttribute('y'),
+              width: rect.getAttribute('width'), height: rect.getAttribute('height'),
+              rx: rect.getAttribute('rx'),
+            } : null,
+          };
+        })(),
         iconColor: icon ? getComputedStyle(icon).color : '',
         badge: badge ? badge.textContent : '',
         peopleBadge: peopleBadge ? peopleBadge.textContent : '',
@@ -4312,6 +4348,11 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
     assert state["btnLive"] is True, state
     assert state["btnAria"] == "停止共享" and state["btnTitle"] == "停止共享", state
     assert state["stopRect"] is True, "sharing must reuse the stop square: %r" % (state,)
+    assert state["stopIcon"] == {
+        "width": "16",
+        "height": "16",
+        "rect": {"x": "6", "y": "6", "width": "12", "height": "12", "rx": "2.5"},
+    }, "the dock stop icon must be a 16px rounded square larger than the rail icon: %r" % (state,)
     assert state["iconColor"] == "rgb(47, 158, 95)", state
     assert state["badge"] == "共享中" and state["peopleBadge"] == "共享中", state
     assert state["stageIDs"] == ["share"], state
@@ -5628,17 +5669,55 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
       const stop = document.getElementById('share-overlay-stop');
       const rec = document.getElementById('share-overlay-record');
       const s = window.__webroomTestShare();
+      const ocs = getComputedStyle(overlay);
+      const scs = getComputedStyle(stop);
+      const rcs = getComputedStyle(rec);
       return {
         insidePane: pane.contains(overlay),
         insideTile: !!tile && tile.contains(overlay),
         overlayHidden: overlay.hidden,
-        opacity: getComputedStyle(overlay).opacity,
-        pointerEvents: getComputedStyle(overlay).pointerEvents,
+        opacity: ocs.opacity,
+        pointerEvents: ocs.pointerEvents,
+        overlayStyle: {
+          position: ocs.position,
+          bottom: ocs.bottom,
+          flexDirection: ocs.flexDirection,
+          gap: ocs.gap,
+          padding: ocs.padding,
+          borderRadius: ocs.borderRadius,
+          backgroundColor: ocs.backgroundColor,
+        },
+        buttonStyle: {
+          stop: {
+            height: scs.height,
+            padding: scs.padding,
+            borderRadius: scs.borderRadius,
+            backgroundColor: scs.backgroundColor,
+            color: scs.color,
+            fontSize: scs.fontSize,
+          },
+          record: {
+            height: rcs.height,
+            padding: rcs.padding,
+            borderRadius: rcs.borderRadius,
+            backgroundColor: rcs.backgroundColor,
+            color: rcs.color,
+            fontSize: rcs.fontSize,
+          },
+        },
         overlayText: overlay.textContent,
         stopHidden: stop.hidden,
         stopText: stop.textContent.trim(),
+        stopAria: stop.getAttribute('aria-label'),
+        stopTitle: stop.title,
+        stopRailText: !!stop.querySelector('.rail-text'),
+        stopIconSize: {
+          width: stop.querySelector('svg') ? stop.querySelector('svg').getAttribute('width') : null,
+          height: stop.querySelector('svg') ? stop.querySelector('svg').getAttribute('height') : null,
+        },
         recordHidden: rec.hidden,
         recordText: rec.textContent.trim(),
+        recordRailText: !!rec.querySelector('.rail-text'),
         recordDisabled: rec.disabled,
         overlay: s.overlay,
       };
@@ -5648,12 +5727,51 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     assert connecting["overlayHidden"] is False, connecting
     assert connecting["opacity"] == "0" and connecting["pointerEvents"] == "none", \
         "the overlay stays hidden until hover or focus: %r" % (connecting,)
+    assert connecting["overlayStyle"] == {
+        "position": "absolute",
+        "bottom": "44px",
+        "flexDirection": "row",
+        "gap": "6px",
+        "padding": "4px",
+        "borderRadius": "999px",
+        "backgroundColor": "rgba(18, 23, 34, 0.92)",
+    }, "share overlay must reuse the camera hover rail pill: %r" % (connecting,)
+    rail_button = {
+        "height": "28px",
+        "padding": "0px 10px",
+        "borderRadius": "999px",
+        "backgroundColor": "rgba(0, 0, 0, 0)",
+        "color": "rgb(223, 230, 242)",
+        "fontSize": "12px",
+    }
+    assert connecting["buttonStyle"]["stop"] == rail_button, connecting
+    assert connecting["buttonStyle"]["record"] == rail_button, connecting
     assert connecting["stopHidden"] is False and connecting["stopText"] == "停止共享", connecting
+    assert connecting["stopAria"] == "停止共享" and connecting["stopTitle"] == "停止共享", connecting
+    assert connecting["stopRailText"] is True and connecting["recordRailText"] is True, connecting
+    assert connecting["stopIconSize"] == {"width": "14", "height": "14"}, connecting
     assert connecting["recordHidden"] is False and connecting["recordText"] == "录制共享", connecting
     assert connecting["recordDisabled"] is False, connecting
     assert "你的屏幕" not in connecting["overlayText"], connecting
     assert "正在共享" not in connecting["overlayText"] and "正在接入" not in connecting["overlayText"], \
         connecting
+
+    # 文字开关关闭时，共享悬浮层和摄像头悬停轨一样藏掉按钮文字、只留图标。
+    label_toggle = await page.evaluate("""() => {
+      const btn = document.getElementById('btn-labels');
+      btn.click();
+      const stopText = document.querySelector('#share-overlay-stop .rail-text');
+      const recText = document.querySelector('#share-overlay-record .rail-text');
+      const hidden = {
+        labels: document.documentElement.getAttribute('data-labels'),
+        stopDisplay: getComputedStyle(stopText).display,
+        recordDisplay: getComputedStyle(recText).display,
+      };
+      btn.click();
+      return hidden;
+    }""")
+    assert label_toggle["labels"] == "off", label_toggle
+    assert label_toggle["stopDisplay"] == "none" and label_toggle["recordDisplay"] == "none", label_toggle
 
     tile = page.locator('.tile[data-mid="share"]')
     await tile.hover()

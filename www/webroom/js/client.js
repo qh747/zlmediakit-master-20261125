@@ -3279,7 +3279,10 @@
       stopButton.id = 'share-overlay-stop';
       stopButton.className = 'share-overlay-stop';
       stopButton.hidden = true;
-      stopButton.innerHTML = withIconClass(UI_ICONS.stop) + '<span>停止共享</span>';
+      stopButton.innerHTML = withIconClass(UI_ICONS.stop) +
+        '<span class="rail-text">停止共享</span>';
+      stopButton.setAttribute('aria-label', '停止共享');
+      stopButton.title = '停止共享';
       stopButton.addEventListener('click', function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -3450,7 +3453,7 @@
     var button = session.shareTile.recordButton;
     var text = recording ? '停止录制' : '录制共享';
     button.innerHTML = withIconClass(recording ? UI_ICONS.stop : UI_ICONS.record) +
-      '<span class="share-overlay-record-text">' + text + '</span>';
+      '<span class="rail-text share-overlay-record-text">' + text + '</span>';
     button.classList.toggle('is-recording', !!recording);
     button.setAttribute('aria-label', text);
     button.title = text;
@@ -3536,7 +3539,7 @@
     if (sharing) {
       btnShare.classList.add('live');
       btnShare.classList.remove('off');
-      btnShare.innerHTML = withIconClass(UI_ICONS.stop) +
+      btnShare.innerHTML = withIconClass(UI_ICONS.stopDock) +
         '<span class="meeting-btn-text">停止共享</span>';
       btnShare.setAttribute('aria-label', '停止共享');
       btnShare.title = '停止共享';
@@ -3711,6 +3714,24 @@
     }
   }
 
+  /* 按实际捕获尺寸算需要缩小的倍数；Chrome 可能忽略 getDisplayMedia 的宽高约束，
+     编码前用 sender 的 scaleResolutionDownBy 等比缩到不超过 1920×1080。 */
+  /* Scale factor from the actual capture size; Chrome may ignore the getDisplayMedia
+     width/height caps, so the sender scales down before encoding to fit 1920×1080. */
+  function shareScaleFactor() {
+    if (!session || !session.shareVideoTrack ||
+        typeof session.shareVideoTrack.getSettings !== 'function') return 1;
+    var settings;
+    try {
+      settings = session.shareVideoTrack.getSettings();
+    } catch (err) {
+      return 1;
+    }
+    if (!settings || !settings.width || !settings.height) return 1;
+    return Math.max(settings.width / SHARE_VIDEO_MAX_WIDTH,
+      settings.height / SHARE_VIDEO_MAX_HEIGHT, 1);
+  }
+
   /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。失败只记控制台，
      不结束共享；encodings 尚未生成时留到 share_answer 应用成功后再试一次。 */
   /* Tune only the share sender, never the meeting camera sender. Failures go to the
@@ -3728,6 +3749,7 @@
     if (!params || !params.encodings || !params.encodings.length) return;
     try {
       params.degradationPreference = 'maintain-resolution';
+      params.encodings[0].scaleResolutionDownBy = shareScaleFactor();
       params.encodings[0].maxBitrate = SHARE_VIDEO_MAX_BITRATE;
       params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
       var pending = sender.setParameters(params);
@@ -4793,6 +4815,10 @@
     camOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h10v10H3z"/><path d="M15 11l6-3v8l-6-3"/><path d="M2 2l20 20"/></svg>',
     record: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/></svg>',
     stop: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>',
+    /* 底栏专用 16px 停止方块：与底栏其它图标同尺寸，方块本身比悬停轨的 14px 版更大。 */
+    /* Dock-only 16px stop square: matches the other dock icons and draws a larger square
+       than the 14px rail variant. */
+    stopDock: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>',
     transfer: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg>',
   };
 
