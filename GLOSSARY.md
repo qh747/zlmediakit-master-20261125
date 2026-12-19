@@ -163,7 +163,7 @@ The column on the right of the meeting screen, holding the participants list and
 _Avoid_: 右栏
 
 **Pinned**:
-The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own.
+The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.
 _Avoid_: pin, 置顶, 焦点
 
 ## Naming notes

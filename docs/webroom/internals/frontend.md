@@ -10,7 +10,7 @@
 
 - `index.html` 是入会屏和会议屏的壳。
 - `css/style.css` 是全部视觉规则。
-- `js/layout.js` 只算网格和 Pin，挂在 `window.WebRoomLayout`。
+- `js/layout.js` 算网格、Pin 和共享期间的视图结果（主舞台、底条、是否两人小窗、视图开关），挂在 `window.WebRoomLayout`。
 - `js/chat.js` 解析聊天帧和状态帧，挂在 `window.WebRoomChat`。
 - `js/speech.js` 用本地 RMS 判断谁在说话，挂在 `window.WebRoomSpeech`。它不推动舞台。
 - `js/devices.js` 记住设备并生成 `getUserMedia` 约束，挂在 `window.WebRoomDevices`。
@@ -68,7 +68,7 @@
 
 - `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
 - `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。非 Host 的帧没有这个字段。
-- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Pin 并钉住 Share；同一个共享者后续快照不改当前 Pin；共享结束清掉 Pin。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
+- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Member Pin，把大窗交给 Share（`session.pinned = 'share'`，不指向任何 Member）；同一个共享者后续快照不改当前 Pin；共享结束清掉 Pin。`pinnedOnShareChange` 算这几种转移。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
 Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webroom/js/client.js:3344`
@@ -103,24 +103,32 @@ Host 停别人共享的入口是远端摄像头 Tile 悬停轨上、禁麦按钮
 
 目标端收到 `host_share_stop` 只在 `user_id` 恰好等于自己时才处理：缺 `user_id`、别人的或伪造的 `user_id` 直接忽略，自己没在共享时也安全忽略。自己正在共享时调用与底栏相同的 `stopShare`，发 `share_stop` 并 toast「主持人已停止你的共享」；清理会先摘掉捕获轨 `onended` 与共享 PC 的 ICE 回调再停轨、关 PC，因此停止后不会再叠出「共享中断」等第二条提示。目标发 `share_stop` 后服务端才清槽、重绑并广播 `seat_update`，所有页面的 Share 画面与徽标随之消失，槽位空闲后可以开始新的一路共享。Host 的 `host_mute` / `host_unmute` 只替换或恢复会议上行轨，不碰共享 PC、捕获轨与共享状态。
 
-观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
+观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。`stopShare` 在本地结束时也先清掉 `pinned`。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
 
 参会者面板 `#pane-people` 里、`#people-list` 上方有 `#share-panel`「屏幕共享」块，只在有 Share 时显示；没有 Share 时 `hidden` 且文字清空，名单保持原样。块内写着共享者：自己的共享显示「你的屏幕」，别人的显示「<共享者 user_id>的屏幕」；状态在 `share_resolved` 为 false 时是「正在接入共享…」，为 true 时是「正在共享」。只有共享者本人看到 `#share-panel-stop`「停止共享」，它与底栏按钮走同一条 `stopShare` 路径，共享者自己的停止入口只有块里和底栏这两处；不是共享者或没有共享时不显示停止按钮。块内 `#share-panel-actions` 是留给后续 Host 录制控件的容器。没有共享时整块隐藏而不删掉标题结构，因此不会影响名单上方间距。切到「聊天」页签时 `#pane-people` 整块隐藏，这块也随名单一起藏起来，切回参会者恢复。窄于 900px 时侧栏收成抽屉，块随抽屉一起移出视野；抽屉合上时共享者仍用底栏按钮停止自己的共享，块外不增加第三套入口。舞台大窗仍只有左下角一行低对比标签，没有覆盖控件；「共享中」徽标仍在 Tile 与名单行。
 
 ## 视图是本地 Pin
 
-`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js:3850`
+`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js:4814`
 
-可见 Tile 的数量决定视图。
+可见 Tile 的数量、是否有共享以及 `session.pinned` 交给 `WebRoomLayout.planView`，由它一次算出主舞台、底条、是否网格、是否两人小窗、切换按钮是否显示和按下态；`renderLayout` 只执行算出来的结果。`planView` 还负责清掉不在可见集合里的旧 Pin：没有共享时回到网格，共享期间则回到 Share 大窗。`www/webroom/js/layout.js:307`
+
+没有共享时可见 Tile 的数量决定视图。
 
 - 1 个。清掉 `session.pinned`，永远是网格。`#view-seg` 隐藏，点击不切换。只藏名字条，静音徽标还在。
-- 2 个，且还没有点过。对方在 `#stage`，你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格。有共享时不走这条：两人房有共享也按普通大窗 + 底条排，不叠 PiP。
+- 2 个，且还没有点过。对方在 `#stage`，你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格，`#view-seg` 隐藏。`nextPinForClick` 保留这套两人交换行为。
 - 3 个及以上，且 `pinned` 为空。网格。列数由 `WebRoomLayout.gridFor` 按容器大小计算，宽高比是 `16/9`。`www/webroom/js/layout.js:52`
 - 3 个及以上，且有 Pin。被 Pin 的 Tile 独占 `#stage`，其余进 `#strip`。
 
-点 Tile 时，`WebRoomLayout.nextPinned` 处理。点中已 Pin 的那格就取消，回到网格。点其他格就把该 `seat_id`（本地是 `local`，共享画面是 `share`）记入 `session.pinned`。Pin 不发给服务器，离开房间也不保留。`www/webroom/js/layout.js:193`
+共享期间 `visibleTiles()` 在本地预览后加入 `'share'`，共享结束移除；Share 的 `'share'` 身份不是 Member，`session.pinned = 'share'` 表示大窗显示 Share，没有 Pinned Member。
 
-共享存在时 `visibleTiles()` 在本地预览后加入 `'share'`，共享结束移除。`renderLayout` 先对齐共享画面、隐藏 audio、按钮与徽标，再算视图；共享存在时 `renderViewSwitch` 不因可见格数 ≤ 2 隐藏（单人 + 共享也能切网格/演讲），`演讲` 按钮在共享期间把 `session.pinned` 置为 `'share'` 回到共享大窗而不是钉正在说话的人；`网格` 把 Pin 清空，共享格与其他格等大。共享结束清掉 `session.pinned`，两人房恢复原来的 PiP 与隐藏的视图开关。共享画面节点不是 `session.tiles` 的成员，`renderSeats` 的整房快照对齐不会把它当成消失的 Seat 删掉。
+- 有 Share 且没有 Pinned Member：`planView` 把 `'share'` 放上 `#stage`，其他 Tile 进 `#strip`。共享开始、换成另一位共享者或结束走 `pinnedOnShareChange`：开始与换人清掉旧 Member Pin 并把大窗交给新 Share，同一共享者的后续快照不动当前 Pin，结束清掉 Pin 且不恢复共享开始前的 Pin。
+- 有 Share 且某位 Member 被 Pin：大窗是这位 Member，Share 留在 `#strip`。点底部的人换大窗、点底部的 Share 格或点「演讲」回 Share 大窗；`演讲` 在共享期间把 `session.pinned` 置为 `'share'`，不会改去钉正在说话的人。共享声音挂在会议屏下的独立隐藏 `<audio>` 上，不随 Tile 搬动而摘下。
+- 有 Share 且点了「网格」：Share 与其他人一起进等大 `16:9` 网格，不跨列、不单独放大，格内画面用 `object-fit: contain` 按比例留白。点 Share 格或「演讲」回 Share 大窗。
+- 有 Share 时即使可见格只有 2 个（包括只有自己且正在共享）：`planView` 不置 `pip`，走大窗 + 底条，`#view-seg` 保持可见可用；点 Tile 走普通 Pin 规则而不是两人交换，网格里点 Share 格能回到 Share 大窗。
+- 共享结束：`planView` 在没有 Share 的 3 格及以上回到普通网格，在两人房回到原来的 PiP 并把 `#view-seg` 重新隐藏；共享期间被 Pin 的 Member 离开时，没有 Pinned Member 了，大窗回到 Share。
+
+Pin 不发给服务器，离开房间也不保留。共享画面节点不是 `session.tiles` 的成员，`renderSeats` 的整房快照对齐不会把它当成消失的 Seat 删掉。
 
 `#sidebar` 不是胶片条。它放参会名单和聊天。宽屏默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `webroom-sidebar-width`。窄于 900px 时收成抽屉。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后。
 
