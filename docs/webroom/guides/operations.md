@@ -51,6 +51,8 @@ offer 发出去连接直接断了，没有 JSON 错误。多半是 `[http] maxRe
 
 共享者自己的观看连接看不到自己的 Share Source 是预期：整表里 `seat_id:"share"` 行对共享者是空声明。停止共享会删掉该共享传输并把每个人的这一行重绑回空声明；客户端停止后按钮恢复「共享屏幕」、视图回到网格或两人小窗。
 
+Host 停别人共享被回 `NOT_HOST`（提示「只有 Host 可以停止别人的共享」）：发 `host_share_stop` 的连接不是当前 Host。被回 `NOT_SHARING`（提示「对方没有在共享」）：房间没有共享、目标不是当前共享者，或 Host 指向自己而自己没在共享。目标仍是共享者但连接不在信令的会话登记表里会回 `INVALID_ARGUMENT`（reason 含 `not connected`），不会假装成功。中继成功只在目标连接上写一帧 `host_share_stop`，不保存、不广播、不调用媒体面、不改 Room 槽位；目标端收到后自己结束并发 `share_stop`，服务端才清槽、删共享传输、重绑并广播。目标端只处理指名自己的帧（缺失、别人的或伪造的 `user_id` 忽略），不在共享时也安全忽略；目标不理睬这个中继时，槽位留到对方离开或捕获轨道结束，和 Host-muted 的限度相同。Host 的 `host_mute` / `host_unmute` 只换会议上行，不影响 Share；解除共享要从 `host_share_stop` 或被停者在自己的底栏/停止条结束。
+
 bind 回 `-100`。`media.secret` 和媒体面 `[api] secret` 不一致。
 
 bind 回 `-500`。`id` 不是 webroom 传输，或传输已经销毁。媒体面若刚重启，信令服务应已收到 `on_server_started` 并清空房间。没配这个 hook 时，旧 transport id 会一直失败。

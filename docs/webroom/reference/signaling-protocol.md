@@ -17,6 +17,7 @@
 | `record_stop` | `seat_update`。预览只出现在停止者那一帧的 `record_file` | `error` |
 | `host_mute` | 给目标连接一帧 `host_mute`。不给调用者回执，也不广播 | `error` 只回给调用者 |
 | `host_unmute` | 给目标连接一帧 `host_unmute`。同样不回执、不广播 | `error` 只回给调用者 |
+| `host_share_stop` | 给当前共享者的连接一帧 `host_share_stop`。不保存、不广播、不改 Room 槽位、不调用媒体面；目标端自己结束后发 `share_stop` 才清槽并广播 | `error` 只回给调用者：未入会或目标连接找不到 `INVALID_ARGUMENT`，不是 Host `NOT_HOST`，没人共享或目标不是当前共享者 `NOT_SHARING` |
 | `share_start` | `share_answer`，然后给全房间 `seat_update`。开始共享连接，失败只收窄到这一路 | `error`：未入会或未协商 `INVALID_ARGUMENT`，槽已占 `SHARE_BUSY`，共享 offer 形状 `BAD_LAYOUT`/`BAD_DIRECTION`，媒体面失败 `ZLM_ERROR` |
 | `share_stop` | 无应答；删除共享传输、重绑整表并广播 `seat_update` | `error`：不是当前共享者 `NOT_SHARING`，未入会 `INVALID_ARGUMENT` |
 | `ping` | `pong`。不要求已经入会 | 未知方法走 `error` |
@@ -32,7 +33,7 @@
 | `method` | 分发 |
 | `transaction_id` | 原样回到带这个头的应答。`leave` 不读它。`share_start`、`share_stop` 的失败按它回显；共享事务的错误帧靠它与主连接错误区分 |
 | `room_id` | 只有 `join` |
-| `user_id` | `join` 表示自己。`transfer_host`、`host_mute`、`host_unmute`、`record_start`、`record_stop` 表示目标 |
+| `user_id` | `join` 表示自己。`transfer_host`、`host_mute`、`host_unmute`、`host_share_stop`、`record_start`、`record_stop` 表示目标 |
 | `token` | 只有 `join`。这是 Room password，不是媒体面 secret |
 | `sdp` | `offer` 是会议连接 offer；`share_start` 是共享连接 offer |
 | `audio_muted`、`video_muted` | 只有 `publish_state`。缺任何一个都不是「未静音」 |
@@ -53,6 +54,7 @@
 | `error` | `code`、`reason` |
 | `pong` | 只有头 |
 | `host_mute`、`host_unmute` | `user_id`、`audio`、`video`。`false` 也会出现 |
+| `host_share_stop` | 只定向给目标连接：`user_id` 是目标共享者，回显请求的 `transaction_id`。不带其他字段 |
 | `seat_update` | 见下文。不带 `transaction_id` |
 
 ## 错误码
@@ -61,14 +63,14 @@
 | --- | --- |
 | `ROOM_FULL` | 人数已经达到 `max_peers` |
 | `DUPLICATE_USER` | `Join` 发现 `user_id` 已在。`handleJoin` 把它转成 Takeover，不作为这次 `join_reject` 送出。`protocol.go:46` |
-| `INVALID_ARGUMENT` | id 不合法、创建房间时口令格式不对、同一连接第二次 `join`、未知方法、已经协商过再 `offer`、`share_start` 时还没入会或会议连接还没协商完、`share_stop` 时还没入会 |
+| `INVALID_ARGUMENT` | id 不合法、创建房间时口令格式不对、同一连接第二次 `join`、未知方法、已经协商过再 `offer`、`share_start` 时还没入会或会议连接还没协商完、`share_stop` 或 `host_share_stop` 时还没入会、`host_share_stop` 找不到目标连接 |
 | `AUTH_FAILED` | 房间已存在，token 缺失、错误或字符不合法。这三种共用原因 `room password is missing or incorrect` |
 | `BAD_LAYOUT` | 会议 offer 的 m-line 数量或 mid 集合与 Layout 不一致，或 application m-line 超过一条，或 application 的 mid 撞上 Layout；共享 offer 不是恰好一条视频加零或一条音频、出现其他类型、application 超过一条、mid 不从 0 连续或 application 的 mid 撞上媒体 mid |
 | `BAD_DIRECTION` | 某条 Layout mid 的方向与会议 offer 不一致，或共享 offer 的媒体 m-line 不是 `sendonly`。没有方向属性时按 `sendrecv` 解析，因而落在这个码上 |
 | `ZLM_ERROR` | 会议或共享的协商、bind、answer 条数不对，或 Takeover 的重试预算用尽 |
 | `SHARE_BUSY` | 房间已有一路共享，又收到一次 `share_start`；包括当前共享者自己重复开始。先于 `BAD_LAYOUT`/`BAD_DIRECTION` 判定，不触达媒体面，会议状态、原共享与所有人的摄像头/麦克风不变 |
-| `NOT_SHARING` | 当前共享者之外的人发 `share_stop`，或房间里没有共享 |
-| `NOT_HOST` | 非 Host 做转让、禁止、恢复或录制 |
+| `NOT_SHARING` | 当前共享者之外的人发 `share_stop`，`host_share_stop` 的目标不是当前共享者，或房间里没有共享 |
+| `NOT_HOST` | 非 Host 做转让、禁止、恢复、停止别人的共享（`host_share_stop`）或录制 |
 | `RECORDING_BUSY` | 房间里已经有一路录制 |
 | `RECORDING_GATE` | 目标 Seat 尚未 `resolved`，或最近一次自报里麦和摄像头没有都开着 |
 | `RECORDING_DISABLED` | 媒体面拒绝录制 |
@@ -143,6 +145,8 @@ m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没�
 成功后 Room 记住当前共享者、Share 是否就绪和该 Member 的共享传输凭据。`share_stop` 只有当前共享者能发；不是当前共享者（含没人共享）返回 `NOT_SHARING`。成功无直接应答：尽力删共享传输、把每个有传输的 Member 重绑回空共享行、广播 `seat_update`。
 
 失败收窄：lint 失败只放回槽；协商失败、answer 条数不符或绑定失败删除这次新建的共享传输、放回槽并（绑定失败或整表已经写过时）把已经写过的整表重绑回空共享行，不能留下指向失败共享的 `share` 行；回报 `ZLM_ERROR` 给请求者，其他人收到回滚后的表。会议传输与既有座位行不受影响。共享槽用代数标识每一次占槽，旧请求的回滚不会清掉并发期间别人建立的共享，也不会删除别人的共享传输。同一 Room 的共享状态迁移与整表重绑按顺序生效：停止或回滚的旧绑定不会落在后来开始的共享新绑定之后，回滚后的空共享行不会盖过新共享的 `share` 行。被同 `user_id` 的 Takeover 顶掉的旧开始回滚时，回滚快照也送给接管后的新连接。
+
+Host 可以用 `host_share_stop {user_id}` 停掉别人正在进行的 Share。校验顺序：调用者已入会（否则 `INVALID_ARGUMENT`）；是当前 Host（否则 `NOT_HOST`，reason 含 `share`）；目标 `user_id` 非空且是当前共享者，房间确实有一路共享（否则 `NOT_SHARING`）；目标连接存在（否则 `INVALID_ARGUMENT`）。校验通过后只在目标那条 WebSocket 上写一帧 `host_share_stop {user_id, transaction_id}`：不给调用者回执，不保存，不广播，不调用媒体面，也不改 Room 槽位或快照。目标端只处理指名自己的帧（缺 `user_id`、别人的或伪造的 `user_id` 忽略），收到后自行停止共享并发 `share_stop`；服务端到收到 `share_stop` 时才清槽、重绑并广播 `seat_update`。目标端不在共享时收到帧安全忽略；目标不理睬中继时槽位留到对方离开或捕获轨道结束（与 Host-muted 同理）。Host 指向自己且自己正是当前共享者时也走同一校验，中继到自己的连接；Host 指向自己而自己没在共享则是 `NOT_SHARING`。Host 的 `host_mute` / `host_unmute` 只作用于会议上行，不影响 Share，也不能代替 `host_share_stop`。
 
 ## seat_update
 

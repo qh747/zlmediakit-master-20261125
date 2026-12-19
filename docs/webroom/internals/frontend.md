@@ -10,7 +10,7 @@
 
 - `index.html` 是入会屏和会议屏的壳。
 - `css/style.css` 是全部视觉规则。
-- `js/layout.js` 只算网格和 Pin，挂在 `window.WebRoomLayout`。
+- `js/layout.js` 算网格、Pin 和共享期间的视图结果（主舞台、底条、是否两人小窗、视图开关），挂在 `window.WebRoomLayout`。
 - `js/chat.js` 解析聊天帧和状态帧，挂在 `window.WebRoomChat`。
 - `js/speech.js` 用本地 RMS 判断谁在说话，挂在 `window.WebRoomSpeech`。它不推动舞台。
 - `js/devices.js` 记住设备并生成 `getUserMedia` 约束，挂在 `window.WebRoomDevices`。
@@ -38,9 +38,9 @@
 
 收到 `join_accept` 之后套接字断开（含还在等设备授权、offer 还没完成）都回到入会屏，文案是「与信令服务的连接已断开」。房间名和用户名留着，口令清掉。页面不会自动重连。`join_accept` 之前的断开仍是连接错误或超时，不进这条退会。`www/webroom/js/client.js:4593`
 
-`error` 帧按处境分处。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）的普通主连接错误都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，状态行是 `rejectText` 按错误码给出的固定中文，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒、共享被拒），toast 是同一句固定中文，不退会。共享事务的 error 帧用 `transaction_id` 区分：当前未确认的 `share_start` 事务失败时只清理这一次本地共享事务尝试并 toast，`share_stop` 事务失败只清停止等待并 toast；带 `share-start-` / `share-stop-` 前缀或不带当前尝试、以及协商完成前任何带 `transaction_id` 的共享错误（会议主 offer 本身不带 `transaction_id`）都只 toast，不拆掉正在进行的共享、不按入会失败退会，即使 `joined` 或 `negotiated` 还不是 true 也留在会议屏。`SHARE_BUSY` 只有未确认的本地尝试才会撤回；已确认的共享保持本地画面与按钮状态。共享相关错误文案（`SHARE_BUSY`「已经有人在共享」、`NOT_SHARING`「对方没有在共享」、`INVALID_ARGUMENT`「共享请求无效，请重试」、`BAD_LAYOUT`/`BAD_DIRECTION`「共享连接参数不正确」、`ZLM_ERROR`）都使用会议里的话，不落到默认「入会失败：」前缀。帧里的 `reason` 只进浏览器控制台，并且 `secret`、`hook_secret` 的查询值已换成 `redacted`。`www/webroom/js/client.js:5512`
+`error` 帧按处境分处。协商完成之前（还没收到 `join_accept`，或已收到但 offer 还没协商完）的普通主连接错误都退回入会屏：offer 被拒、媒体面入会失败都只回这一帧、连接不关，状态行是 `rejectText` 按错误码给出的固定中文，按钮随表单复位，改完就能再试——不会停在「正在进入会议…」遮罩后面只剩一条会消失的 toast，也不会把人留在会议屏上、按钮停在灰的。协商已完成的 `error` 是会中失败（转让被拒、录制被拒、共享被拒），toast 是同一句固定中文，不退会。共享事务的 error 帧用 `transaction_id` 区分：当前未确认的 `share_start` 事务失败时只清理这一次本地共享事务尝试并 toast，`share_stop` 事务失败只清停止等待并 toast；带 `share-start-` / `share-stop-` 前缀或不带当前尝试、以及协商完成前任何带 `transaction_id` 的共享错误（会议主 offer 本身不带 `transaction_id`）都只 toast，不拆掉正在进行的共享、不按入会失败退会，即使 `joined` 或 `negotiated` 还不是 true 也留在会议屏。`SHARE_BUSY` 只有未确认的本地尝试才会撤回；已确认的共享保持本地画面与按钮状态。共享相关错误文案（`SHARE_BUSY`「已经有人在共享」、`NOT_SHARING`「对方没有在共享」、`INVALID_ARGUMENT`「共享请求无效，请重试」、`BAD_LAYOUT`/`BAD_DIRECTION`「共享连接参数不正确」、`ZLM_ERROR`）都使用会议里的话，不落到默认「入会失败：」前缀。帧里的 `reason` 只进浏览器控制台，并且 `secret`、`hook_secret` 的查询值已换成 `redacted`。`www/webroom/js/client.js:5589`
 
-`join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`、`SHARE_BUSY`、`NOT_SHARING`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webroom/js/client.js:5637`
+`join_reject` 的中文由 `rejectText` 给出。已映射的码包括 `AUTH_FAILED`、`ROOM_FULL`、`NOT_HOST`、`RECORDING_BUSY`、`RECORDING_GATE`、`RECORDING_DISABLED`、`LEAVE_BLOCKED`、`INVALID_ARGUMENT`、`BAD_LAYOUT`、`BAD_DIRECTION`、`ZLM_ERROR`、`SHARE_BUSY`、`NOT_SHARING`。`DUPLICATE_USER` 和 `ROOM_NOT_FOUND` 故意没有文案。口令正确时同一 `user_id` 走 Takeover。房间没了就关套接字。`www/webroom/js/client.js:5747`
 
 邀请链接是当前页去掉原有查询串之后，只带 `room` 和 `token`。打开后「用户名称」是一条随机 `userId`，可以改，不自动入会。
 
@@ -68,7 +68,7 @@
 
 - `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
 - `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。非 Host 的帧没有这个字段。
-- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Pin 并钉住 Share；同一个共享者后续快照不改当前 Pin；共享结束清掉 Pin。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
+- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Member Pin，把大窗交给 Share（`session.pinned = 'share'`，不指向任何 Member）；同一个共享者后续快照不改当前 Pin；共享结束清掉 Pin。`pinnedOnShareChange` 算这几种转移。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
 Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webroom/js/client.js:3344`
@@ -97,24 +97,38 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 共享画面在 `share_resolved` 为 false、或远端还没拿到视频轨、或本地还没捕获到视频轨时显示占位提示「正在接入共享…」，隐藏 video；源就绪且有视频轨才显示画面。共享画面左下角只有一行低对比标签：自己的共享写「你的屏幕」，别人的写「<共享者 user_id>的屏幕」；画面节点里没有按钮或其它控件。共享者的摄像头窗格（本地预览或远端 Tile）与参会者名单行都带「共享中」徽标；共享者自己那行也带。
 
-共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。
+共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、Host 的停共享中继（见下）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。一次还没拿到 `share_answer` 的开始被停掉后，它迟到的 `share_start` 错误帧按 `transaction_id` 忽略，避免在停止提示上再叠一条错误。
 
-观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
+Host 停别人共享的入口是远端摄像头 Tile 悬停轨上、禁麦按钮旁边的「停止共享」按钮（`.tile-share-stop`，复用 `UI_ICONS.stop` 图标）。按钮只在本地是 Host、且该 Tile 的占用者就是当前共享者（并且不是自己）时显示；自己的共享仍用底栏按钮停止，本地 Tile 上没有这个按钮。非 Host 整条悬停轨仍然隐藏，按钮本身也保持 hidden。窄于 900px、侧栏收成抽屉并合上时入口仍在共享者的 Tile 上。点击发送 `host_share_stop {user_id, transaction_id}`，不在本地改状态，等服务端与目标端流程；Host 的失败错误（`NOT_SHARING`、`NOT_HOST`、`INVALID_ARGUMENT` 等）用会议用语 toast（如「对方没有在共享」「只有 Host 可以停止别人的共享」），`NOT_HOST` 的 reason 含 `share` 时 `rejectText` 不会误写成「只有 Host 可以转让」。
+
+目标端收到 `host_share_stop` 只在 `user_id` 恰好等于自己时才处理：缺 `user_id`、别人的或伪造的 `user_id` 直接忽略，自己没在共享时也安全忽略。自己正在共享时调用与底栏相同的 `stopShare`，发 `share_stop` 并 toast「主持人已停止你的共享」；清理会先摘掉捕获轨 `onended` 与共享 PC 的 ICE 回调再停轨、关 PC，因此停止后不会再叠出「共享中断」等第二条提示。目标发 `share_stop` 后服务端才清槽、重绑并广播 `seat_update`，所有页面的 Share 画面与徽标随之消失，槽位空闲后可以开始新的一路共享。Host 的 `host_mute` / `host_unmute` 只替换或恢复会议上行轨，不碰共享 PC、捕获轨与共享状态。
+
+观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。`stopShare` 在本地结束时也先清掉 `pinned`。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
+
+参会者面板 `#pane-people` 里、`#people-list` 上方有 `#share-panel`「屏幕共享」块，只在有 Share 时显示；没有 Share 时 `hidden` 且文字清空，名单保持原样。块内写着共享者：自己的共享显示「你的屏幕」，别人的显示「<共享者 user_id>的屏幕」；状态在 `share_resolved` 为 false 时是「正在接入共享…」，为 true 时是「正在共享」。只有共享者本人看到 `#share-panel-stop`「停止共享」，它与底栏按钮走同一条 `stopShare` 路径，共享者自己的停止入口只有块里和底栏这两处；不是共享者或没有共享时不显示停止按钮。块内 `#share-panel-actions` 是留给后续 Host 录制控件的容器。没有共享时整块隐藏而不删掉标题结构，因此不会影响名单上方间距。切到「聊天」页签时 `#pane-people` 整块隐藏，这块也随名单一起藏起来，切回参会者恢复。窄于 900px 时侧栏收成抽屉，块随抽屉一起移出视野；抽屉合上时共享者仍用底栏按钮停止自己的共享，块外不增加第三套入口。舞台大窗仍只有左下角一行低对比标签，没有覆盖控件；「共享中」徽标仍在 Tile 与名单行。
 
 ## 视图是本地 Pin
 
-`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js:3850`
+`renderLayout` 只搬已有的 `.tile`，不重建。`seatsReady` 之前，`#grid` 和 `#stage-view` 都藏着，只留「正在进入会议…」，避免后加入的人先看到自己的全屏。`www/webroom/js/client.js:4814`
 
-可见 Tile 的数量决定视图。
+可见 Tile 的数量、是否有共享以及 `session.pinned` 交给 `WebRoomLayout.planView`，由它一次算出主舞台、底条、是否网格、是否两人小窗、切换按钮是否显示和按下态；`renderLayout` 只执行算出来的结果。`planView` 还负责清掉不在可见集合里的旧 Pin：没有共享时回到网格，共享期间则回到 Share 大窗。`www/webroom/js/layout.js:307`
+
+没有共享时可见 Tile 的数量决定视图。
 
 - 1 个。清掉 `session.pinned`，永远是网格。`#view-seg` 隐藏，点击不切换。只藏名字条，静音徽标还在。
-- 2 个，且还没有点过。对方在 `#stage`，你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格。有共享时不走这条：两人房有共享也按普通大窗 + 底条排，不叠 PiP。
+- 2 个，且还没有点过。对方在 `#stage`，你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格，`#view-seg` 隐藏。`nextPinForClick` 保留这套两人交换行为。
 - 3 个及以上，且 `pinned` 为空。网格。列数由 `WebRoomLayout.gridFor` 按容器大小计算，宽高比是 `16/9`。`www/webroom/js/layout.js:52`
 - 3 个及以上，且有 Pin。被 Pin 的 Tile 独占 `#stage`，其余进 `#strip`。
 
-点 Tile 时，`WebRoomLayout.nextPinned` 处理。点中已 Pin 的那格就取消，回到网格。点其他格就把该 `seat_id`（本地是 `local`，共享画面是 `share`）记入 `session.pinned`。Pin 不发给服务器，离开房间也不保留。`www/webroom/js/layout.js:193`
+共享期间 `visibleTiles()` 在本地预览后加入 `'share'`，共享结束移除；Share 的 `'share'` 身份不是 Member，`session.pinned = 'share'` 表示大窗显示 Share，没有 Pinned Member。
 
-共享存在时 `visibleTiles()` 在本地预览后加入 `'share'`，共享结束移除。`renderLayout` 先对齐共享画面、隐藏 audio、按钮与徽标，再算视图；共享存在时 `renderViewSwitch` 不因可见格数 ≤ 2 隐藏（单人 + 共享也能切网格/演讲），`演讲` 按钮在共享期间把 `session.pinned` 置为 `'share'` 回到共享大窗而不是钉正在说话的人；`网格` 把 Pin 清空，共享格与其他格等大。共享结束清掉 `session.pinned`，两人房恢复原来的 PiP 与隐藏的视图开关。共享画面节点不是 `session.tiles` 的成员，`renderSeats` 的整房快照对齐不会把它当成消失的 Seat 删掉。
+- 有 Share 且没有 Pinned Member：`planView` 把 `'share'` 放上 `#stage`，其他 Tile 进 `#strip`。共享开始、换成另一位共享者或结束走 `pinnedOnShareChange`：开始与换人清掉旧 Member Pin 并把大窗交给新 Share，同一共享者的后续快照不动当前 Pin，结束清掉 Pin 且不恢复共享开始前的 Pin。
+- 有 Share 且某位 Member 被 Pin：大窗是这位 Member，Share 留在 `#strip`。点底部的人换大窗、点底部的 Share 格或点「演讲」回 Share 大窗；`演讲` 在共享期间把 `session.pinned` 置为 `'share'`，不会改去钉正在说话的人。共享声音挂在会议屏下的独立隐藏 `<audio>` 上，不随 Tile 搬动而摘下。
+- 有 Share 且点了「网格」：Share 与其他人一起进等大 `16:9` 网格，不跨列、不单独放大，格内画面用 `object-fit: contain` 按比例留白。点 Share 格或「演讲」回 Share 大窗。
+- 有 Share 时即使可见格只有 2 个（包括只有自己且正在共享）：`planView` 不置 `pip`，走大窗 + 底条，`#view-seg` 保持可见可用；点 Tile 走普通 Pin 规则而不是两人交换，网格里点 Share 格能回到 Share 大窗。
+- 共享结束：`planView` 在没有 Share 的 3 格及以上回到普通网格，在两人房回到原来的 PiP 并把 `#view-seg` 重新隐藏；共享期间被 Pin 的 Member 离开时，没有 Pinned Member 了，大窗回到 Share。
+
+Pin 不发给服务器，离开房间也不保留。共享画面节点不是 `session.tiles` 的成员，`renderSeats` 的整房快照对齐不会把它当成消失的 Seat 删掉。
 
 `#sidebar` 不是胶片条。它放参会名单和聊天。宽屏默认 320px，可在 280px 与 `min(600px, 45vw)` 之间拖，宽度记在 `localStorage` 的 `webroom-sidebar-width`。窄于 900px 时收成抽屉。理由见 [ADR 0007](../../adr/0007-side-column-and-adaptive-grid.md) 和 [ADR 0009](../../adr/0009-sidebar-user-resizable.md)。名单是只读的，不能从名单上禁麦、转让或录制。Host 那一行永远在最前，其余人保持「自己，再按座位」的先后。
 
@@ -141,7 +155,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 每次麦或摄像头变化，以及入会当时，`sendSelfState` 发两份相同的开关。DataChannel 帧是 `{ "kind": "state", "audio_muted", "video_muted" }`。WebSocket 帧是 `{ "method": "publish_state", "audio_muted", "video_muted" }`，且只在已经 `joined` 之后发。信令进程读不到 DataChannel，录制门闩读的是 WebSocket 这一份。`www/webroom/js/client.js:1287`
 
-Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webroom/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webroom/js/client.js:4402`
+Host 的悬停轨对别人发送 `host_mute` 或 `host_unmute`。帧里 `audio` 和 `video` 都在，被点的那一路为 true，另一路为 false。`www/webroom/js/client.js:3677` 收到的帧若 `user_id` 不是你，直接忽略。`www/webroom/js/client.js:4402` 这些帧只换会议上行（静音振荡器/黑画布），不影响共享捕获流、共享 PC 或推送的共享状态。
 
 `applyHostMute` 把上行换成静音或黑帧，并关掉对应的底栏状态。音频是增益为 0 的振荡器。视频是 160×90 的画布，每 200ms 重画，`captureStream(5)`。别人发来的禁麦提示「Host 已禁止你的麦克风」或摄像头，和其余会中提示共用窗格正上方的一条，5 秒后消失，也可以点 × 提前关掉。关掉提示不会把设备打开。自己点底栏或自己窗格上的开关时不写这句，只写短句：关麦「已静音」，开麦「麦克风已打开」，关摄像头「摄像头关」，开摄像头「摄像头已打开」。
 
@@ -189,4 +203,4 @@ Host 正在录制时，离开按钮 toast「正在录制，请先停止再离开
 
 ## 页面边界
 
-底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标。Host 停止别人的共享、侧栏独立的「屏幕共享」状态块、Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。
+底栏有「共享屏幕」入口，名单行与窗格画「共享中」徽标；参会者面板名单上方有只在 Share 期间出现的「屏幕共享」块，切到聊天时随面板隐藏，共享者可以在块里或底栏停止自己的共享。Host 可以在共享者的摄像头 Tile 悬停条上停止别人的共享。Host 录制 Share 尚未出现在页面上。Pin 和网格切换都不写入信令。会中套接字断开后不会保留会议 `RTCPeerConnection` 或共享 `RTCPeerConnection`。

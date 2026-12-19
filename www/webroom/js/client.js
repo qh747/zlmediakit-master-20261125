@@ -138,6 +138,11 @@
   var tabChat = document.getElementById('tab-chat');
   var panePeople = document.getElementById('pane-people');
   var paneChat = document.getElementById('pane-chat');
+  var sharePanel = document.getElementById('share-panel');
+  var sharePanelWho = document.getElementById('share-panel-who');
+  var sharePanelStatus = document.getElementById('share-panel-status');
+  var sharePanelActions = document.getElementById('share-panel-actions');
+  var sharePanelStop = document.getElementById('share-panel-stop');
   var peopleList = document.getElementById('people-list');
   var peopleCount = document.getElementById('people-count');
   var chatTabDot = document.getElementById('chat-tab-dot');
@@ -2274,6 +2279,7 @@
       pinned: session.pinned,
       gridHidden: grid.hidden,
       stageViewHidden: stageView.hidden,
+      viewSwitchHidden: viewSeg.hidden,
       stageIDs: Array.prototype.map.call(stage.children, tileIDOf),
       stripIDs: Array.prototype.map.call(strip.children, tileIDOf),
       gridIDs: Array.prototype.map.call(grid.children, tileIDOf),
@@ -2339,6 +2345,19 @@
       muteVideoTargets: Array.prototype.map.call(
         document.querySelectorAll('.tile-rail:not([hidden]) .tile-mute-video'),
         function (button) { return button.dataset.userId || ''; }),
+      /* Host 停别人共享的入口只算看得见的轨和没藏起来的按钮。 */
+      /* The Host's stop-other-share entry counts only a visible rail and a
+         button that is not hidden. */
+      shareStopControls: Array.prototype.map.call(
+        document.querySelectorAll('.tile-rail:not([hidden]) .tile-share-stop:not([hidden])'),
+        function (button) {
+          return {
+            userId: button.dataset.userId || '',
+            disabled: !!button.disabled,
+            label: button.textContent || '',
+            ariaLabel: button.getAttribute('aria-label') || '',
+          };
+        }),
     };
   };
 
@@ -2475,11 +2494,22 @@
    */
   window.__webroomTestSidebar = function () {
     if (!session) return null;
+    var shareOwner = effectiveShareOwner();
     return {
       tab: chatState.tab,
       narrow: isNarrow(),
       drawerOpen: sidebarOpen,
       peopleCount: peopleCount.textContent,
+      sharePanel: {
+        hidden: !sharePanel || sharePanel.hidden,
+        owner: shareOwner,
+        self: !!shareOwner && shareOwner === session.userID,
+        resolved: !!session.shareResolved,
+        who: sharePanelWho ? sharePanelWho.textContent : '',
+        state: sharePanelStatus ? sharePanelStatus.textContent : '',
+        stopHidden: !sharePanelStop || sharePanelStop.hidden,
+        stopText: sharePanelStop ? sharePanelStop.textContent.trim() : '',
+      },
       rows: Array.prototype.map.call(
         peopleList.querySelectorAll('.people-row'),
         function (row) {
@@ -2882,6 +2912,7 @@
     removeShareElements();
     session = null;
     renderShareButton();
+    renderSharePanel();
   }
 
   function leaveMeeting(reason) {
@@ -3339,6 +3370,33 @@
     }
   }
 
+  /* 侧栏「参会者」面板上的屏幕共享块。只在当前有一路共享时出现：先写清是谁的屏幕，
+     再写共享源是否已经就绪；只有共享者本人在这块里有一个「停止共享」，走与底栏相同
+     的停止路径。操作区留给后续的 Host 录制控件。 */
+  /* The screen-share block in the participants pane. It appears only while a share
+     exists: it names whose screen it is, states whether the source is ready yet, and
+     shows one 「停止共享」 for the sharer themselves through the same stop path as the
+     dock button. The action row is kept for a later Host recording control. */
+  function renderSharePanel() {
+    if (!sharePanel) return;
+    var owner = session ? effectiveShareOwner() : '';
+    if (!owner) {
+      sharePanel.hidden = true;
+      sharePanelWho.textContent = '';
+      sharePanelStatus.textContent = '';
+      sharePanelStop.hidden = true;
+      sharePanelActions.hidden = true;
+      return;
+    }
+    var self = owner === session.userID;
+    sharePanelWho.textContent = self ? '你的屏幕' : owner + '的屏幕';
+    var statusText = session.shareResolved ? '正在共享' : '正在接入共享…';
+    if (sharePanelStatus.textContent !== statusText) sharePanelStatus.textContent = statusText;
+    sharePanelStop.hidden = !self;
+    sharePanelActions.hidden = !self;
+    sharePanel.hidden = false;
+  }
+
   function syncShareTileBadges(owner) {
     if (!session) return;
     document.querySelectorAll('.tile-badge.sharing').forEach(function (badge) { badge.remove(); });
@@ -3381,12 +3439,14 @@
       removeShareElements();
       syncShareTileBadges('');
       renderShareButton();
+      syncShareStopControls();
       return;
     }
     ensureShareElements();
     syncShareMedia(owner);
     syncShareTileBadges(owner);
     renderShareButton();
+    syncShareStopControls();
   }
 
   function cleanupLocalShareMedia() {
@@ -3432,12 +3492,9 @@
     }
     var owner = effectiveShareOwner();
     if (owner !== session.shareViewOwner) {
-      if (!owner) {
-        session.pinned = null;
-      } else {
-        session.pinned = 'share';
-        session.frontPins = [];
-      }
+      session.pinned = WebRoomLayout.pinnedOnShareChange(
+        session.pinned, session.shareViewOwner, owner);
+      if (owner) session.frontPins = [];
       session.shareViewOwner = owner;
     }
     if (!owner) detachShareTileMedia();
@@ -3460,6 +3517,14 @@
         sent = true;
       } catch (err) { sent = false; }
     }
+    /* 还没拿到 share_answer 就开始被停掉时，记下那次 share_start 的
+       transaction_id：服务端稍后为它回的 error 属于已经拆掉的尝试，不能再弹
+       第二条提示盖掉这次停止的文案。 */
+    /* When a start is stopped before share_answer arrives, remember that
+       share_start's transaction_id: a later error the server sends for it
+       belongs to an attempt already torn down and must not raise a second
+       notice over the one this stop showed. */
+    if (session.shareTxn) session.abortedShareStartTxn = session.shareTxn;
     session.shareStopPending = sent;
     session.shareTxn = null;
     cleanupLocalShareMedia();
@@ -3687,12 +3752,9 @@
 
     var owner = effectiveShareOwner();
     if (owner !== session.shareViewOwner) {
-      if (!owner) {
-        session.pinned = null;
-      } else {
-        session.pinned = 'share';
-        session.frontPins = [];
-      }
+      session.pinned = WebRoomLayout.pinnedOnShareChange(
+        session.pinned, session.shareViewOwner, owner);
+      if (owner) session.frontPins = [];
       session.shareViewOwner = owner;
     }
     if (!owner || owner !== prevOwner) detachShareTileMedia();
@@ -4480,9 +4542,29 @@
     if (!tile.rail) return;
     var canAct = isSessionHost() && !!userID && userID !== session.userID;
     tile.rail.hidden = !canAct;
-    var buttons = tile.rail.querySelectorAll('.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
+    var buttons = tile.rail.querySelectorAll(
+      '.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record, .tile-share-stop');
     Array.prototype.forEach.call(buttons, function (button) {
       button.dataset.userId = userID || '';
+    });
+    syncShareStopControls();
+  }
+
+  /* Host 停别人共享的入口只在当前共享者的远端 Tile 悬停轨上：自己的停止在底栏，
+     不是 Host 或目标不是当前共享者时不显示。共享状态、Host 变化和 Tile 换人都在
+     这里对齐，窄窗口抽屉合上也不影响。 */
+  /* The Host's entry to stop someone else's Share lives only on the current sharer's
+     remote Tile rail: own stop is the dock, and a non-Host or a target who is not the
+     current sharer sees nothing. Share-state, Host, and Tile-occupant changes all align
+     here; a closed sidebar drawer on a narrow window does not hide it. */
+  function syncShareStopControls() {
+    if (!session) return;
+    var isHost = isSessionHost();
+    var sharer = session.shareUserID || '';
+    document.querySelectorAll('.tile-share-stop').forEach(function (button) {
+      var target = button.dataset.userId || '';
+      var show = !!(isHost && sharer && target && target === sharer && target !== session.userID);
+      button.hidden = !show;
     });
   }
 
@@ -4652,6 +4734,26 @@
     }
     railMuteButton('audio');
     railMuteButton('video');
+    var shareStopButton = railButton('tile-share-stop', function (button) {
+      var target = railTarget(button);
+      if (!target) return;
+      if (!isSessionHost()) return;
+      if (session.shareUserID !== target) return;
+      var stopTxn = nextShareTxn('host-share-stop-');
+      session.hostShareStopTxn = stopTxn;
+      sendFrame({
+        method: 'host_share_stop',
+        transaction_id: stopTxn,
+        user_id: target
+      });
+    });
+    /* 停止共享复用现有的停止方块图标，和禁麦按钮并排放在悬停轨上。它只对当前
+       共享者的远端 Tile 显示，可见性由 syncShareStopControls 对齐。 */
+    /* Stop-share reuses the existing stop-square icon beside the mute buttons on the
+       hover rail. It shows only on the current sharer's remote Tile; visibility is
+       aligned by syncShareStopControls. */
+    setRailButtonContent(shareStopButton, UI_ICONS.stop, '停止共享');
+    shareStopButton.hidden = true;
     var transferButton = railButton('tile-transfer', function (button) {
       /* 录制进行中变灰但仍可点。点了只说明原因，不发转让帧。 */
       /* Grey while a recording is active, but still clickable. The click only
@@ -4813,8 +4915,9 @@
    * 位置都保留（HTML 规范如此，只有 load() 才会重置）。重建会丢掉已挂的流，而流是
    * 缓存在 session.remoteStreams 里的，重建后要重新 attach，多一条会出错的路径。
    *
-   * 三种视图都由 layout.js 的 viewFor 算出来，这里不判断，只执行。因此「被 pin 者
-   * 离开自动还原」不需要额外分支：id 不在可见集合里，viewFor 就返回网格。
+   * 视图形状（网格、主舞台、底条、两人小窗、切换按钮）都由 layout.js 的 planView 算出来，
+   * 这里不判断，只执行。因此「被 pin 者离开自动清掉 Pin」不需要额外分支：id 不在可见
+   * 集合里 planView 就清掉它（共享期间则回到 Share 大窗）。
    *
    * Places tiles into the grid, the stage, or the strip according to the pin state.
    *
@@ -4823,9 +4926,10 @@
    * Rebuilding would drop the attached stream, which is cached in session.remoteStreams,
    * adding a path that can go wrong.
    *
-   * All three views come from layout.js's viewFor; this only executes them. So "unpin when
-   * the pinned person leaves" needs no extra branch: an id absent from the visible set makes
-   * viewFor return the grid.
+   * The view shape (grid, stage, strip, two-person pip, view switch) all comes from
+   * layout.js's planView; this only executes it. So "clear the pin when the pinned person
+   * leaves" needs no extra branch: an id absent from the visible set is cleared by planView
+   * (and with a share active the stage falls back to Share).
    */
   function renderLayout() {
     if (!session) return;
@@ -4854,43 +4958,22 @@
       order.push(t.id);
     });
     syncSoloNameVisibility(order.length);
-    /* 单人归一成网格（票 06）：两人时钉了自己、对方离开，画面会停在主舞台——而按钮组
-       已藏、点击已拦，再没有回网格的路。回到单人即清 pin，不变式「单人 ⇒ 网格」。
-       Normalize to the grid whenever one person is left (ticket 06): pinned while the other
-       left, the stage would stay up with the switch hidden and the click blocked — no way
-       back to the grid. Clearing the pin on the way back to solo keeps the invariant "solo
-       means grid". */
-    if (order.length === 1) session.pinned = null;
-
-    var view = WebRoomLayout.viewFor(order, session.pinned);
-    /* 被 pin 的人走了：pin 状态必须一起清掉。viewFor 已经把「不在可见集合里」当成没有
-       pin（所以画面上不会留着空主舞台），但 session.pinned 本身还记着那个已经不在的人。
-       状态留着会有两个后果：__webroomTestView 报出来的 pinned 不是 null，而且下一个人进来
-       时 viewFor 要先把这个陈旧身份判掉，多绕一圈。
-       The pinned person left: the pin state has to go with them. viewFor already treats
-       "absent from the visible set" as "not pinned" (so no empty big window is left on
-       screen), but session.pinned itself still remembers someone who is gone. Leaving it
-       behind has two consequences: __webroomTestView reports a pinned that is not null, and the
-       next person to join makes viewFor discard the stale identity first, one extra round
-       trip. */
-    if (session.pinned && view.pinned === null) session.pinned = null;
-    /* 正好两人且没有共享且还没点过：默认对方在大窗。不把这个默认写进 pinned，点过之后才记住。
-       有共享时两人也不落两人小窗分支：默认大窗是 Share，网格时按三格等大排。 */
-    /* Exactly two people with no share and nothing clicked yet: the other person takes the
-       stage. That default is not stored in pinned; a click is what remembers it. With a
-       share active even two people skip the two-person pip fallback: the default stage is
-       Share, and grid mode lays everyone out equally. */
-    if (order.length === 2 && view.grid && !effectiveShareOwner()) {
-      var fallback = order[0] === 'local' && order.length > 1 ? order[1] : order[0];
-      view = WebRoomLayout.viewFor(order, fallback);
-    } else {
-      session.pinned = view.pinned;
-    }
+    /* 视图规则都集中到 layout.js 的 planView：单人归一网格并清 Pin；共享期间没有
+       Pinned Member 时大窗是 Share（被 Pin 的 Member 走了也回到 Share）；钉住某位
+       Member 时该 Member 在大窗、Share 进底条；两人无共享且还没点时默认对方在大窗
+       （这个默认不写回 Pin）。这里只执行算出来的结果。
+       All view rules are centralized in layout.js's planView: solo normalizes to the grid
+       and drops the pin; during a share the stage is Share when no Member is pinned (a
+       departed pin returns to Share); pinning a Member puts that Member on stage with Share
+       in the strip; two people without a share default the other person to the stage
+       (without storing that default as a pin). This only executes the result. */
+    var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner());
+    session.pinned = plan.pinned;
 
     webroomLog('info', 'layout', {
       order: order.slice(),
-      stage: view.stage,
-      grid: !!view.grid,
+      stage: plan.stage,
+      grid: !!plan.grid,
       pinned: session.pinned,
     });
 
@@ -4904,7 +4987,7 @@
       if (oldPin) oldPin.remove();
     });
 
-    if (view.grid) {
+    if (plan.grid) {
       stageView.hidden = true;
       grid.hidden = false;
       /* 网格里按 order 重排一次：pin 期间搬走的元素要回到网格，原位置已经在它后面了。
@@ -4916,7 +4999,7 @@
       /* appendChild on an element already in the grid moves it, never copies it. */
       order.forEach(function (id) { grid.appendChild(byID[id]); });
       relayoutGrid();
-      renderViewSwitch(order, view);
+      renderViewSwitch(plan);
       renderSidebar();
       return;
     }
@@ -4930,14 +5013,15 @@
 
     stage.textContent = '';
     strip.textContent = '';
-    stage.appendChild(byID[view.stage]);
+    stage.appendChild(byID[plan.stage]);
 
-    /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。有共享时这条不成立：
-       Share 不落两人小窗。 */
+    /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。有共享时把 plan.pip 置假：
+       Share 不落两人小窗，大窗加底条。 */
     /* Two people: the small window sits on the stage's bottom-right (or wherever it was
-       dragged). There is no strip. Not with a share: Share never uses the two-person pip. */
-    if (order.length === 2 && view.strip.length === 1 && !effectiveShareOwner()) {
-      var pip = byID[view.strip[0]];
+       dragged). There is no strip. With a share plan.pip is false: Share never uses the
+       two-person pip and the stage keeps the strip. */
+    if (plan.pip) {
+      var pip = byID[plan.strip[0]];
       pip.classList.add('pip-float');
       stage.appendChild(pip);
       if (session.pip) {
@@ -4957,13 +5041,13 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = true;
-      renderViewSwitch(order, view);
+      renderViewSwitch(plan);
       renderSidebar();
       return;
     }
 
     strip.hidden = false;
-    var stripIDs = WebRoomLayout.orderStrip(view.strip, session.frontPins);
+    var stripIDs = WebRoomLayout.orderStrip(plan.strip, session.frontPins);
     stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
     /* 小窗固定 200px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
        Small windows stay 200px. They center when they fit; past that the row scrolls and
@@ -4982,39 +5066,30 @@
         byID[id].appendChild(pin);
       });
     }
-    renderViewSwitch(order, view);
+    renderViewSwitch(plan);
     renderSidebar();
   }
 
   /*
    * 视图切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
    * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
-   *
-   * 不超过两人时整个控件藏起来：两人固定成「一个大窗 + 一个角落小窗」，一人只有一窗，
-   * 都没有第二种视图可切，留一个按了没反应的按钮比没有更糟。单人连点击也一并拦下
-   * （见 meetingScreen 的点击处理器）。票 06 翻面：此前一轮曾允许单人切换，实测判定
-   * 「没有可切的对象」——按钮带点击一起禁。
+   * 显示与按下态来自 layout.js 的 planView：不超过两人且没有共享时藏起来，有共享时
+   * 即使只有两格（包括 solo + Share）也保持可见可用。
    *
    * The view switch. It shows the one state that is "who is pinned" rather than a second
    * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
-   * pin, so the pressed state always agrees with what is on screen.
-   *
-   * With at most two people the whole control is hidden: two people are fixed as one big
-   * window plus one corner window, one person has a single tile — neither has a second
-   * view to switch to, and a button that does nothing is worse than no button. Solo
-   * blocks the click as well (see the meetingScreen click handler). Ticket 06 flipped this
-   * round's earlier allowance: field use decided there is nothing to switch — buttons and
-   * click are both off.
+   * pin, so the pressed state always agrees with what is on screen. Visibility and pressed
+   * state come from layout.js's planView: hidden at two or fewer tiles without a share, and
+   * visible and usable with a share even at two tiles (including solo plus Share).
    */
-  function renderViewSwitch(order, view) {
-    if (order.length <= 2 && !effectiveShareOwner()) {
+  function renderViewSwitch(plan) {
+    if (plan.switchHidden) {
       viewSeg.hidden = true;
       return;
     }
     viewSeg.hidden = false;
-    var speaker = !view.grid;
-    btnViewGrid.setAttribute('aria-pressed', speaker ? 'false' : 'true');
-    btnViewFocus.setAttribute('aria-pressed', speaker ? 'true' : 'false');
+    btnViewGrid.setAttribute('aria-pressed', plan.gridPressed ? 'true' : 'false');
+    btnViewFocus.setAttribute('aria-pressed', plan.focusPressed ? 'true' : 'false');
   }
 
   /*
@@ -5084,6 +5159,7 @@
     peopleList.textContent = '';
     people.forEach(function (person) { peopleList.appendChild(peopleRow(person)); });
     peopleCount.textContent = String(people.length);
+    renderSharePanel();
   }
 
   /* 头像的色相由名字推出来：同一个名字永远同一个颜色，不同名字大概率不同色。 */
@@ -5225,6 +5301,7 @@
                 shareStarting: false, shareStartSent: false,
                 shareStopPending: false,
                 shareTxn: null, shareStopTxn: null, shareTimer: null,
+                abortedShareStartTxn: null, hostShareStopTxn: null,
                 shareTile: null, shareAudio: null, shareMids: null, shareViewOwner: '',
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
@@ -5538,8 +5615,16 @@
         webroomLog('warn', 'error', { code: msg.code, reason: msg.reason || '' });
         var txn = msg.transaction_id || '';
         var isShareTxn = !!(txn && (txn.indexOf('share-start-') === 0 || txn.indexOf('share-stop-') === 0));
+        /* 已经被停掉的开始尝试晚到的 error 只属于过去：忽略，别盖掉停止时给出的提示。 */
+        /* A late error for a start attempt already stopped belongs to the past:
+           ignore it so it cannot replace the notice shown when stopping. */
+        if (txn && session.abortedShareStartTxn && txn === session.abortedShareStartTxn) {
+          session.abortedShareStartTxn = null;
+          break;
+        }
         var shareStartErr = !!(txn && session.shareTxn && txn === session.shareTxn);
         var shareStopErr = !!(txn && session.shareStopTxn && txn === session.shareStopTxn);
+        var hostShareStopErr = !!(txn && session.hostShareStopTxn && txn === session.hostShareStopTxn);
         if (shareStartErr) {
           abortLocalShareAttempt();
           showToast(shareErrorText(msg.code));
@@ -5547,6 +5632,11 @@
         }
         if (shareStopErr) {
           session.shareStopPending = false;
+          showToast(shareErrorText(msg.code));
+          break;
+        }
+        if (hostShareStopErr) {
+          session.hostShareStopTxn = null;
           showToast(shareErrorText(msg.code));
           break;
         }
@@ -5609,6 +5699,23 @@
         applyHostUnmute(!!msg.audio, !!msg.video);
         break;
 
+      case 'host_share_stop':
+        /* 只处理指名自己的中继：缺 user_id、别人的或伪造的 user_id 一律忽略。不在
+           共享时也安全忽略。自己正在共享才走本地停止并发 share_stop，服务端到那时
+           才清槽并广播；cleanup 先摘掉回调，停止后不会叠出「共享中断」等第二条提示。 */
+        /* Only a relay naming this client applies: a missing, someone else's, or
+           forged user_id is ignored, and so is the frame while not sharing. When
+           this client is sharing it runs the local stop and sends share_stop, and
+           the server clears and broadcasts at that point; cleanup detaches the
+           callbacks first so stopping cannot stack a second notice such as
+           "共享中断". */
+        if (!msg.user_id || !session.userID || msg.user_id !== session.userID) break;
+        var hostStopLocalSharing = !!(session.shareLocalActive ||
+          session.shareUserID === session.userID || session.sharePc);
+        if (!hostStopLocalSharing) break;
+        stopShare(true, '主持人已停止你的共享');
+        break;
+
       default:
         break;
     }
@@ -5647,6 +5754,9 @@
         }
         if (reason && reason.indexOf('record') !== -1) {
           return '只有 Host 可以录制';
+        }
+        if (reason && reason.indexOf('share') !== -1) {
+          return '只有 Host 可以停止别人的共享';
         }
         return '只有 Host 可以转让';
       case 'RECORDING_BUSY':
@@ -6062,11 +6172,23 @@
     renderLayout();
   });
 
+  /* 底栏按钮与侧栏共享块里的「停止共享」共用一个入口：只有自己的共享能停，是否发
+     share_stop 取决于是否已经发过开始或服务端已把自己记成共享者。 */
+  /* The dock button and the block's 「停止共享」 share one entry: only your own share
+     can stop, and share_stop is sent when a start was already sent or the server already
+     records you as the sharer. */
+  function stopOwnShareFromUi() {
+    if (!session) return;
+    if (session.shareLocalActive || session.shareUserID === session.userID) {
+      stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
+    }
+  }
+
   if (btnShare) {
     btnShare.addEventListener('click', function () {
       if (!session) return;
       if (session.shareLocalActive || session.shareUserID === session.userID) {
-        stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
+        stopOwnShareFromUi();
         return;
       }
       if (session.shareUserID && session.shareUserID !== session.userID) {
@@ -6074,6 +6196,12 @@
         return;
       }
       startShare();
+    });
+  }
+
+  if (sharePanelStop) {
+    sharePanelStop.addEventListener('click', function () {
+      stopOwnShareFromUi();
     });
   }
 
@@ -6182,20 +6310,14 @@
        layout consequence at all — not even a hidden pin, which would suddenly decide who
        takes the big window when a second person joins. */
     if (visible.length === 1) return;
-    if (visible.length === 2) {
-      var current = session.pinned;
-      if (!current || visible.every(function (t) { return t.id !== current; })) {
-        current = visible[0].id === 'local' && visible[1] ? visible[1].id : visible[0].id;
-      }
-      if (id === current) {
-        var other = visible[0].id === id ? visible[1].id : visible[0].id;
-        session.pinned = other;
-      } else {
-        session.pinned = id;
-      }
-    } else {
-      session.pinned = WebRoomLayout.nextPinned(session.pinned, id);
-    }
+    var visibleIDs = visible.map(function (t) { return t.id; });
+    /* 两人无共享时点哪格换谁上大窗，共享期间按普通 Pin 规则（点 Share 格回到 Share 大窗），
+       规则由 layout.js 的 nextPinForClick 统一给出。 */
+    /* Two people without a share toggle who is on stage; during a share the normal pin rule
+       applies (clicking the Share tile returns to the Share stage). layout.js's
+       nextPinForClick owns the rule. */
+    session.pinned = WebRoomLayout.nextPinForClick(
+      visibleIDs, session.pinned, id, !!effectiveShareOwner());
     renderLayout();
   });
 

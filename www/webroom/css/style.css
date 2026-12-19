@@ -325,7 +325,8 @@ html[data-labels="off"] .tile-rail .rail-text,
 html[data-labels="off"] .badge-text { display: none; }
 html[data-labels="off"] .tile-transfer,
 html[data-labels="off"] .tile-record,
-html[data-labels="off"] .tile-mute { padding: 0 8px; }
+html[data-labels="off"] .tile-mute,
+html[data-labels="off"] .tile-share-stop { padding: 0 8px; }
 html[data-labels="off"] .icon-eye { display: none; }
 html[data-labels="on"] .icon-eye-off { display: none; }
 
@@ -804,6 +805,73 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+/* 屏幕共享状态块。只在有 Share 时出现，位于参会者名单上方；窄屏收成抽屉时随侧栏
+   一起移出视野。边框与底色沿用侧栏的中性按钮色，标题与状态用弱化文字。 */
+/* The screen-share block. It appears only while a Share exists, above the participants
+   list; on a narrow window it moves off screen with the sidebar drawer. Its border and
+   background reuse the sidebar's neutral button tokens, with the title and status in
+   muted text. */
+.share-panel {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin: 8px 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--btn);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.share-panel-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.share-panel-who {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.share-panel-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.share-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.share-panel-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--btn);
+  color: var(--text);
+  font-size: 12px;
+  transition: background 140ms cubic-bezier(.2, .8, .3, 1);
+}
+
+.share-panel-stop:hover { background: var(--btn-hover); }
+.share-panel-stop .icon { color: var(--live); }
+.share-panel-stop:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 /* 参会者列表。只读。
@@ -1330,13 +1398,15 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 }
 
 .tile-rail[hidden],
+.tile-share-stop[hidden],
 .host-badge[hidden] {
   display: none;
 }
 
 .tile-transfer,
 .tile-record,
-.tile-mute {
+.tile-mute,
+.tile-share-stop {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
@@ -1353,7 +1423,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 .tile-transfer svg,
 .tile-record svg,
-.tile-mute svg {
+.tile-mute svg,
+.tile-share-stop svg {
   flex: none;
 }
 
@@ -1368,11 +1439,13 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   .tile-rail .rail-text { display: none; }
   .tile-transfer,
   .tile-record,
-  .tile-mute { padding: 0 8px; }
+  .tile-mute,
+  .tile-share-stop { padding: 0 8px; }
 }
 
 .tile-transfer:hover:not([aria-disabled="true"]),
 .tile-mute:hover,
+.tile-share-stop:hover,
 .tile-record:hover:not(:disabled) { background: var(--btn-hover); }
 
 .tile-record:disabled,
