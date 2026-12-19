@@ -60,22 +60,93 @@ func TestPublishGateShareStreams(t *testing.T) {
 	if verdict := reg.PublishGate("room-a", "alice"); verdict != "" {
 		t.Errorf("alice verdict = %q, want allowed", verdict)
 	}
+	if verdict := reg.PublishGate("room-a", "bob"); verdict != "" {
+		t.Errorf("bob verdict = %q, want allowed", verdict)
+	}
 	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
 		t.Error("alice.share allowed with no active share")
+	}
+	if verdict := reg.PublishGate("room-a", "bob.share"); verdict == "" {
+		t.Error("bob.share allowed with no active share")
+	}
+	if verdict := reg.PublishGate("room-a", "mallory"); verdict == "" {
+		t.Error("undeclared member allowed in a full room")
 	}
 	gen, err := reg.ClaimShare("room-a", "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verdict := reg.PublishGate("room-a", "alice.share"); verdict != "" {
-		t.Errorf("alice.share verdict = %q, want allowed for the current sharer", verdict)
-	}
-	if verdict := reg.PublishGate("room-a", "bob.share"); verdict == "" {
-		t.Error("bob.share allowed while alice is the sharer")
+	// 满员时当前占槽者的 .share 仍放行；其他 Member 与未共享的 .share 都
+	// 拒绝；点号不能把不存在的用户伪装成 Member。
+	// The current sharer's .share is allowed even when full; another Member's
+	// or inactive .share is refused, and a dot cannot turn an unknown user
+	// into a Member.
+	for _, tc := range []struct {
+		stream string
+		allow  bool
+	}{
+		{"alice", true},
+		{"bob", true},
+		{"alice.share", true},
+		{"bob.share", false},
+		{"mallory.share", false},
+		{"alice.share.share", false},
+		{"alice.share.", false},
+		{"alice.", false},
+		{".share", false},
+		{"mallory", false},
+	} {
+		verdict := reg.PublishGate("room-a", tc.stream)
+		if tc.allow && verdict != "" {
+			t.Errorf("%s verdict = %q, want allowed", tc.stream, verdict)
+		}
+		if !tc.allow && verdict == "" {
+			t.Errorf("%s allowed, want rejected", tc.stream)
+		}
 	}
 	reg.ReleaseShareClaim("room-a", "alice", gen)
 	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
 		t.Error("alice.share still allowed after the claim was released")
+	}
+
+	// 带点的 userId 不合法，不能借此冒充 Member。
+	// A dotted user_id is invalid and cannot impersonate a Member.
+	if _, _, err := reg.Join("room-a", "alice.share", roomTestToken); err == nil {
+		t.Fatal("Join accepted a dotted user_id")
+	} else if je, ok := err.(*JoinError); !ok || je.Code != protocol.ErrCodeInvalidArgument {
+		t.Fatalf("dotted Join err = %v, want INVALID_ARGUMENT", err)
+	}
+}
+
+func TestPublishGateRejectsShareOfDepartingOwner(t *testing.T) {
+	reg := NewRegistry(3)
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reg.Join("room-a", "bob", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := reg.ClaimShare("room-a", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.CommitShare("room-a", "alice", gen, "share-transport", "share-token"); !ok {
+		t.Fatal("CommitShare failed for alice")
+	}
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict != "" {
+		t.Errorf("alice.share verdict = %q, want allowed while alice is the sharer", verdict)
+	}
+	// 共享者离开后，即使槽位还没被清掉（离开清槽另属离开与接管一票），
+	// 发布准入也不能再放行一个已经不在 Room 里的 Member。
+	// After the sharer leaves, even while the slot is not yet cleared (clearing
+	// on leave belongs to leave/takeover), the publish gate must not allow a
+	// Member who is no longer in the Room.
+	reg.Leave("room-a", "alice")
+	if verdict := reg.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("alice.share still allowed after alice left the Room")
+	}
+	if verdict := reg.PublishGate("room-a", "bob"); verdict != "" {
+		t.Errorf("bob verdict = %q, want allowed", verdict)
 	}
 }
 
@@ -508,5 +579,83 @@ func TestClearDropsSharedRoomState(t *testing.T) {
 	}
 	if reg.ShareOwned("room-a", "alice", 1) {
 		t.Error("share ownership survived Clear")
+	}
+}
+
+func TestRollbackShareStartStateReportsPriorResolved(t *testing.T) {
+	reg := NewRegistry(2)
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reg.Join("room-a", "bob", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := reg.ClaimShare("room-a", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap := reg.SetResolution("room-a", "alice.share", true); snap == nil || !snap.ShareResolved {
+		t.Fatalf("SetResolution = %+v, want share resolved", snap)
+	}
+	tr, wasResolved := reg.RollbackShareStartState("room-a", "alice", gen)
+	if tr == nil || !wasResolved {
+		t.Fatalf("rollback state = %+v/%v, want transition and wasResolved", tr, wasResolved)
+	}
+	if tr.Snapshot.ShareUserID != "" || tr.Snapshot.ShareResolved {
+		t.Errorf("rollback snapshot = %+v, want cleared share", tr.Snapshot)
+	}
+	// 过期的代与会话返回 nil/false，不报告成旧共享的可见状态。
+	// A stale generation returns nil/false and never reports old share visibility.
+	tr2, resolved2 := reg.RollbackShareStartState("room-a", "alice", gen)
+	if tr2 != nil || resolved2 {
+		t.Errorf("stale rollback state = %+v/%v, want nil/false", tr2, resolved2)
+	}
+}
+
+func TestEmptyShareTransitionOnlyWhenSlotEmpty(t *testing.T) {
+	reg := NewRegistry(2)
+	if _, _, err := reg.Join("room-a", "alice", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reg.Join("room-a", "bob", roomTestToken); err != nil {
+		t.Fatal(err)
+	}
+	reg.CommitTransport("room-a", "alice", "transport-1", "token-1")
+	reg.CommitTransport("room-a", "bob", "transport-2", "token-2")
+
+	tr, ok := reg.EmptyShareTransition("room-a")
+	if !ok || tr == nil {
+		t.Fatalf("EmptyShareTransition on idle slot = %+v/%v, want plan/true", tr, ok)
+	}
+	if tr.Snapshot.ShareUserID != "" || tr.Snapshot.ShareResolved {
+		t.Errorf("idle transition snapshot = %+v, want empty share", tr.Snapshot)
+	}
+	if len(tr.Binds) != 2 {
+		t.Fatalf("idle transition binds = %+v, want 2 members", tr.Binds)
+	}
+	for _, b := range tr.Binds {
+		if row := b.Seats[len(b.Seats)-1]; row.SeatID != ShareSeatID || row.RTPID != nil || row.Stream != nil {
+			t.Errorf("idle bind %s share row = %+v, want empty", b.UserID, row)
+		}
+	}
+
+	gen, err := reg.ClaimShare("room-a", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.CommitShare("room-a", "alice", gen, "share-transport", "share-token"); !ok {
+		t.Fatal("CommitShare failed")
+	}
+	if tr, ok := reg.EmptyShareTransition("room-a"); ok || tr != nil {
+		t.Errorf("EmptyShareTransition while active = %+v/%v, want nil/false", tr, ok)
+	}
+	if _, _, _, err := reg.StopShare("room-a", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.EmptyShareTransition("room-a"); !ok {
+		t.Error("EmptyShareTransition after stop = false, want empty restore plan")
+	}
+	if _, ok := reg.EmptyShareTransition("room-missing"); ok {
+		t.Error("EmptyShareTransition for a missing room = true")
 	}
 }

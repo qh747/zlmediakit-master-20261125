@@ -52,7 +52,26 @@ func (s *session) leave() {
 		s.mu.Unlock()
 		return
 	}
-	roomID, userID := s.roomID, s.userID
+	roomID := s.roomID
+	s.mu.Unlock()
+
+	// 离开也是共享槽迁移：清槽、删共享传输与随后的空洞整表重绑要和共享
+	// 开始/停止/回滚共用同一把按 Room 分片的共享迁移锁，旧的空共享绑定
+	// 不能落在后来开始的共享新绑定之后。锁先于会话锁、注册表和房间锁。
+	// A departure is a share-slot transition too: clearing the slot, deleting
+	// the share transport, and the resulting empty-share rebinds share the
+	// per-Room share-transition lock with start/stop/rollback, so an old
+	// empty-share bind can never land after a later share's active bind. The
+	// lock is ordered before the session lock, the registries, and Room locks.
+	unlock := s.srv.lockShare(roomID)
+	defer unlock()
+
+	s.mu.Lock()
+	if !s.joined || s.deposed || s.roomID != roomID {
+		s.mu.Unlock()
+		return
+	}
+	userID := s.userID
 	s.joined = false
 	s.negotiated = false
 	// Member 先移除、注册后摘：注册条目活到移除之后，takeover 才总能通过注册表

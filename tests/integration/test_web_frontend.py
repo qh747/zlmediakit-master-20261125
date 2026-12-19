@@ -4779,6 +4779,157 @@ async def test_share_ice_disconnect_and_button_stop(page, stack):
     print("ok share ICE failure toasts 共享中断 and button stop restores", flush=True)
 
 
+async def test_share_error_before_admission_stays_in_meeting(page, stack):
+    """A share-transaction error that arrives before local admission only toasts; it must
+    not read as a join failure or send the page back to the join screen."""
+    await page.add_init_script(
+        "navigator.mediaDevices.getUserMedia = () => new Promise(() => {});")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID + "-share-prejoin", USER_ID + "-sh-prejoin", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function("() => !!window.__webroomTestSignal", timeout=10000)
+    await page.evaluate(
+        "() => window.__webroomTestSignal({ method: 'error', code: 'INVALID_ARGUMENT', "
+        "reason: 'share_start requires a joined, negotiated connection', "
+        "transaction_id: 'share-start-1' })")
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '共享请求无效，请重试'",
+        timeout=5000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      status: document.querySelector('#join-status').textContent,
+      toast: document.getElementById('meeting-toast-text').textContent,
+    })""")
+    assert state["meeting"] is True and state["join"] is False, state
+    assert state["toast"] == "共享请求无效，请重试", state
+    assert "入会失败" not in state["toast"], state
+    assert "请求不合法" not in state["status"], state
+    print("ok a share error before admission stays in the meeting", flush=True)
+
+
+async def test_share_start_unnegotiated_is_refused_without_leaving(page, stack):
+    """A raw share_start sent while the meeting connection has not negotiated is refused
+    by the server as INVALID_ARGUMENT; the client toasts meeting wording and stays put."""
+    await page.add_init_script("""(() => {
+      const original = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'offer') {
+            window.__droppedOffer = true;
+            return;
+          }
+        } catch (err) { /* 不是 JSON 就原样发 */ }
+        return original.call(this, data);
+      };
+    })();""")
+    await page.goto(stack.page_url)
+    await page.wait_for_selector("#join-screen:not([hidden])")
+    await fill_join_form(page, ROOM_ID + "-share-unneg", USER_ID + "-sh-unneg", ROOM_PASSWORD)
+    await page.click("#join-submit")
+    await page.wait_for_selector("#meeting-screen:not([hidden])", timeout=30000)
+    await page.wait_for_function(
+        "() => window.__droppedOffer === true && window.__webroomTestMediaState() && "
+        "window.__webroomTestMediaState().videoTrack === 'live'",
+        timeout=30000)
+    sent = await page.evaluate(
+        "() => window.__webroomTestSend({ method: 'share_start', "
+        "transaction_id: 'share-start-777', sdp: 'v=0\\r\\n' })")
+    assert sent is True, sent
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '共享请求无效，请重试'",
+        timeout=5000)
+    state = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      toast: document.getElementById('meeting-toast-text').textContent,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      count: window.__webroomNegotiationCount,
+      media: window.__webroomTestMediaState(),
+      share: window.__webroomTestShare(),
+    })""")
+    assert state["meeting"] is True and state["join"] is False, state
+    assert state["toast"] == "共享请求无效，请重试", state
+    assert "入会失败" not in state["toast"], state
+    assert state["btnText"] == "共享屏幕", state
+    assert state["count"] == 1, state
+    assert state["share"]["localActive"] is False and state["share"]["hasPc"] is False, state
+    assert state["media"]["micOn"] is True and state["media"]["camOn"] is True, state
+    assert state["media"]["audioTrack"] == "live" and state["media"]["videoTrack"] == "live", state
+    print("ok unnegotiated share_start is refused without leaving the meeting", flush=True)
+
+
+async def test_share_bad_offer_ends_only_this_attempt(page, stack):
+    """A refused share offer (bad SDP -> BAD_LAYOUT) tears down only this attempt: the
+    meeting, camera/mic and main negotiation stay, and a later start works."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    await join_as(page, stack, USER_ID + "-sh-bad", room_id=ROOM_ID + "-share-bad")
+    await await_first_layout(page)
+    await page.wait_for_timeout(150)
+
+    await page.evaluate("""() => {
+      const original = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'share_start') {
+            frame.sdp = 'v=0\\r\\n';
+            data = JSON.stringify(frame);
+          }
+        } catch (err) { /* 不是 JSON 就原样发 */ }
+        return original.call(this, data);
+      };
+      window.__webroomRestoreShareSend = () => { WebSocket.prototype.send = original; };
+    }""")
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '共享连接参数不正确' && "
+        "!window.__webroomTestShare().localActive && !document.querySelector('.tile[data-mid=\"share\"]')",
+        timeout=10000)
+    failed = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      join: !document.querySelector('#join-screen').hidden,
+      toast: document.getElementById('meeting-toast-text').textContent,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      count: window.__webroomNegotiationCount,
+      pcs: window.__fakePcs.length,
+      media: window.__webroomTestMediaState(),
+      share: window.__webroomTestShare(),
+    })""")
+    assert failed["meeting"] is True and failed["join"] is False, failed
+    assert failed["toast"] == "共享连接参数不正确", failed
+    assert "入会失败" not in failed["toast"], failed
+    assert failed["btnText"] == "共享屏幕", failed
+    assert failed["count"] == 1 and failed["pcs"] == 2, failed
+    assert failed["share"]["localActive"] is False and failed["share"]["hasPc"] is False, failed
+    assert failed["media"]["micOn"] is True and failed["media"]["camOn"] is True, failed
+    assert failed["media"]["audioTrack"] == "live" and failed["media"]["videoTrack"] == "live", failed
+
+    # 复原发帧后再次开始可以正常协商成功，证明确实只结束了上一次尝试。
+    # After restoring sends a retry negotiates successfully, proving only the
+    # previous attempt ended.
+    await page.evaluate("() => window.__webroomRestoreShareSend()")
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); "
+        "return s && s.localActive && s.hasPc && s.hasTile && s.pendingTxn === ''; }",
+        timeout=10000)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    retried = await page.evaluate("""() => ({
+      meeting: !document.querySelector('#meeting-screen').hidden,
+      count: window.__webroomNegotiationCount,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+    })""")
+    assert retried["meeting"] is True and retried["count"] == 1 and retried["btnText"] == "共享屏幕", retried
+    print("ok a bad share offer ends only this attempt and the meeting continues", flush=True)
+
 async def test_share_panel_self_in_people_pane(page, stack):
     """A self share renders the 「屏幕共享」 block above the roster inside the participants
     pane: it names the sharer, follows share_resolved, hides with the chat pane, and its
@@ -5524,6 +5675,97 @@ async def share_case(media_binary, signaling_binary, headless):
                     assert refused["calls"] == calls_before, refused
                     assert refused["localActive"] is False and refused["owner"] == "alice-sc", refused
                     assert refused["meetingVisible"] is True and refused["count"] == 1, refused
+
+                    # 直接注入一次真实 share_start：服务端在槽上回 SHARE_BUSY，页面用
+                    # 会议里的话提示，自己的摄像头、麦克风与会议屏幕都还在。
+                    # Inject a real share_start as well: the server refuses SHARE_BUSY
+                    # on the slot, the page toasts meeting wording, and the second
+                    # Member's camera, microphone and meeting screen stay alive.
+                    if await page_b.is_visible("#meeting-toast-close"):
+                        await page_b.click("#meeting-toast-close")
+                    bob_media_before = await page_b.evaluate("() => window.__webroomTestMediaState()")
+                    assert bob_media_before["micOn"] is True and bob_media_before["camOn"] is True, bob_media_before
+                    assert bob_media_before["audioTrack"] == "live" and bob_media_before["videoTrack"] == "live", bob_media_before
+                    sent_busy = await page_b.evaluate(
+                        "() => window.__webroomTestSend({ method: 'share_start', "
+                        "transaction_id: 'raw-share-busy-1', sdp: 'v=0\\r\\n' })")
+                    assert sent_busy is True, sent_busy
+                    await page_b.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '已经有人在共享'",
+                        timeout=5000)
+                    rejected_by_server = await page_b.evaluate("""() => {
+                      const video = document.querySelector('.tile[data-mid="local"] video');
+                      const previewTracks = video && video.srcObject
+                        ? video.srcObject.getTracks().map(t => t.readyState) : [];
+                      const pc = window.__webroomTestPc();
+                      const senderTracks = pc && pc.getSenders
+                        ? pc.getSenders().map(s => s.track ? s.track.readyState : 'none') : [];
+                      return {
+                        toast: document.getElementById('meeting-toast-text').textContent,
+                        meetingVisible: !document.getElementById('meeting-screen').hidden,
+                        joinHidden: document.getElementById('join-screen').hidden,
+                        count: window.__webroomNegotiationCount,
+                        media: window.__webroomTestMediaState(),
+                        share: window.__webroomTestShare(),
+                        previewTracks: previewTracks,
+                        senderTracks: senderTracks,
+                      };
+                    }""")
+                    assert rejected_by_server["toast"] == "已经有人在共享", rejected_by_server
+                    assert rejected_by_server["meetingVisible"] is True and rejected_by_server["joinHidden"] is True, rejected_by_server
+                    assert rejected_by_server["count"] == 1, rejected_by_server
+                    assert rejected_by_server["share"]["localActive"] is False, rejected_by_server
+                    assert rejected_by_server["share"]["owner"] == "alice-sc", rejected_by_server
+                    assert rejected_by_server["media"]["micOn"] is True and rejected_by_server["media"]["camOn"] is True, rejected_by_server
+                    assert rejected_by_server["media"]["audioTrack"] == "live", rejected_by_server
+                    assert rejected_by_server["media"]["videoTrack"] == "live", rejected_by_server
+                    assert "live" in rejected_by_server["previewTracks"], rejected_by_server
+                    assert "live" in rejected_by_server["senderTracks"], rejected_by_server
+
+                    # 共享者自己绕过按钮再发一次 share_start：同样 SHARE_BUSY，原共享
+                    # 继续，页面仍显示「停止共享」和本地画面。
+                    # The active sharer bypasses the button with another share_start:
+                    # SHARE_BUSY again, the original share keeps running, and the page
+                    # still shows 「停止共享」 and the local capture.
+                    if await page_a.is_visible("#meeting-toast-close"):
+                        await page_a.click("#meeting-toast-close")
+                    alice_before_dup = await page_a.evaluate("""() => ({
+                      media: window.__webroomTestMediaState(),
+                      share: window.__webroomTestShare(),
+                    })""")
+                    assert alice_before_dup["share"]["localActive"] is True and alice_before_dup["share"]["hasPc"] is True, alice_before_dup
+                    assert alice_before_dup["media"]["audioTrack"] == "live" and alice_before_dup["media"]["videoTrack"] == "live", alice_before_dup
+                    sent_dup = await page_a.evaluate(
+                        "() => window.__webroomTestSend({ method: 'share_start', "
+                        "transaction_id: 'share-start-dup-1', sdp: 'v=0\\r\\n' })")
+                    assert sent_dup is True, sent_dup
+                    await page_a.wait_for_function(
+                        "() => document.getElementById('meeting-toast-text').textContent === '已经有人在共享'",
+                        timeout=5000)
+                    alice_after_dup = await page_a.evaluate("""() => ({
+                      toast: document.getElementById('meeting-toast-text').textContent,
+                      meetingVisible: !document.getElementById('meeting-screen').hidden,
+                      count: window.__webroomNegotiationCount,
+                      btnText: document.getElementById('btn-share').textContent.trim(),
+                      btnLive: document.getElementById('btn-share').classList.contains('live'),
+                      media: window.__webroomTestMediaState(),
+                      share: window.__webroomTestShare(),
+                      displayTrack: window.__fakeDisplay.videoTrack
+                        ? window.__fakeDisplay.videoTrack.readyState : null,
+                    })""")
+                    assert alice_after_dup["toast"] == "已经有人在共享", alice_after_dup
+                    assert alice_after_dup["meetingVisible"] is True and alice_after_dup["count"] == 1, alice_after_dup
+                    assert alice_after_dup["btnText"] == "停止共享" and alice_after_dup["btnLive"] is True, alice_after_dup
+                    assert alice_after_dup["share"]["localActive"] is True, alice_after_dup
+                    assert alice_after_dup["share"]["hasPc"] is True and alice_after_dup["share"]["hasTile"] is True, alice_after_dup
+                    assert alice_after_dup["share"]["owner"] == "alice-sc", alice_after_dup
+                    assert alice_after_dup["share"]["serverUserID"] == "alice-sc", alice_after_dup
+                    assert alice_after_dup["media"]["audioTrack"] == "live" and alice_after_dup["media"]["videoTrack"] == "live", alice_after_dup
+                    assert alice_after_dup["displayTrack"] == "live", alice_after_dup
+                    await page_b.wait_for_function(
+                        "() => { const s = window.__webroomTestShare(); "
+                        "return s && s.owner === 'alice-sc' && s.hasTile; }",
+                        timeout=5000)
 
                     # 共享期间共享者把一位成员钉上大窗；停止共享仍要清掉 Pinned，回到
                     # 三人网格，而不是留在这个人身上。
@@ -6370,6 +6612,10 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_view_pin_lifecycle_and_departure,
                         test_share_solo_view_switch_and_equal_grid,
                         test_share_ice_disconnect_and_button_stop,
+                        test_share_error_before_admission_stays_in_meeting,
+                        test_share_start_unnegotiated_is_refused_without_leaving,
+                        test_share_bad_offer_ends_only_this_attempt,
+
                         test_share_panel_self_in_people_pane,
                         test_share_panel_narrow_drawer_has_no_third_stop_entry,
                         test_share_viewer_cleanup_and_next_share_via_snapshot,
