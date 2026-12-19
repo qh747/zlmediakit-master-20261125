@@ -49,6 +49,8 @@ offer 发出去连接直接断了，没有 JSON 错误。多半是 `[http] maxRe
 
 共享源 `resolved` 一直是 false（占位「正在接入共享…」）：`on_stream_changed` 没指到信令、`[hook] enable=0`、或流名不是当前共享者的 `<user_id>.share`。`.share` 流**只翻 `share_resolved`，不翻该 Member 的 Seat `resolved`**；不要把 Tile 的「接入中」与共享占位混为一谈。只有当前共享者的 `.share` 事件能翻转共享就绪。
 
+`share_resolved` 已经是 true，观看端共享窗仍停在「正在接入共享…」：Share Slot 的接收轨不在 `session.remoteStreams` 里。入会时 `ontrack` 已经把这对轨交出来，同一条 transceiver 不会再发一次。若结束或换人时把这对 mid 从缓存里删掉，源就绪后也挂不回画面。
+
 共享者自己的观看连接看不到自己的 Share Source 是预期：整表里 `seat_id:"share"` 行对共享者是空声明。停止共享会删掉该共享传输并把每个人的这一行重绑回空声明；客户端停止后按钮恢复「共享屏幕」、视图回到网格或两人小窗。
 
 Host 停别人共享被回 `NOT_HOST`（提示「只有 Host 可以停止别人的共享」）：发 `host_share_stop` 的连接不是当前 Host。被回 `NOT_SHARING`（提示「对方没有在共享」）：房间没有共享、目标不是当前共享者，或 Host 指向自己而自己没在共享。Host 指向自己且自己正在共享会回 `INVALID_ARGUMENT`（reason 说明使用自己的停止共享结束自己的共享，页面提示「共享请求无效，请重试」），不中继给自己；自己的共享走底栏、共享块或浏览器停止条。目标仍是共享者但连接不在信令的会话登记表里会回 `INVALID_ARGUMENT`（reason 含 `not connected`），不会假装成功。中继成功只在目标连接上写一帧 `host_share_stop`，不保存、不广播、不调用媒体面、不改 Room 槽位；目标端收到后自己结束并发 `share_stop`，服务端才清槽、删共享传输、重绑并广播。目标端只处理指名自己的帧（缺失、别人的或伪造的 `user_id` 忽略），不在共享时也安全忽略；目标不理睬这个中继时，槽位留到对方离开或捕获轨道结束，和 Host-muted 的限度相同。Host 的 `host_mute` / `host_unmute` 只换会议上行，不影响 Share；解除共享要从 `host_share_stop` 或被停者在自己的底栏/停止条结束。

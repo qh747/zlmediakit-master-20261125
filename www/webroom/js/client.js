@@ -3310,16 +3310,16 @@
       try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
       session.shareAudio.srcObject = null;
     }
-    /* 共享画面与声音的远端流属于当前共享者：共享结束或换人时一并摘掉，
-       下一位共享者就绪时不会把上一位的旧画面或旧声音挂回来。 */
-    /* The remote share video and audio streams belong to the current sharer:
-       drop them when the share ends or changes hands so the next sharer never
-       inherits the previous picture or sound. */
-    var mids = shareMidsOf();
-    if (mids && session.remoteStreams) {
-      if (mids.videoMid) delete session.remoteStreams[mids.videoMid];
-      if (mids.audioMid) delete session.remoteStreams[mids.audioMid];
-    }
+    /* 结束或换人时只摘掉节点上的画面和声音。Share Slot 的接收轨还留在
+       remoteStreams 里：会议连接不会为同一条 transceiver 再发一次 ontrack，
+       删掉缓存之后下一路共享就挂不回去。上一路的画面已经从节点上拿掉，
+       不会继续显示。 */
+    /* When a Share ends or changes hands, only the picture and sound leave the
+       nodes. The Share Slot receive tracks stay in remoteStreams: the meeting
+       connection does not fire ontrack again for the same transceiver, so
+       dropping the cache would leave the next Share unable to attach. The
+       previous picture is already gone from the nodes, so it cannot keep
+       showing. */
   }
 
   function removeShareElements() {

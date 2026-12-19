@@ -5775,10 +5775,85 @@ async def test_share_panel_narrow_drawer_has_no_third_stop_entry(page, stack):
     print("ok narrow closed drawer keeps the dock as the only stop entry", flush=True)
 
 
+async def await_remote_camera_picture(page):
+    """Wait until a remote Seat tile has decoded a camera frame.
+
+    Two Members must already see each other before Share starts. Sharing in the
+    same instant as join can race the Share Slot ontrack and hide the attach bug.
+    """
+    await page.wait_for_function(
+        """() => {
+          const videos = Array.from(document.querySelectorAll('.tile video'));
+          return videos.some(v => {
+            const tile = v.closest('.tile');
+            return tile && tile.dataset.mid !== 'local' && tile.dataset.mid !== 'share' &&
+              !v.hidden && v.videoWidth > 0 && v.videoHeight > 0;
+          });
+        }""",
+        timeout=15000)
+
+
+async def test_share_viewer_sees_real_share_picture(page, stack, context, browser):
+    """A viewing Member sees the Share picture from the real media plane.
+
+    Both Members join and wait until the remote camera is visible, then one
+    starts a Share. The viewer does not inject a fake Share stream. The Share
+    tile must decode a real frame.
+    """
+    room = ROOM_ID + "-share-real"
+    sharer = USER_ID + "-sh-real-a"
+    viewer = USER_ID + "-sh-real-b"
+    await install_fake_display(page, mode="ok", with_audio=False, animate=True)
+    await join_as(page, stack, sharer, room_id=room)
+    await await_view_rendered(page)
+
+    viewer_ctx = await browser.new_context()
+    try:
+        viewer_page = await viewer_ctx.new_page()
+        await join_as(viewer_page, stack, viewer, room_id=room)
+        await await_view_rendered(viewer_page)
+        await await_remote_camera_picture(page)
+        await await_remote_camera_picture(viewer_page)
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasPc && s.serverUserID === u && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile && s.resolved === true;
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """() => {
+              const tile = document.querySelector('.tile[data-mid="share"]');
+              const video = tile && tile.querySelector('video');
+              return video && !video.hidden && video.videoWidth > 0 && video.videoHeight > 0;
+            }""",
+            timeout=15000)
+        picture = await viewer_page.evaluate("""() => {
+          const tile = document.querySelector('.tile[data-mid="share"]');
+          const video = tile.querySelector('video');
+          return {
+            hidden: video.hidden,
+            width: video.videoWidth,
+            height: video.videoHeight,
+            hint: tile.querySelector('.tile-hint').textContent,
+          };
+        }""")
+        assert picture["hidden"] is False, picture
+        assert picture["width"] > 0 and picture["height"] > 0, picture
+        print("ok viewer sees the real Share picture", flush=True)
+    finally:
+        await viewer_ctx.close()
+
+
 async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
     """Viewer-side cleanup when a share disappears in seat_update: share tile, hidden
-    audio, badges and Pinned go away; a later share by someone else does not inherit
-    the old sharer's video or audio streams."""
+    audio, badges and Pinned go away. The Share Slot receive tracks stay cached, so
+    the next sharer can attach them again once the source is ready."""
     await join_as(page, stack, USER_ID + "-sh-clean", room_id=ROOM_ID + "-share-clean")
     await await_first_layout(page)
     await page.evaluate("() => { window.__webroomTestDisconnect(); }")
@@ -5863,11 +5938,11 @@ async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
     assert after["tileBadge"] is False and after["rowBadge"] is False, after
     assert after["audio"] is False, after
 
-    # 另一位新人开始共享且源已就绪，但新画面还没到：不能把上一位的旧视频或
-    # 旧声音当成新共享的画面与声音，只能显示「正在接入共享…」。
-    # A new sharer starts with the source ready before any new picture arrives:
-    # the old sharer's video and audio must not be shown as the new share; it
-    # shows 「正在接入共享…」 instead.
+    # 另一位新人开始共享且源已就绪：Share Slot 仍是入会时那条接收轨，缓存还在，
+    # 画面和声音应重新挂上，不能因为上一路结束就把缓存删掉。
+    # A new sharer starts with the source ready: the Share Slot is still the
+    # join-time receive track, and the cache is still there, so picture and
+    # sound attach again. Ending the previous Share must not drop that cache.
     seats_y = [{"seat_id": "101", "user_id": "sharer-y", "resolved": True}]
     await page.evaluate(
         "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-y', share_resolved: true})",
@@ -5875,25 +5950,24 @@ async def test_share_viewer_cleanup_and_next_share_via_snapshot(page, stack):
     await page.wait_for_function(
         "() => { const s = window.__webroomTestShare(); return !!document.querySelector('.tile[data-mid=\"share\"]') && s.owner === 'sharer-y'; }",
         timeout=5000)
-    ghost = await page.evaluate("""() => {
+    nxt = await page.evaluate("""() => {
       const tile = document.querySelector('.tile[data-mid="share"]');
       const audio = document.querySelector('audio[data-share-audio]');
       return {
         videoHidden: tile.querySelector('video').hidden,
         videoTracks: tile.querySelector('video').srcObject
           ? tile.querySelector('video').srcObject.getVideoTracks().length : 0,
-        hint: tile.querySelector('.tile-hint').textContent,
         hintHidden: tile.querySelector('.tile-hint').hidden,
         audioExists: !!audio,
         audioHasStream: !!(audio && audio.srcObject),
       };
     }""")
-    assert ghost["videoHidden"] is True and ghost["videoTracks"] == 0, ghost
-    assert ghost["hint"] == "正在接入共享…" and ghost["hintHidden"] is False, ghost
-    assert ghost["audioExists"] is True and ghost["audioHasStream"] is False, ghost
+    assert nxt["videoHidden"] is False and nxt["videoTracks"] >= 1, nxt
+    assert nxt["hintHidden"] is True, nxt
+    assert nxt["audioExists"] is True and nxt["audioHasStream"] is True, nxt
 
-    # 新共享的真正流到达后仍能正常显示。
-    # Once the new share's own streams arrive it displays normally.
+    # 测试钩子换上另一组流后仍能正常显示。
+    # After the test hook installs another pair of streams, display still works.
     await page.evaluate("""mids => {
       const canvas = document.createElement('canvas');
       canvas.width = 64; canvas.height = 36;
@@ -7162,6 +7236,7 @@ async def run(media_binary, signaling_binary, headless):
 
                         test_share_panel_self_in_people_pane,
                         test_share_panel_narrow_drawer_has_no_third_stop_entry,
+                        test_share_viewer_sees_real_share_picture,
                         test_share_viewer_cleanup_and_next_share_via_snapshot,
                         test_share_explicit_leave_cleans_local_capture_and_pc,
                         test_share_media_restart_returns_to_join_and_cleans_local_share,
