@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `join` | `join_accept` | `join_reject`。口令正确且 `user_id` 已在房间里时不拒绝，改为 Takeover。`signaling.go:123` |
 | `offer` | `answer`，然后 `seat_update` | `error` |
-| `leave` | 无应答 | Host 正在录制时 `error` / `LEAVE_BLOCKED` |
+| `leave` | 无应答。若离开者是当前共享者，同时删除会议传输与共享传输、清空共享槽并给其他人发不带 `share_user_id` 的 `seat_update` | Host 正在录制时 `error` / `LEAVE_BLOCKED` |
 | `transfer_host` | 给所有人 `seat_update` | `error` 只回给调用者。录制进行中是 `TRANSFER_BLOCKED`，其余照旧 |
 | `publish_state` | 记下该 Member 的麦和摄像头开关，无应答，也不发 `seat_update` | `error` |
 | `record_start` | `seat_update` | `error` |
@@ -144,6 +144,12 @@ m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没�
 
 失败收窄：lint 失败只放回槽；协商失败、answer 条数不符或绑定失败删除这次新建的共享传输、放回槽并（绑定失败时）把已经写过的整表重绑回空共享行；回报 `ZLM_ERROR` 给请求者，其他人收到回滚后的表。会议传输不受影响。共享槽用代数标识每一次占槽，旧请求的回滚不会清掉并发期间别人建立的共享。
 
+共享者离开或断线时，离开路径与 Takeover 都会删掉会议传输和共享传输、清空共享槽、`share_resolved` 与该 Member 的共享凭据。共享者显式 `leave` 与 WebSocket 断开走同一条离开路径：剩余 Member 的整表重绑回空 `share` 行，随后收到不带 `share_user_id`、`share_resolved` 为 false 的 `seat_update`，槽位空闲可供其他人重新 `share_start`。若共享者也是 Host，Host 按加入顺序交给下一位，录制拦截、停录与预览语义不变；最后一人离开时 Room 连同共享状态销毁，没有可重绑的人也照样删除两条传输。`RollbackJoin` 移除 Member 走同一份共享清理。
+
+Takeover 在 `Depose` 时同时没收会议传输与共享传输凭据、清空共享槽与 `share_resolved`、递增共享代数；两条 `delete_webrtc` 都在新协商之前发出。新连接从空 `share` 行重新协商绑定，其他 Member 重绑同为空共享行并收到不带 `share_user_id` 的 `seat_update`；新页面不会自动开始共享。旧连接在 `Depose` 之后迟到的 `leave`、`share_stop`、`share_start` 与错误都不能停掉新连接之后建立的共享或改动新连接；Host 与加入顺序保留不变。
+
+媒体面重启时 `on_server_started` 清空全部 Room，Share 状态与共享槽随 Room 一起消失，旧 `.share` 的发布准入也变为未知房间拒绝；旧连接先收到 `SERVER_RESTARTED` 再被关闭。
+
 ## seat_update
 
 整份快照，不是增量。座位范围是 `1..max_peers`，不含接收者自己，按座位号升序。`seat_update_tx.go:25`
@@ -170,7 +176,7 @@ m-line 条数是 `2 * max_peers + 2`。自己的座位是 `1..max_peers` 里没�
 
 Share Slot 不是 Seat，不出现在 `seats` 里。`share_resolved` 只由以 `.share` 结尾的流事件翻转，而且只有当前共享者的 `<user_id>.share` 能翻转它；它不改该 Member 的 `resolved`（Seat Resolution）。旧共享迟到的 `.share` 注销事件不会改新共享的标志。
 
-发出时机是入会或 Takeover 的 bind 完成、`resolved` 翻转、离开、转让 Host、开始录制、停止录制、共享开始、共享停止，以及 Share Source 的 `.share` 流注册或注销导致 `share_resolved` 翻转。
+发出时机是入会或 Takeover 的 bind 完成、`resolved` 翻转、离开、转让 Host、开始录制、停止录制、共享开始、共享停止、离开或 Takeover 清掉共享，以及 Share Source 的 `.share` 流注册或注销导致 `share_resolved` 翻转。共享者离开或被 Takeover 时 `share_user_id` 省略且 `share_resolved` 为 false。
 
 ## ping 与读超时
 

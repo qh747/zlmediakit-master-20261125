@@ -7,20 +7,25 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/room"
 )
 
-// 急切离开事务：Member 的离开——显式 leave 或 WebSocket 断掉——删除他的传输、
-// 释放 Seat、按「被释放 Seat 声明清空」重绑每个留下的 Member 的整表，并把更新
-// 后的表经 WS 递给每个留下的人。没有宽限期：人走了 Seat 还占着，留下的人会盯
-// 着一块永远不再出包的画面，下一个入会者也进不来。删传输是不许省的一步：漏
-// 掉的话媒体面仍持有着离开者的源，该 Member 自己的重连会失败。
+// 急切离开事务：Member 的离开——显式 leave 或 WebSocket 断掉——删除他的会议
+// 传输（若他正共享，还有共享传输）、释放 Seat、清空共享槽、按「被释放 Seat 与
+// 共享槽声明清空」重绑每个留下的 Member 的整表，并把更新后的表经 WS 递给每个
+// 留下的人。没有宽限期：人走了 Seat 还占着，留下的人会盯着一块永远不再出包的
+// 画面，下一个入会者也进不来；共享槽不清则屏幕共享会挂在一个已离开的人名下。
+// 删传输是不许省的一步：漏掉的话媒体面仍持有着离开者的源，该 Member 自己的重连
+// 会失败。
 // The eager-leave transaction: a Member's departure — an explicit leave
-// message or the WebSocket dying — deletes the Member's transport, frees the
-// Seat, re-binds every remaining Member's whole table with the freed Seat's
-// declaration cleared, and delivers the updated table to every remaining
-// Member over WS. No grace period: a Seat held after departure keeps the
-// remaining Members rendering a tile that will never produce another packet,
-// and keeps the Seat unavailable to the next join. Deleting the transport is
-// the part that must not be skipped: left undone, the media plane's ownership
-// of the departed source stays alive and the Member's own reconnect fails.
+// message or the WebSocket dying — deletes the Member's meeting transport
+// (and the share transport when they were sharing), frees the Seat, clears the
+// share slot, re-binds every remaining Member's whole table with the freed
+// Seat's and share row's declarations cleared, and delivers the updated table
+// to every remaining Member over WS. No grace period: a Seat held after
+// departure keeps the remaining Members rendering a tile that will never
+// produce another packet, and keeps the Seat unavailable to the next join; an
+// uncleared share slot leaves a screen share under someone who already left.
+// Deleting the transports is the part that must not be skipped: left undone,
+// the media plane's ownership of the departed sources stays alive and the
+// Member's own reconnect fails.
 
 // leave 跑这条连接自己的 eager-leave 事务。显式 leave 和断线清理都汇到这里，
 // 所以没发 leave 就掉线的 Member 走的是同一条路。已经离开的 Member 是空操作：
@@ -69,17 +74,20 @@ func (s *session) leave() {
 	s.srv.leaveFanOut(roomID, userID, ev)
 }
 
-// leaveFanOut 完成离开在媒体面那一半：先删离开 Member 的传输，再把每个留下
-// 的 Member 的整表推过去（被释放 Seat 的声明清空），媒体面就此不再读离开者
-// 的源。两步都是尽力而为：媒体面失败只记日志，离开照常完成——Seat 保持释放，
-// 留下的人照样收到更新。绑定是整表且幂等的，这次没推成的，下一次扇出会治好。
-// leaveFanOut performs the media-plane half of a departure: delete the
-// departed Member's transport, then push every remaining Member's whole Seat
-// table with the freed Seat's declaration cleared, so the media plane stops
-// reading the departed source. Both steps are best effort: a media-plane
-// failure is logged and the departure still completes — the Seat stays freed
-// and the remaining Members are still updated. The binds are whole-table and
-// idempotent, so a later fan-out heals anything this one failed to push.
+// leaveFanOut 完成离开在媒体面那一半：先停录，再删离开 Member 的会议传输与
+// （若有）共享传输，然后把每个留下的 Member 的整表推过去（被释放 Seat 与共享
+// 槽的声明都清空），媒体面就此不再读离开者的源。几步都是尽力而为：媒体面失败
+// 只记日志，离开照常完成——Seat 保持释放，共享槽保持空闲，留下的人照样收到
+// 更新。绑定是整表且幂等的，这次没推成的，下一次扇出会治好。
+// leaveFanOut performs the media-plane half of a departure: stop recording
+// first, delete the departed Member's meeting transport and (when present) the
+// share transport, then push every remaining Member's whole Seat table with
+// both the freed Seat's and the share row's declarations cleared, so the media
+// plane stops reading the departed sources. Each step is best effort: a
+// media-plane failure is logged and the departure still completes — the Seat
+// stays freed, the share slot stays free, and the remaining Members are still
+// updated. The binds are whole-table and idempotent, so a later fan-out heals
+// anything this one failed to push.
 func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	// 先停录再删除。stopRecord 要按 MediaSource 查找；先删传输会让媒体面报
 	// 流已不在，录制的文件就悬在那里合不上。
@@ -102,6 +110,17 @@ func (s *server) leaveFanOut(roomID, userID string, ev *room.LeaveEvent) {
 	if ev.TransportID != "" {
 		if err := s.media.DeleteTransport(ev.TransportID, ev.Token); err != nil {
 			logger.Errorf("leave %s/%s: delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
+		}
+	}
+	// 共享者离开时共享传输同样要删：凭据只在他身上，漏删会让媒体面继续持有
+	// 一条已经没有页面在发的上传。它在重绑之前删，留下的人随即拿回空共享行。
+	// When the leaver was the sharer the share transport is deleted too: the
+	// credentials live only on them, and a missed delete leaves the media
+	// plane holding an uplink no page sends. It goes before the rebind, so the
+	// remaining Members immediately receive the empty share row.
+	if ev.ShareTransportID != "" {
+		if err := s.media.DeleteTransport(ev.ShareTransportID, ev.ShareToken); err != nil {
+			logger.Errorf("leave %s/%s: share delete_webrtc failed (continuing): %s", roomID, userID, media.RedactQuerySecrets(err.Error()))
 		}
 	}
 	for _, m := range ev.Members {

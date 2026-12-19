@@ -24,7 +24,7 @@ ctest --test-dir build --output-on-failure -R '^test_webroom$'
 go test -race -timeout 300s ./...
 ```
 
-这覆盖配置、日志、媒体面 HTTP 客户端、房间、Layout、SDP lint（含共享 offer 的 `LintShare`），以及信令事务（含共享开始/停止、`.share` 就绪翻转、发布准入与窄回滚）。事务测试使用进程内的假媒体面，不需要 `MediaServer`。绑定表 JSON 断言与 Layout 测试钉住保留的 `share` 空声明行、有共享时非共享者的 `<共享者>.share` 行和 `2 * max_peers + 2` 条 m-line。
+这覆盖配置、日志、媒体面 HTTP 客户端、房间、Layout、SDP lint（含共享 offer 的 `LintShare`），以及信令事务（含共享开始/停止、离开/断线删除会议与共享两条传输并清槽重绑空共享行、共享者离开后槽位可再次开始、Takeover 删两条传输清槽且可让其他成员重新共享、旧连接 deposed 后迟到的 leave/stop/start 不影响新连接与新共享、`Depose` 凭据清空包含共享传输、`RollbackJoin`/空房销毁的共享清理、`.share` 就绪翻转、发布准入、窄回滚与媒体面重启清房连同 Share 一起消失）。事务测试使用进程内的假媒体面，不需要 `MediaServer`。绑定表 JSON 断言与 Layout 测试钉住保留的 `share` 空声明行、有共享时非共享者的 `<共享者>.share` 行和 `2 * max_peers + 2` 条 m-line。
 
 端到端测试在没有 `ZLM_webroom_BINARY` 时跳过。指到一个真实的 `MediaServer` 才会跑。
 
@@ -64,9 +64,11 @@ python3 tests/integration/test_web_frontend.py \
 
 它拉起真实的媒体面和信令服务，在 Chromium 里走进会议页。共享栈的 `max_peers` 是 2。另有 3 人 Share 流程、3 人 Host 禁摄像头和 9 人满员的独立栈。`--headful` 可以看见窗口。
 
-屏幕共享在浏览器套件里用 `page.add_init_script` 覆写 `navigator.mediaDevices.getDisplayMedia`，返回 canvas `captureStream()`（可加 `AudioContext` 音轨）来模拟选择器，并可切成取消（`NotAllowedError` / `AbortError`）、带声音请求被拒后纯视频降级，以及轨道 `ended`。单页用例钉住：`#btn-share` 在摄像头后、图标路径、文字开关关闭后的无障碍名、取消静默不弹提示不改状态、音频失败降级纯视频、共享中按钮变绿色停止方块与「停止共享」、本地预览静音不镜像按比例留白、隐藏共享声音元素在自己这边不出声、「共享中」徽标同时出现在窗格与名单、座位快照驱动的「正在接入共享…」占位/视图切换/结束清理、轨道 `ended` 结束共享、ICE 失败 toast「共享中断」与底栏按钮停止恢复，以及共享错误文案不落「入会失败：」前缀。共享事务错误按 `transaction_id` 区分，主连接 `__webroomNegotiationCount` 始终为 1。
+屏幕共享在浏览器套件里用 `page.add_init_script` 覆写 `navigator.mediaDevices.getDisplayMedia`，返回 canvas `captureStream()`（可加 `AudioContext` 音轨）来模拟选择器，并可切成取消（`NotAllowedError` / `AbortError`）、带声音请求被拒后纯视频降级，以及轨道 `ended`。单页用例钉住：`#btn-share` 在摄像头后、图标路径、文字开关关闭后的无障碍名、取消静默不弹提示不改状态、音频失败降级纯视频、共享中按钮变绿色停止方块与「停止共享」、本地预览静音不镜像按比例留白、隐藏共享声音元素在自己这边不出声、「共享中」徽标同时出现在窗格与名单、座位快照驱动的「正在接入共享…」占位/视图切换/结束清理、轨道 `ended` 结束共享、ICE 失败 toast「共享中断」与底栏按钮停止恢复、共享错误文案不落「入会失败：」前缀、观看者在 `share_user_id` 消失后清掉共享节点/隐藏音频/徽标与 Pinned 且下一位共享者不会继承旧视频或旧声音、共享者显式离开与媒体面重启都会停掉本地捕获轨并关闭共享 PC 回入会屏。共享事务错误按 `transaction_id` 区分，主连接 `__webroomNegotiationCount` 始终为 1。
 
 `share_case` 的独立栈（`max_peers=3`）拉三个真实浏览器：两人无共享时仍是 PiP 且切换隐藏；开始共享后观看者大窗为 Share、标签「<共享者>的屏幕」、底部条保留摄像头格、隐藏 audio 元素存在、名单与窗格有「共享中」；点底部条成员上大窗、同一共享者的新快照（后入会者加入）不抢回 Pin、「演讲」回 Share、网格里 Share 与其它格等大；后入会者沿入会连接直接看见进行中的 Share；第二位点击共享被拒并 toast「已经有人在共享」；共享者停止后三人回网格、徽标与节点清理，剩两人时恢复 PiP 和隐藏的切换按钮。共享连接复用 `join_accept.ice_servers`，通过包装 `RTCPeerConnection` 记录并驱动 ICE 状态。
+
+`share_leave_takeover_case` 的独立栈（`max_peers=3`）拉真实浏览器验证离开与 Takeover：共享者直接关掉页面后，两个观看者的 Share 大窗/底部格/徽标/隐藏音频/Pinned 全部消失，回两人 PiP 且视图开关隐藏，剩下的 Member 能立刻开始新共享；同一 `user_id` 新页面接管后观看者丢失旧 Share，新页面正常开会但不在共享且从未调用 `getDisplayMedia`，旧页面被服务端断开后回入会屏并停掉本地捕获轨、关闭共享 PC、清掉共享节点，槽位随后仍可被其他人开始新共享。
 
 error 帧的两种处置也在共享栈里钉住：协商完成前的 error 退回入会屏（offer 被换成过不了 lint 的 SDP，走真实的拒绝与重试链路；未入会的那一帧经页面测试钩子按服务端帧形状注入，同样退回入会屏）、协商完成后仍在会里维持 toast（Host 录只听成员收到 `RECORDING_GATE`）。收到 `join_accept` 之后的断线同样钉住：取流还挂着时关掉套接字，以及 `createOffer` 还挂着时关掉套接字，都回入会屏且状态行保持「与信令服务的连接已断开」，放行之后不被「协商失败」盖掉。取流还挂着时断线再入会，放行第一次取流不得改写新会话或发出 offer；这次再入会在取流结束前聊天入口已禁用。套接字已经打开、页面却收不到 `join_accept` 时同样钉住：入站帧被丢掉、套接字保持打开，约 10 秒后状态行是「连接信令服务超时，请确认服务已启动后重试」，加入按钮可再点，会议画面仍藏着。切档失败且回滚成功时，提示保留原分辨率；回滚再失败时，提示写明摄像头已关闭，摄像头关掉。
 

@@ -41,6 +41,15 @@ type LeaveEvent struct {
 	// negotiated: there is no transport to delete.
 	TransportID string
 	Token       string
+	// ShareTransportID 与 ShareToken 是离开者占着共享槽时那条共享传输的
+	// 凭据，同样交给 DELETE /index/api/delete_webrtc；从来没协商出共享传输
+	// 或离开者不是共享者时为空。
+	// ShareTransportID and ShareToken are the credentials of the share
+	// transport when the leaver held the share slot, also handed to
+	// DELETE /index/api/delete_webrtc; empty when no share transport was
+	// negotiated or the leaver was not the sharer.
+	ShareTransportID string
+	ShareToken       string
 
 	// 离开的是 Room 里最后一人。
 	// the departing Member was the Room's last.

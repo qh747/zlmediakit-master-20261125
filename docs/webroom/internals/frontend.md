@@ -68,7 +68,7 @@
 
 - `host_user_id` 交给 `applyHostUserID`。已经有过 Host、然后 Host 变成你时，toast 写「你已成为会议主持人」。你一进会就是 Host 时不提示。
 - `recording_user_id` 只出现在 Host 的快照里，缺省表示没在录。非 Host 的帧没有这个字段。
-- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Pin 并钉住 Share；同一个共享者后续快照不改当前 Pin；共享结束清掉 Pin。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
+- `share_user_id` 与 `share_resolved` 交给共享状态处理：共享者从无到有或换成别人时清掉原来的 Pin 并钉住 Share；同一个共享者后续快照不改当前 Pin；共享结束（`share_user_id` 变空，包括共享者离开或 Takeover）清掉 Pin、移除共享画面节点与隐藏 audio、清掉徽标，并摘除缓存里的共享远端流。`share_resolved` 驱动占位文案与共享画面显隐。共享者自己的本地捕获进行中时，服务端旧共享的迟到快照不得撤回本地预览或覆盖本次开始；刚发过 `share_stop` 时，旧共享还在飞的自身快照被忽略，直到空共享或新共享者确认。
 - `seats` 交给 `renderSeats`。有 `record_file` 时再交给 `showRecordTray`。
 
 Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位不建 Tile。换人时清掉该 Tile 的 `srcObject`、音频和分析器。第一次有人坐下不清，这样更早到达的 `ontrack` 画面还在。`seat.resolved === true` 时用缓存的流再挂一次，因为同一条轨不会再次 `ontrack`。`www/webroom/js/client.js:3344`
@@ -97,9 +97,9 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 共享画面在 `share_resolved` 为 false、或远端还没拿到视频轨、或本地还没捕获到视频轨时显示占位提示「正在接入共享…」，隐藏 video；源就绪且有视频轨才显示画面。共享画面左下角只有一行低对比标签：自己的共享写「你的屏幕」，别人的写「<共享者 user_id>的屏幕」；画面节点里没有按钮或其它控件。共享者的摄像头窗格（本地预览或远端 Tile）与参会者名单行都带「共享中」徽标；共享者自己那行也带。
 
-共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。
+共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。共享者显式离开、套接字断开、被同 `user_id` Takeover 顶掉，或收到 `SERVER_RESTARTED` 后连接被关闭，都会经这些路径停掉本地捕获轨与共享 PC、清掉共享节点后回入会屏，不再往断开/失效的连接发共享帧。
 
-观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点并让视图回到网格或两人小窗。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
+观看者的共享状态变化由 `seat_update` 驱动：共享者变化（无→有或换人）时清掉旧 Pin 并把 `session.pinned = 'share'`；同一共享者的后续快照不改变当前 Pin；共享结束（`share_user_id` 变空）清掉 `pinned`、移除共享节点、隐藏 audio 与徽标，并让视图回到网格或两人小窗。共享者离开时同一条快照也清掉其座位；若随后有新的共享者开始共享，仍能正常显示。共享画面与共享声音的远端流在共享结束或换人时一并从 `session.remoteStreams` 摘除，下一位共享者源就绪而新画面尚未到达时只显示「正在接入共享…」，不会把上一位的旧画面或旧声音挂回来。共享期间 `publish_state`、开关麦/摄像头、切分辨率只改会议上行，共享捕获流与共享 PC 不受影响，主连接仍然不重新协商。
 
 ## 视图是本地 Pin
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -661,5 +662,63 @@ func TestSharePublishGateHooksAndMainBehaviorUnchanged(t *testing.T) {
 	fields := postHook(t, ts, "/hook/on_room_join", `{"app":"room-a","stream":"alice.share","ip":"192.0.2.1","port":1}`)
 	if hookCode(t, fields) == 0 {
 		t.Error("alice.share join hook allowed after stop, want denied")
+	}
+}
+
+func TestServerRestartClearsShareWithRooms(t *testing.T) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 2
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	collectUntilPong(t, alice, "drain-alice")
+	collectUntilPong(t, bob, "drain-bob")
+
+	writeMsg(t, alice, shareOfferMsg("tx-share", shareOfferSDP()))
+	var ans protocol.Answer
+	readMsg(t, alice, &ans)
+	if ans.Method != protocol.MethodShareAnswer {
+		t.Fatalf("alice share_start got %+v, want share_answer", ans)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, bob))
+
+	// 畸形正文不碰房间与共享。
+	// A malformed body touches neither the Room nor its share.
+	fields := postHook(t, ts, "/hook/on_server_started", `{not json`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("malformed on_server_started code = %d, want 0", code)
+	}
+	if user, _, ok := srv.rooms.ShareOwner("room-a"); !ok || user != "alice" {
+		t.Fatalf("malformed restart hook changed share owner to %q/%v, want alice/true", user, ok)
+	}
+
+	// 真正的重启清掉 Room，共享状态随之消失：没有残留共享者，.share 的
+	// 发布准入也随未知房间一起关闭。
+	// A real restart clears the Room and the share goes with it: no sharer
+	// remains and the .share publish gate closes with the unknown Room.
+	fields = postHook(t, ts, "/hook/on_server_started", `{"mediaServerId":"id-1","general.mediaServerId":"id-1"}`)
+	if code := hookCode(t, fields); code != 0 {
+		t.Fatalf("on_server_started code = %d, want 0", code)
+	}
+	if _, _, ok := srv.rooms.ShareOwner("room-a"); ok {
+		t.Error("share state survived media-plane restart")
+	}
+	if verdict := srv.rooms.PublishGate("room-a", "alice.share"); verdict == "" {
+		t.Error("alice.share allowed after media-plane restart, want unknown room rejection")
+	}
+	if verdict := srv.rooms.PublishGate("room-a", "alice"); verdict == "" {
+		t.Error("alice allowed after media-plane restart, want unknown room rejection")
+	}
+	// 两条入过会的连接先收到 SERVER_RESTARTED，再被服务端关闭。
+	// Both joined connections receive SERVER_RESTARTED first and are then closed.
+	for _, conn := range []*websocket.Conn{alice, bob} {
+		var em protocol.ErrorMessage
+		readMsgWithin(t, conn, &em, 2*time.Second)
+		if em.Method != protocol.MethodError || em.Code != protocol.ErrCodeServerRestarted {
+			t.Fatalf("got %+v, want error SERVER_RESTARTED", em)
+		}
 	}
 }
