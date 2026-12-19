@@ -177,7 +177,7 @@
   }
 
   /*
-   * 右侧栏默认收起，由视频区右上角的标签打开；宽屏展开为停靠列，窄屏（≤900px）展开为
+   * 侧栏默认收起，由视频区右上角的标签打开；宽屏展开为停靠列，窄屏（≤900px）展开为
    * 从右侧滑出的抽屉。sidebarOpen 统一表示「当前是否展开」，收起态添加 collapsed 类。
    *
    * The column starts collapsed and opens from the tab at the tile area's top-right: docked
@@ -1092,14 +1092,12 @@
 
   /*
    * 切到某个面板。聊天搬进侧栏之后，「聊天是不是开着」就是「侧栏选中哪个面板」，
-   * 所以这里只有一种动作：切到某个面板。
-   *
-   * 窄窗口下 tab 在抽屉里，抽屉由右侧边缘把手打开。
+   * 所以这里只有一种动作：切到某个面板。页签在展开的侧栏里，先由视频区右上角的标签
+   * 把收起状态的侧栏展开。
    *
    * Switch to a pane. Once the chat moved into the column, "is the chat showing" is
    * "which pane is the column showing", so there is only one action here: switch panes.
-   *
-   * On a narrow window the tabs live inside the drawer, which the edge handle opens.
+   * The tabs live inside the expanded column, opened from the top-right tab when collapsed.
    */
   function selectSidebarTab(tab) {
     chatState = WebRoomChat.selectTab(chatState, tab);
@@ -1142,6 +1140,37 @@
     applySidebarState();
     if (chatState.tab === 'chat') selectSidebarTab('people');
     if (session && session.seatsReady) renderLayout();
+  }
+
+  /* 共享网页内放大会隐藏整列侧栏：进入前记下侧栏展开状态与选中的页签，并把聊天页签
+     退回参会者，免得看不见的聊天被当成已读吞掉未读；退出时原样恢复，聊天重新可见后
+     未读按正常的打开规则消费。 */
+  /* In-page share zoom hides the whole column: remember its expanded state and selected
+     pane first and move the chat tab back to participants so a hidden chat cannot swallow
+     unread messages. Leaving zoom restores both; a chat that becomes visible again consumes
+     unread under the normal open rule. */
+  function enterShareZoom() {
+    if (!session || session.shareZoom || !effectiveShareOwner()) return;
+    session.shareZoomReturn = { open: sidebarOpen, tab: chatState.tab };
+    if (chatState.tab === 'chat') selectSidebarTab('people');
+    session.shareZoom = true;
+  }
+
+  function exitShareZoom() {
+    if (!session || !session.shareZoom) return;
+    session.shareZoom = false;
+    var saved = session.shareZoomReturn || null;
+    session.shareZoomReturn = null;
+    meetingScreen.classList.remove('share-zoom');
+    if (!saved) return;
+    if (sidebarOpen !== !!saved.open) {
+      sidebarOpen = !!saved.open;
+      applySidebarState();
+    }
+    if (saved.open && saved.tab === 'chat' && chatState.tab === 'people') {
+      chatState = WebRoomChat.selectTab(chatState, 'chat');
+      renderChatState();
+    }
   }
 
   /* 收到一条 datachannel 文本。解析与筛选在 WebRoomChat.parseIncoming（纯函数、有单测），
@@ -2495,7 +2524,7 @@
   };
 
   /*
-   * 测试钩子：右侧栏的状态。断言要能回答「名单里有谁」「谁静音了」「网络质量是几档」
+   * 测试钩子：侧栏的状态。断言要能回答「名单里有谁」「谁静音了」「网络质量是几档」
    * 「窄窗口下抽屉开没开」，所以这里把名单按行读出来，而不是让人去数 DOM。
    *
    * The column's state. Assertions need to answer "who is on the list", "who is muted",
@@ -3366,7 +3395,8 @@
         event.preventDefault();
         event.stopPropagation();
         if (!session || !effectiveShareOwner()) return;
-        session.shareZoom = !session.shareZoom;
+        if (session.shareZoom) exitShareZoom();
+        else enterShareZoom();
         renderLayout();
       });
       actions.appendChild(fullscreenButton);
@@ -3487,12 +3517,11 @@
     }
   }
 
-  /* 共享画面悬浮层。只在有 Share 且当前页有可执行动作时出现：
-     共享者本人和 Host 能看到「停止共享」；Host 另见「录制共享」/「停止录制」。
-     普通观看者没有任何覆盖控件。 */
-  /* The share overlay. It exists only while a Share is active and this page has an
-     action: the sharer and the Host get 「停止共享」; the Host also gets the record
-     control. A plain viewer gets no overlay controls. */
+  /* 共享画面悬浮层。有 Share 时对所有观看者都显示：放大/退出全屏按钮人人都能用；
+     共享者本人和 Host 另有「停止共享」，Host 另见「录制共享」/「停止录制」。 */
+  /* The share overlay. While a Share is active every viewer gets it: the zoom/exit button
+     is for everyone; the sharer and the Host also get 「停止共享」, and the Host gets the
+     record control. */
   function paintShareRecordButton(recording) {
     if (!session || !session.shareTile || !session.shareTile.recordButton) return;
     var button = session.shareTile.recordButton;
@@ -3610,7 +3639,7 @@
     if (!session) return;
     var owner = effectiveShareOwner();
     if (!owner) {
-      session.shareZoom = false;
+      exitShareZoom();
       meetingScreen.classList.remove('share-zoom');
       removeShareElements();
       syncShareTileBadges('');
@@ -3671,7 +3700,7 @@
       session.pinned = WebRoomLayout.pinnedOnShareChange(
         session.pinned, session.shareViewOwner, owner);
       if (owner) session.frontPins = [];
-      if (owner) session.shareZoom = false;
+      if (owner) exitShareZoom();
       session.shareViewOwner = owner;
     }
     if (!owner) detachShareTileMedia();
@@ -3707,7 +3736,7 @@
     cleanupLocalShareMedia();
     session.shareUserID = '';
     session.shareResolved = false;
-    session.shareZoom = false;
+    exitShareZoom();
     session.shareViewOwner = '';
     /* 共享结束清掉 Pinned：共享者即使刚才把某位 Member 钉在大窗，也回到无共享视图。 */
     /* Ending a share clears Pinned: even if the sharer had pinned a Member on stage, the
@@ -3921,6 +3950,7 @@
     session.pinned = 'share';
     session.frontPins = [];
     session.shareZoom = false;
+    session.shareZoomReturn = null;
     session.shareViewOwner = session.userID || '';
 
     videoTrack.onended = function () {
@@ -4064,7 +4094,7 @@
       session.pinned = WebRoomLayout.pinnedOnShareChange(
         session.pinned, session.shareViewOwner, owner);
       if (owner) session.frontPins = [];
-      if (owner) session.shareZoom = false;
+      if (owner) exitShareZoom();
       session.shareViewOwner = owner;
     }
     if (!owner || owner !== prevOwner) detachShareTileMedia();
@@ -5226,6 +5256,35 @@
    * leaves" needs no extra branch: an id absent from the visible set is cleared by planView
    * (and with a share active the stage falls back to Share).
    */
+  /* 侧栏收起标签的顶边跟当前可见窗格的顶边对齐：网格居中留白时，窗格顶边低于网格容器
+     顶边，所以量第一个可见窗格而不是写死容器偏移。没有窗格时退回 12px。 */
+  /* The collapsed-column tab's top edge follows the top of the visible tiles: when the grid
+     centers with slack, the tiles start below the grid container, so measure the first
+     visible tile instead of hardcoding the container offset. Falls back to 12px without
+     tiles. */
+  function positionSidebarHandle() {
+    if (!btnSidebarOpen) return;
+    var stageEl = document.querySelector('.meeting-stage');
+    if (!stageEl) return;
+    var top = 12;
+    var container = stageView.hidden ? grid : stage;
+    var list = container.querySelectorAll('.tile');
+    var tile = null;
+    for (var i = 0; i < list.length; i++) {
+      var rect = list[i].getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        tile = list[i];
+        break;
+      }
+    }
+    if (tile) {
+      var stageRect = stageEl.getBoundingClientRect();
+      var tileRect = tile.getBoundingClientRect();
+      top = Math.round(Math.max(0, tileRect.top - stageRect.top));
+    }
+    btnSidebarOpen.style.top = top + 'px';
+  }
+
   function renderLayout() {
     if (!session) return;
 
@@ -5265,7 +5324,7 @@
     var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner(),
       !!session.shareZoom);
     session.pinned = plan.pinned;
-    /* 共享放大模式隐藏右侧栏（含右上角标签），只留窗格区；顶栏、底栏与窗格本身不动。 */
+    /* 共享放大模式隐藏侧栏（含右上角标签），只留窗格区；顶栏、底栏与窗格本身不动。 */
     /* Share zoom hides the right column (and its top-right tab) and leaves the tile area;
        the top bar, dock and tiles stay as they are. */
     meetingScreen.classList.toggle('share-zoom', !!plan.zoom);
@@ -5302,6 +5361,7 @@
       relayoutGrid();
       renderViewSwitch(plan);
       renderSidebar();
+      positionSidebarHandle();
       return;
     }
 
@@ -5344,6 +5404,7 @@
       strip.hidden = true;
       renderViewSwitch(plan);
       renderSidebar();
+      positionSidebarHandle();
       return;
     }
 
@@ -5371,6 +5432,7 @@
     }
     renderViewSwitch(plan);
     renderSidebar();
+    positionSidebarHandle();
   }
 
   /*
@@ -5607,7 +5669,7 @@
                 shareTxn: null, shareStopTxn: null, shareTimer: null,
                 abortedShareStartTxn: null, hostShareStopTxn: null,
                 shareTile: null, shareAudio: null, shareMids: null, shareViewOwner: '',
-                shareZoom: false,
+                shareZoom: false, shareZoomReturn: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -5804,7 +5866,7 @@
         meetingScreen.hidden = false;
         showEnteringOverlay();
         webroomLog('info', 'join_accept', { room: msg.room_id, user: msg.user_id });
-        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀；右侧栏也
+        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀；侧栏也
            按入会默认收起，只留视频区右上角的打开标签。 */
         /* Reset chat on admission and sync the title once: the previous room may have left an
            unread prefix behind. The column also starts collapsed, with only the top-right tab
@@ -6434,18 +6496,22 @@
   });
 
   /*
-   * 跨过 900px 时侧栏在「常驻」与「抽屉」之间换形态，窗格区的宽度随之从「视口减 320」
-   * 变成全宽（或反过来），所以列数要重算。宽下来的时候顺手把抽屉关掉——常驻的侧栏
-   * 不需要「关」这个动作。
+   * 跨过 900px 时侧栏在「停靠列」与「抽屉」之间换形态，窗格区的宽度随之从「视口减 320」
+   * 变成全宽（或反过来），所以列数要重算；展开态也收回到默认标签，避免抽屉或停靠列
+   * 在换形态时突然弹出来。
    *
    * Crossing 900px switches the column between docked and drawer, and the tile area's
    * width goes from "the viewport minus 320" to the full width (or back), so the column
-   * count has to be recomputed. Coming back up, the drawer is closed on the way: a docked
-   * column has no "close" action.
+   * count has to be recomputed. Any expanded state is also folded back to the default
+   * tab so the drawer or docked column does not pop open across the change.
    */
   narrowQuery.addEventListener('change', function () {
     if (!session) return;
-    applySidebarState();
+    if (sidebarOpen) {
+      sidebarOpen = false;
+      applySidebarState();
+      if (chatState.tab === 'chat') selectSidebarTab('people');
+    }
     renderLayout();
   });
 
@@ -6494,14 +6560,14 @@
     if (!session) return;
     /* 放大模式里点视图切换先退出放大，再执行所点的视图。 */
     /* Clicking a view switch while zoomed leaves zoom first, then applies the chosen view. */
-    session.shareZoom = false;
+    exitShareZoom();
     session.pinned = null;
     renderLayout();
   });
 
   btnViewFocus.addEventListener('click', function () {
     if (!session) return;
-    session.shareZoom = false;
+    exitShareZoom();
     /* 共享期间点「演讲」回到 Share 大窗，而不是钉住正在说话的人。 */
     /* While a share is active「演讲」returns to the Share stage instead of pinning the
        speaker. */
@@ -6556,7 +6622,7 @@
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape' || !session || !session.shareZoom) return;
     event.preventDefault();
-    session.shareZoom = false;
+    exitShareZoom();
     renderLayout();
   });
 

@@ -159,8 +159,8 @@ The on-screen cell that stands for one **Seat** (or for the local preview). It i
 _Avoid_: 磁贴
 
 **Sidebar**:
-The column on the right of the meeting screen, holding the participants list and the chat. It is always there; its width can be dragged wider and the dragged width is remembered; below 900px it collapses into a drawer over the tile area whose width belongs to the breakpoint.
-_Avoid_: 右栏
+The column on the right of the meeting screen, holding the participants list and the chat. It starts collapsed on every admission and opens from the tab at the top-right of the tile area whose top edge aligns with the tiles; collapsing it returns the selected pane to participants and leaves unread chat marked on that tab. While docked its width can be dragged wider and the dragged width is remembered; below 900px it is a drawer over the tile area whose width belongs to the breakpoint. Its collapsed/expanded state is not remembered across reloads.
+_Avoid_: 右栏, 右侧栏
 
 **Pinned**:
 The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.

@@ -2624,8 +2624,10 @@ async def test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top(page, stack
       const handle = document.getElementById('btn-sidebar-open');
       const close = document.getElementById('btn-sidebar-close');
       const grid = document.getElementById('grid');
+      const tile = grid.querySelector('.tile');
       const stage = document.querySelector('.meeting-stage');
       const hr = handle.getBoundingClientRect();
+      const tr = tile.getBoundingClientRect();
       const gr = grid.getBoundingClientRect();
       const sr = stage.getBoundingClientRect();
       return {
@@ -2634,6 +2636,7 @@ async def test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top(page, stack
         handleHidden: handle.hidden,
         handleDisplay: getComputedStyle(handle).display,
         handleTop: Math.round(hr.top),
+        tileTop: Math.round(tr.top),
         gridTop: Math.round(gr.top),
         handleRight: Math.round(hr.right),
         stageRight: Math.round(sr.right),
@@ -2645,11 +2648,30 @@ async def test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top(page, stack
     }""")
     assert closed["collapsed"] is True and closed["sidebarDisplay"] == "none", closed
     assert closed["handleHidden"] is False and closed["handleDisplay"] != "none", closed
-    assert closed["handleTop"] == closed["gridTop"], \
-        "the opening tab must align with the tiles' top edge: %r" % (closed,)
+    assert closed["handleTop"] == closed["tileTop"], \
+        "the opening tab must align with the visible tiles' top edge: %r" % (closed,)
     assert closed["handleRight"] == closed["stageRight"], closed
     assert closed["dotHidden"] is True, closed
     assert closed["closeDisplay"] == "grid", closed
+
+    # 网格在容器里垂直居中时，窗格顶边低于网格容器顶边；标签仍对齐实际窗格顶边。
+    # When the grid centers vertically inside its container the tiles start below the grid
+    # container; the tab still follows the actual tile top.
+    await seed_seats(page, ["801", "802"])
+    centered = await page.evaluate("""() => {
+      const handle = document.getElementById('btn-sidebar-open');
+      const tile = document.querySelector('#grid .tile:not([hidden])');
+      const grid = document.getElementById('grid');
+      return {
+        handleTop: Math.round(handle.getBoundingClientRect().top),
+        tileTop: Math.round(tile.getBoundingClientRect().top),
+        gridTop: Math.round(grid.getBoundingClientRect().top),
+      };
+    }""")
+    assert centered["tileTop"] > centered["gridTop"], \
+        "precondition: the three-tile row is vertically centered with slack: %r" % (centered,)
+    assert centered["handleTop"] == centered["tileTop"], \
+        "the tab must follow the centered tiles' top edge: %r" % (centered,)
 
     await page.click("#btn-sidebar-open")
     await page.wait_for_function(
@@ -2687,6 +2709,23 @@ async def test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top(page, stack
     assert restored["sidebarDisplay"] == "none", restored
     assert restored["handleHidden"] is False and restored["handleDisplay"] != "none", restored
     assert restored["gridWidth"] == closed["gridWidth"], restored
+
+    # 在聊天页签上收起侧栏：选中态退回参会者，页签回复默认，焦点回到打开标签。
+    # Collapsing while on chat resets the selected pane to participants and returns focus
+    # to the opening tab.
+    await open_sidebar(page)
+    await page.click("#tab-chat")
+    assert (await chat_state(page))["tab"] == "chat"
+    await page.click("#btn-sidebar-close")
+    await page.wait_for_function(
+        "() => document.getElementById('sidebar').classList.contains('collapsed')")
+    reset = await page.evaluate("""() => ({
+      chat: window.__webroomTestChat(),
+      focused: document.activeElement ? document.activeElement.id : '',
+      handleHidden: document.getElementById('btn-sidebar-open').hidden,
+    })""")
+    assert reset["chat"]["tab"] == "people" and reset["chat"]["panelOpen"] is False, reset
+    assert reset["focused"] == "btn-sidebar-open" and reset["handleHidden"] is False, reset
     print("ok sidebar starts collapsed with a top-aligned tab", flush=True)
 
 
@@ -5875,6 +5914,12 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert zoomed["buttonPressed"] == "true", zoomed
     assert zoomed["controls"] == 3, zoomed
 
+    # 放大期间点击窗格不改写保存的 Pin。
+    # A tile click during zoom does not edit the saved pin.
+    assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
+    clicked_view = await page.evaluate("() => window.__webroomTestView()")
+    assert clicked_view["pinned"] == "local" and clicked_view["stageIDs"] == ["share"], clicked_view
+
     # 同一按钮再点一次退出，并按原来的本地 Pin 恢复视图。
     await page.hover('.tile[data-mid="share"]')
     await page.click("#share-overlay-fullscreen")
@@ -5902,8 +5947,13 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert restored["handleHidden"] is False and restored["handleDisplay"] != "none", restored
     assert restored["buttonText"] == "全屏" and restored["buttonPressed"] == "false", restored
 
-    # 展开的侧栏进入放大时一起隐藏，Esc 退出后原样恢复展开。
+    # 展开的侧栏进入放大时一起隐藏；放大期间藏起来的聊天不能吞掉未读，Esc 退出后
+    # 原样恢复展开与聊天页签。
+    # An expanded sidebar hides during zoom; a chat hidden by zoom must not swallow
+    # unread; Esc restores both the expanded column and the chat tab.
     await open_sidebar(page)
+    await page.click("#tab-chat")
+    assert (await chat_state(page))["tab"] == "chat"
     await page.hover('.tile[data-mid="share"]')
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
@@ -5913,6 +5963,18 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     hidden = await page.evaluate(
         "() => getComputedStyle(document.getElementById('sidebar')).display")
     assert hidden == "none", hidden
+    await page.evaluate(
+        "() => window.__webroomTestReceiveChat({kind:'chat', from:'alice', text:'during zoom'})")
+    during_zoom = await page.evaluate("""() => ({
+      chat: window.__webroomTestChat(),
+      sidebarDisplay: getComputedStyle(document.getElementById('sidebar')).display,
+    })""")
+    assert during_zoom["chat"]["tab"] == "people", during_zoom
+    assert during_zoom["chat"]["unread"] is True, \
+        "a hidden chat during zoom must keep unread: %r" % (during_zoom,)
+    assert during_zoom["chat"]["title"].startswith("● "), during_zoom
+    assert during_zoom["chat"]["tabDotHidden"] is False, during_zoom
+    assert during_zoom["sidebarDisplay"] == "none", during_zoom
     await page.keyboard.press("Escape")
     await page.wait_for_function("() => window.__webroomTestView().shareZoom === false")
     expanded_back = await page.evaluate("""() => ({
@@ -5921,6 +5983,8 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     })""")
     assert expanded_back["sidebarDisplay"] != "none", expanded_back
     assert expanded_back["handleHidden"] is True, expanded_back
+    restored_chat = await chat_state(page)
+    assert restored_chat["tab"] == "chat" and restored_chat["panelOpen"] is True, restored_chat
     await page.click("#btn-sidebar-close")
     await page.wait_for_function(
         "() => document.getElementById('sidebar').classList.contains('collapsed')")
@@ -5935,6 +5999,36 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
         timeout=5000)
     grid_back = await page.evaluate("() => window.__webroomTestView()")
     assert grid_back["pinned"] is None and grid_back["shareZoom"] is False, grid_back
+
+    # 放大期间点顶部「演讲」先退出放大，再按共享期间的规则把 Share 放上大窗。
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
+    await page.click("#btn-view-focus")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === false && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    focus_back = await page.evaluate("() => window.__webroomTestView()")
+    assert focus_back["pinned"] == "share", focus_back
+
+    # 共享者换成别人时自动退出放大。
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
+    await page.evaluate("""() => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: 'alice',
+      share_user_id: 'bob',
+      share_resolved: true,
+    })""")
+    await page.wait_for_function(
+        "() => window.__webroomTestShare().owner === 'bob' && window.__webroomTestView().shareZoom === false",
+        timeout=5000)
+    switched = await page.evaluate("""() => ({
+      zoom: window.__webroomTestShare().zoom,
+      classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+    })""")
+    assert switched["zoom"] is False and switched["classOn"] is False, switched
 
     # 共享结束自动退出放大并清掉样式类。
     await page.hover('.tile[data-mid="share"]')

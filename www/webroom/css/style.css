@@ -701,22 +701,12 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 /* ---------------- 右侧常驻栏 ---------------- */
 
-/* 侧栏。常驻在窗格区右边而不是做成用时才出的浮层：会议里「房间里还有谁、谁在说话」
-   要一直看得见，浮层省回的那条宽度换不来这个，于是窗格区永久让出 320px 这一份，
-   窄到 900px 以下收成抽屉兜底。宽度从 320px 起步但不写死：实际用下来，长名字与长
-   消息常让人想临时换宽度，而列数本来就按容器宽自适应，拖宽后每格变小随拖随调，
-   不必替用户定死；拖到的宽度记进 localStorage，320px 退化为「没有存储值时的默认」，
-   夹取边界与抽屉态不拖都在 JS 里。
-   The column. Docked to the right of the tile area rather than made an on-demand overlay:
-   in a meeting "who else is in the room, who is talking" has to stay visible, and the
-   width an overlay would hand back does not buy that, so the tile area gives up its 320px
-   share for good, collapsing into a drawer below 900px as the fallback. The width starts
-   at 320px but is not set in stone: in practice long names and long messages keep asking
-   for a different width, and since the column count already follows the container width,
-   the smaller tiles after a drag correct themselves as you drag — no need to pick for the
-   user. The dragged width is remembered in localStorage, 320px is demoted to "the default
-   when nothing is stored", and the clamping bounds and the no-drag drawer state live in
-   the JS. */
+/* 侧栏。入会默认收起，由窗格区右上角的标签展开；宽屏展开为停靠列，窄到 900px 以下
+   展开为盖在窗格区上的抽屉。拖宽只在停靠态生效，宽度记在 localStorage，320px 是默认值。
+   The column. Collapsed on admission and opened from the tab at the tile area's top-right;
+   expanded it is a docked column on wide screens and a drawer over the tile area below
+   900px. Dragging changes only the docked width, remembered in localStorage with 320px as
+   the default. */
 .sidebar {
   flex: 0 0 320px;
   width: 320px;
