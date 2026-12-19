@@ -4276,25 +4276,88 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert ready["videoTracks"] >= 1 and ready["videoAudioTracks"] == 0, ready
     assert ready["audioStream"] is True and ready["audioTracks"] >= 1, ready
 
-    # 点底部条里的人是换上大窗，点「演讲」回到 Share，网格里 Share 与其他人等大。
-    # Clicking a strip member pins them, 演讲 returns to Share, and the grid makes Share
-    # an equal tile.
+    # 点底部条里的人是换上大窗，隐藏 audio 节点不随视图摘掉且仍连着同一条共享声音；
+    # 点底部条那一格 Share 或顶栏「演讲」回到 Share，网格里 Share 与其他人等大。
+    # Clicking a strip member pins them while the hidden audio node stays attached and keeps
+    # the same share sound stream; clicking the strip's Share tile or 演讲 returns to Share,
+    # and the grid makes Share an equal tile.
+    await page.evaluate(
+        "() => { window.__shareAudioNode = document.querySelector('audio[data-share-audio]'); }")
     assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
     await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
-    pinned_member = await page.evaluate("() => window.__webroomTestView()")
+    pinned_member = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const audio = document.querySelector('audio[data-share-audio]');
+      return {
+        pinned: v.pinned,
+        stageIDs: v.stageIDs,
+        stripIDs: v.stripIDs,
+        audioSameNode: audio === window.__shareAudioNode,
+        audioConnected: !!(audio && audio.isConnected),
+        audioHidden: !!(audio && audio.hidden),
+        audioHasStream: !!(audio && audio.srcObject),
+        audioTracks: audio && audio.srcObject ? audio.srcObject.getAudioTracks().length : 0,
+        audioPaused: audio ? audio.paused : null,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert pinned_member["pinned"] == "101", pinned_member
+    assert pinned_member["stageIDs"] == ["101"], pinned_member
     assert "share" in pinned_member["stripIDs"], pinned_member
-    await page.click("#btn-view-focus")
-    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
-    await page.click("#btn-view-grid")
-    await page.wait_for_function("() => window.__webroomTestView().gridHidden === false", timeout=5000)
-    grid = await page.evaluate("() => window.__webroomTestView()")
-    assert set(grid["gridIDs"]) == {"local", "share", "101"}, grid
+    assert pinned_member["audioSameNode"] is True, pinned_member
+    assert pinned_member["audioConnected"] is True and pinned_member["audioHidden"] is True, pinned_member
+    assert pinned_member["audioHasStream"] is True, pinned_member
+    assert pinned_member["audioTracks"] >= 1, pinned_member
+    assert pinned_member["audioPaused"] is False, pinned_member
+    assert pinned_member["pipCount"] == 0, pinned_member
+
     assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
     await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
 
-    # 共享结束清掉 pinned，回到两人无共享的 PiP 视图；徽标与节点都被清理。
-    # Ending the share clears the pin and returns to the two-person PiP view; badges and
-    # nodes are removed.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
+    await page.evaluate(
+        "() => { const t = document.querySelector('.tile[data-seat-id=\"101\"]'); if (t) t.classList.add('is-speaking'); }")
+    await page.click("#btn-view-focus")
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
+    focus_state = await page.evaluate("() => window.__webroomTestView()")
+    assert focus_state["pinned"] == "share", focus_state
+
+    await page.click("#btn-view-grid")
+    await page.wait_for_function("() => window.__webroomTestView().gridHidden === false", timeout=5000)
+    grid = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const shareTile = document.querySelector('.tile[data-mid="share"]');
+      const memberTile = document.querySelector('.tile[data-seat-id="101"]');
+      const sr = shareTile.getBoundingClientRect();
+      const mr = memberTile.getBoundingClientRect();
+      return {
+        gridIDs: v.gridIDs,
+        pinned: v.pinned,
+        shareWidth: sr.width,
+        shareHeight: sr.height,
+        memberWidth: mr.width,
+        memberHeight: mr.height,
+        shareRatio: sr.height > 0 ? sr.width / sr.height : 0,
+        shareObjectFit: getComputedStyle(shareTile.querySelector('video')).objectFit,
+        segHidden: document.querySelector('.view-seg').hidden,
+      };
+    }""")
+    assert set(grid["gridIDs"]) == {"local", "share", "101"}, grid
+    assert grid["pinned"] is None, grid
+    assert abs(grid["shareWidth"] - grid["memberWidth"]) <= 1.0, grid
+    assert abs(grid["shareHeight"] - grid["memberHeight"]) <= 1.0, grid
+    assert abs(grid["shareRatio"] - (16 / 9)) < 0.05, grid
+    assert grid["shareObjectFit"] == "contain", grid
+    assert grid["segHidden"] is False, grid
+    assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'", timeout=5000)
+
+    # 共享结束且当时钉着人：清掉 pinned，回到两人无共享的 PiP 视图；徽标与节点都被清理。
+    # Ending the share while a Member is pinned clears the pin and returns to the two-person
+    # PiP view; badges and nodes are removed.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function("() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
     await page.evaluate(
         "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: '', share_resolved: false})",
         seats)
@@ -4321,6 +4384,266 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert ended["tileBadge"] is False and ended["rowBadge"] is False, ended
     assert ended["owner"] == "", ended
     print("ok share placeholder, viewer view rules, badges and hidden audio", flush=True)
+
+
+async def test_share_view_pin_lifecycle_and_departure(page, stack):
+    """Share view rules through real seat_update snapshots: starting a share or switching
+    sharers clears the old pin, same-sharer snapshots keep the watched Member, a departed
+    pinned Member falls back to Share, and ending the share clears the pin without restoring
+    the pre-share one (three people return to the grid)."""
+    await join_as(page, stack, USER_ID + "-sh-pin", room_id=ROOM_ID + "-share-pin")
+    await await_first_layout(page)
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+    seats = [
+        {"seat_id": "101", "user_id": "alice-pin", "resolved": True},
+        {"seat_id": "102", "user_id": "bob-pin", "resolved": True},
+    ]
+    await page.evaluate("s => window.__webroomTestSeatUpdate({seats: s})", seats)
+    await page.wait_for_function(
+        "() => document.querySelectorAll('.tile[data-seat-id]').length === 2",
+        timeout=5000)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+
+    # 共享开始前先钉住 101；共享开始后清掉它，大窗是 Share。
+    # Pin 101 before the share starts; starting the share clears it and puts Share on stage.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === '101'", timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-pin', share_resolved: true})",
+        seats)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === 'share' && window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    started = await page.evaluate("() => window.__webroomTestView()")
+    assert started["pinned"] == "share", started
+    assert started["stageIDs"] == ["share"], started
+    assert set(started["stripIDs"]) == {"local", "101", "102"}, started
+    assert started["gridHidden"] is True, started
+
+    # 同一共享者的快照不动正在看的人；换一位共享者清掉旧 Pin，大窗变成新 Share。
+    # A snapshot from the same sharer keeps the watched Member; a new sharer clears the old
+    # pin and puts the new Share on stage.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'",
+        timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-pin', share_resolved: false})",
+        seats)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === '101' && window.__webroomTestView().stageIDs[0] === '101'",
+        timeout=5000)
+    same = await page.evaluate("() => window.__webroomTestView()")
+    assert "share" in same["stripIDs"], same
+
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-two', share_resolved: true})",
+        seats)
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === 'share' && window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    switched = await page.evaluate("""() => ({
+      view: window.__webroomTestView(),
+      label: document.querySelector('.tile[data-mid="share"] .share-label').textContent,
+    })""")
+    assert switched["label"] == "sharer-two的屏幕", switched
+    assert switched["view"]["pinned"] == "share", switched
+    assert switched["view"]["stageIDs"] == ["share"], switched
+    assert set(switched["view"]["stripIDs"]) == {"local", "101", "102"}, switched
+
+    # 被钉的人离开：共享者没换，但没有 Pinned Member 了，大窗回到 Share。
+    # The pinned Member leaves: the sharer did not change, but there is no pinned Member
+    # left, so the stage returns to Share.
+    assert await page.evaluate("() => window.__webroomTestClickTile('102')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '102'",
+        timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: 'sharer-two', share_resolved: true})",
+        [seats[0]])
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === 'share' && window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'share'",
+        timeout=5000)
+    departed = await page.evaluate("() => window.__webroomTestView()")
+    assert departed["stageIDs"] == ["share"], departed
+    assert set(departed["stripIDs"]) == {"local", "101"}, departed
+
+    # 共享结束且当时钉着人：清掉 Pin，三人及以上回到网格，不恢复共享前的 Pin。
+    # Ending the share while a Member is pinned clears the pin: three people return to the
+    # grid, and the pre-share pin is not restored.
+    assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === '101'",
+        timeout=5000)
+    await page.evaluate(
+        "s => window.__webroomTestSeatUpdate({seats: s, share_user_id: '', share_resolved: false})",
+        seats)
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestView().gridHidden === false",
+        timeout=5000)
+    ended = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        gridIDs: v.gridIDs,
+        segHidden: document.querySelector('.view-seg').hidden,
+      };
+    }""")
+    assert ended["pinned"] is None, ended
+    assert ended["gridHidden"] is False and ended["stageViewHidden"] is True, ended
+    assert set(ended["gridIDs"]) == {"local", "101", "102"}, ended
+    assert ended["segHidden"] is False, ended
+    print("ok share view pin lifecycle, sharer switch and departure fallback", flush=True)
+
+
+async def test_share_solo_view_switch_and_equal_grid(page, stack):
+    """A solo sharer can toggle grid / speaker: two visible tiles still use the stage plus
+    strip (no two-person pip), the view switch stays usable, and the grid makes the Share
+    an equal 16:9 tile that clicking returns to the Share stage."""
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await join_as(page, stack, USER_ID + "-sh-solo", room_id=ROOM_ID + "-share-solo")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.videoHidden === false; }",
+        timeout=10000)
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+        timeout=5000)
+    started = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        stageIDs: v.stageIDs,
+        stripIDs: v.stripIDs,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+        stripHidden: document.getElementById('strip').hidden,
+        segHidden: document.querySelector('.view-seg').hidden,
+        gridText: document.getElementById('btn-view-grid').textContent.trim(),
+        focusText: document.getElementById('btn-view-focus').textContent.trim(),
+        focusPressed: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+        gridPressed: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+      };
+    }""")
+    assert started["pinned"] == "share", started
+    assert started["stageIDs"] == ["share"], started
+    assert started["stripIDs"] == ["local"], started
+    assert started["gridHidden"] is True and started["stageViewHidden"] is False, started
+    assert started["pipCount"] == 0, started
+    assert started["stripHidden"] is False, started
+    assert started["segHidden"] is False, "solo + share keeps the view switch usable: %r" % (started,)
+    assert started["gridText"] == "网格" and started["focusText"] == "演讲", started
+    assert started["focusPressed"] == "true" and started["gridPressed"] == "false", started
+
+    await page.click("#btn-view-grid")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+    grid = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      const shareTile = document.querySelector('.tile[data-mid="share"]');
+      const localTile = document.querySelector('.tile[data-mid="local"]');
+      const sr = shareTile.getBoundingClientRect();
+      const lr = localTile.getBoundingClientRect();
+      return {
+        pinned: v.pinned,
+        gridIDs: v.gridIDs,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        segHidden: document.querySelector('.view-seg').hidden,
+        gridPressed: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+        focusPressed: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
+        shareWidth: sr.width,
+        shareHeight: sr.height,
+        localWidth: lr.width,
+        localHeight: lr.height,
+        shareRatio: sr.height > 0 ? sr.width / sr.height : 0,
+        shareObjectFit: getComputedStyle(shareTile.querySelector('video')).objectFit,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert grid["pinned"] is None, grid
+    assert set(grid["gridIDs"]) == {"local", "share"}, grid
+    assert grid["gridHidden"] is False and grid["stageViewHidden"] is True, grid
+    assert grid["segHidden"] is False, grid
+    assert grid["gridPressed"] == "true" and grid["focusPressed"] == "false", grid
+    assert grid["pipCount"] == 0, grid
+    assert abs(grid["shareWidth"] - grid["localWidth"]) <= 1.0, grid
+    assert abs(grid["shareHeight"] - grid["localHeight"]) <= 1.0, grid
+    assert abs(grid["shareRatio"] - (16 / 9)) < 0.05, grid
+    assert grid["shareObjectFit"] == "contain", grid
+
+    # 网格里点 Share 格回到 Share 大窗（solo + 两格也不能走两人交换分支）。
+    # Clicking the Share grid tile returns to the Share stage; two visible tiles must not
+    # take the two-person swap branch.
+    assert await page.evaluate("() => window.__webroomTestClickTile('share')") is True
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+        timeout=5000)
+    back = await page.evaluate("() => window.__webroomTestView()")
+    assert back["pinned"] == "share" and back["stripIDs"] == ["local"], back
+
+    # 网格里点本地点自己上大窗，Share 进底条；「演讲」回到 Share。
+    # In the grid, clicking the local tile stages it and sends Share to the strip; 演讲
+    # returns to Share.
+    await page.click("#btn-view-grid")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().gridHidden === false", timeout=5000)
+    assert await page.evaluate("() => window.__webroomTestClickTile('local')") is True
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'local'; }",
+        timeout=5000)
+    local_stage = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        stageIDs: v.stageIDs,
+        stripIDs: v.stripIDs,
+        segHidden: document.querySelector('.view-seg').hidden,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert local_stage["pinned"] == "local", local_stage
+    assert local_stage["stageIDs"] == ["local"], local_stage
+    assert local_stage["stripIDs"] == ["share"], local_stage
+    assert local_stage["segHidden"] is False and local_stage["pipCount"] == 0, local_stage
+
+    await page.click("#btn-view-focus")
+    await page.wait_for_function(
+        "() => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === 'share'; }",
+        timeout=5000)
+    focus_back = await page.evaluate("() => window.__webroomTestView()")
+    assert focus_back["pinned"] == "share" and focus_back["stripIDs"] == ["local"], focus_back
+
+    # 停止共享：回到单人格子，切换按钮重新藏起来。
+    # Stopping the share returns to the solo tile and hides the view switch again.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    ended = await page.evaluate("""() => {
+      const v = window.__webroomTestView();
+      return {
+        pinned: v.pinned,
+        order: v.order,
+        gridHidden: v.gridHidden,
+        stageViewHidden: v.stageViewHidden,
+        segHidden: document.querySelector('.view-seg').hidden,
+        pipCount: document.querySelectorAll('.tile.pip-float').length,
+      };
+    }""")
+    assert ended["pinned"] is None and ended["order"] == ["local"], ended
+    assert ended["gridHidden"] is False and ended["stageViewHidden"] is True, ended
+    assert ended["segHidden"] is True, ended
+    assert ended["pipCount"] == 0, ended
+    print("ok solo share view switch and equal grid tile", flush=True)
 
 
 async def test_share_ice_disconnect_and_button_stop(page, stack):
@@ -4424,10 +4747,14 @@ async def share_case(media_binary, signaling_binary, headless):
                     pre = await page_b.evaluate("""() => ({
                       view: window.__webroomTestView(),
                       segHidden: document.querySelector('.view-seg').hidden,
+                      pipCount: document.querySelectorAll('.tile.pip-float').length,
+                      stripHidden: document.getElementById('strip').hidden,
                     })""")
                     assert pre["view"]["stageViewHidden"] is False and pre["view"]["gridHidden"] is True, pre
                     assert pre["segHidden"] is True, pre
                     assert len(pre["view"]["stageIDs"]) == 2, pre
+                    assert pre["pipCount"] == 1, pre
+                    assert pre["stripHidden"] is True, pre
 
                     await page_a.click("#btn-share")
                     await page_a.wait_for_function(
@@ -4469,6 +4796,8 @@ async def share_case(media_binary, signaling_binary, headless):
                         segHidden: document.querySelector('.view-seg').hidden,
                         focusPressed: document.getElementById('btn-view-focus').getAttribute('aria-pressed'),
                         gridPressed: document.getElementById('btn-view-grid').getAttribute('aria-pressed'),
+                        pipCount: document.querySelectorAll('.tile.pip-float').length,
+                        stripHidden: document.getElementById('strip').hidden,
                         inTiles: window.__webroomTestShare().inTiles,
                         count: window.__webroomNegotiationCount,
                       };
@@ -4485,6 +4814,8 @@ async def share_case(media_binary, signaling_binary, headless):
                     assert viewer["gridHidden"] is True and viewer["stageViewHidden"] is False, viewer
                     assert viewer["segHidden"] is False, "share keeps the switch visible for two people: %r" % (viewer,)
                     assert viewer["focusPressed"] == "true" and viewer["gridPressed"] == "false", viewer
+                    assert viewer["pipCount"] == 0, "two people with a share never use the pip: %r" % (viewer,)
+                    assert viewer["stripHidden"] is False, viewer
                     assert viewer["inTiles"] is False, viewer
                     assert viewer["count"] == 1, viewer
                     seat_id = viewer["seatId"]
@@ -4494,13 +4825,32 @@ async def share_case(media_binary, signaling_binary, headless):
                     # Clicking the strip member stages them and leaves Share in the strip;
                     # a later snapshot for the same sharer must not steal the stage; 演讲
                     # returns to Share.
+                    await page_b.evaluate(
+                        "() => { window.__shareAudioNode = document.querySelector('audio[data-share-audio]'); }")
                     assert await page_b.evaluate(
                         "id => window.__webroomTestClickTile(id)", seat_id) is True
                     await page_b.wait_for_function(
                         "id => { const v = window.__webroomTestView(); return v.stageIDs.length === 1 && v.stageIDs[0] === id; }",
                         arg=seat_id, timeout=5000)
-                    pinned = await page_b.evaluate("() => window.__webroomTestView()")
+                    pinned = await page_b.evaluate("""() => {
+                      const v = window.__webroomTestView();
+                      const audio = document.querySelector('audio[data-share-audio]');
+                      return {
+                        pinned: v.pinned,
+                        stageIDs: v.stageIDs,
+                        stripIDs: v.stripIDs,
+                        audioSameNode: audio === window.__shareAudioNode,
+                        audioConnected: !!(audio && audio.isConnected),
+                        audioHidden: !!(audio && audio.hidden),
+                        pipCount: document.querySelectorAll('.tile.pip-float').length,
+                      };
+                    }""")
+                    assert pinned["pinned"] == seat_id, pinned
+                    assert pinned["stageIDs"] == [seat_id], pinned
                     assert "share" in pinned["stripIDs"], pinned
+                    assert pinned["audioSameNode"] is True, pinned
+                    assert pinned["audioConnected"] is True and pinned["audioHidden"] is True, pinned
+                    assert pinned["pipCount"] == 0, pinned
 
                     ctx_c = await browser.new_context()
                     page_c = await ctx_c.new_page()
@@ -4647,9 +4997,18 @@ async def share_case(media_binary, signaling_binary, headless):
                             Array.from(document.querySelectorAll('.tile[data-seat-id]')).length === 1;
                         }""",
                         timeout=10000)
-                    restored = await page_a.evaluate("() => window.__webroomTestView()")
-                    assert len(restored["stageIDs"]) == 2, restored
-                    assert restored["pinned"] is None, restored
+                    restored = await page_a.evaluate("""() => {
+                      const v = window.__webroomTestView();
+                      return {
+                        view: v,
+                        pipCount: document.querySelectorAll('.tile.pip-float').length,
+                        stripHidden: document.getElementById('strip').hidden,
+                      };
+                    }""")
+                    assert len(restored["view"]["stageIDs"]) == 2, restored
+                    assert restored["view"]["pinned"] is None, restored
+                    assert restored["pipCount"] == 1, restored
+                    assert restored["stripHidden"] is True, restored
                 finally:
                     for context in contexts:
                         try:
@@ -4756,6 +5115,8 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_button_icon_cancel_fallback_and_error_text,
                         test_share_local_preview_badges_and_track_ended,
                         test_share_placeholder_view_and_badges_via_snapshot,
+                        test_share_view_pin_lifecycle_and_departure,
+                        test_share_solo_view_switch_and_equal_grid,
                         test_share_ice_disconnect_and_button_stop,
                         test_device_switching_does_not_renegotiate,
                         test_failed_mic_switch_stops_the_new_device_and_says_so,
