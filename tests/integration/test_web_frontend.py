@@ -5850,6 +5850,89 @@ async def test_share_start_unnegotiated_is_refused_without_leaving(page, stack):
     print("ok unnegotiated share_start is refused without leaving the meeting", flush=True)
 
 
+async def test_share_busy_for_other_txn_keeps_pending_start(page, stack):
+    """其他事务的 SHARE_BUSY 只提示，不拆掉仍在本端等待应答的共享开始。
+
+    绕过界面重复发 share_start 时，服务端槽位已被第一次尝试占住，重复请求收到
+    SHARE_BUSY；若这条拒绝被当成当前尝试的失败而本地清理，第一次尝试随后仍会在
+    服务端提交并广播共享在途，留下服务端挂着一路、本端已拆的画面。这里丢掉第一次
+    share_start 让本端保持等待，再注入另一个事务号的 SHARE_BUSY，断言本地捕获、
+    共享 PC 与共享画面都原样保留。
+
+    A SHARE_BUSY for another transaction only toasts and must not tear down the
+    local start still waiting for its reply. When a bypassed duplicate share_start
+    hits the slot the first attempt already claimed, the repeated request gets
+    SHARE_BUSY; treating that refusal as the current attempt's failure clears the
+    page locally while the first attempt still commits on the server and broadcasts
+    an active share, leaving the server holding a share whose sender is gone. This
+    test drops the first share_start so the page stays pending, injects SHARE_BUSY
+    with a different transaction id, and asserts the local capture, share PC and
+    share tile all survive.
+    """
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await record_peer_connections(page)
+    await page.add_init_script("""(() => {
+      const nativeSend = WebSocket.prototype.send;
+      window.__droppedShareStarts = 0;
+      WebSocket.prototype.send = function (data) {
+        try {
+          const frame = JSON.parse(data);
+          if (frame && frame.method === 'share_start') {
+            window.__droppedShareStarts += 1;
+            return;
+          }
+        } catch (err) { /* 不是 JSON 就原样发；not JSON: send unchanged */ }
+        return nativeSend.call(this, data);
+      };
+    })();""")
+    user = USER_ID + "-sh-busy-pending"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-busy-pending")
+    await await_first_layout(page)
+    await page.wait_for_timeout(100)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          return s && s.localActive && s.hasPc && s.hasTile &&
+            s.pendingTxn !== '' && window.__droppedShareStarts === 1;
+        }""",
+        timeout=10000)
+    pending_before = await page.evaluate("() => window.__webroomTestShare().pendingTxn")
+    assert pending_before, pending_before
+
+    await page.evaluate(
+        "() => window.__webroomTestSignal({ method: 'error', code: 'SHARE_BUSY', "
+        "reason: 'another start owns the slot', transaction_id: 'raw-busy-other' })")
+    await page.wait_for_function(
+        "() => document.getElementById('meeting-toast-text').textContent === '已经有人在共享'",
+        timeout=5000)
+
+    state = await page.evaluate("""() => ({
+      toast: document.getElementById('meeting-toast-text').textContent,
+      meetingVisible: !document.getElementById('meeting-screen').hidden,
+      joinHidden: document.getElementById('join-screen').hidden,
+      count: window.__webroomNegotiationCount,
+      btnText: document.getElementById('btn-share').textContent.trim(),
+      btnLive: document.getElementById('btn-share').classList.contains('live'),
+      share: window.__webroomTestShare(),
+      captureState: window.__fakeDisplay.videoTrack
+        ? window.__fakeDisplay.videoTrack.readyState : null,
+      media: window.__webroomTestMediaState(),
+    })""")
+    assert state["toast"] == "已经有人在共享", state
+    assert state["meetingVisible"] is True and state["joinHidden"] is True, state
+    assert state["count"] == 1, state
+    assert state["btnText"] == "停止共享" and state["btnLive"] is True, state
+    assert state["share"]["localActive"] is True, state
+    assert state["share"]["hasPc"] is True and state["share"]["hasTile"] is True, state
+    assert state["share"]["pendingTxn"] == pending_before, state
+    assert state["captureState"] == "live", state
+    assert state["media"]["micOn"] is True and state["media"]["camOn"] is True, state
+    assert state["media"]["audioTrack"] == "live" and state["media"]["videoTrack"] == "live", state
+    print("ok SHARE_BUSY for another transaction keeps the pending share start", flush=True)
+
+
 async def test_share_bad_offer_ends_only_this_attempt(page, stack):
     """A refused share offer (bad SDP -> BAD_LAYOUT) tears down only this attempt: the
     meeting, camera/mic and main negotiation stay, and a later start works."""
@@ -8036,6 +8119,7 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_survives_camera_tier_switch,
                         test_share_error_before_admission_stays_in_meeting,
                         test_share_start_unnegotiated_is_refused_without_leaving,
+                        test_share_busy_for_other_txn_keeps_pending_start,
                         test_share_bad_offer_ends_only_this_attempt,
 
                         test_share_zoom_mode_toggle_layout_and_exit,
