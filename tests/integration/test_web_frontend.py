@@ -2654,6 +2654,19 @@ async def test_sidebar_starts_collapsed_with_tab_aligned_to_tile_top(page, stack
     assert closed["dotHidden"] is True, closed
     assert closed["closeDisplay"] == "grid", closed
 
+    # 悬浮收起标签时底色必须是不透明深色：标签浮在视频画面上，半透明底色会让底下的画面透
+    # 出来（回归：曾误用半透明的 --btn-hover）。
+    # Hovering the collapsed tab must keep an opaque dark background: the tab floats over
+    # the video picture, and a translucent background would let the picture show through
+    # (regression: it once reused the translucent --btn-hover).
+    await page.hover("#btn-sidebar-open")
+    hover = await page.evaluate("""() => {
+      const handle = document.getElementById('btn-sidebar-open');
+      return { background: getComputedStyle(handle).backgroundColor };
+    }""")
+    assert hover["background"] == "rgb(26, 33, 48)", \
+        "the collapsed tab's hover background must stay opaque: %r" % (hover,)
+
     # 网格在容器里垂直居中时，窗格顶边低于网格容器顶边；标签仍对齐实际窗格顶边。
     # When the grid centers vertically inside its container the tiles start below the grid
     # container; the tab still follows the actual tile top.

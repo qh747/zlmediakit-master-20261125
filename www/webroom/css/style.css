@@ -10,6 +10,7 @@ html[data-theme="dark"], html {
   color-scheme: dark;
   --bg: #0b0e14;
   --bar: #121722;
+  --bar-hover: #1a2130;
   --tile: #171c26;
   --text: #e8ecf3;
   --muted: #93a2b9;
@@ -995,7 +996,10 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   cursor: pointer;
   box-shadow: var(--shadow);
 }
-.sidebar-handle:hover { background: var(--btn-hover); }
+/* 收起标签浮在视频画面上，悬浮底色必须不透明：半透明的 --btn-hover 会让底下的画面透出来。
+   The collapsed tab floats over the video picture, so its hover background must stay
+   opaque: the translucent --btn-hover would let the picture show through. */
+.sidebar-handle:hover { background: var(--bar-hover); }
 .sidebar-handle[hidden] { display: none !important; }
 .sidebar-handle .dot {
   position: absolute;
