@@ -6790,12 +6790,13 @@ async def test_relayout_without_share_keeps_dock_menu_open(page, stack):
 async def test_share_end_keeps_dock_menu_open(page, stack):
     """共享进行中打开底栏菜单，共享结束后底栏菜单仍开着。
 
-    画质菜单属于共享节点，共享结束要关掉；底栏菜单不属于共享节点，共享结束
-    只拆共享画面，底栏菜单保持打开。
+    画质菜单的打开按钮在共享节点里，共享结束要关掉浮层；底栏菜单的打开按钮
+    不在共享节点里，共享结束只拆共享画面，底栏菜单保持打开。
 
     Opening a dock menu while a share is live, then ending the share, must
-    leave the dock menu open. The quality menu belongs to the share node and
-    still closes with it; the dock opener does not, so teardown leaves it.
+    leave the dock menu open. The quality menu's opener sits inside the share
+    node and still closes with it; the dock opener does not, so teardown
+    leaves it.
     """
     user = USER_ID + "-dock-share-end"
     await install_fake_display(page, mode="ok", with_audio=False)
