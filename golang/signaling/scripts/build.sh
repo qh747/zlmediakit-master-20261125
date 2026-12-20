@@ -2,17 +2,18 @@
 #
 # 编译信令服务，二进制放到与 MediaServer 相同的目录，并在该目录还没有
 # sigConf.ini 时放上一份。已有的 sigConf.ini 不覆盖 www、url、secret。
-# 旁边的 config.ini 里，三条会议 hook 仍为空的 URL 会被填上；已经写过的 URL 不动。
+# 旁边的 config.ini 里，三条会议 hook 仍为空的 URL 会被填上，一律带 hook_secret；
+# 已经写过的 URL 不动。
 # 只要这三条里还有空的，并且 http.addr 有端口，[hook] enable 写成 1，原来的 0
 # 也会被盖掉。三条都有值，或没有 config.ini、没有 sigConf.ini、http.addr 没有
-# 端口时，enable 保持原样。非回环监听且 hook secret 仍为空时，只补这一把密钥。
+# 端口时，enable 保持原样。hook secret 仍为空时，只补这一把密钥。
 # An existing sigConf.ini keeps www, url, and the api secret.
-# Empty meeting-hook URLs in the neighboring config.ini are filled; a URL that
-# already has a value is left alone. If any of those three is still empty and
-# http.addr has a port, [hook] enable is set to 1, including over a previous 0.
-# When all three URLs are set, or config.ini or sigConf.ini is missing, or
-# http.addr has no port, enable is left as it is. A non-loopback listen
-# address whose hook secret is still empty gets only that one key filled in.
+# Empty meeting-hook URLs in the neighboring config.ini are filled, always
+# carrying hook_secret; a URL that already has a value is left alone. If any of
+# those three is still empty and http.addr has a port, [hook] enable is set to
+# 1, including over a previous 0. When all three URLs are set, or config.ini or
+# sigConf.ini is missing, or http.addr has no port, enable is left as it is. A
+# hook secret that is still empty gets only that one key filled in.
 #
 # CMake 把 MediaServer 写到 release/${操作系统}/${编译类型}/（见仓库根
 # CMakeLists.txt 的 OUTPUT_DIR）。第一次拷贝时，url 和 secret 从旁边那份
@@ -188,19 +189,19 @@ ini_set() {
 # 只要这三条里还有空的，并且 http.addr 有端口，[hook] enable 写成 1，原来的 0
 # 也会被盖掉。三条都有值，或没有 config.ini、没有 sigConf.ini、http.addr 没有
 # 端口时，enable 保持原样，函数直接返回。主机和端口来自旁边 sigConf.ini 的
-# http.addr。回环或未写主机时用 127.0.0.1，密钥为空就不加查询串。其它地址要带
-# hook_secret；密钥还空着就生成一把，只写入这个空键。构建日志不打印密钥。没有
-# config.ini 就警告并跳过，enable 也不动。
+# http.addr。回环或未写主机时用 127.0.0.1。hook_secret 一律带上：密钥还空着就
+# 生成一把，只写入这个空键，回环和其它地址拼的是同一把。构建日志不打印密钥。
+# 没有 config.ini 就警告并跳过，enable 也不动。
 # fill_hooks fills only the three meeting-hook URLs that are still empty; a URL
 # that already has a value is left alone. If any of those three is still empty
 # and http.addr has a port, [hook] enable is set to 1, including over a
 # previous 0. When all three are set, or config.ini or sigConf.ini is missing,
 # or http.addr has no port, enable is left as it is and the function returns.
 # Host and port come from the neighboring sigConf.ini http.addr. Loopback, or
-# an empty host, uses 127.0.0.1 and omits the query when the secret is empty.
-# Any other address carries hook_secret; an empty secret is generated and
-# written only into that empty key. The build log does not print the secret.
-# A missing config.ini warns and skips, and enable is left as it is.
+# an empty host, uses 127.0.0.1. hook_secret is always carried: an empty secret
+# is generated and written into that empty key, and loopback and other
+# addresses are filled with the same one. The build log does not print the
+# secret. A missing config.ini warns and skips, and enable is left as it is.
 fill_hooks() {
     dest_dir=$1
     media="$dest_dir/config.ini"
@@ -234,16 +235,14 @@ fill_hooks() {
     case "$host" in
         ''|127.0.0.1|localhost|::1|'[::1]')
             url_host=127.0.0.1
-            loopback=1
             ;;
         *)
             url_host=$host
-            loopback=0
             ;;
     esac
 
     secret=$(ini_get "$sig" hook secret)
-    if [ "$loopback" -eq 0 ] && [ -z "$secret" ]; then
+    if [ -z "$secret" ]; then
         secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
         ini_set "$sig" hook secret "$secret"
     fi
