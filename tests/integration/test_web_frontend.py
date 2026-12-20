@@ -6751,6 +6751,83 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
     print("ok the sharer's tier menu writes sender parameters and rolls back on rejection", flush=True)
 
 
+async def test_relayout_without_share_keeps_dock_menu_open(page, stack):
+    """无共享时打开底栏菜单，座位快照重排后菜单仍开着。
+
+    无共享时每次 renderLayout 都会走到共享拆除。底栏菜单的打开按钮不在共享
+    节点里，这次重排不该把菜单关掉。
+
+    With no share, opening a dock menu and then feeding a seat snapshot must
+    leave the menu open. Every layout pass still runs share teardown, but the
+    dock opener is not inside a share node, so that teardown must not close it.
+    """
+    user = USER_ID + "-dock-relayout"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-dock-relayout")
+    await await_first_layout(page)
+    # 断开真实信令，避免本端注册触发的 seat_update 抢在断言前再重排一次。
+    # Disconnect the real signaling so a late seat_update from local publish
+    # cannot relayout again before the assertion.
+    await page.evaluate("() => window.__webroomTestDisconnect()")
+
+    await page.click("#btn-tier")
+    opened = await page.evaluate("() => document.getElementById('menu-pop').hidden")
+    assert opened is False, opened
+
+    await page.evaluate("""() => window.__webroomTestSeatUpdate({
+      seats: [], share_user_id: '', share_resolved: false
+    })""")
+    after = await page.evaluate("""() => ({
+      popHidden: document.getElementById('menu-pop').hidden,
+      shareTile: !!document.querySelector('.tile[data-mid="share"]'),
+      owner: window.__webroomTestShare() ? window.__webroomTestShare().owner : null,
+    })""")
+    assert after["popHidden"] is False, after
+    assert after["shareTile"] is False, after
+    assert after["owner"] == "", after
+    print("ok a relayout with no share leaves the dock menu open", flush=True)
+
+
+async def test_share_end_keeps_dock_menu_open(page, stack):
+    """共享进行中打开底栏菜单，共享结束后底栏菜单仍开着。
+
+    画质菜单属于共享节点，共享结束要关掉；底栏菜单不属于共享节点，共享结束
+    只拆共享画面，底栏菜单保持打开。
+
+    Opening a dock menu while a share is live, then ending the share, must
+    leave the dock menu open. The quality menu belongs to the share node and
+    still closes with it; the dock opener does not, so teardown leaves it.
+    """
+    user = USER_ID + "-dock-share-end"
+    await install_fake_display(page, mode="ok", with_audio=False)
+    await join_as(page, stack, user, room_id=ROOM_ID + "-dock-share-end")
+    await await_first_layout(page)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.pendingTxn === ''; }",
+        timeout=15000)
+
+    await page.click("#btn-tier")
+    opened = await page.evaluate("() => document.getElementById('menu-pop').hidden")
+    assert opened is False, opened
+
+    await page.evaluate("""() => {
+      const track = window.__fakeDisplay.videoTrack;
+      const ev = new Event('ended');
+      if (track) track.dispatchEvent(ev);
+    }""")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    after = await page.evaluate("""() => ({
+      popHidden: document.getElementById('menu-pop').hidden,
+      shareTile: !!document.querySelector('.tile[data-mid="share"]'),
+    })""")
+    assert after["shareTile"] is False, after
+    assert after["popHidden"] is False, after
+    print("ok ending a share leaves an open dock menu open", flush=True)
+
+
 async def test_share_overlay_narrow_window_keeps_stop_entry(page, stack):
     """At 800px the share overlay still works on hover; the edge handle opens the drawer
     and there is no share block inside the participants pane."""
@@ -8686,6 +8763,8 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_share_owner_sees_no_mute_button,
                         test_share_viewer_mute_button_follows_real_share_audio,
                         test_share_overlay_resolution_menu_tiers_and_rollback,
+                        test_relayout_without_share_keeps_dock_menu_open,
+                        test_share_end_keeps_dock_menu_open,
                         test_device_switching_does_not_renegotiate,
                         test_failed_mic_switch_stops_the_new_device_and_says_so,
                         test_the_device_fallback_is_visible_and_reaches_the_dropdown,

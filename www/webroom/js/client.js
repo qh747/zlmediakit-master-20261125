@@ -3562,6 +3562,13 @@
 
   function removeShareElements() {
     if (!session) return;
+    /* 先记下当前菜单是不是这块即将拆掉的共享节点打开的。拆完节点后
+       shareTile 已空，再判断就对不上原画质菜单。 */
+    /* Record whether the current menu was opened by the share node about to
+       leave. After the nodes are gone shareTile is empty, so the check would
+       miss the original quality menu. */
+    var shareOpenedMenu = !!(menuOpener && session.shareTile && session.shareTile.element
+      && session.shareTile.element.contains(menuOpener));
     detachShareTileMedia();
     if (session.shareTile) {
       if (session.shareTile.element && session.shareTile.element.parentNode) {
@@ -3573,12 +3580,12 @@
       if (session.shareAudio.parentNode) session.shareAudio.parentNode.removeChild(session.shareAudio);
       session.shareAudio = null;
     }
-    /* 画质菜单挂在会议屏上，不在共享节点里。节点拆掉后菜单还开着会浮在原处，
-       所以这里一并关掉。菜单本来就关着时 closeMenu 是空操作。 */
-    /* The quality menu lives on the meeting screen, not inside the share nodes.
-       If it stays open after those nodes leave, it floats at the old spot, so
-       it is closed here too. closeMenu is a no-op when the menu is already shut. */
-    closeMenu();
+    /* 共享画质菜单挂在会议屏上，节点拆掉后若还开着会浮在原坐标。底栏菜单的
+       打开按钮不在共享节点里，这次拆除不动它。 */
+    /* The share quality menu lives on the meeting screen, so if it stays open
+       after the nodes leave it floats at the old coordinates. Dock menu opener
+       buttons are not inside the share node, so this teardown leaves them alone. */
+    if (shareOpenedMenu) closeMenu();
   }
 
   function playIfPaused(element) {
