@@ -47,7 +47,7 @@ golang/signaling/scripts/run.sh -c /etc/sigConf.ini
 | `signaling.read_timeout_sec` | `75` | 至少 1 秒 |
 | `media.url` | 空。`build.sh` 填 `http://127.0.0.1:<port>` | 绝对的 `http` 或 `https`。主机只能是 IP 或 `localhost` |
 | `media.secret` | 空。`build.sh` 从 `[api] secret` 填入 | 非空 |
-| `hook.secret` | 空。此键为空时 `build.sh` 生成一把，不打印出来 | 可空。留空则只有回环能调用 hook（`build.sh` 会替空键补上一把）。配上之后，非回环来源要在三条 hook URL 上带查询参数 `hook_secret`，值与这里相同。回环仍可不带 |
+| `hook.secret` | 空。三条 hook URL 仍为空时 `build.sh` 会生成一把写回（不打印）；三条 URL 已被填过的部署按「已设值不碰」原样保留 | 可空。留空则只有回环能调用 hook。配上之后，非回环来源要在三条 hook URL 上带查询参数 `hook_secret`，值与这里相同。回环仍可不带 |
 | `log.level` | `1` | 0 Trace 到 4 Error |
 | `log.dir` | `log/signaling` | 不要和 MediaServer 的 `log/` 混用 |
 | `log.max_day` | `7` | 至少 1 |

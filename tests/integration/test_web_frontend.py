@@ -4777,7 +4777,10 @@ async def test_share_placeholder_view_and_badges_via_snapshot(page, stack):
     assert before["label"] == "sharer-x的屏幕", before
     assert before["hint"] == "正在接入共享…" and before["hintHidden"] is False, before
     assert before["videoHidden"] is True, before
-    assert before["tileButtonCount"] == 3, before
+    # 停/录/静音/分辨率/全屏五个按钮；静音与分辨率对非共享者 hidden 但仍在清单里。
+    # Five buttons (stop, record, mute, resolution, fullscreen); mute and
+    # resolution stay hidden for a viewer but remain in the inventory.
+    assert before["tileButtonCount"] == 5, before
     assert before["overlayInTile"] is True, before
     assert before["overlay"]["hidden"] is False, before
     assert before["overlay"]["opacity"] == "0" and before["overlay"]["pointerEvents"] == "none", before
@@ -7453,7 +7456,10 @@ async def share_case(media_binary, signaling_binary, headless):
                       };
                     }""")
                     assert viewer["label"] == "alice-sc的屏幕", viewer
-                    assert viewer["controls"] == 3, viewer
+                    # 停/录/静音/分辨率/全屏五个按钮加画质菜单的隐藏 select。
+                    # Five buttons (stop, record, mute, resolution, fullscreen)
+                    # plus the tier menu's hidden select.
+                    assert viewer["controls"] == 6, viewer
                     assert viewer["overlay"]["hidden"] is False, viewer
                     assert viewer["overlay"]["stopHidden"] is True, viewer
                     assert viewer["overlay"]["recordHidden"] is True, viewer

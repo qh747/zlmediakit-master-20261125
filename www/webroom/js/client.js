@@ -80,7 +80,8 @@
   var SHARE_TIERS = [
     { id: '480', width: 854, height: 480, maxBitrate: 600000, label: '标清 480p' },
     { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清 720p' },
-    { id: '1080', width: 1920, height: 1080, maxBitrate: SHARE_VIDEO_MAX_BITRATE, label: '超清 1080p' }
+    { id: '1080', width: SHARE_VIDEO_MAX_WIDTH, height: SHARE_VIDEO_MAX_HEIGHT,
+      maxBitrate: SHARE_VIDEO_MAX_BITRATE, label: '超清 1080p' }
   ];
   var DEFAULT_SHARE_TIER = '1080';
 
@@ -3774,9 +3775,11 @@
     });
   }
 
-  /* 轮询只在有人共享时跑：共享出现即起，结束或换人时由 syncShareVisuals 停。 */
+  /* 轮询只在有人共享时跑：共享出现即起，无共享者时由 syncShareVisuals 停；直接
+     换共享者时继续跑，新共享正需要它。 */
   /* The poll runs only while somebody shares: it starts when a share appears
-     and syncShareVisuals stops it when the share ends or changes hands. */
+     and syncShareVisuals stops it when no share is active; a direct handover to
+     a new sharer keeps it running, which is what the new share wants. */
   function ensureShareAudioPolling() {
     if (!session || session.shareAudioTimer) return;
     session.shareAudioTimer = setInterval(function () {
@@ -4118,8 +4121,8 @@
      不支持它的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动调用点
      （建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；encodings
      尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
-     null 表示这次没写成也不是失败（交给 answer 后的重试），promise 的 false
-     才是浏览器明确拒绝。 */
+     null 表示 encodings 还没生成（交给 answer 后的重试），写成与否一律是
+     promise——false 就是这次没写成，选档路径据此回退。 */
   /* Tune only the share sender, never the meeting camera sender. The cap and
      the bitrate follow the current tier: the absolute limit keeps the encoded
      size independent of the capture size getSettings() reports before the first
@@ -4128,9 +4131,9 @@
      sender is built and after share_answer lands) log failures to the console
      only and never end the share; when encodings are not populated yet, the
      tune waits for the post-answer retry. The return value serves the tier
-     picker only: null means "not written this time, not a failure" (the
-     post-answer retry owns it), a promise resolving to false is the browser's
-     explicit refusal. */
+     picker only: null means the encodings are not there yet (the post-answer
+     retry owns it); every real attempt resolves to a promise — false means it
+     did not land, and the tier picker rolls back on that. */
   function tuneShareSender(sender) {
     if (!sender || typeof sender.getParameters !== 'function' ||
         typeof sender.setParameters !== 'function') return null;
@@ -4139,7 +4142,7 @@
       params = sender.getParameters();
     } catch (err) {
       webroomLog('warn', 'share sender parameters read failed', { message: err && err.message });
-      return null;
+      return Promise.resolve(false);
     }
     if (!params || !params.encodings || !params.encodings.length) return null;
     var tier = shareTierById(session.shareTier);
@@ -4159,30 +4162,41 @@
           return false;
         });
       }
-      return true;
+      return Promise.resolve(true);
     } catch (err) {
       webroomLog('warn', 'share sender parameters failed', { message: err && err.message });
-      return null;
+      return Promise.resolve(false);
     }
   }
 
-  /* 选档：只写共享 sender 的编码参数，不重开采集、不动 SDP。浏览器明确拒绝时
-     回退档位与菜单选中项并提示；encodings 还没生成（share_answer 前）不算失败，
-     档位先记下，answer 应用后的重试按它落参数。 */
+  /* 选档：只写共享 sender 的编码参数，不重开采集、不动 SDP。这次没写成（读参数
+     抛错、setParameters 同步抛错或异步拒绝）都回退档位与菜单选中项并提示；
+     encodings 还没生成（share_answer 前）不算失败，档位先记下，answer 应用后的
+     重试按它落参数。等待期间共享结束或换了一路时不再动状态：迟到的拒绝属于
+     已经不在的共享，不能把新共享刚复位的档位改回去。 */
   /* Pick a tier: only the share sender's encoding parameters are written; the
-     capture is never reopened and no SDP moves. An explicit browser refusal
-     rolls the tier and the menu selection back with a toast; missing encodings
-     (before share_answer) is not a failure — the choice is recorded and the
-     post-answer retry lands it. */
+     capture is never reopened and no SDP moves. A failed attempt (a parameter
+     read throwing, setParameters throwing or rejecting) rolls the tier and the
+     menu selection back with a toast; missing encodings (before share_answer)
+     is not a failure — the choice is recorded and the post-answer retry lands
+     it. When the share ends or is replaced while the attempt is in flight, the
+     late refusal belongs to a share that is no longer there and must not stomp
+     the tier the new share just reset. */
   async function applyShareTier(tierID) {
-    if (!session || !session.shareVideoSender) return false;
+    if (!session || !session.shareVideoSender) {
+      syncShareTierSelect();
+      return false;
+    }
     var tier = shareTierById(tierID);
     if (tier.id !== tierID) return false;
+    var mine = session;
+    var sharePc = session.sharePc;
     var previous = session.shareTier || DEFAULT_SHARE_TIER;
     session.shareTier = tierID;
     var pending = tuneShareSender(session.shareVideoSender);
     if (pending && pending.then) {
       var landed = await pending;
+      if (!session || session !== mine || session.sharePc !== sharePc) return false;
       if (landed === false) {
         session.shareTier = previous;
         syncShareTierSelect();
@@ -5282,7 +5296,7 @@
     volumeOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
     volumeOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9.5 5 5"/><path d="m21 9.5-5 5"/></svg>',
     /* 共享画质菜单用底栏「分辨率」同一副线稿。 */
-    /* The share quality menu uses the dock 分辨率 button's own glyph. */
+    /* The share quality menu uses the dock resolution button's own glyph. */
     tier: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 12h8"/></svg>',
   };
 
@@ -6869,7 +6883,11 @@
   btnTier.addEventListener('click', function () { openMenu(btnTier, selectTier); });
   document.addEventListener('click', function (event) {
     if (menuPop.hidden) return;
-    if (event.target.closest('#menu-pop, #btn-mic-device, #btn-cam-device, #btn-tier, #share-overlay-resolution')) return;
+    /* 弹层本身与当前展开菜单的按钮不关菜单；按钮名单不必再枚举一遍。 */
+    /* The popover itself and whichever button opened the current menu keep it
+       open; the button list does not need a second enumeration. */
+    if (event.target.closest('#menu-pop') ||
+        (menuOpener && menuOpener.contains(event.target))) return;
     closeMenu();
   });
 

@@ -246,10 +246,7 @@ fill_hooks() {
         secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
         ini_set "$sig" hook secret "$secret"
     fi
-    query=
-    if [ -n "$secret" ]; then
-        query="?hook_secret=$secret"
-    fi
+    query="?hook_secret=$secret"
 
     if [ -z "$join" ]; then
         ini_set "$media" hook on_room_join "http://$url_host:$port/hook/on_room_join$query"
