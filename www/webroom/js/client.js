@@ -67,6 +67,29 @@
   var SHARE_VIDEO_MAX_FRAMERATE = SHARE_VIDEO_CONSTRAINTS.frameRate.max;
   var SHARE_VIDEO_MIN_FRAMERATE = 5;
   var SHARE_VIDEO_MAX_BITRATE = 2500000;
+  /* 共享画质三档，沿用摄像机的档位词汇。数值是发送端编码的绝对上限与码率：
+     采集约束不动（浏览器对 getDisplayMedia 的宽高约束不可靠），降档只发生在
+     编码前。超清档就是既有行为，另两档等比收窄并相应降码率。共享者从悬浮层
+     选档，每路共享从超清起。 */
+  /* The three share quality tiers, on the camera tiers' vocabulary. The numbers
+     are the sending side's absolute cap and bitrate: the capture constraints
+     stay put (browsers are unreliable with getDisplayMedia width/height caps),
+     so a lower tier only shrinks what is encoded. The top tier is the existing
+     behavior; the other two narrow proportionally with lower bitrates. The
+     sharer picks from the hover overlay and every share starts at the top. */
+  var SHARE_TIERS = [
+    { id: '480', width: 854, height: 480, maxBitrate: 600000, label: '标清 480p' },
+    { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清 720p' },
+    { id: '1080', width: 1920, height: 1080, maxBitrate: SHARE_VIDEO_MAX_BITRATE, label: '超清 1080p' }
+  ];
+  var DEFAULT_SHARE_TIER = '1080';
+
+  function shareTierById(id) {
+    for (var i = 0; i < SHARE_TIERS.length; i++) {
+      if (SHARE_TIERS[i].id === id) return SHARE_TIERS[i];
+    }
+    return SHARE_TIERS[SHARE_TIERS.length - 1];
+  }
   /* 「明显高于」1080p 才告警：留 5% 余量，避免浏览器取整差几像素就刷日志。 */
   /* Warn only when clearly above 1080p: 5% slack keeps rounding from spamming. */
   var SHARE_CAPTURE_WARN_RATIO = 1.05;
@@ -2431,6 +2454,7 @@
       hasPc: !!session.sharePc,
       hasStream: !!session.shareStream,
       hasTile: !!session.shareTile,
+      shareTier: session.shareTier || '',
       hasAudio: !!session.shareAudio,
       audioHasStream: !!(session.shareAudio && session.shareAudio.srcObject),
       audioMuted: session.shareAudio ? !!session.shareAudio.muted : null,
@@ -2464,6 +2488,7 @@
           muteHidden: !tile.muteButton || !!tile.muteButton.hidden,
           muteText: tile.muteButton ? tile.muteButton.textContent.trim() : '',
           mutePressed: tile.muteButton ? tile.muteButton.getAttribute('aria-pressed') : '',
+          resolutionHidden: !tile.resolutionButton || !!tile.resolutionButton.hidden,
         };
       })(),
     };
@@ -3441,6 +3466,43 @@
       });
       actions.appendChild(muteButton);
 
+      /* 共享画质只给共享者：三档菜单复用底栏设备菜单的 openMenu，选档走共享
+         sender 的编码参数，不重开采集、不动 SDP；观看者看不到这个入口。 */
+      /* The share quality menu is for the sharer only: the three-tier menu
+         reuses the dock device menus' openMenu, a pick writes the share
+         sender's encoding parameters, and neither the capture nor the SDP
+         moves; viewers get no entry. */
+      var resolutionButton = document.createElement('button');
+      resolutionButton.type = 'button';
+      resolutionButton.id = 'share-overlay-resolution';
+      resolutionButton.className = 'share-overlay-resolution';
+      resolutionButton.hidden = true;
+      resolutionButton.innerHTML = withIconClass(UI_ICONS.tier) +
+        '<span class="rail-text share-overlay-resolution-text">分辨率</span>';
+      resolutionButton.setAttribute('aria-label', '分辨率');
+      resolutionButton.title = '分辨率';
+      resolutionButton.setAttribute('aria-haspopup', 'listbox');
+      resolutionButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        openMenu(resolutionButton, resolutionSelect);
+      });
+      actions.appendChild(resolutionButton);
+
+      var resolutionSelect = document.createElement('select');
+      resolutionSelect.id = 'select-share-resolution';
+      resolutionSelect.hidden = true;
+      SHARE_TIERS.forEach(function (tier) {
+        var option = document.createElement('option');
+        option.value = tier.id;
+        option.textContent = tier.label;
+        resolutionSelect.appendChild(option);
+      });
+      resolutionSelect.addEventListener('change', function () {
+        applyShareTier(resolutionSelect.value);
+      });
+      actions.appendChild(resolutionSelect);
+
       /* 放大/退出放大是网页内模式：同一个按钮切换，普通观看者也能用，只在共享画面
          悬浮或焦点进入时出现。 */
       /* The in-page zoom toggle: one button switches enter/exit and every viewer gets it,
@@ -3465,6 +3527,7 @@
         element: element, video: video, hint: hint, label: label,
         actions: actions, stopButton: stopButton, recordButton: recordButton,
         muteButton: muteButton,
+        resolutionButton: resolutionButton, resolutionSelect: resolutionSelect,
         fullscreenButton: fullscreenButton,
         videoStream: null
       };
@@ -3775,6 +3838,7 @@
         clearShareRecordButton();
       }
       if (tile.muteButton) tile.muteButton.hidden = true;
+      if (tile.resolutionButton) tile.resolutionButton.hidden = true;
       if (tile.fullscreenButton) tile.fullscreenButton.hidden = true;
       return;
     }
@@ -3798,6 +3862,10 @@
     if (tile.muteButton) {
       tile.muteButton.hidden = self || !session.shareHasAudio;
       if (!tile.muteButton.hidden) paintShareMuteButton();
+    }
+    if (tile.resolutionButton) {
+      tile.resolutionButton.hidden = !self;
+      if (!tile.resolutionButton.hidden) syncShareTierSelect();
     }
     if (tile.fullscreenButton) {
       tile.fullscreenButton.hidden = false;
@@ -4022,14 +4090,16 @@
     }
   }
 
-  /* 按实际捕获尺寸算需要缩小的倍数；Chrome 可能忽略 getDisplayMedia 的宽高约束，
-     编码前用 sender 的 scaleResolutionDownBy 等比缩到不超过 1920×1080。getSettings()
-     在首帧到达前可能只报约束尺寸，所以这个倍数只作为不支持绝对上限的浏览器回退。 */
-  /* Scale factor from the actual capture size; Chrome may ignore the getDisplayMedia
-     width/height caps, so the sender scales down before encoding to fit 1920×1080.
-     Before the first frame getSettings() can report the requested size, so this ratio
-     is only the fallback for browsers without the absolute cap. */
-  function shareScaleFactor() {
+  /* 按实际捕获尺寸算需要缩小的倍数，缩到当前档位的上限；Chrome 可能忽略
+     getDisplayMedia 的宽高约束，编码前用 sender 的 scaleResolutionDownBy 等比缩。
+     getSettings() 在首帧到达前可能只报约束尺寸，所以这个倍数只作为不支持绝对
+     上限的浏览器回退。 */
+  /* Scale factor from the actual capture size down to the current tier's cap;
+     Chrome may ignore the getDisplayMedia width/height caps, so the sender scales
+     down before encoding. Before the first frame getSettings() can report the
+     requested size, so this ratio is only the fallback for browsers without the
+     absolute cap. */
+  function shareScaleFactor(tier) {
     if (!session || !session.shareVideoTrack ||
         typeof session.shareVideoTrack.getSettings !== 'function') return 1;
     var settings;
@@ -4039,48 +4109,98 @@
       return 1;
     }
     if (!settings || !settings.width || !settings.height) return 1;
-    return Math.max(settings.width / SHARE_VIDEO_MAX_WIDTH,
-      settings.height / SHARE_VIDEO_MAX_HEIGHT, 1);
+    return Math.max(settings.width / tier.width,
+        settings.height / tier.height, 1);
   }
 
-  /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。绝对宽高上限让
-     编码输出不依赖首帧前 getSettings() 返回的采集尺寸；不支持它的浏览器忽略该项，
-     仍用 scaleResolutionDownBy 等比回退。失败只记控制台，不结束共享；encodings 尚未
-     生成时留到 share_answer 应用成功后再试一次。 */
-  /* Tune only the share sender, never the meeting camera sender. The absolute
-     dimension cap keeps the encoded size independent of the capture size reported by
-     getSettings() before the first frame; browsers without it ignore that member and
-     still use the scaleResolutionDownBy ratio fallback. Failures go to the console
-     only; when encodings are not populated yet, retry after share_answer. */
+  /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。宽高与码率跟
+     当前档位走：绝对上限让编码输出不依赖首帧前 getSettings() 返回的采集尺寸，
+     不支持它的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动调用点
+     （建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；encodings
+     尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
+     null 表示这次没写成也不是失败（交给 answer 后的重试），promise 的 false
+     才是浏览器明确拒绝。 */
+  /* Tune only the share sender, never the meeting camera sender. The cap and
+     the bitrate follow the current tier: the absolute limit keeps the encoded
+     size independent of the capture size getSettings() reports before the first
+     frame, and browsers without it ignore that member and still use the
+     scaleResolutionDownBy ratio fallback. The automatic call sites (after the
+     sender is built and after share_answer lands) log failures to the console
+     only and never end the share; when encodings are not populated yet, the
+     tune waits for the post-answer retry. The return value serves the tier
+     picker only: null means "not written this time, not a failure" (the
+     post-answer retry owns it), a promise resolving to false is the browser's
+     explicit refusal. */
   function tuneShareSender(sender) {
     if (!sender || typeof sender.getParameters !== 'function' ||
-        typeof sender.setParameters !== 'function') return;
+        typeof sender.setParameters !== 'function') return null;
     var params;
     try {
       params = sender.getParameters();
     } catch (err) {
       webroomLog('warn', 'share sender parameters read failed', { message: err && err.message });
-      return;
+      return null;
     }
-    if (!params || !params.encodings || !params.encodings.length) return;
+    if (!params || !params.encodings || !params.encodings.length) return null;
+    var tier = shareTierById(session.shareTier);
     try {
       params.degradationPreference = 'maintain-resolution';
       params.encodings[0].scaleResolutionDownTo = {
-        maxWidth: SHARE_VIDEO_MAX_WIDTH,
-        maxHeight: SHARE_VIDEO_MAX_HEIGHT
+        maxWidth: tier.width,
+        maxHeight: tier.height
       };
-      params.encodings[0].scaleResolutionDownBy = shareScaleFactor();
-      params.encodings[0].maxBitrate = SHARE_VIDEO_MAX_BITRATE;
+      params.encodings[0].scaleResolutionDownBy = shareScaleFactor(tier);
+      params.encodings[0].maxBitrate = tier.maxBitrate;
       params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
       var pending = sender.setParameters(params);
-      if (pending && pending.catch) {
-        pending.catch(function (err) {
+      if (pending && pending.then) {
+        return pending.then(function () { return true; }, function (err) {
           webroomLog('warn', 'share sender parameters rejected', { message: err && err.message });
+          return false;
         });
       }
+      return true;
     } catch (err) {
       webroomLog('warn', 'share sender parameters failed', { message: err && err.message });
+      return null;
     }
+  }
+
+  /* 选档：只写共享 sender 的编码参数，不重开采集、不动 SDP。浏览器明确拒绝时
+     回退档位与菜单选中项并提示；encodings 还没生成（share_answer 前）不算失败，
+     档位先记下，answer 应用后的重试按它落参数。 */
+  /* Pick a tier: only the share sender's encoding parameters are written; the
+     capture is never reopened and no SDP moves. An explicit browser refusal
+     rolls the tier and the menu selection back with a toast; missing encodings
+     (before share_answer) is not a failure — the choice is recorded and the
+     post-answer retry lands it. */
+  async function applyShareTier(tierID) {
+    if (!session || !session.shareVideoSender) return false;
+    var tier = shareTierById(tierID);
+    if (tier.id !== tierID) return false;
+    var previous = session.shareTier || DEFAULT_SHARE_TIER;
+    session.shareTier = tierID;
+    var pending = tuneShareSender(session.shareVideoSender);
+    if (pending && pending.then) {
+      var landed = await pending;
+      if (landed === false) {
+        session.shareTier = previous;
+        syncShareTierSelect();
+        showToast('切换到 ' + tier.label + ' 失败，已保留原画质');
+        return false;
+      }
+    }
+    syncShareTierSelect();
+    return true;
+  }
+
+  /* 菜单选中项永远跟着 session.shareTier：换人复用同一个悬浮层节点，选档路径
+     的回退也在这里落回。 */
+  /* The menu selection always follows session.shareTier: the overlay node is
+     reused across shares and the tier picker's rollback lands back here too. */
+  function syncShareTierSelect() {
+    if (!session || !session.shareTile || !session.shareTile.resolutionSelect) return;
+    session.shareTile.resolutionSelect.value = session.shareTier || DEFAULT_SHARE_TIER;
   }
 
   async function startShare() {
@@ -4169,6 +4289,10 @@
     session.shareStartSent = false;
     session.shareStopPending = false;
     session.shareResolved = false;
+    /* 每路共享从超清起：上一路选过的档位不带到下一路。 */
+    /* Every share starts at the top tier: a tier picked on an earlier share is
+       not carried over. */
+    session.shareTier = DEFAULT_SHARE_TIER;
     session.shareTxn = null;
     session.pinned = 'share';
     session.frontPins = [];
@@ -5157,6 +5281,9 @@
        the sound of that stream, not anybody's microphone. */
     volumeOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
     volumeOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9.5 5 5"/><path d="m21 9.5-5 5"/></svg>',
+    /* 共享画质菜单用底栏「分辨率」同一副线稿。 */
+    /* The share quality menu uses the dock 分辨率 button's own glyph. */
+    tier: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 12h8"/></svg>',
   };
 
   /* 轨按钮的内容一颗心（票 08）：图标+文字一次写全，title/aria-label 恒为全文——文字
@@ -5910,6 +6037,12 @@
                    shareAudioPackets is the cumulative count it read last. */
                 shareAudioMuted: false, shareAudioMutedFor: '',
                 shareHasAudio: false, shareAudioPackets: null, shareAudioTimer: null,
+                /* 共享画质档位，唯一事实源：startShare 复位，选档路径读写，tuneShareSender
+                   按它落编码参数。 */
+                /* The share quality tier, the single source of truth: startShare
+                   resets it, the tier picker reads and writes it, and
+                   tuneShareSender lands the encoding parameters from it. */
+                shareTier: DEFAULT_SHARE_TIER,
                 shareZoom: false, shareZoomReturn: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
@@ -6667,12 +6800,20 @@
   sidebarResizer.addEventListener('pointerup', function (event) { endSidebarDrag(event, false); });
   sidebarResizer.addEventListener('pointercancel', function (event) { endSidebarDrag(event, true); });
 
+  /* 记下当前展开菜单的按钮：关闭时只复位它，动态创建的菜单按钮（共享画质）与
+     底栏三个一样处理。 */
+  /* Remember which button opened the current menu: closing resets exactly that
+     one, so dynamically created menu buttons (the share quality one) are
+     handled like the dock's three. */
+  var menuOpener = null;
+
   function closeMenu() {
     menuPop.hidden = true;
     menuPop.textContent = '';
-    [btnMicDevice, btnCamDevice, btnTier].forEach(function (button) {
-      if (button) button.setAttribute('aria-expanded', 'false');
-    });
+    if (menuOpener) {
+      menuOpener.setAttribute('aria-expanded', 'false');
+      menuOpener = null;
+    }
   }
 
   function openMenu(button, select) {
@@ -6692,6 +6833,7 @@
       menuPop.appendChild(item);
     });
     menuPop.hidden = false;
+    menuOpener = button;
     button.setAttribute('aria-expanded', 'true');
     var rect = button.getBoundingClientRect();
     var width = menuPop.offsetWidth || 220;
@@ -6727,7 +6869,7 @@
   btnTier.addEventListener('click', function () { openMenu(btnTier, selectTier); });
   document.addEventListener('click', function (event) {
     if (menuPop.hidden) return;
-    if (event.target.closest('#menu-pop, #btn-mic-device, #btn-cam-device, #btn-tier')) return;
+    if (event.target.closest('#menu-pop, #btn-mic-device, #btn-cam-device, #btn-tier, #share-overlay-resolution')) return;
     closeMenu();
   });
 

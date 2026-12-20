@@ -4637,7 +4637,10 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
     assert state["objectFit"] == "contain", state
     assert state["label"] == "你的屏幕", state
     assert state["hintHidden"] is True, state
-    assert state["controls"] == 3, state
+    # 停/录/静音/分辨率/全屏五个按钮，加画质菜单的隐藏 select。
+    # Five buttons (stop, record, mute, resolution, fullscreen) plus the tier
+    # menu's hidden select.
+    assert state["controls"] == 6, state
     assert state["overlay"]["hidden"] is False, state
     assert state["overlay"]["opacity"] == "0", state
     assert state["overlay"]["stopHidden"] is False and state["overlay"]["recordHidden"] is False, state
@@ -6080,7 +6083,12 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert zoomed["topDisplay"] != "none" and zoomed["dockDisplay"] != "none", zoomed
     assert zoomed["buttonText"] == "退出全屏" and zoomed["buttonAria"] == "退出全屏", zoomed
     assert zoomed["buttonPressed"] == "true", zoomed
-    assert zoomed["controls"] == 3, zoomed
+    # 停/录/静音/分辨率/全屏五个按钮，加画质菜单的隐藏 select；观看者只见全屏，
+    # 其余 hidden 但仍在清单里。
+    # Five buttons (stop, record, mute, resolution, fullscreen) plus the tier
+    # menu's hidden select; a viewer sees only fullscreen, the rest stay hidden
+    # but remain in the inventory.
+    assert zoomed["controls"] == 6, zoomed
 
     # 放大期间点击窗格不改写保存的 Pin。
     # A tile click during zoom does not edit the saved pin.
@@ -6530,6 +6538,156 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     print("ok share overlay hovers inside the share tile and stops the share", flush=True)
 
 
+async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
+    """共享者的画质三档菜单：档位走共享 sender 的编码参数，失败回退并提示。
+
+    菜单复用底栏档位的 openMenu；选档只改 scaleResolutionDownTo 与码率，不重开
+    采集、不重协商。新共享从超清起。观看者没有这个入口（另一个用例钉住）。
+
+    The sharer's three-tier share quality menu: a tier writes the share sender's
+    encoding parameters, a rejected switch rolls back with a toast. The menu
+    reuses the dock tiers' openMenu; picking a tier only changes
+    scaleResolutionDownTo and the bitrate, never the capture or the SDP. A new
+    share starts at the top tier. Viewers get no entry (pinned elsewhere).
+    """
+    user = USER_ID + "-tier-sharer"
+    await install_fake_display(page, mode="ok", with_audio=False,
+                               reported_width=3840, reported_height=2088)
+    await record_peer_connections(page)
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-tier")
+    await await_first_layout(page)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.pendingTxn === ''; }",
+        timeout=15000)
+
+    def sender_params():
+        return page.evaluate("""() => {
+          const pc = window.__fakePcs[1].pc;
+          const sender = pc ? pc.getSenders()[0] : null;
+          return sender ? sender.getParameters() : null;
+        }""")
+
+    started = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const select = document.getElementById('select-share-resolution');
+      return { resolutionHidden: s.overlay.resolutionHidden,
+               tier: s.shareTier, selectValue: select ? select.value : null,
+               options: select ? select.options.length : 0 };
+    }""")
+    assert started["resolutionHidden"] is False, started
+    assert started["tier"] == "1080" and started["selectValue"] == "1080", started
+    assert started["options"] == 3, started
+    params = await sender_params()
+    assert params["encodings"][0].get("scaleResolutionDownTo") == {
+        "maxWidth": 1920, "maxHeight": 1080
+    }, params
+    assert params["encodings"][0]["maxBitrate"] == 2500000, params
+
+    # 打开菜单：三个档位、当前档标 .on，样式与底栏设备菜单同源。
+    # Open the menu: three tiers, the current one marked .on, the same popover
+    # the dock device menus use.
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-resolution")
+    menu = await page.evaluate("""() => ({
+      popHidden: document.getElementById('menu-pop').hidden,
+      items: Array.from(document.querySelectorAll('#menu-pop .menu-opt')).map(
+        b => ({ text: b.textContent, on: b.classList.contains('on') })),
+    })""")
+    assert menu["popHidden"] is False, menu
+    assert menu["items"] == [
+        {"text": "标清 480p", "on": False},
+        {"text": "高清 720p", "on": False},
+        {"text": "超清 1080p", "on": True},
+    ], menu
+
+    # 选高清 720p：只改共享 sender 的编码参数，采集与主连接不动。
+    # Pick 高清 720p: only the share sender's encoding parameters change; the
+    # capture and the meeting connection stay untouched.
+    await page.click("#menu-pop .menu-opt:nth-child(2)")
+    switched = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const select = document.getElementById('select-share-resolution');
+      return { tier: s.shareTier, selectValue: select.value,
+               calls: window.__webroomNegotiationCount,
+               captureCalls: window.__fakeDisplay.calls.length };
+    }""")
+    assert switched["tier"] == "720" and switched["selectValue"] == "720", switched
+    assert switched["calls"] == 1 and switched["captureCalls"] == 1, switched
+    params = await sender_params()
+    assert params["encodings"][0].get("scaleResolutionDownTo") == {
+        "maxWidth": 1280, "maxHeight": 720
+    }, params
+    assert params["encodings"][0]["maxBitrate"] == 1200000, params
+
+    # setParameters 被拒：提示保留原画质，档位与参数回退，共享不断。
+    # A rejected setParameters: the toast says the old quality was kept, the
+    # tier and the parameters roll back, and the share lives on.
+    await page.evaluate("""() => {
+      const sender = window.__fakePcs[1].pc.getSenders()[0];
+      sender.__nativeSetParameters = sender.setParameters;
+      sender.setParameters = function () {
+        return Promise.reject(new DOMException('rejected by test', 'InvalidAccessError'));
+      };
+    }""")
+    await page.click("#share-overlay-resolution")
+    await page.click("#menu-pop .menu-opt:nth-child(1)")
+    rolled = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const select = document.getElementById('select-share-resolution');
+      return { tier: s.shareTier, selectValue: select.value,
+               toast: document.getElementById('meeting-toast-text').textContent,
+               localActive: s.localActive, count: window.__webroomNegotiationCount };
+    }""")
+    assert rolled["tier"] == "720" and rolled["selectValue"] == "720", rolled
+    assert rolled["toast"] == "切换到 标清 480p 失败，已保留原画质", rolled
+    assert rolled["localActive"] is True and rolled["count"] == 1, rolled
+    params = await sender_params()
+    assert params["encodings"][0].get("scaleResolutionDownTo") == {
+        "maxWidth": 1280, "maxHeight": 720
+    }, params
+
+    # 恢复后再选标清：这次成功。
+    # Restore the real setParameters and pick 标清 again: this time it lands.
+    await page.evaluate("""() => {
+      const sender = window.__fakePcs[1].pc.getSenders()[0];
+      sender.setParameters = sender.__nativeSetParameters;
+    }""")
+    await page.click("#share-overlay-resolution")
+    await page.click("#menu-pop .menu-opt:nth-child(1)")
+    landed = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const select = document.getElementById('select-share-resolution');
+      return { tier: s.shareTier, selectValue: select.value };
+    }""")
+    assert landed["tier"] == "480" and landed["selectValue"] == "480", landed
+    params = await sender_params()
+    assert params["encodings"][0].get("scaleResolutionDownTo") == {
+        "maxWidth": 854, "maxHeight": 480
+    }, params
+
+    # 停止后重新共享：档位复位超清。
+    # Stop and share again: the tier returns to the top one.
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=8000)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.pendingTxn === ''; }",
+        timeout=15000)
+    fresh = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const select = document.getElementById('select-share-resolution');
+      return { tier: s.shareTier, selectValue: select.value };
+    }""")
+    assert fresh["tier"] == "1080" and fresh["selectValue"] == "1080", fresh
+    print("ok the sharer's tier menu writes sender parameters and rolls back on rejection", flush=True)
+
+
 async def test_share_overlay_narrow_window_keeps_stop_entry(page, stack):
     """At 800px the share overlay still works on hover; the edge handle opens the drawer
     and there is no share block inside the participants pane."""
@@ -6673,9 +6831,9 @@ async def test_share_viewer_mute_button_toggles_share_audio(page, stack):
     before = await page.evaluate("() => window.__webroomTestShare()")
     assert before["overlay"]["hidden"] is False, before
     assert before["overlay"]["muteHidden"] is True, before
+    assert before["overlay"]["resolutionHidden"] is True, before
     assert before["overlay"]["fullscreenHidden"] is False, before
     assert before["overlay"]["stopHidden"] is True, before
-
     # 喂进持续增长的包计数（getStats 之外的确定性缝）：轮询认定这路共享带
     # 声音，按钮在两秒内出现。
     # Feed a growing packet count (a deterministic seam beside getStats): the
@@ -8421,6 +8579,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_share_viewer_mute_button_toggles_share_audio,
                         test_share_owner_sees_no_mute_button,
                         test_share_viewer_mute_button_follows_real_share_audio,
+                        test_share_overlay_resolution_menu_tiers_and_rollback,
                         test_device_switching_does_not_renegotiate,
                         test_failed_mic_switch_stops_the_new_device_and_says_so,
                         test_the_device_fallback_is_visible_and_reaches_the_dropdown,
