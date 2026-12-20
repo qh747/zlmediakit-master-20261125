@@ -5853,24 +5853,25 @@ async def test_share_start_unnegotiated_is_refused_without_leaving(page, stack):
 async def test_share_busy_for_other_txn_keeps_pending_start(page, stack):
     """其他事务的 SHARE_BUSY 只提示，不拆掉仍在本端等待应答的共享开始。
 
-    绕过界面重复发 share_start 时，服务端槽位已被第一次尝试占住，重复请求收到
-    SHARE_BUSY；若这条拒绝被当成当前尝试的失败而本地清理，第一次尝试随后仍会在
-    服务端提交并广播共享在途，留下服务端挂着一路、本端已拆的画面。这里丢掉第一次
-    share_start 让本端保持等待，再注入另一个事务号的 SHARE_BUSY，断言本地捕获、
+    绕过界面用其他事务号发 share_start 时，服务端槽位已被第一次尝试占住，重复请求
+    收到 SHARE_BUSY；若这条拒绝被当成当前尝试的失败而本地清理，第一次尝试随后仍会在
+    服务端提交并广播共享在途，留下服务端挂着一路、本端已拆的画面。正常界面生成的
+    重复开始带 share-start- 前缀，更早就会落进只提示的分支；这里丢掉第一次 share_start
+    让本端保持等待，再注入非 share-start- 前缀的其他事务号 SHARE_BUSY，断言本地捕获、
     共享 PC 与共享画面都原样保留。
 
     A SHARE_BUSY for another transaction only toasts and must not tear down the
-    local start still waiting for its reply. When a bypassed duplicate share_start
-    hits the slot the first attempt already claimed, the repeated request gets
+    local start still waiting for its reply. When a bypassed share_start with
+    another transaction id hits the slot the first attempt already claimed, it gets
     SHARE_BUSY; treating that refusal as the current attempt's failure clears the
     page locally while the first attempt still commits on the server and broadcasts
-    an active share, leaving the server holding a share whose sender is gone. This
-    test drops the first share_start so the page stays pending, injects SHARE_BUSY
-    with a different transaction id, and asserts the local capture, share PC and
-    share tile all survive.
+    an active share, leaving the server holding a share whose sender is gone. A
+    normal UI duplicate carries the share-start- prefix and is already handled
+    earlier as toast-only; this test drops the first share_start so the page stays
+    pending, injects SHARE_BUSY with a non-share-start- transaction id, and asserts
+    the local capture, share PC and share tile all survive.
     """
     await install_fake_display(page, mode="ok", with_audio=True)
-    await record_peer_connections(page)
     await page.add_init_script("""(() => {
       const nativeSend = WebSocket.prototype.send;
       window.__droppedShareStarts = 0;

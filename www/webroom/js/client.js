@@ -6105,19 +6105,15 @@
           showToast(shareErrorText(msg.code));
           break;
         }
-        if (msg.code === 'NOT_SHARING') {
-          showToast(shareErrorText(msg.code));
-          break;
-        }
-        if (msg.code === 'SHARE_BUSY') {
+        if (msg.code === 'NOT_SHARING' || msg.code === 'SHARE_BUSY') {
           /* 走到这里的 SHARE_BUSY 不属于当前未确认的 share_start（属于它的已在
-             上面按 transaction_id 清理）：绕过界面重复开始或已确认的共享收到拒绝
-             只提示，不动本地画面、共享 PC 与待应答事务。 */
+             上面按 transaction_id 清理）：用其他事务号绕过界面重复开始，或已确认
+             的共享收到重复开始拒绝，都只提示，不动本地画面、共享 PC 与待应答事务。 */
           /* A SHARE_BUSY reaching here does not belong to the current
              unconfirmed share_start (one that does was torn down above by
-             transaction_id): a bypassed repeated start or a confirmed share
-             only gets the toast; local capture, share PC and the pending
-             transaction stay untouched. */
+             transaction_id): a bypassed repeated start with another
+             transaction id, or a confirmed share, only gets the toast; local
+             capture, share PC and the pending transaction stay untouched. */
           showToast(shareErrorText(msg.code));
           break;
         }
