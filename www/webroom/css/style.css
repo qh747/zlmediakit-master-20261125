@@ -343,6 +343,8 @@ html[data-labels="off"] .tile-record,
 html[data-labels="off"] .tile-mute,
 html[data-labels="off"] .share-overlay-stop,
 html[data-labels="off"] .share-overlay-record,
+html[data-labels="off"] .share-overlay-mute,
+html[data-labels="off"] .share-overlay-resolution,
 html[data-labels="off"] .share-overlay-fullscreen { padding: 0 8px; }
 html[data-labels="off"] .icon-eye { display: none; }
 html[data-labels="on"] .icon-eye-off { display: none; }
@@ -1501,6 +1503,8 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
    centre placeholder instead of being repeated here. */
 .share-overlay-stop:focus-visible,
 .share-overlay-record:focus-visible,
+.share-overlay-mute:focus-visible,
+.share-overlay-resolution:focus-visible,
 .share-overlay-fullscreen:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;

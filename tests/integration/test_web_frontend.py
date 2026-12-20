@@ -6392,6 +6392,25 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
     assert label_toggle["labels"] == "off", label_toggle
     assert label_toggle["stopDisplay"] == "none" and label_toggle["recordDisplay"] == "none", label_toggle
 
+    # 关掉文字后，画质按钮和停止按钮一样收成 0 8px。
+    # With labels off the quality button shrinks to 0 8px like stop.
+    overlay_chrome = await page.evaluate("""() => {
+      const btn = document.getElementById('btn-labels');
+      const stop = document.getElementById('share-overlay-stop');
+      const resolution = document.getElementById('share-overlay-resolution');
+      btn.click();
+      const labelsOff = {
+        stopPad: getComputedStyle(stop).padding,
+        resolutionPad: getComputedStyle(resolution).padding,
+        resolutionText: getComputedStyle(resolution.querySelector('.rail-text')).display,
+      };
+      btn.click();
+      return labelsOff;
+    }""")
+    assert overlay_chrome["resolutionText"] == "none", overlay_chrome
+    assert overlay_chrome["resolutionPad"] == overlay_chrome["stopPad"], overlay_chrome
+    assert overlay_chrome["stopPad"] == "0px 8px", overlay_chrome
+
     # 共享窗格窄于 260px 时，和摄像头悬停轨一样藏掉文字只留图标。
     # In a share tile narrower than 260px the rail text hides just like the camera rail.
     narrow_tile = await page.evaluate("""() => {
@@ -6521,6 +6540,29 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
         timeout=3000)
     focused = await page.evaluate("() => document.activeElement && document.activeElement.id")
     assert focused == "share-overlay-stop", focused
+    # 键盘落到停止/画质按钮时，两颗都要有同一圈 2px 强调色描边。
+    # Keyboard focus on stop or quality draws the same 2px accent outline.
+    await page.locator("#share-overlay-stop").press("ArrowLeft")
+    stop_ring = await page.evaluate("""() => {
+      const stop = document.getElementById('share-overlay-stop');
+      return {
+        width: getComputedStyle(stop).outlineWidth,
+        style: getComputedStyle(stop).outlineStyle,
+        color: getComputedStyle(stop).outlineColor,
+      };
+    }""")
+    await page.locator("#share-overlay-resolution").press("ArrowLeft")
+    resolution_ring = await page.evaluate("""() => {
+      const resolution = document.getElementById('share-overlay-resolution');
+      return {
+        width: getComputedStyle(resolution).outlineWidth,
+        style: getComputedStyle(resolution).outlineStyle,
+        color: getComputedStyle(resolution).outlineColor,
+      };
+    }""")
+    assert stop_ring == {"width": "2px", "style": "solid", "color": ACCENT_RGB}, stop_ring
+    assert resolution_ring == stop_ring, (stop_ring, resolution_ring)
+    await page.focus("#share-overlay-stop")
     await page.keyboard.press("Enter")
     await page.wait_for_function(
         """() => !document.querySelector(".tile[data-mid='share']") &&
@@ -6688,6 +6730,24 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
       return { tier: s.shareTier, selectValue: select.value };
     }""")
     assert fresh["tier"] == "1080" and fresh["selectValue"] == "1080", fresh
+
+    # 菜单开着时捕获轨 ended：共享节点拆掉，浮层也要一起关，不能留在原坐标。
+    # Capture track ended while the menu is open: the share nodes go away and
+    # the popover closes with them instead of lingering at the old coordinates.
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-resolution")
+    opened = await page.evaluate("() => document.getElementById('menu-pop').hidden")
+    assert opened is False, opened
+    await page.evaluate("""() => {
+      const track = window.__fakeDisplay.videoTrack;
+      const ev = new Event('ended');
+      if (track) track.dispatchEvent(ev);
+    }""")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]') && window.__webroomTestShare().owner === ''",
+        timeout=5000)
+    menu_after = await page.evaluate("() => document.getElementById('menu-pop').hidden")
+    assert menu_after is True, menu_after
     print("ok the sharer's tier menu writes sender parameters and rolls back on rejection", flush=True)
 
 
@@ -6870,6 +6930,46 @@ async def test_share_viewer_mute_button_toggles_share_audio(page, stack):
     }""")
     assert muted == {"muted": True, "text": "取消静音", "pressed": "true",
                      "count": 1}, muted
+
+    # 关掉文字后静音按钮与全屏按钮同一 padding；键盘焦点描边也相同。
+    # With labels off the mute button shares the fullscreen button's padding
+    # and the same keyboard-focus outline.
+    mute_chrome = await page.evaluate("""() => {
+      const btn = document.getElementById('btn-labels');
+      const mute = document.getElementById('share-overlay-mute');
+      const fullscreen = document.getElementById('share-overlay-fullscreen');
+      btn.click();
+      const labelsOff = {
+        mutePad: getComputedStyle(mute).padding,
+        fullscreenPad: getComputedStyle(fullscreen).padding,
+        muteText: getComputedStyle(mute.querySelector('.rail-text')).display,
+      };
+      btn.click();
+      return labelsOff;
+    }""")
+    assert mute_chrome["muteText"] == "none", mute_chrome
+    assert mute_chrome["mutePad"] == mute_chrome["fullscreenPad"], mute_chrome
+    assert mute_chrome["fullscreenPad"] == "0px 8px", mute_chrome
+    await page.locator("#share-overlay-fullscreen").press("ArrowLeft")
+    fullscreen_ring = await page.evaluate("""() => {
+      const fullscreen = document.getElementById('share-overlay-fullscreen');
+      return {
+        width: getComputedStyle(fullscreen).outlineWidth,
+        style: getComputedStyle(fullscreen).outlineStyle,
+        color: getComputedStyle(fullscreen).outlineColor,
+      };
+    }""")
+    await page.locator("#share-overlay-mute").press("ArrowLeft")
+    mute_ring = await page.evaluate("""() => {
+      const mute = document.getElementById('share-overlay-mute');
+      return {
+        width: getComputedStyle(mute).outlineWidth,
+        style: getComputedStyle(mute).outlineStyle,
+        color: getComputedStyle(mute).outlineColor,
+      };
+    }""")
+    assert fullscreen_ring == {"width": "2px", "style": "solid", "color": ACCENT_RGB}, fullscreen_ring
+    assert mute_ring == fullscreen_ring, (fullscreen_ring, mute_ring)
 
     await page.click("#share-overlay-mute")
     unmuted = await page.evaluate("""() => {

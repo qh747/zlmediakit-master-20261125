@@ -3573,6 +3573,12 @@
       if (session.shareAudio.parentNode) session.shareAudio.parentNode.removeChild(session.shareAudio);
       session.shareAudio = null;
     }
+    /* 画质菜单挂在会议屏上，不在共享节点里。节点拆掉后菜单还开着会浮在原处，
+       所以这里一并关掉。菜单本来就关着时 closeMenu 是空操作。 */
+    /* The quality menu lives on the meeting screen, not inside the share nodes.
+       If it stays open after those nodes leave, it floats at the old spot, so
+       it is closed here too. closeMenu is a no-op when the menu is already shut. */
+    closeMenu();
   }
 
   function playIfPaused(element) {
