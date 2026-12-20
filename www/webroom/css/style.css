@@ -1384,6 +1384,7 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 .tile-mute,
 .share-overlay-stop,
 .share-overlay-record,
+.share-overlay-mute,
 .share-overlay-fullscreen {
   height: 28px;
   padding: 0 10px;
@@ -1404,6 +1405,7 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 .tile-mute svg,
 .share-overlay-stop svg,
 .share-overlay-record svg,
+.share-overlay-mute svg,
 .share-overlay-fullscreen svg {
   flex: none;
 }
@@ -1424,6 +1426,7 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   .tile-mute,
   .share-overlay-stop,
   .share-overlay-record,
+  .share-overlay-mute,
   .share-overlay-fullscreen { padding: 0 8px; }
 }
 
@@ -1432,6 +1435,7 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 .tile-record:hover:not(:disabled),
 .share-overlay-stop:hover,
 .share-overlay-record:hover,
+.share-overlay-mute:hover,
 .share-overlay-fullscreen:hover { background: var(--btn-hover); }
 
 .tile-record:disabled,

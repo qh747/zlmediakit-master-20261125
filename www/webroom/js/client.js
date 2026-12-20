@@ -2433,6 +2433,8 @@
       hasTile: !!session.shareTile,
       hasAudio: !!session.shareAudio,
       audioHasStream: !!(session.shareAudio && session.shareAudio.srcObject),
+      audioMuted: session.shareAudio ? !!session.shareAudio.muted : null,
+      shareHasAudio: !!session.shareHasAudio,
       tileHidden: session.shareTile ? !!session.shareTile.element.hidden : null,
       videoHidden: session.shareTile ? !!session.shareTile.video.hidden : null,
       videoMuted: session.shareTile ? !!session.shareTile.video.muted : null,
@@ -2459,6 +2461,9 @@
           fullscreenAria: tile.fullscreenButton ? tile.fullscreenButton.getAttribute('aria-label') : '',
           fullscreenPressed: tile.fullscreenButton ? tile.fullscreenButton.getAttribute('aria-pressed') : '',
           fullscreenLabel: tile.fullscreenButton ? tile.fullscreenButton.title : '',
+          muteHidden: !tile.muteButton || !!tile.muteButton.hidden,
+          muteText: tile.muteButton ? tile.muteButton.textContent.trim() : '',
+          mutePressed: tile.muteButton ? tile.muteButton.getAttribute('aria-pressed') : '',
         };
       })(),
     };
@@ -2940,6 +2945,7 @@
     if (!session) return;
     if (session.pingTimer) clearInterval(session.pingTimer);
     if (session.elapsedTimer) clearInterval(session.elapsedTimer);
+    if (session.shareAudioTimer) clearInterval(session.shareAudioTimer);
     /* 两个循环必须先停：它们持有 session 引用，退会后还会跑一次 tick，
        那时 session 已空，会抛。 */
     /* The loops stop first: they hold a session reference and would run one more tick after
@@ -3416,6 +3422,25 @@
       });
       actions.appendChild(recordButton);
 
+      /* 静音共享声音只给非共享者用：本端开关，翻自己这端的隐藏 audio 元素，
+         不发任何帧。共享者的本地预览从不播共享声，按钮对他是空的，由
+         renderShareActions 隐藏。 */
+      /* The mute-share-sound button is for viewers only: a local switch that
+         flips this page's hidden audio element and sends no frames. The
+         sharer's local preview never plays its own capture, so the button is
+         empty for them and renderShareActions keeps it hidden. */
+      var muteButton = document.createElement('button');
+      muteButton.type = 'button';
+      muteButton.id = 'share-overlay-mute';
+      muteButton.className = 'share-overlay-mute';
+      muteButton.hidden = true;
+      muteButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleShareAudioMuted();
+      });
+      actions.appendChild(muteButton);
+
       /* 放大/退出放大是网页内模式：同一个按钮切换，普通观看者也能用，只在共享画面
          悬浮或焦点进入时出现。 */
       /* The in-page zoom toggle: one button switches enter/exit and every viewer gets it,
@@ -3439,6 +3464,7 @@
       session.shareTile = {
         element: element, video: video, hint: hint, label: label,
         actions: actions, stopButton: stopButton, recordButton: recordButton,
+        muteButton: muteButton,
         fullscreenButton: fullscreenButton,
         videoStream: null
       };
@@ -3541,8 +3567,26 @@
       if (audioStream) {
         if (session.shareAudio.srcObject !== audioStream) session.shareAudio.srcObject = audioStream;
         session.shareAudio.hidden = true;
-        session.shareAudio.muted = false;
+        /* 静音属于本端：观看者自己关掉的共享声音，重挂回放时保持关着。 */
+        /* The mute belongs to this end: a share sound the viewer turned off stays
+           off when the stream is re-attached. */
+        session.shareAudio.muted = !!session.shareAudioMuted;
         playIfPaused(session.shareAudio);
+        /* 轨的 unmute 只当「包到了，马上查一次」的提示，判定本身永远由包计数
+           轮询给出——unmute 自己粘滞，不能当判据。同一条接收轨跨共享复用
+           （mid 稳定），标记防止重复挂监听。 */
+        /* The track's unmute is only a "packets may have arrived, check now"
+           nudge; the verdict always comes from the packet-count poll — unmute
+           itself is sticky and cannot be the judge. The same receiver track is
+           reused across shares (the mid is stable), so a flag keeps the listener
+           single. */
+        var shareAudioTrack = audioStream.getAudioTracks()[0];
+        if (shareAudioTrack && !shareAudioTrack.__shareAudioWatched) {
+          shareAudioTrack.__shareAudioWatched = true;
+          shareAudioTrack.addEventListener('unmute', function () {
+            if (session) pollShareAudioFlowing();
+          });
+        }
       } else {
         if (session.shareAudio.srcObject) session.shareAudio.srcObject = null;
         try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
@@ -3590,6 +3634,133 @@
     button.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
   }
 
+  /* 共享声音的轮询间隔：包计数隔两三秒比一次，就够分辨「还在收包」与「停在
+     旧值」，再快只是把 getStats 的开销白花。 */
+  /* The share audio poll cadence: comparing the packet count every two to three
+     seconds is enough to tell "still flowing" from "frozen at the old value";
+     anything faster just spends getStats calls for nothing. */
+  var SHARE_AUDIO_POLL_MS = 2000;
+
+  /* 观看端怎么知道共享带了声音：数音频接收器真实收到的 RTP 包。WebRTC 的两个
+     现成信号都不够格——「有音轨」不行，协商一完成每条接收槽就挂着一条占位轨；
+     「轨的 muted」也不行，浏览器把断流翻回 muted 的时机没有保证，上一路共享
+     留下的状态会粘到下一路上。包计数不会说谎：带声共享持续增长，纯视频共享
+     停在旧值。getStats 读不到时维持上一次的判定。 */
+  /* How a viewer knows the share carries sound: count the RTP packets the audio
+     receiver actually got. Neither ready-made WebRTC signal qualifies — "has a
+     track" does not (every receive slot carries a placeholder track from the
+     moment the answer lands), and the track's muted does not either (the browser
+     gives no deadline for flipping it back after packets stop, so a previous
+     share's state sticks to the next one). The packet count does not lie: it
+     grows with audio and freezes on a video-only share. When getStats cannot be
+     read, the last verdict stands. */
+  function readShareAudioPackets() {
+    /* 测试可以从这里喂包计数：真实收包之外的确定性缝，与喂下行流的钩子同类。 */
+    /* Tests can feed the packet count from here: a deterministic seam beside
+       real packet flow, the same kind as the downlink stream-feeding hook. */
+    if (window.__webroomTestShareAudioStats) {
+      return Promise.resolve(window.__webroomTestShareAudioStats());
+    }
+    var mids = shareMidsOf();
+    if (!mids || !mids.audioMid || !session.pc || !session.pc.getTransceivers) return null;
+    /* 用 transceiver 的 mid 找接收器：协商后它必定有值，接收器自己的 mid 各家
+       浏览器填得早晚不一。 */
+    /* Find the receiver through its transceiver's mid: that one is always set
+       once negotiation finishes, while the receiver's own mid is filled at
+       varying times across browsers. */
+    var transceivers = session.pc.getTransceivers();
+    var receiver = null;
+    for (var i = 0; i < transceivers.length; i++) {
+      if (transceivers[i] && transceivers[i].mid === mids.audioMid) {
+        receiver = transceivers[i].receiver;
+        break;
+      }
+    }
+    if (!receiver || typeof receiver.getStats !== 'function') return null;
+    return receiver.getStats().then(function (report) {
+      var count = null;
+      report.forEach(function (stats) {
+        if (stats && stats.type === 'inbound-rtp' && stats.packetsReceived !== undefined) {
+          count = stats.packetsReceived;
+        }
+      });
+      return count;
+    }).catch(function () { return null; });
+  }
+
+  /* 一次轮询：包计数比上次多就是「这路共享带声音」，原样不动就是「没带」。
+     只有判定翻转才重画，避免每个轮询周期都动一遍悬浮层。 */
+  /* One poll: more packets than last time means this share carries sound; no
+     movement means it does not. Only a flip repaints, so the overlay is not
+     touched on every poll cycle. */
+  function pollShareAudioFlowing() {
+    if (!session) return;
+    var mine = session;
+    var pending = readShareAudioPackets();
+    if (!pending || !pending.then) return;
+    pending.then(function (count) {
+      if (!session || session !== mine || count === null) return;
+      var flowing = session.shareAudioPackets === null
+        ? count > 0
+        : count > session.shareAudioPackets;
+      session.shareAudioPackets = count;
+      if (flowing !== !!session.shareHasAudio) {
+        session.shareHasAudio = flowing;
+        renderShareActions();
+      }
+    });
+  }
+
+  /* 轮询只在有人共享时跑：共享出现即起，结束或换人时由 syncShareVisuals 停。 */
+  /* The poll runs only while somebody shares: it starts when a share appears
+     and syncShareVisuals stops it when the share ends or changes hands. */
+  function ensureShareAudioPolling() {
+    if (!session || session.shareAudioTimer) return;
+    session.shareAudioTimer = setInterval(function () {
+      if (!session) return;
+      pollShareAudioFlowing();
+    }, SHARE_AUDIO_POLL_MS);
+    pollShareAudioFlowing();
+  }
+
+  function stopShareAudioPolling() {
+    if (!session || !session.shareAudioTimer) return;
+    clearInterval(session.shareAudioTimer);
+    session.shareAudioTimer = null;
+  }
+
+  /* 静音按钮的图标与文字跟着 session.shareAudioMuted 走：图标跟状态（关着＝斜线），
+     文字仍是下一步动作，与轨按钮同一套规矩。 */
+  /* The mute button's icon and words follow session.shareAudioMuted: the icon
+     follows the state (off is the slash glyph) and the words name the next
+     action, the same rule the rail buttons use. */
+  function paintShareMuteButton() {
+    if (!session || !session.shareTile || !session.shareTile.muteButton) return;
+    var button = session.shareTile.muteButton;
+    var muted = !!session.shareAudioMuted;
+    var text = muted ? '取消静音' : '静音共享';
+    var label = muted ? '恢复共享声音' : '静音共享声音';
+    button.innerHTML = withIconClass(muted ? UI_ICONS.volumeOff : UI_ICONS.volumeOn) +
+      '<span class="rail-text share-overlay-mute-text">' + text + '</span>';
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.setAttribute('aria-pressed', muted ? 'true' : 'false');
+  }
+
+  /* 观看者关掉/恢复共享声音：只翻本端的 audio 元素，不发任何帧。共享者没有这个
+     入口，本地预览从不播自己的捕获声。 */
+  /* The viewer turns the share sound off or restores it: only this page's audio
+     element flips and no frame is sent. The sharer has no such entry — the local
+     preview never plays its own capture. */
+  function toggleShareAudioMuted() {
+    if (!session || !session.shareAudio) return;
+    var owner = effectiveShareOwner();
+    if (!owner || owner === session.userID) return;
+    session.shareAudioMuted = !session.shareAudioMuted;
+    session.shareAudio.muted = !!session.shareAudioMuted;
+    paintShareMuteButton();
+  }
+
   function renderShareActions() {
     if (!session || !session.shareTile) return;
     var tile = session.shareTile;
@@ -3603,6 +3774,7 @@
         tile.recordButton.hidden = true;
         clearShareRecordButton();
       }
+      if (tile.muteButton) tile.muteButton.hidden = true;
       if (tile.fullscreenButton) tile.fullscreenButton.hidden = true;
       return;
     }
@@ -3622,6 +3794,10 @@
       } else {
         clearShareRecordButton();
       }
+    }
+    if (tile.muteButton) {
+      tile.muteButton.hidden = self || !session.shareHasAudio;
+      if (!tile.muteButton.hidden) paintShareMuteButton();
     }
     if (tile.fullscreenButton) {
       tile.fullscreenButton.hidden = false;
@@ -3671,7 +3847,20 @@
   function syncShareVisuals() {
     if (!session) return;
     var owner = effectiveShareOwner();
+    /* 两个标志都只对当前这一路共享负责：换共享者或共享结束都算新的一份。静音
+       回到「开着」；「带了声音」回到「没有」，由包计数轮询给出新答案。同一共享
+       的重挂（stream_changed 重连）不算换路。 */
+    /* Both flags belong to the current share only: a new sharer or an ended
+       share is a new one. The mute returns to "on", and "carries sound" returns
+       to "no" until the packet-count poll answers again. Re-attaching the same
+       share (a stream_changed resync) is not a new one. */
+    if ((owner || '') !== session.shareAudioMutedFor) {
+      session.shareAudioMuted = false;
+      session.shareAudioMutedFor = owner || '';
+      session.shareHasAudio = false;
+    }
     if (!owner) {
+      stopShareAudioPolling();
       exitShareZoom();
       meetingScreen.classList.remove('share-zoom');
       removeShareElements();
@@ -3680,6 +3869,7 @@
       return;
     }
     ensureShareElements();
+    ensureShareAudioPolling();
     syncShareMedia(owner);
     syncShareTileBadges(owner);
     renderShareButton();
@@ -4962,6 +5152,11 @@
     transfer: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg>',
     fullscreen: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5"/><path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M16 21h5v-5"/></svg>',
     fullscreenExit: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h5V3"/><path d="M16 3v5h5"/><path d="M21 16h-5v5"/><path d="M8 21v-5H3"/></svg>',
+    /* 共享声音开关用喇叭而不是麦：关的是这路流的声音，不是谁的麦克风。 */
+    /* The share sound toggle uses a speaker, not a mic: what is being switched is
+       the sound of that stream, not anybody's microphone. */
+    volumeOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
+    volumeOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9.5 5 5"/><path d="m21 9.5-5 5"/></svg>',
   };
 
   /* 轨按钮的内容一颗心（票 08）：图标+文字一次写全，title/aria-label 恒为全文——文字
@@ -5706,6 +5901,15 @@
                 shareTxn: null, shareStopTxn: null, shareTimer: null,
                 abortedShareStartTxn: null, hostShareStopTxn: null,
                 shareTile: null, shareAudio: null, shareMids: null, shareViewOwner: '',
+                /* 观看者本端的共享声音开关。shareAudioMutedFor 记它属于哪位共享者，
+                   换人或共享结束就复位。shareHasAudio 由包计数轮询维护，
+                   shareAudioPackets 是上一轮读到的累计包数。 */
+                /* The viewer-side share sound switch. shareAudioMutedFor remembers
+                   which sharer it belongs to and resets when that changes.
+                   shareHasAudio is maintained by the packet-count poll;
+                   shareAudioPackets is the cumulative count it read last. */
+                shareAudioMuted: false, shareAudioMutedFor: '',
+                shareHasAudio: false, shareAudioPackets: null, shareAudioTimer: null,
                 shareZoom: false, shareZoomReturn: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */

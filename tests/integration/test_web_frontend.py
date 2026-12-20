@@ -6636,6 +6636,288 @@ async def await_remote_camera_picture(page):
         timeout=15000)
 
 
+async def test_share_viewer_mute_button_toggles_share_audio(page, stack):
+    """观看者的「静音共享声音」按钮：本端开关，只翻自己这端的 audio 元素。
+
+    没收到共享音频轨时按钮不出现；注入共享音频轨后出现；点击翻转 muted 与
+    文案；共享结束或换共享者后静音不复用，回到「开着」。全程不重协商。
+
+    The viewer's mute-share-audio button is a local switch that flips only this
+    page's audio element. It stays hidden until share audio tracks arrive,
+    toggles muted and wording on click, and an ended share or a new sharer
+    starts the next one unmuted. The meeting never renegotiates.
+    """
+    room = ROOM_ID + "-share-mute"
+    user = USER_ID + "-mute-view"
+    await join_as(page, stack, user, room_id=room)
+    await await_first_layout(page)
+    # 断开真实信令再注入：本端摄像头注册会触发服务端按真实状态广播的
+    # seat_update（share 为空），把注入的共享者冲掉（实测）。
+    # Disconnect the real signaling before injecting: this page's camera
+    # registration makes the server broadcast a seat_update of its own truth
+    # (share empty), which wipes the injected owner (measured).
+    await page.evaluate("() => { window.__webroomTestDisconnect(); }")
+
+    # 别人共享中、音频接收器还没收到包：悬浮层里没有静音按钮。
+    # Someone else is sharing and the audio receiver has no packets yet: no
+    # mute button.
+    await page.evaluate("""() => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: 'alice',
+      share_user_id: 'alice',
+      share_resolved: true,
+    })""")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'alice' && s.hasTile; }",
+        timeout=5000)
+    before = await page.evaluate("() => window.__webroomTestShare()")
+    assert before["overlay"]["hidden"] is False, before
+    assert before["overlay"]["muteHidden"] is True, before
+    assert before["overlay"]["fullscreenHidden"] is False, before
+    assert before["overlay"]["stopHidden"] is True, before
+
+    # 喂进持续增长的包计数（getStats 之外的确定性缝）：轮询认定这路共享带
+    # 声音，按钮在两秒内出现。
+    # Feed a growing packet count (a deterministic seam beside getStats): the
+    # poll rules the share carries sound and the button appears within one
+    # cadence.
+    await page.evaluate("""() => {
+      let packets = 0;
+      window.__webroomTestShareAudioStats = function () { packets += 12; return packets; };
+    }""")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.overlay.muteHidden === false; }",
+        timeout=6000)
+    shown = await page.evaluate("() => window.__webroomTestShare()")
+    assert shown["overlay"]["muteText"] == "静音共享", shown
+    assert shown["overlay"]["mutePressed"] == "false", shown
+    assert shown["audioMuted"] is False, shown
+
+    # 悬浮后点击：只翻本端的 audio 元素与文案，不发帧、不重协商。
+    # Hover then click: only this page's audio element and the wording flip; no
+    # frame is sent and nothing renegotiates.
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-mute")
+    muted = await page.evaluate("""() => {
+      const a = document.querySelector('audio[data-share-audio]');
+      const s = window.__webroomTestShare();
+      return { muted: a.muted, text: s.overlay.muteText,
+               pressed: s.overlay.mutePressed, count: window.__webroomNegotiationCount };
+    }""")
+    assert muted == {"muted": True, "text": "取消静音", "pressed": "true",
+                     "count": 1}, muted
+
+    await page.click("#share-overlay-mute")
+    unmuted = await page.evaluate("""() => {
+      const a = document.querySelector('audio[data-share-audio]');
+      const s = window.__webroomTestShare();
+      return { muted: a.muted, text: s.overlay.muteText, pressed: s.overlay.mutePressed };
+    }""")
+    assert unmuted == {"muted": False, "text": "静音共享", "pressed": "false"}, unmuted
+
+    # 共享结束再换人共享：静音不复用，回到「开着」，按钮照常出现。
+    # The share ends and someone else starts one: muting does not carry over and
+    # the button shows again.
+    await page.click("#share-overlay-mute")
+    await page.evaluate("""() => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
+      host_user_id: 'alice',
+      share_resolved: false,
+    })""")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.owner === '' && !s.hasTile; }",
+        timeout=5000)
+    await page.evaluate("""() => window.__webroomTestSeatUpdate({
+      seats: [{ seat_id: '101', user_id: 'bob', resolved: true }],
+      host_user_id: 'bob',
+      share_user_id: 'bob',
+      share_resolved: true,
+    })""")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.owner === 'bob' && s.hasTile; }",
+        timeout=5000)
+    await page.wait_for_function(
+        "() => { const a = document.querySelector('audio[data-share-audio]'); return a && a.srcObject; }",
+        timeout=5000)
+    # 包计数仍在涨（钩子还开着），bob 的共享按带声对待：按钮要回来，且静音
+    # 已被复位。
+    # The packet count still grows (the hook is still on), so bob's share counts
+    # as audio-bearing: the button returns and the mute has been reset.
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.overlay.muteHidden === false; }",
+        timeout=6000)
+    fresh = await page.evaluate("""() => {
+      const a = document.querySelector('audio[data-share-audio]');
+      const s = window.__webroomTestShare();
+      return { muted: a.muted, text: s.overlay.muteText, hidden: s.overlay.muteHidden,
+               count: window.__webroomNegotiationCount };
+    }""")
+    assert fresh == {"muted": False, "text": "静音共享", "hidden": False,
+                     "count": 1}, fresh
+    print("ok viewer mute button is local-only and resets with the share", flush=True)
+
+
+async def test_share_owner_sees_no_mute_button(page, stack):
+    """共享者自己的悬浮层没有「静音共享声音」按钮。
+
+    共享者的本地预览从不播放自己的捕获声（共享音频元素只挂观看端的远端轨），
+    这个按钮对共享者是空的，所以不显示。
+
+    The sharer's own overlay has no mute-share-audio button: the local preview
+    never plays its own capture (the share audio element only carries the remote
+    track on viewers), so the button would be an empty control.
+    """
+    user = USER_ID + "-mute-owner"
+    await install_fake_display(page, mode="ok", with_audio=True)
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-mute-owner")
+    await await_first_layout(page)
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.pendingTxn === ''; }",
+        timeout=10000)
+    state = await page.evaluate("() => window.__webroomTestShare()")
+    assert state["overlay"]["muteHidden"] is True, state
+    assert state["overlay"]["stopHidden"] is False, state
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=5000)
+    print("ok the sharer's own overlay has no mute-share-audio button", flush=True)
+
+
+async def test_share_viewer_mute_button_follows_real_share_audio(page, stack, _context, browser):
+    """真实媒体面下静音按钮跟着共享音频的 RTP 包走。
+
+    判定是纯前端的包计数轮询（getStats 的 packetsReceived 还在涨才算带声）。
+    先带声共享：oscillator 真出包，按钮出现并可本端静音；停掉后紧跟纯视频
+    共享：音频接收器的包数冻在旧值，按钮必须消失并保持消失。这正是轨 muted
+    信号会粘滞、包计数能修掉的衔接场景。
+
+    Against the real media plane the mute button follows the share audio's RTP
+    packets. The verdict is the client-side packet-count poll (getStats
+    packetsReceived still growing). An audio-bearing share first: the oscillator
+    really flows, the button shows and mutes locally; a video-only share right
+    after: the audio receiver's count freezes at its old value, and the button
+    must go and stay gone. This is exactly the handover where the track's muted
+    sticks and the packet count does not.
+    """
+    room = ROOM_ID + "-share-mute-real"
+    sharer = USER_ID + "-mute-real-a"
+    viewer = USER_ID + "-mute-real-b"
+    await install_fake_display(page, mode="ok", with_audio=True, animate=True)
+    # oscillator 的 AudioContext 在无头环境里有时带着 suspended 起动，音频断流
+    # 只冒几秒就冻住，带声阶段的 hover+click 就要在按钮的短暂窗口里赶时间。
+    # 包一层构造即 resume，让带声共享稳定出包。
+    # The oscillator's AudioContext sometimes comes up suspended under headless,
+    # so the audio stalls after a few packets and the audio-bearing phase would
+    # have to race the button's brief window for its hover+click. Wrap the
+    # constructor to resume on creation so the audio flows steadily.
+    await page.add_init_script("""
+      (() => {
+        const Native = window.AudioContext || window.webkitAudioContext;
+        function AC() {
+          const ac = new Native();
+          const resumed = ac.resume();
+          if (resumed && resumed.catch) resumed.catch(function () {});
+          return ac;
+        }
+        AC.prototype = Native.prototype;
+        window.AudioContext = AC;
+      })();
+    """)
+    await record_peer_connections(page)
+    await join_as(page, stack, sharer, room_id=room)
+    await await_view_rendered(page)
+
+    viewer_ctx = await browser.new_context()
+    try:
+        viewer_page = await viewer_ctx.new_page()
+        await join_as(viewer_page, stack, viewer, room_id=room)
+        await await_view_rendered(viewer_page)
+        await page.wait_for_timeout(150)
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasPc && s.hasTile &&
+                s.serverUserID === u && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile;
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.resolved === true; }",
+            timeout=15000)
+
+        # 带声共享：音频包真的在收，unmute 提示加上包计数轮询把按钮带出来。
+        # Audio-bearing share: packets really arrive; the unmute nudge plus the
+        # packet-count poll bring the button up.
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.overlay.muteHidden === false; }",
+            timeout=20000)
+        await viewer_page.hover('.tile[data-mid="share"]')
+        await viewer_page.wait_for_function(
+            "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+            timeout=3000)
+        await viewer_page.click("#share-overlay-mute")
+        muted = await viewer_page.evaluate("""() => {
+          const a = document.querySelector('audio[data-share-audio]');
+          const s = window.__webroomTestShare();
+          return { muted: a.muted, text: s.overlay.muteText, count: window.__webroomNegotiationCount };
+        }""")
+        assert muted == {"muted": True, "text": "取消静音", "count": 1}, muted
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=8000)
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.owner === '' && !s.hasTile; }",
+            timeout=8000)
+
+        # 纯视频共享（关掉假显示的声音）：音频包数冻在旧值，最多让最后几只在途
+        # 包顶一拍，按钮必须消失并保持消失。
+        # Video-only share (fake display audio off): the packet count freezes at
+        # its old value — at most a last in-flight packet bumps it for one beat —
+        # and the button must go and stay gone.
+        await page.evaluate("() => { window.__fakeDisplay.withAudio = false; }")
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.localActive && s.hasTile && s.pendingTxn === '';
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            """u => {
+              const s = window.__webroomTestShare();
+              return s && s.owner === u && s.hasTile;
+            }""", arg=sharer, timeout=15000)
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.resolved === true; }",
+            timeout=15000)
+        await viewer_page.wait_for_function(
+            "() => { const s = window.__webroomTestShare(); return s && s.overlay.muteHidden === true; }",
+            timeout=20000)
+        # 再等一个轮询周期确认不回弹：冻住的包数不该再翻出按钮。
+        # Wait one more poll cycle and confirm it does not come back: a frozen
+        # count must not flip the button out again.
+        await viewer_page.wait_for_timeout(2500)
+        still_hidden = await viewer_page.evaluate(
+            "() => { const s = window.__webroomTestShare(); return s && s.overlay.muteHidden; }")
+        assert still_hidden is True, still_hidden
+
+        await page.click("#btn-share")
+        await page.wait_for_function(
+            "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=8000)
+        print("ok the mute button follows real share audio packets", flush=True)
+    finally:
+        await viewer_ctx.close()
+
+
 async def test_share_viewer_sees_real_share_picture(page, stack, _context, browser):
     """观看的人能从真实媒体面看到共享画面。
 
@@ -8025,8 +8307,13 @@ async def share_leave_takeover_case(media_binary, signaling_binary, headless):
     return 1 if failures else 0
 
 
-async def run(media_binary, signaling_binary, headless):
+async def run(media_binary, signaling_binary, headless, only=""):
     from playwright.async_api import async_playwright
+
+    # 逗号分隔的子串过滤，只跑单页用例：红绿循环里整组多浏览器栈太贵。
+    # Comma-separated substring filter over the single-page cases: the
+    # multi-browser stacks are too expensive to start inside a red-green loop.
+    only = [s for s in only.split(",") if s]
 
     work = Path(tempfile.mkdtemp(prefix="webroom-web-"))
     failures = []
@@ -8131,10 +8418,15 @@ async def run(media_binary, signaling_binary, headless):
                         test_share_viewer_cleanup_and_next_share_via_snapshot,
                         test_share_explicit_leave_cleans_local_capture_and_pc,
                         test_share_media_restart_returns_to_join_and_cleans_local_share,
+                        test_share_viewer_mute_button_toggles_share_audio,
+                        test_share_owner_sees_no_mute_button,
+                        test_share_viewer_mute_button_follows_real_share_audio,
                         test_device_switching_does_not_renegotiate,
                         test_failed_mic_switch_stops_the_new_device_and_says_so,
                         test_the_device_fallback_is_visible_and_reaches_the_dropdown,
                     ):
+                        if only and not any(s in test.__name__ for s in only):
+                            continue
                         context = await browser.new_context()
                         page = await context.new_page()
                         try:
@@ -8169,6 +8461,13 @@ async def run(media_binary, signaling_binary, headless):
         for name, exc in failures:
             print("FAIL %s: %s" % (name, exc), flush=True)
         return 1
+
+    # --only 是排查单用例的过滤：多浏览器栈整组启动太贵，过滤跑不带上它们。
+    # --only filters single-page cases for triage; the multi-browser stacks are
+    # too expensive to start and a filtered run does not include them.
+    if only:
+        print("only-filtered run finished; multi-browser stacks skipped", flush=True)
+        return 0
 
     # 共享流程需要三名 Member，单独起一个 Stack（max_peers 3）。
     # Share flow needs three Members → its own Stack (max_peers 3).
@@ -8779,10 +9078,13 @@ def main():
     parser.add_argument("--media-server", required=True, help="MediaServer binary")
     parser.add_argument("--signaling", required=True, help="signaling service binary")
     parser.add_argument("--headful", action="store_true", help="show the browser")
+    parser.add_argument("--only", default="",
+                        help="comma-separated substrings; run only matching single-page tests")
     args = parser.parse_args()
 
     import asyncio
-    sys.exit(asyncio.run(run(args.media_server, args.signaling, not args.headful)))
+    sys.exit(asyncio.run(run(args.media_server, args.signaling, not args.headful,
+                             only=args.only)))
 
 
 if __name__ == "__main__":

@@ -143,7 +143,7 @@ _Avoid_: 上游
 ## Meeting client
 
 **关掉**:
-The user has turned their own microphone or camera off. The control stays usable so they can turn it back on.
+The user has turned their own microphone, camera, or the sound of the **Share** they are viewing (their own end only) off. The control stays usable so they can turn it back on.
 _Avoid_: 禁用, muted-as-error
 
 **禁用**:
