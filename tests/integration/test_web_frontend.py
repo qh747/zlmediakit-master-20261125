@@ -158,6 +158,11 @@ externIP=127.0.0.1
 # where the test cannot see it: the join request comes back as connection refused.
 [srt]
 port={srt_port}
+[shell]
+# 测试栈不用 telnet 调试口；默认 9000 会与并行跑的其他测试栈或工具冲突，关掉它。
+# The test stack never uses the telnet debug port; the default 9000 collides with
+# other test stacks or tools running in parallel, so disable it.
+port=0
 [rtp_proxy]
 port={rtp_proxy_port}
 """
@@ -1063,8 +1068,8 @@ async def install_fake_display(page, mode="ok", with_audio=True, animate=False,
     and share_resolved stays false; the recording case needs moving frames.
 
     reported_width/reported_height override the track's getSettings() dimensions
-    when non-zero, simulating Chrome ignoring getDisplayMedia width/height caps on
-    a large display while the canvas stays small.
+    when non-zero, simulating a large display whose actual capture size is bigger
+    than a capped tier, so the relative fallback can be observed.
     """
     await page.add_init_script("""
       (() => {
@@ -4388,6 +4393,8 @@ async def test_joined_duration_pill_ticks_and_resets(page, stack):
 async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     """The share entry point: beacon icon, accessible name, silent cancel, audio
     downgrade and meeting-worded errors that never use the join-failure prefix."""
+    console_warnings = []
+    page.on("console", lambda msg: console_warnings.append(msg.text))
     await install_fake_display(page, mode="cancel", with_audio=True,
                                reported_width=3840, reported_height=2088)
     await record_peer_connections(page)
@@ -4453,8 +4460,6 @@ async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
     assert len(cancelled["calls"]) == 1, cancelled
     first = cancelled["calls"][0]
     expected_video = {
-        "width": {"ideal": 1920, "max": 1920},
-        "height": {"ideal": 1080, "max": 1080},
         "frameRate": {"ideal": 15, "max": 15},
     }
     assert first.get("video") == expected_video, first
@@ -4524,6 +4529,8 @@ async def test_share_button_icon_cancel_fallback_and_error_text(page, stack):
         "older browsers without scaleResolutionDownTo keep the relative fallback: %r" % (params,)
     assert fallback["share"]["localActive"] is True, fallback
     assert fallback["share"]["owner"] == USER_ID + "-sh-btn", fallback
+    assert not any("capture exceeds" in text for text in console_warnings), \
+        "a 4K capture must not trigger the removed 1080p warning: %r" % (console_warnings,)
 
     # 底部按钮停止，恢复默认状态。
     # The dock button stops the share and restores the default state.
@@ -6584,16 +6591,18 @@ async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
 
 
 async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
-    """共享者的画质三档菜单：档位走共享 sender 的编码参数，失败回退并提示。
+    """共享者的画质三档菜单（高清 / 超清 / 原画）：档位走共享 sender 的编码参数，失败回退并提示。
 
-    菜单复用底栏档位的 openMenu；选档只改 scaleResolutionDownTo 与码率，不重开
-    采集、不重协商。新共享从超清起。观看者没有这个入口（另一个用例钉住）。
+    菜单复用底栏档位的 openMenu，文案不带分辨率数字；选档只改共享 sender 的编码
+    参数，不重开采集、不重协商。新共享从超清起，原画显式清掉旧的分辨率封顶。
+    观看者没有这个入口（另一个用例钉住）。
 
-    The sharer's three-tier share quality menu: a tier writes the share sender's
-    encoding parameters, a rejected switch rolls back with a toast. The menu
-    reuses the dock tiers' openMenu; picking a tier only changes
-    scaleResolutionDownTo and the bitrate, never the capture or the SDP. A new
-    share starts at the top tier. Viewers get no entry (pinned elsewhere).
+    The sharer's three-tier share quality menu (高清 / 超清 / 原画): a tier writes
+    the share sender's encoding parameters, a rejected switch rolls back with a
+    toast. The menu reuses the dock tiers' openMenu and labels carry no resolution
+    numbers; picking a tier only changes the share sender's parameters, never the
+    capture or the SDP. A new share starts at 超清, and 原画 explicitly clears the
+    old resolution cap. Viewers get no entry (pinned elsewhere).
     """
     user = USER_ID + "-tier-sharer"
     await install_fake_display(page, mode="ok", with_audio=False,
@@ -6609,7 +6618,7 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
 
     def sender_params():
         return page.evaluate("""() => {
-          const pc = window.__fakePcs[1].pc;
+          const pc = window.__fakePcs[window.__fakePcs.length - 1].pc;
           const sender = pc ? pc.getSenders()[0] : null;
           return sender ? sender.getParameters() : null;
         }""")
@@ -6625,14 +6634,25 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
     assert started["tier"] == "1080" and started["selectValue"] == "1080", started
     assert started["options"] == 3, started
     params = await sender_params()
+    assert params["degradationPreference"] == "maintain-resolution", params
     assert params["encodings"][0].get("scaleResolutionDownTo") == {
         "maxWidth": 1920, "maxHeight": 1080
     }, params
+    assert abs(params["encodings"][0]["scaleResolutionDownBy"] - 2.0) < 1e-6, params
     assert params["encodings"][0]["maxBitrate"] == 2500000, params
+    assert params["encodings"][0]["maxFramerate"] == 15, params
+    await page.evaluate("""() => {
+      window.__shareTierSnapshot = {
+        pc: window.__fakePcs[window.__fakePcs.length - 1].pc,
+        stream: window.__fakeDisplay.lastStream,
+        videoTrack: window.__fakeDisplay.videoTrack,
+      };
+    }""")
 
-    # 打开菜单：三个档位、当前档标 .on，样式与底栏设备菜单同源。
-    # Open the menu: three tiers, the current one marked .on, the same popover
-    # the dock device menus use.
+    # 打开菜单：恰好三档，文案「高清 / 超清 / 原画」不带分辨率数字，当前档标 .on，
+    # 样式与底栏设备菜单同源。
+    # Open the menu: exactly three tiers labelled 高清 / 超清 / 原画 with no resolution
+    # numbers, the current one marked .on, the same popover the dock device menus use.
     await page.hover('.tile[data-mid="share"]')
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
@@ -6642,45 +6662,97 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
       popHidden: document.getElementById('menu-pop').hidden,
       items: Array.from(document.querySelectorAll('#menu-pop .menu-opt')).map(
         b => ({ text: b.textContent, on: b.classList.contains('on') })),
+      options: Array.from(document.querySelectorAll('#select-share-resolution option')).map(
+        o => ({ value: o.value, text: o.textContent })),
     })""")
     assert menu["popHidden"] is False, menu
     assert menu["items"] == [
-        {"text": "标清 480p", "on": False},
-        {"text": "高清 720p", "on": False},
-        {"text": "超清 1080p", "on": True},
+        {"text": "高清", "on": False},
+        {"text": "超清", "on": True},
+        {"text": "原画", "on": False},
+    ], menu
+    assert menu["options"] == [
+        {"value": "720", "text": "高清"},
+        {"value": "1080", "text": "超清"},
+        {"value": "original", "text": "原画"},
     ], menu
 
-    # 选高清 720p：只改共享 sender 的编码参数，采集与主连接不动。
-    # Pick 高清 720p: only the share sender's encoding parameters change; the
-    # capture and the meeting connection stay untouched.
-    await page.click("#menu-pop .menu-opt:nth-child(2)")
+    # 从超清切原画：旧的分辨率封顶被显式清除，等比回退倍数回到 1，码率上限 6Mbps；
+    # 只改共享 sender 的编码参数，采集流、共享 PC 与主连接都不动。
+    # From 超清 to 原画: the old resolution cap is explicitly cleared, the relative
+    # fallback is 1 and the bitrate cap becomes 6Mbps; only the share sender's
+    # encoding parameters change, while the capture stream, share PC and meeting
+    # connection stay untouched.
+    await page.click("#menu-pop .menu-opt:nth-child(3)")
+    original = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const select = document.getElementById('select-share-resolution');
+      const snap = window.__shareTierSnapshot;
+      return { tier: s.shareTier, selectValue: select.value,
+               calls: window.__webroomNegotiationCount,
+               captureCalls: window.__fakeDisplay.calls.length,
+               localActive: s.localActive, hasPc: s.hasPc,
+               samePc: window.__fakePcs[window.__fakePcs.length - 1].pc === snap.pc,
+               sameStream: window.__fakeDisplay.lastStream === snap.stream,
+               sameVideoTrack: window.__fakeDisplay.videoTrack === snap.videoTrack,
+               videoState: window.__fakeDisplay.videoTrack
+                 ? window.__fakeDisplay.videoTrack.readyState : null };
+    }""")
+    assert original["tier"] == "original" and original["selectValue"] == "original", original
+    assert original["calls"] == 1 and original["captureCalls"] == 1, original
+    assert original["localActive"] is True and original["hasPc"] is True, original
+    assert original["samePc"] is True and original["sameStream"] is True, original
+    assert original["sameVideoTrack"] is True and original["videoState"] == "live", original
+    params = await sender_params()
+    encoding = params["encodings"][0]
+    assert encoding.get("scaleResolutionDownTo") is None, \
+        "原画 must explicitly clear the old absolute cap: %r" % (params,)
+    assert abs(encoding["scaleResolutionDownBy"] - 1.0) < 1e-6, \
+        "the uncapped tier's relative fallback must be 1: %r" % (params,)
+    assert encoding["maxBitrate"] == 6000000, params
+    assert encoding["maxFramerate"] == 15, params
+    assert params["degradationPreference"] == "maintain-resolution", params
+
+    # 选高清：上限 1280×720、码率上限 1.2Mbps，采集与主连接不动。
+    # Pick 高清: the cap is 1280×720 with a 1.2Mbps bitrate limit; the capture and
+    # the meeting connection stay untouched.
+    await page.click("#share-overlay-resolution")
+    await page.click("#menu-pop .menu-opt:nth-child(1)")
     switched = await page.evaluate("""() => {
       const s = window.__webroomTestShare();
       const select = document.getElementById('select-share-resolution');
+      const snap = window.__shareTierSnapshot;
       return { tier: s.shareTier, selectValue: select.value,
                calls: window.__webroomNegotiationCount,
-               captureCalls: window.__fakeDisplay.calls.length };
+               captureCalls: window.__fakeDisplay.calls.length,
+               samePc: window.__fakePcs[window.__fakePcs.length - 1].pc === snap.pc,
+               sameStream: window.__fakeDisplay.lastStream === snap.stream,
+               sameVideoTrack: window.__fakeDisplay.videoTrack === snap.videoTrack };
     }""")
     assert switched["tier"] == "720" and switched["selectValue"] == "720", switched
     assert switched["calls"] == 1 and switched["captureCalls"] == 1, switched
+    assert switched["samePc"] is True and switched["sameStream"] is True, switched
+    assert switched["sameVideoTrack"] is True, switched
     params = await sender_params()
     assert params["encodings"][0].get("scaleResolutionDownTo") == {
         "maxWidth": 1280, "maxHeight": 720
     }, params
+    assert abs(params["encodings"][0]["scaleResolutionDownBy"] - 3.0) < 1e-6, params
     assert params["encodings"][0]["maxBitrate"] == 1200000, params
+    assert params["encodings"][0]["maxFramerate"] == 15, params
 
     # setParameters 被拒：提示保留原画质，档位与参数回退，共享不断。
     # A rejected setParameters: the toast says the old quality was kept, the
     # tier and the parameters roll back, and the share lives on.
     await page.evaluate("""() => {
-      const sender = window.__fakePcs[1].pc.getSenders()[0];
+      const sender = window.__fakePcs[window.__fakePcs.length - 1].pc.getSenders()[0];
       sender.__nativeSetParameters = sender.setParameters;
       sender.setParameters = function () {
         return Promise.reject(new DOMException('rejected by test', 'InvalidAccessError'));
       };
     }""")
     await page.click("#share-overlay-resolution")
-    await page.click("#menu-pop .menu-opt:nth-child(1)")
+    await page.click("#menu-pop .menu-opt:nth-child(3)")
     rolled = await page.evaluate("""() => {
       const s = window.__webroomTestShare();
       const select = document.getElementById('select-share-resolution');
@@ -6689,34 +6761,37 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
                localActive: s.localActive, count: window.__webroomNegotiationCount };
     }""")
     assert rolled["tier"] == "720" and rolled["selectValue"] == "720", rolled
-    assert rolled["toast"] == "切换到 标清 480p 失败，已保留原画质", rolled
+    assert rolled["toast"] == "切换到 原画 失败，已保留原画质", rolled
     assert rolled["localActive"] is True and rolled["count"] == 1, rolled
     params = await sender_params()
     assert params["encodings"][0].get("scaleResolutionDownTo") == {
         "maxWidth": 1280, "maxHeight": 720
     }, params
+    assert params["encodings"][0]["maxBitrate"] == 1200000, params
 
-    # 恢复后再选标清：这次成功。
-    # Restore the real setParameters and pick 标清 again: this time it lands.
+    # 恢复后再选原画：这次成功，旧封顶照样被清掉。
+    # Restore the real setParameters and pick 原画 again: this time it lands and
+    # the old cap is cleared all the same.
     await page.evaluate("""() => {
-      const sender = window.__fakePcs[1].pc.getSenders()[0];
+      const sender = window.__fakePcs[window.__fakePcs.length - 1].pc.getSenders()[0];
       sender.setParameters = sender.__nativeSetParameters;
     }""")
     await page.click("#share-overlay-resolution")
-    await page.click("#menu-pop .menu-opt:nth-child(1)")
+    await page.click("#menu-pop .menu-opt:nth-child(3)")
     landed = await page.evaluate("""() => {
       const s = window.__webroomTestShare();
       const select = document.getElementById('select-share-resolution');
       return { tier: s.shareTier, selectValue: select.value };
     }""")
-    assert landed["tier"] == "480" and landed["selectValue"] == "480", landed
+    assert landed["tier"] == "original" and landed["selectValue"] == "original", landed
     params = await sender_params()
-    assert params["encodings"][0].get("scaleResolutionDownTo") == {
-        "maxWidth": 854, "maxHeight": 480
-    }, params
+    assert params["encodings"][0].get("scaleResolutionDownTo") is None, params
+    assert abs(params["encodings"][0]["scaleResolutionDownBy"] - 1.0) < 1e-6, params
+    assert params["encodings"][0]["maxBitrate"] == 6000000, params
 
-    # 停止后重新共享：档位复位超清。
-    # Stop and share again: the tier returns to the top one.
+    # 停止后重新共享：档位复位超清，发送端参数回到 1920×1080 / 2.5Mbps。
+    # Stop and share again: the tier returns to 超清 and the sender parameters
+    # return to 1920×1080 / 2.5Mbps.
     await page.click("#btn-share")
     await page.wait_for_function(
         "() => !document.querySelector('.tile[data-mid=\"share\"]')", timeout=8000)
@@ -6730,6 +6805,11 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
       return { tier: s.shareTier, selectValue: select.value };
     }""")
     assert fresh["tier"] == "1080" and fresh["selectValue"] == "1080", fresh
+    params = await sender_params()
+    assert params["encodings"][0].get("scaleResolutionDownTo") == {
+        "maxWidth": 1920, "maxHeight": 1080
+    }, params
+    assert params["encodings"][0]["maxBitrate"] == 2500000, params
 
     # 菜单开着时捕获轨 ended：共享节点拆掉，浮层也要一起关，不能留在原坐标。
     # Capture track ended while the menu is open: the share nodes go away and
