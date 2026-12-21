@@ -32,6 +32,7 @@
 | 文件 | 改了什么 | 为什么 | 来源 |
 |---|---|---|---|
 | `.github/workflows/docker.yml` / `docker_py.yml` | `on:` 收窄为 `workflow_dispatch` 等 | 避免 fork 误推官方 Docker Hub | AGENTS.md |
+| `package/build_linux_arm64.sh` | 删掉构建收尾的 `find \| head -50` | `pipefail` 下 `head` 读满后退出，`find` 收到 SIGPIPE，编译和 ctest 已通过也会把 Linux_ARM64 判失败 | CI |
 
 ## 维护规则
 
