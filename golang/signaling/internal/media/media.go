@@ -297,13 +297,16 @@ func (c *Client) endpoint(path string, query url.Values) string {
 	return u.String()
 }
 
-// BindSeat 是整表绑定声明中的一行：Seat 的固定 mid 对加上它的声明。RTPID
-// 与 Stream 是 Occupant 的 user id（本服务从不产生其他流名）；空座两者皆为
-// null，空座按「空声明」携带而不是整行省略。
-// BindSeat is one row of a whole-table bind declaration: the Seat's fixed mid
-// pair plus its Declaration. RTPID and Stream are the Occupant's user id (the
+// BindSeat 是整表绑定声明中的一行：Seat 的固定 mid 对加上它的声明，或
+// Layout 尾部保留的 share 行（不属于任何 Seat）。RTPID 与 Stream 是
+// Occupant 的 user id（本服务从不产生其他流名）；空座或没有共享时的 share
+// 行两者皆为 null，按「空声明」携带而不是整行省略。
+// BindSeat is one row of a whole-table bind declaration: a Seat's fixed mid
+// pair plus its Declaration, or the reserved share row from the Layout tail
+// (which belongs to no Seat). RTPID and Stream are the Occupant's user id (the
 // service never produces any other stream name); both are null for a vacant
-// Seat, which is carried as an empty declaration rather than omitted.
+// Seat or the share row while no share is active, carried as an empty
+// declaration rather than omitted.
 type BindSeat struct {
 	SeatID   string  `json:"seat_id"`
 	VideoMid string  `json:"video_mid"`

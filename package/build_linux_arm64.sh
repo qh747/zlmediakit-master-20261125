@@ -161,4 +161,3 @@ ctest --output-on-failure
 
 echo "Build finished. Artifacts under: ${ROOT_DIR}/release"
 ls -la "${ROOT_DIR}/release" || true
-find "${ROOT_DIR}/release" -type f | head -50

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -12,6 +13,294 @@ import (
 	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/protocol"
 	"github.com/qh747/zlmediakit-master-20261125/golang/signaling/internal/testkit"
 )
+
+// assertDeletesBefore 检查每个给定路径的删除请求都带了正确 id/token，并发生在
+// 给定方法/路径的下一条请求之前。
+// assertDeletesBefore checks each delete request carries the right id/token and
+// happens before the first later request with the given method/path.
+func assertDeletesBefore(t *testing.T, reqs []fakeplane.Request, want [][2]string, beforeMethod, beforePath string) {
+	t.Helper()
+	seen := map[[2]string]int{}
+	firstLater := -1
+	for i, r := range reqs {
+		if r.Method == "DELETE" && r.Path == "/index/api/delete_webrtc" {
+			q := r.Query
+			seen[[2]string{q.Get("id"), q.Get("token")}] = i
+		}
+		if firstLater < 0 && r.Method == beforeMethod && r.Path == beforePath {
+			firstLater = i
+		}
+	}
+	deletes := fakeplane.Filter(reqs, "DELETE", "/index/api/delete_webrtc")
+	if len(deletes) != len(want) {
+		t.Fatalf("got %d deletes, want %d: %+v", len(deletes), len(want), deletes)
+	}
+	if firstLater < 0 {
+		t.Fatalf("no %s %s request found in %+v", beforeMethod, beforePath, reqs)
+	}
+	for _, pair := range want {
+		idx, ok := seen[pair]
+		if !ok {
+			t.Errorf("missing delete for id=%s token=%s; got %+v", pair[0], pair[1], deletes)
+			continue
+		}
+		if idx > firstLater {
+			t.Errorf("delete id=%s happened at %d, after %s %s at %d", pair[0], idx, beforeMethod, beforePath, firstLater)
+		}
+	}
+}
+
+func TestTakeoverSharerDeletesBothTransportsClearsShareAndNewConnectionNotSharing(t *testing.T) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	collectUntilPong(t, alice, "drain-alice")
+	collectUntilPong(t, bob, "drain-bob")
+
+	// bob 开始共享，占住槽并协商出 transport-3。
+	// bob starts sharing, occupying the slot and negotiating transport-3.
+	writeMsg(t, bob, shareOfferMsg("tx-share", shareOfferSDP()))
+	var ans protocol.Answer
+	readMsg(t, bob, &ans)
+	if ans.Method != protocol.MethodShareAnswer || ans.TransportID != "transport-3" {
+		t.Fatalf("bob share_start got %+v, want share_answer transport-3", ans)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, bob))
+
+	oldBob := srv.sessionFor("room-a", "bob")
+	if oldBob == nil {
+		t.Fatal("old bob session not registered before takeover")
+	}
+	fake.ResetRequests()
+
+	// bob 用同一 user_id 从新页面接管：旧会议传输与旧共享传输都被删，槽清空，
+	// 新连接重新协商并拿到空共享行的整表。
+	// bob takes over from a new page with the same user_id: both the old
+	// meeting and old share transports are deleted, the slot is cleared, and
+	// the new connection negotiates again with empty share rows.
+	again, againAcc, againTable := joinAndNegotiateWithTable(t, ts, "room-a", "bob")
+	if againAcc.Method != protocol.MethodJoinAccept {
+		t.Fatalf("reconnecting bob got %+v, want join_accept", againAcc)
+	}
+	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
+		t.Errorf("reconnected bob seat = %d, want 2 (original Seat)", got)
+	}
+	initial := readShareSeatUpdate(t, againTable)
+	if initial.ShareUserID != "" || initial.ShareResolved {
+		t.Errorf("new bob initial seat_update share = %q/%v, want empty/false", initial.ShareUserID, initial.ShareResolved)
+	}
+	if strings.Contains(string(againTable), `"share_user_id"`) {
+		t.Errorf("new bob initial seat_update carries share_user_id: %s", againTable)
+	}
+
+	reqs := fake.Requests()
+	if len(reqs) != 6 {
+		t.Fatalf("takeover media plane got %d requests, want 6 (2 deletes + immediate clear bind + negotiate + 2 offer binds): %+v", len(reqs), reqs)
+	}
+	assertDeletesBefore(t, reqs, [][2]string{
+		{"transport-2", "token-2"},
+		{"transport-3", "token-3"},
+	}, "POST", "/index/api/webrtc")
+
+	negotiates := fakeplane.Filter(reqs, "POST", "/index/api/webrtc")
+	if len(negotiates) != 1 {
+		t.Fatalf("got %d negotiates, want 1: %+v", len(negotiates), negotiates)
+	}
+	if q := negotiates[0].Query; q.Get("app") != "room-a" || q.Get("stream") != "bob" {
+		t.Errorf("takeover negotiate query = %v, want app=room-a&stream=bob", q)
+	}
+	binds := fakeplane.Filter(reqs, "POST", "/index/api/webRoomBinding")
+	if len(binds) != 3 {
+		t.Fatalf("got %d binds, want 3 (immediate clear + newcomer + remaining alice): %+v", len(binds), binds)
+	}
+	// 接管清共享时先立即把留下的 alice 的 share 行重绑为空；新连接入会后再
+	// 绑自己的表，再绑留下的 alice，三张表的 share 行都是空声明，不再出现
+	// bob.share。
+	// Clearing the share first immediately rebinds remaining alice's share row
+	// empty; after the new connection enters it binds its own table then
+	// remaining alice's. All three share rows are empty declarations and no
+	// bob.share remains.
+	fakeplane.BodyIsJSON(t, binds[0], `{"id":"transport-1","seats":[
+		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+	]}`)
+	fakeplane.BodyIsJSON(t, binds[1], `{"id":"transport-4","seats":[
+		{"seat_id":"1","video_mid":"2","audio_mid":"3","rtp_id":"alice","stream":"alice"},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+	]}`)
+	fakeplane.BodyIsJSON(t, binds[2], `{"id":"transport-1","seats":[
+		{"seat_id":"2","video_mid":"2","audio_mid":"3","rtp_id":"bob","stream":"bob"},
+		{"seat_id":"3","video_mid":"4","audio_mid":"5","rtp_id":null,"stream":null},
+		{"seat_id":"share","video_mid":"6","audio_mid":"7","rtp_id":null,"stream":null}
+	]}`)
+
+	// 留下的 alice 收到一份没有 Share 的新快照。
+	// Remaining alice gets a new snapshot with no Share.
+	aliceMsgs := collectUntilPong(t, alice, "sync-alice")
+	if len(aliceMsgs) != 1 {
+		t.Fatalf("alice got %d messages after bob's takeover, want 1: %s", len(aliceMsgs), aliceMsgs)
+	}
+	aliceUpdate := readShareSeatUpdate(t, aliceMsgs[0])
+	if aliceUpdate.ShareUserID != "" || aliceUpdate.ShareResolved {
+		t.Errorf("alice takeover seat_update share = %q/%v, want empty/false", aliceUpdate.ShareUserID, aliceUpdate.ShareResolved)
+	}
+	if !strings.Contains(string(aliceMsgs[0]), `"user_id":"bob"`) {
+		t.Errorf("alice takeover seat_update missing bob's seat: %s", aliceMsgs[0])
+	}
+	if user, resolved, ok := srv.rooms.ShareOwner("room-a"); !ok || user != "" || resolved {
+		t.Errorf("share owner after takeover = %q/%v/%v, want empty/false/true", user, resolved, ok)
+	}
+	if verdict := srv.rooms.PublishGate("room-a", "bob.share"); verdict == "" {
+		t.Error("bob.share still allowed after takeover cleared the slot")
+	}
+
+	// 新连接没有自动开始共享；槽空闲，别人可以开始一路新的。
+	// The new connection did not start sharing on its own; the slot is free
+	// and someone else can start a fresh share.
+	fake.ResetRequests()
+	writeMsg(t, alice, shareOfferMsg("tx-alice-share", shareOfferSDP()))
+	var aliceAns protocol.Answer
+	readMsg(t, alice, &aliceAns)
+	if aliceAns.Method != protocol.MethodShareAnswer || aliceAns.TransportID != "transport-5" {
+		t.Fatalf("alice share_start after takeover got %+v, want share_answer transport-5", aliceAns)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, again))
+
+	// alice 停掉后，新 bob 可以开始自己的共享；旧连接在 Depose 之后迟到的
+	// leave / stop / start 都不能停掉新共享、清掉新连接或它的新共享槽。
+	// After alice stops, the new bob can start their own share; the old
+	// connection's late leave / stop / start after Depose must not stop the
+	// new share, clear the new connection, or take its new share slot.
+	writeMsg(t, alice, map[string]any{"method": protocol.MethodShareStop})
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, again))
+	writeMsg(t, again, shareOfferMsg("tx-bob-share", shareOfferSDP()))
+	var bobAns protocol.Answer
+	readMsg(t, again, &bobAns)
+	if bobAns.Method != protocol.MethodShareAnswer || bobAns.TransportID != "transport-6" {
+		t.Fatalf("new bob share_start got %+v, want share_answer transport-6", bobAns)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, again))
+
+	fake.ResetRequests()
+	oldBob.leave()
+	oldBob.handleShareStop(protocol.ClientMessage{TransactionID: "tx-late-stop"})
+	oldBob.handleShareStart(protocol.ClientMessage{TransactionID: "tx-late-start", SDP: shareOfferSDP()})
+	if user, _, _ := srv.rooms.ShareOwner("room-a"); user != "bob" {
+		t.Fatalf("share owner after old connection's late actions = %q, want bob", user)
+	}
+	if sess := srv.sessionFor("room-a", "bob"); sess == nil || sess == oldBob {
+		t.Fatalf("bob's registered session changed or cleared after old connection's late actions: %v", sess)
+	}
+	if reqs := fake.Requests(); len(reqs) != 0 {
+		t.Fatalf("old connection's late actions hit the media plane, want none: %+v", reqs)
+	}
+	if msgs := collectUntilPong(t, again, "sync-new-bob"); len(msgs) != 0 {
+		t.Fatalf("old connection's late actions sent the new bob %s, want nothing", msgs)
+	}
+}
+
+func TestTakeoverNonSharerKeepsShareIntact(t *testing.T) {
+	fake := fakeplane.New(t)
+	srv, ts := newTestServerWith(t, func(c *config.Config) {
+		c.MaxPeers = 3
+		c.ZLMURL = fake.URL()
+	})
+	alice, _ := joinAndNegotiate(t, ts, "room-a", "alice")
+	bob, _ := joinAndNegotiate(t, ts, "room-a", "bob")
+	collectUntilPong(t, alice, "drain-alice")
+	collectUntilPong(t, bob, "drain-bob")
+
+	writeMsg(t, alice, shareOfferMsg("tx-share", shareOfferSDP()))
+	var ans protocol.Answer
+	readMsg(t, alice, &ans)
+	if ans.Method != protocol.MethodShareAnswer || ans.TransportID != "transport-3" {
+		t.Fatalf("alice share_start got %+v, want share_answer transport-3", ans)
+	}
+	readShareSeatUpdate(t, firstMessage(t, alice))
+	readShareSeatUpdate(t, firstMessage(t, bob))
+
+	fake.ResetRequests()
+	_, againAcc, againTable := joinAndNegotiateWithTable(t, ts, "room-a", "bob")
+	if got := testkit.SeatFromLayout(t, againAcc.Layout); got != 2 {
+		t.Errorf("reconnected bob seat = %d, want 2", got)
+	}
+	if upd := readShareSeatUpdate(t, againTable); upd.ShareUserID != "alice" {
+		t.Errorf("new bob initial seat_update share = %q, want alice", upd.ShareUserID)
+	}
+	reqs := fake.Requests()
+	deletes := fakeplane.Filter(reqs, "DELETE", "/index/api/delete_webrtc")
+	if len(deletes) != 1 {
+		t.Fatalf("got %d deletes for non-sharer takeover, want 1 (meeting only): %+v", len(deletes), deletes)
+	}
+	if q := deletes[0].Query; q.Get("id") != "transport-2" || q.Get("token") != "token-2" {
+		t.Errorf("delete query = %v, want bob's meeting transport-2/token-2", q)
+	}
+	binds := fakeplane.Filter(reqs, "POST", "/index/api/webRoomBinding")
+	if len(binds) != 2 {
+		t.Fatalf("got %d binds, want 2: %+v", len(binds), binds)
+	}
+	for _, b := range binds {
+		if strings.Contains(b.Body, `"id":"transport-2"`) {
+			t.Errorf("bind carries the displaced transport: %s", b.Body)
+		}
+	}
+	// 留下的 alice 仍收到 alice 的共享状态，她的共享连接与共享槽都没被动。
+	// Remaining alice still sees her share; neither the share transport nor the slot moved.
+	aliceMsgs := collectUntilPong(t, alice, "sync-alice")
+	if len(aliceMsgs) != 1 {
+		t.Fatalf("alice got %d messages, want 1: %s", len(aliceMsgs), aliceMsgs)
+	}
+	if upd := readShareSeatUpdate(t, aliceMsgs[0]); upd.ShareUserID != "alice" || upd.ShareResolved {
+		t.Errorf("alice seat_update after bob takeover = %q/%v, want alice/false", upd.ShareUserID, upd.ShareResolved)
+	}
+	if user, _, _ := srv.rooms.ShareOwner("room-a"); user != "alice" {
+		t.Errorf("share owner after non-sharer takeover = %q, want alice", user)
+	}
+	// 共享者自己的 bind 与 bob 的 bind 都应声明 alice.share（bob 在观看，
+	// alice 自己的行保持空声明）。
+	// The viewer bob's bind declares alice.share while alice's own row stays empty.
+	sawViewerShare := false
+	for _, b := range binds {
+		var body struct {
+			Seats []struct {
+				SeatID string  `json:"seat_id"`
+				RTPID  *string `json:"rtp_id"`
+			} `json:"seats"`
+		}
+		if err := json.Unmarshal([]byte(b.Body), &body); err != nil {
+			t.Fatalf("bind body %s: %v", b.Body, err)
+		}
+		var shareRow *string
+		for _, s := range body.Seats {
+			if s.SeatID == "share" {
+				shareRow = s.RTPID
+			}
+		}
+		if strings.Contains(b.Body, `"id":"transport-4"`) {
+			if shareRow == nil || *shareRow != "alice.share" {
+				t.Errorf("new bob bind share row = %v, want alice.share", shareRow)
+			}
+			sawViewerShare = true
+		} else if strings.Contains(b.Body, `"id":"transport-1"`) {
+			if shareRow != nil {
+				t.Errorf("alice own bind share row = %v, want empty", *shareRow)
+			}
+		}
+	}
+	if !sawViewerShare {
+		t.Error("new bob's bind with alice.share was not found")
+	}
+}
 
 // 接管契约：同一 Room 里带着同一 user_id 回来的 Member 不是第二个 Member，
 // 也不是错误：他先前的会话与传输消失，座位保住，走同一条绑定路径重新协商，

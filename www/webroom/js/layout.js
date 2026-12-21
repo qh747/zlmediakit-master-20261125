@@ -266,6 +266,131 @@
   }
 
   /*
+   * 共享开始、换人或结束时 Pin 的去向。共享者没变就保持当前 Pin，让同一路共享期间的
+   * 座位快照（有人开关麦、有人进出）抢不走正在看的人；共享者从无到有或换成别人时，
+   * 清掉旧的 Member Pin 并把大窗交给 Share；共享结束清掉 Pin，不记着共享前看的人。
+   *
+   * The pin's fate when a share starts, switches sharer or ends. While the sharer stays the
+   * same, the current pin is kept so seat snapshots during one share (someone toggling the
+   * mic, someone joining or leaving) cannot steal the person being watched. When a share
+   * appears or switches to another sharer, the old Member pin is cleared and the stage goes
+   * to Share; when the share ends the pin is cleared and the pre-share pin is not restored.
+   */
+  function pinnedOnShareChange(pinnedID, previousOwner, nextOwner) {
+    var prev = previousOwner || '';
+    var next = nextOwner || '';
+    if (prev === next) return pinnedID || null;
+    if (!next) return null;
+    return 'share';
+  }
+
+  /*
+   * 共享期间与普通会议共用的一套视图结果：大窗是谁、底部条是谁、是否网格、是否两人
+   * 角落小窗，以及切换按钮是否显示、哪一侧按下。共享存在且没有 Pinned Member 时大窗是
+   * Share；钉住某位 Member 时大窗是该 Member，Share 进底条；网格里 Share 算进去一起
+   * 排。可见格不超过 2 个但共享还在时，按钮保持显示可用；有共享时不用两人小窗。
+   *
+   * The whole view outcome shared by the meeting and a share: who is on the stage, who is
+   * in the strip, whether it is the grid or the two-person corner pip, and whether the view
+   * switch shows and which side is pressed. With a share and no pinned Member the stage is
+   * Share; pinning a Member puts that Member on stage and sends Share to the strip; the grid
+   * counts Share as another tile. With a share active the switch stays visible even at two
+   * or fewer visible tiles, and the two-person pip is never used.
+   *
+   * pinnedID 沿用渲染层的约定：null 是网格，'share' 是 Share 大窗，其余是座位号或
+   * 'local'。两人无共享又没点过时默认对方上大窗，这个默认不写回 pinned。
+   *
+   * shareZoom 是网页内放大模式：只要共享还在就由 Share 占满舞台、底部小窗隐藏，且不改
+   * 写 pinnedID，退出放大后按原来的 Pin 恢复。没有共享时这个标志不生效。
+   *
+   * pinnedID keeps the renderer's convention: null is the grid, 'share' is the Share stage,
+   * anything else is a seat id or 'local'. With two people and no share, an untouched pin
+   * defaults to the other person on stage, and that default is not written back as pinned.
+   *
+   * shareZoom is the in-page enlarged mode: while a share is active Share takes the stage
+   * and the strip is hidden, without overwriting pinnedID so leaving zoom restores the
+   * previous pin. The flag has no effect without a share.
+   */
+  function planView(visibleIDs, pinnedID, shareActive, shareZoom) {
+    var ids = visibleIDs || [];
+    var hasShare = !!shareActive && ids.indexOf('share') >= 0;
+    var pin = pinnedID || null;
+
+    if (hasShare && shareZoom) {
+      return {
+        pinned: pin,
+        stage: 'share',
+        strip: ids.filter(function (id) { return id !== 'share'; }),
+        grid: false,
+        pip: false,
+        zoom: true,
+        switchHidden: false,
+        gridPressed: false,
+        focusPressed: true
+      };
+    }
+
+    /* 单人只有一格，归一成网格并丢掉 Pin。 */
+    /* A solo room has one tile, so normalize to the grid and drop the pin. */
+    if (ids.length === 1) pin = null;
+
+    var view = viewFor(ids, pin);
+
+    /* 共享进行中，被 Pin 的 Member 已经不在：没有 Pinned Member 时大窗应是 Share。 */
+    /* The pinned Member disappeared during a share: with no pinned Member the stage is
+       Share. */
+    if (hasShare && pin && view.pinned === null) {
+      pin = 'share';
+      view = viewFor(ids, pin);
+    }
+
+    var defaulted = false;
+    if (!hasShare && ids.length === 2 && view.grid) {
+      var fallback = ids[0] === 'local' ? ids[1] : ids[0];
+      view = viewFor(ids, fallback);
+      defaulted = true;
+    }
+
+    var pip = !hasShare && ids.length === 2 && !view.grid;
+    return {
+      pinned: defaulted ? null : view.pinned,
+      stage: view.stage,
+      strip: view.strip,
+      grid: view.grid,
+      pip: pip,
+      zoom: false,
+      switchHidden: !(ids.length > 2 || hasShare),
+      gridPressed: view.grid,
+      focusPressed: !view.grid
+    };
+  }
+
+  /*
+   * 点一格的 Pin 结果。共享期间一律按普通 Pin 规则：点已在大窗的那格取消回网格，点别的
+   * 格把那格换上大窗。两人无共享的角落小窗没有网格可回，点哪格就把大窗换成谁，保留今天
+   * 的交换行为。
+   *
+   * The pin after clicking a tile. During a share the normal pin rule always applies:
+   * clicking the tile already on stage unpins back to the grid, and clicking another tile
+   * puts it on stage. In a two-person room without a share there is no grid to return to,
+   * so clicking either tile swaps who is on stage, preserving today's behaviour.
+   */
+  function nextPinForClick(visibleIDs, pinnedID, clickedID, shareActive) {
+    var ids = visibleIDs || [];
+    if (!shareActive && ids.length === 2) {
+      var current = pinnedID;
+      if (!current || ids.indexOf(current) < 0) {
+        current = ids[0] === 'local' && ids[1] ? ids[1] : ids[0];
+      }
+      if (clickedID === current) {
+        return ids[0] === clickedID ? ids[1] : ids[0];
+      }
+      return clickedID || null;
+    }
+    return nextPinned(pinnedID, clickedID);
+  }
+
+  /*
    * 底条的显示顺序。frontIDs 是图钉，下标 0 是最新钉上的，排在最前。不在底条里的
    * id（已经离开，或正占着大窗）直接忽略。其余人保持调用方原来的顺序。
    *
@@ -299,6 +424,9 @@
     gridFor: gridFor,
     nextPinned: nextPinned,
     viewFor: viewFor,
+    pinnedOnShareChange: pinnedOnShareChange,
+    planView: planView,
+    nextPinForClick: nextPinForClick,
     orderStrip: orderStrip,
   };
 });

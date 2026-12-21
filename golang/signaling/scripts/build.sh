@@ -2,17 +2,19 @@
 #
 # 编译信令服务，二进制放到与 MediaServer 相同的目录，并在该目录还没有
 # sigConf.ini 时放上一份。已有的 sigConf.ini 不覆盖 www、url、secret。
-# 旁边的 config.ini 里，三条会议 hook 仍为空的 URL 会被填上；已经写过的 URL 不动。
+# 旁边的 config.ini 里，三条会议 hook 仍为空的 URL 会被填上，一律带经过百分号
+# 编码的 hook_secret；已经写过的 URL 不动。
 # 只要这三条里还有空的，并且 http.addr 有端口，[hook] enable 写成 1，原来的 0
 # 也会被盖掉。三条都有值，或没有 config.ini、没有 sigConf.ini、http.addr 没有
-# 端口时，enable 保持原样。非回环监听且 hook secret 仍为空时，只补这一把密钥。
+# 端口时，enable 保持原样。hook secret 仍为空时，只补这一把密钥。
 # An existing sigConf.ini keeps www, url, and the api secret.
-# Empty meeting-hook URLs in the neighboring config.ini are filled; a URL that
-# already has a value is left alone. If any of those three is still empty and
-# http.addr has a port, [hook] enable is set to 1, including over a previous 0.
-# When all three URLs are set, or config.ini or sigConf.ini is missing, or
-# http.addr has no port, enable is left as it is. A non-loopback listen
-# address whose hook secret is still empty gets only that one key filled in.
+# Empty meeting-hook URLs in the neighboring config.ini are filled, always
+# carrying a percent-encoded hook_secret; a URL that already has a value is
+# left alone. If any of those three is still empty and http.addr has a port,
+# [hook] enable is set to
+# 1, including over a previous 0. When all three URLs are set, or config.ini or
+# sigConf.ini is missing, or http.addr has no port, enable is left as it is. A
+# hook secret that is still empty gets only that one key filled in.
 #
 # CMake 把 MediaServer 写到 release/${操作系统}/${编译类型}/（见仓库根
 # CMakeLists.txt 的 OUTPUT_DIR）。第一次拷贝时，url 和 secret 从旁边那份
@@ -184,23 +186,48 @@ ini_set() {
     mv "$file.tmp" "$file"
 }
 
+# urlencode 把查询参数值编成百分号形式。字母、数字和 - . _ ~ 原样留下，其余
+# 字节写成 %XX。生成的 hex 密钥编码前后相同。值经标准输入按字节读，避免密钥
+# 里的字符被 shell 再展开。
+# urlencode percent-encodes a query value. Letters, digits, and - . _ ~ stay;
+# every other byte becomes %XX. A generated hex secret is unchanged. The value
+# is read as bytes on stdin so the shell does not expand characters in the secret.
+urlencode() {
+    printf '%s' "$1" | LC_ALL=C od -An -tu1 -v | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i + 0
+                if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+                    (b >= 97 && b <= 122) || b == 45 || b == 46 ||
+                    b == 95 || b == 126)
+                    printf "%c", b
+                else
+                    printf "%%%02X", b
+            }
+        }
+    '
+}
+
 # fill_hooks 只填 config.ini 里仍为空的三条会议 hook URL，已经写过的 URL 不动。
 # 只要这三条里还有空的，并且 http.addr 有端口，[hook] enable 写成 1，原来的 0
 # 也会被盖掉。三条都有值，或没有 config.ini、没有 sigConf.ini、http.addr 没有
 # 端口时，enable 保持原样，函数直接返回。主机和端口来自旁边 sigConf.ini 的
-# http.addr。回环或未写主机时用 127.0.0.1，密钥为空就不加查询串。其它地址要带
-# hook_secret；密钥还空着就生成一把，只写入这个空键。构建日志不打印密钥。没有
-# config.ini 就警告并跳过，enable 也不动。
+# http.addr。回环或未写主机时用 127.0.0.1。hook_secret 一律带上：密钥还空着就
+# 生成一把，只写入这个空键，回环和其它地址拼的是同一把。拼进 URL 之前先做
+# 百分号编码，手填密钥里的 &、+、空格才不会把查询串拆坏。构建日志不打印密钥。
+# 没有 config.ini 就警告并跳过，enable 也不动。
 # fill_hooks fills only the three meeting-hook URLs that are still empty; a URL
 # that already has a value is left alone. If any of those three is still empty
 # and http.addr has a port, [hook] enable is set to 1, including over a
 # previous 0. When all three are set, or config.ini or sigConf.ini is missing,
 # or http.addr has no port, enable is left as it is and the function returns.
 # Host and port come from the neighboring sigConf.ini http.addr. Loopback, or
-# an empty host, uses 127.0.0.1 and omits the query when the secret is empty.
-# Any other address carries hook_secret; an empty secret is generated and
-# written only into that empty key. The build log does not print the secret.
-# A missing config.ini warns and skips, and enable is left as it is.
+# an empty host, uses 127.0.0.1. hook_secret is always carried: an empty secret
+# is generated and written into that empty key, and loopback and other
+# addresses are filled with the same one. The value is percent-encoded before
+# it is appended, so a hand-written secret containing &, +, or spaces cannot
+# break the query string. The build log does not print the secret. A missing
+# config.ini warns and skips, and enable is left as it is.
 fill_hooks() {
     dest_dir=$1
     media="$dest_dir/config.ini"
@@ -234,23 +261,18 @@ fill_hooks() {
     case "$host" in
         ''|127.0.0.1|localhost|::1|'[::1]')
             url_host=127.0.0.1
-            loopback=1
             ;;
         *)
             url_host=$host
-            loopback=0
             ;;
     esac
 
     secret=$(ini_get "$sig" hook secret)
-    if [ "$loopback" -eq 0 ] && [ -z "$secret" ]; then
+    if [ -z "$secret" ]; then
         secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
         ini_set "$sig" hook secret "$secret"
     fi
-    query=
-    if [ -n "$secret" ]; then
-        query="?hook_secret=$secret"
-    fi
+    query="?hook_secret=$(urlencode "$secret")"
 
     if [ -z "$join" ]; then
         ini_set "$media" hook on_room_join "http://$url_host:$port/hook/on_room_join$query"

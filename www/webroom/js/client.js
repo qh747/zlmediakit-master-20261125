@@ -49,6 +49,52 @@
      Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
+  /* 屏幕共享采集约束：整屏 4K 收成 1080p / 15fps，先降像素再让编码器跟得上。
+     上限宽高与上限帧率只在 SHARE_VIDEO_CONSTRAINTS 里写一份，其余地方读它的 max。
+     以后若实测可用上行仍卡在约 200 kbps，按计划改用 720p 回退档（改这一处并相应调低
+     SHARE_VIDEO_MAX_BITRATE）。 */
+  /* Share capture constraints: squash a 4K screen to 1080p / 15fps. The max size and
+     frame rate live only in SHARE_VIDEO_CONSTRAINTS; the rest reads its max values.
+     If a measured uplink still sits near 200 kbps, switch this object to the planned
+     720p fallback and lower SHARE_VIDEO_MAX_BITRATE accordingly. */
+  var SHARE_VIDEO_CONSTRAINTS = {
+    width: { ideal: 1920, max: 1920 },
+    height: { ideal: 1080, max: 1080 },
+    frameRate: { ideal: 15, max: 15 }
+  };
+  var SHARE_VIDEO_MAX_WIDTH = SHARE_VIDEO_CONSTRAINTS.width.max;
+  var SHARE_VIDEO_MAX_HEIGHT = SHARE_VIDEO_CONSTRAINTS.height.max;
+  var SHARE_VIDEO_MAX_FRAMERATE = SHARE_VIDEO_CONSTRAINTS.frameRate.max;
+  var SHARE_VIDEO_MIN_FRAMERATE = 5;
+  var SHARE_VIDEO_MAX_BITRATE = 2500000;
+  /* 共享画质三档，沿用摄像机的档位词汇。数值是发送端编码的绝对上限与码率：
+     采集约束不动（浏览器对 getDisplayMedia 的宽高约束不可靠），降档只发生在
+     编码前。超清档就是既有行为，另两档等比收窄并相应降码率。共享者从悬浮层
+     选档，每路共享从超清起。 */
+  /* The three share quality tiers, on the camera tiers' vocabulary. The numbers
+     are the sending side's absolute cap and bitrate: the capture constraints
+     stay put (browsers are unreliable with getDisplayMedia width/height caps),
+     so a lower tier only shrinks what is encoded. The top tier is the existing
+     behavior; the other two narrow proportionally with lower bitrates. The
+     sharer picks from the hover overlay and every share starts at the top. */
+  var SHARE_TIERS = [
+    { id: '480', width: 854, height: 480, maxBitrate: 600000, label: '标清 480p' },
+    { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清 720p' },
+    { id: '1080', width: SHARE_VIDEO_MAX_WIDTH, height: SHARE_VIDEO_MAX_HEIGHT,
+      maxBitrate: SHARE_VIDEO_MAX_BITRATE, label: '超清 1080p' }
+  ];
+  var DEFAULT_SHARE_TIER = '1080';
+
+  function shareTierById(id) {
+    for (var i = 0; i < SHARE_TIERS.length; i++) {
+      if (SHARE_TIERS[i].id === id) return SHARE_TIERS[i];
+    }
+    return SHARE_TIERS[SHARE_TIERS.length - 1];
+  }
+  /* 「明显高于」1080p 才告警：留 5% 余量，避免浏览器取整差几像素就刷日志。 */
+  /* Warn only when clearly above 1080p: 5% slack keeps rounding from spamming. */
+  var SHARE_CAPTURE_WARN_RATIO = 1.05;
+
   /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
   /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
      5 seconds is enough to read, and longer would cover the picture. */
@@ -105,6 +151,7 @@
   var btnLabels = document.getElementById('btn-labels');
   var btnMic = document.getElementById('btn-mic');
   var btnCam = document.getElementById('btn-cam');
+  var btnShare = document.getElementById('btn-share');
   var btnMicDevice = document.getElementById('btn-mic-device');
   var btnCamDevice = document.getElementById('btn-cam-device');
   var btnTier = document.getElementById('btn-tier');
@@ -112,8 +159,6 @@
   var selectTier = document.getElementById('select-tier');
   var selectMic = document.getElementById('select-mic');
   var selectCam = document.getElementById('select-cam');
-  var btnChat = document.getElementById('btn-chat');
-  var chatDot = document.getElementById('chat-dot');
   var chatMessages = document.getElementById('chat-messages');
   var chatInput = document.getElementById('chat-input');
   var btnChatSend = document.getElementById('btn-chat-send');
@@ -143,8 +188,13 @@
   var viewSeg = document.querySelector('.view-seg');
   var btnViewGrid = document.getElementById('btn-view-grid');
   var btnViewFocus = document.getElementById('btn-view-focus');
-  var btnPeople = document.getElementById('btn-people');
+  /* 右上角「已加入时长」的时间文本。锚点和走时逻辑见 join_accept 分支。 */
+  /* The time text of the top-bar joined-duration pill. Its anchor and tick live in the
+     join_accept branch. */
+  var meetingDurationText = document.getElementById('meeting-duration-text');
   var btnSidebarClose = document.getElementById('btn-sidebar-close');
+  var btnSidebarOpen = document.getElementById('btn-sidebar-open');
+  var sidebarHandleDot = document.getElementById('sidebar-handle-dot');
 
   /* 第一次 seat_update 前：藏网格/主舞台，显示「正在进入会议…」。
      Before the first seat_update: hide grid/stage and show "entering…". */
@@ -155,12 +205,12 @@
   }
 
   /*
-   * 窄窗口下侧栏收成抽屉。阈值 900px：不超过它时，常驻的 320px 会把窗格区压到 580px，
-   * 两列 16:9 每格只剩 285px，画面就挤了。
+   * 侧栏默认收起，由视频区右上角的标签打开；宽屏展开为停靠列，窄屏（≤900px）展开为
+   * 从右侧滑出的抽屉。sidebarOpen 统一表示「当前是否展开」，收起态添加 collapsed 类。
    *
-   * At 900px and below the column collapses into a drawer. At or below that threshold a docked 320px
-   * column leaves the tile area 580px wide, where two 16:9 columns give each tile only
-   * 285px and the picture gets cramped.
+   * The column starts collapsed and opens from the tab at the tile area's top-right: docked
+   * on wide screens, a slide-in drawer at 900px and below. sidebarOpen means "currently
+   * expanded" in both layouts; the collapsed state carries the collapsed class.
    */
   var narrowQuery = window.matchMedia('(max-width: 900px)');
   var sidebarOpen = false;
@@ -656,6 +706,8 @@
     btnMic.classList.toggle('live', !!session.audioTrack && session.micOn);
     btnMic.classList.toggle('off', !!session.audioTrack && !session.micOn);
     btnMic.setAttribute('aria-pressed', session.micOn ? 'false' : 'true');
+    btnMic.title = !session.audioTrack ? '麦克风不可用'
+      : (session.micOn ? '关闭麦克风' : '打开麦克风');
     btnMic.querySelector('.meeting-btn-text').textContent = session.micOn ? '麦克风' : '已静音';
 
     /* 摄像头：没有视频轨就禁用。关掉之后按钮保持可点，用户要能再打开。
@@ -665,6 +717,8 @@
     btnCam.classList.toggle('live', !!session.tiers && session.camOn);
     btnCam.classList.toggle('off', !!session.tiers && !session.camOn);
     btnCam.setAttribute('aria-pressed', session.camOn ? 'false' : 'true');
+    btnCam.title = !session.tiers ? '摄像头不可用'
+      : (session.camOn ? '关闭摄像头' : '打开摄像头');
     btnCam.querySelector('.meeting-btn-text').textContent = session.camOn ? '摄像头' : '摄像头关';
 
     /* 档位：选项由能力裁剪，当前档位选中。没有档位就整个隐藏，而不是给一个空下拉。
@@ -815,17 +869,16 @@
    */
   var chatState = WebRoomChat.initialState();
 
-  /* 渲染未读的三种表现：坞里聊天按钮上的红点、侧栏聊天 tab 上的点、页面标题前缀。
-     三者永远同进同退，因为它们读的是同一个 chatState.unread。
-     Renders the three faces of unread: the dot on the dock's chat button, the dot on the
-     sidebar's chat tab, and the title prefix. They always move together because all three
-     read the same chatState.unread. */
+  /* 渲染未读的表现：侧栏聊天 tab 上的点、收起标签上的点与页面标题前缀。三者永远同进
+     同退，因为它们读的是同一个 chatState.unread。
+     Renders unread on the sidebar chat tab, the collapsed tab and the page-title prefix.
+     They always move together because all three read the same chatState.unread. */
   function renderChatState() {
     if (!session) return;
 
     var unread = WebRoomChat.showsDot(chatState);
-    chatDot.hidden = !unread;
     chatTabDot.hidden = !unread;
+    if (sidebarHandleDot) sidebarHandleDot.hidden = !unread;
     document.title = WebRoomChat.titleFor(chatState, session.roomID || '会议');
 
     /* 聊天面板不再是浮层，所以用 hidden 切换而不是 transform 滑出：侧栏本来就在布局
@@ -838,8 +891,6 @@
     panePeople.hidden = onChat;
     tabChat.setAttribute('aria-selected', onChat ? 'true' : 'false');
     tabPeople.setAttribute('aria-selected', onChat ? 'false' : 'true');
-    btnChat.setAttribute('aria-expanded', onChat ? 'true' : 'false');
-    btnPeople.setAttribute('aria-expanded', onChat ? 'false' : 'true');
   }
 
   /* 链接段画成的 <a>。点击不导航：把 URL 复制到剪贴板并提示去浏览器打开——在会议页里
@@ -1069,15 +1120,12 @@
 
   /*
    * 切到某个面板。聊天搬进侧栏之后，「聊天是不是开着」就是「侧栏选中哪个面板」，
-   * 所以这里只有一种动作：切到某个面板。
-   *
-   * 窄窗口下侧栏是抽屉：切面板的同时把抽屉拉开，让用户看得见自己切到了哪。
+   * 所以这里只有一种动作：切到某个面板。页签在展开的侧栏里，先由视频区右上角的标签
+   * 把收起状态的侧栏展开。
    *
    * Switch to a pane. Once the chat moved into the column, "is the chat showing" is
    * "which pane is the column showing", so there is only one action here: switch panes.
-   *
-   * Below the breakpoint the column is a drawer: switching a pane also opens the drawer so
-   * the user can see where they landed.
+   * The tabs live inside the expanded column, opened from the top-right tab when collapsed.
    */
   function selectSidebarTab(tab) {
     chatState = WebRoomChat.selectTab(chatState, tab);
@@ -1089,57 +1137,68 @@
     return narrowQuery.matches;
   }
 
+  /* 把 sidebarOpen 写成侧栏的类：收起态 collapsed 在宽屏隐藏整列，open 在窄屏把抽屉
+     滑入；打开标签只在收起时可见。 */
+  /* Write sidebarOpen onto the column's classes: collapsed hides the docked column on wide
+     screens, open slides the drawer in on narrow ones; the tab shows only while collapsed. */
+  function applySidebarState() {
+    sidebar.classList.toggle('collapsed', !sidebarOpen);
+    sidebar.classList.toggle('open', sidebarOpen);
+    if (btnSidebarOpen) btnSidebarOpen.hidden = sidebarOpen;
+  }
+
   function openSidebar() {
     sidebarOpen = true;
-    sidebar.classList.add('open');
+    applySidebarState();
+    /* 窗格区宽度变了，列数要重排。 */
+    /* The tile area width changed, so the column count must be recomputed. */
+    if (session && session.seatsReady) renderLayout();
   }
 
   /*
-   * 收起抽屉。**同时把选中态退回参会者页**：抽屉关着的时候聊天页不在屏幕上，
+   * 收起侧栏。**同时把选中态退回参会者页**：侧栏收起的时候聊天页不在屏幕上，
    * 留着「聊天开着」会让新消息被当成已读，而用户其实根本没看见。
    *
-   * Close the drawer. The selected pane goes back to participants at the same time: with
-   * the drawer closed the chat pane is not on screen, and leaving "the chat is showing"
-   * would make new messages count as read while the user cannot see them.
+   * Collapse the column. The selected pane goes back to participants at the same time:
+   * with the column collapsed the chat pane is not on screen, and leaving "the chat is
+   * showing" would make new messages count as read while the user cannot see them.
    */
   function closeSidebar() {
     sidebarOpen = false;
-    sidebar.classList.remove('open');
+    applySidebarState();
     if (chatState.tab === 'chat') selectSidebarTab('people');
+    if (session && session.seatsReady) renderLayout();
   }
 
-  function openChat() {
-    if (isNarrow()) openSidebar();
-    selectSidebarTab('chat');
+  /* 共享网页内放大会隐藏整列侧栏：进入前记下侧栏展开状态与选中的页签，并把聊天页签
+     退回参会者，免得看不见的聊天被当成已读吞掉未读；退出时原样恢复，聊天重新可见后
+     未读按正常的打开规则消费。 */
+  /* In-page share zoom hides the whole column: remember its expanded state and selected
+     pane first and move the chat tab back to participants so a hidden chat cannot swallow
+     unread messages. Leaving zoom restores both; a chat that becomes visible again consumes
+     unread under the normal open rule. */
+  function enterShareZoom() {
+    if (!session || session.shareZoom || !effectiveShareOwner()) return;
+    session.shareZoomReturn = { open: sidebarOpen, tab: chatState.tab };
+    if (chatState.tab === 'chat') selectSidebarTab('people');
+    session.shareZoom = true;
   }
 
-  function closeChat() {
-    if (isNarrow()) {
-      closeSidebar();
-      return;
+  function exitShareZoom() {
+    if (!session || !session.shareZoom) return;
+    session.shareZoom = false;
+    var saved = session.shareZoomReturn || null;
+    session.shareZoomReturn = null;
+    meetingScreen.classList.remove('share-zoom');
+    if (!saved) return;
+    if (sidebarOpen !== !!saved.open) {
+      sidebarOpen = !!saved.open;
+      applySidebarState();
     }
-    selectSidebarTab('people');
-  }
-
-  function openPeople() {
-    if (isNarrow()) openSidebar();
-    selectSidebarTab('people');
-  }
-
-  /* 坞里的聊天按钮是个开关：在聊天页上再点一次回到参会者页。 */
-  /* The dock's chat button is a toggle: clicking it again on the chat page goes back to the
-     participants pane. */
-  function toggleChat() {
-    if (isNarrow()) {
-      if (sidebarOpen && chatState.tab === 'chat') {
-        closeSidebar();
-        return;
-      }
-      openChat();
-      return;
+    if (saved.open && saved.tab === 'chat' && chatState.tab === 'people') {
+      chatState = WebRoomChat.selectTab(chatState, 'chat');
+      renderChatState();
     }
-    if (chatState.tab === 'chat') closeChat();
-    else openChat();
   }
 
   /* 收到一条 datachannel 文本。解析与筛选在 WebRoomChat.parseIncoming（纯函数、有单测），
@@ -2192,6 +2251,24 @@
 
   var session = null;
 
+  /* 已加入时长按整分钟向下取整，小时不封顶：61 秒显示 00:01，90 分钟显示 01:30。
+     The joined duration floors to whole minutes with unbounded hours: 61 seconds reads
+     00:01 and 90 minutes reads 01:30. */
+  function formatElapsedHM(ms) {
+    var minutes = Math.floor(ms / 60000);
+    var hours = Math.floor(minutes / 60);
+    var mm = minutes % 60;
+    return (hours < 10 ? '0' : '') + hours + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+
+  /* 每次从锚点重算，不做累加：后台标签页被节流时，间隔回调晚到也不会走偏。
+     Recomputed from the anchor on every tick instead of accumulating, so a throttled
+     background tab whose interval fires late still shows the right minutes. */
+  function renderElapsedDuration() {
+    if (!session || !session.joinedAt) return;
+    meetingDurationText.textContent = formatElapsedHM(Date.now() - session.joinedAt);
+  }
+
   /*
    * 协商次数。整个会议期间必须是 1：这是「一次协商固定到会议结束」这条约束的可观测
    * 形式。放在 window 上是因为只有浏览器能数清它——服务端看到的只是同一条 WebSocket
@@ -2229,10 +2306,14 @@
       if (Object.prototype.hasOwnProperty.call(seatsOrMsg, 'host_user_id')) {
         applyHostUserID(seatsOrMsg.host_user_id);
       }
-      /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉。 */
+      /* 整帧快照。缺 recording_user_id 就是当前没有录制，停录之后字段会被省掉；
+         recording_share 只在 Host 帧出现，表示录的是当前 Share 而不是 Uplink。 */
       /* A whole snapshot. A missing recording_user_id means nothing is recording;
-         stop omits the field. */
+         stop omits the field. recording_share appears only in Host frames and marks
+         the active recording as the current Share rather than an Uplink. */
       session.recordingUserID = seatsOrMsg.recording_user_id || '';
+      session.recordingShare = seatsOrMsg.recording_share === true;
+      applyShareUpdateFromServer(seatsOrMsg.share_user_id || '', seatsOrMsg.share_resolved === true);
     }
     renderSeats(seats || []);
     if (seatsOrMsg && !Array.isArray(seatsOrMsg)) showRecordTray(seatsOrMsg.record_file);
@@ -2272,6 +2353,7 @@
       pinned: session.pinned,
       gridHidden: grid.hidden,
       stageViewHidden: stageView.hidden,
+      viewSwitchHidden: viewSeg.hidden,
       stageIDs: Array.prototype.map.call(stage.children, tileIDOf),
       stripIDs: Array.prototype.map.call(strip.children, tileIDOf),
       gridIDs: Array.prototype.map.call(grid.children, tileIDOf),
@@ -2279,6 +2361,11 @@
       rows: grid.style.gridTemplateRows,
       hostUserID: session.hostUserID || '',
       recordingUserID: session.recordingUserID || '',
+      recordingShare: !!session.recordingShare,
+      shareUserID: session.shareUserID || '',
+      shareResolved: !!session.shareResolved,
+      shareZoom: !!session.shareZoom,
+      shareOwner: effectiveShareOwner(),
       recordingCapsule: (function () {
         var text = document.querySelector('.tile-recording .badge-text');
         return text ? text.textContent : '';
@@ -2345,10 +2432,67 @@
   window.__webroomTestClickTile = function (id) {
     var element;
     if (id === 'local') element = document.querySelector('.tile[data-mid="local"]');
+    else if (id === 'share') element = document.querySelector('.tile[data-mid="share"]');
     else element = document.querySelector('.tile[data-seat-id="' + id + '"]');
     if (!element) return false;
     element.click();
     return true;
+  };
+
+  /* 测试钩子：共享状态与独立节点。断言要看本地预览、共享 PC、隐藏声音元素和
+     占位文案是否摆对，不必去猜内部字段名。 */
+  /* Test hook for share state and detached nodes: assertions can check local preview,
+     the share PC, hidden audio and placeholder text without guessing fields. */
+  window.__webroomTestShare = function () {
+    if (!session) return null;
+    var owner = effectiveShareOwner();
+    return {
+      owner: owner,
+      localActive: !!session.shareLocalActive,
+      serverUserID: session.shareUserID || '',
+      resolved: !!session.shareResolved,
+      pendingTxn: session.shareTxn || '',
+      hasPc: !!session.sharePc,
+      hasStream: !!session.shareStream,
+      hasTile: !!session.shareTile,
+      shareTier: session.shareTier || '',
+      hasAudio: !!session.shareAudio,
+      audioHasStream: !!(session.shareAudio && session.shareAudio.srcObject),
+      audioMuted: session.shareAudio ? !!session.shareAudio.muted : null,
+      shareHasAudio: !!session.shareHasAudio,
+      tileHidden: session.shareTile ? !!session.shareTile.element.hidden : null,
+      videoHidden: session.shareTile ? !!session.shareTile.video.hidden : null,
+      videoMuted: session.shareTile ? !!session.shareTile.video.muted : null,
+      tileLabel: session.shareTile ? session.shareTile.label.textContent : '',
+      tileHint: session.shareTile ? session.shareTile.hint.textContent : '',
+      inTiles: !!(session.shareTile && session.tiles && session.tiles.share),
+      zoom: !!session.shareZoom,
+      overlay: (function () {
+        var tile = session.shareTile;
+        if (!tile || !tile.actions) return null;
+        var style = window.getComputedStyle(tile.actions);
+        return {
+          hidden: !!tile.actions.hidden,
+          opacity: style.opacity,
+          pointerEvents: style.pointerEvents,
+          inTile: !!tile.element && tile.element.contains(tile.actions),
+          stopHidden: !tile.stopButton || !!tile.stopButton.hidden,
+          stopText: tile.stopButton ? tile.stopButton.textContent.trim() : '',
+          recordHidden: !tile.recordButton || !!tile.recordButton.hidden,
+          recordText: tile.recordButton ? tile.recordButton.textContent.trim() : '',
+          recordDisabled: !tile.recordButton || !!tile.recordButton.disabled,
+          fullscreenHidden: !tile.fullscreenButton || !!tile.fullscreenButton.hidden,
+          fullscreenText: tile.fullscreenButton ? tile.fullscreenButton.textContent.trim() : '',
+          fullscreenAria: tile.fullscreenButton ? tile.fullscreenButton.getAttribute('aria-label') : '',
+          fullscreenPressed: tile.fullscreenButton ? tile.fullscreenButton.getAttribute('aria-pressed') : '',
+          fullscreenLabel: tile.fullscreenButton ? tile.fullscreenButton.title : '',
+          muteHidden: !tile.muteButton || !!tile.muteButton.hidden,
+          muteText: tile.muteButton ? tile.muteButton.textContent.trim() : '',
+          mutePressed: tile.muteButton ? tile.muteButton.getAttribute('aria-pressed') : '',
+          resolutionHidden: !tile.resolutionButton || !!tile.resolutionButton.hidden,
+        };
+      })(),
+    };
   };
 
   /* 测试钩子：聊天状态与消息列表。未读的三种转移在单测里逐条钉住，浏览器侧要验的是
@@ -2362,8 +2506,8 @@
       tab: chatState.tab,
       focused: chatState.focused,
       unread: chatState.unread,
-      dotHidden: chatDot.hidden,
       tabDotHidden: chatTabDot.hidden,
+      handleDotHidden: sidebarHandleDot ? sidebarHandleDot.hidden : true,
       title: document.title,
       panelOpen: !paneChat.hidden,
       messages: Array.prototype.map.call(
@@ -2433,7 +2577,7 @@
   };
 
   /*
-   * 测试钩子：右侧栏的状态。断言要能回答「名单里有谁」「谁静音了」「网络质量是几档」
+   * 测试钩子：侧栏的状态。断言要能回答「名单里有谁」「谁静音了」「网络质量是几档」
    * 「窄窗口下抽屉开没开」，所以这里把名单按行读出来，而不是让人去数 DOM。
    *
    * The column's state. Assertions need to answer "who is on the list", "who is muted",
@@ -2446,6 +2590,8 @@
       tab: chatState.tab,
       narrow: isNarrow(),
       drawerOpen: sidebarOpen,
+      open: sidebarOpen,
+      collapsed: !sidebarOpen,
       peopleCount: peopleCount.textContent,
       rows: Array.prototype.map.call(
         peopleList.querySelectorAll('.people-row'),
@@ -2660,6 +2806,16 @@
     };
   };
 
+  /* 已加入时长的接缝：塞入假经过时间、立刻重画并返回当前文本；没入会时返回 null。
+     Joined-duration seam: feed a fake elapsed time, repaint at once, and return the
+     current text; null outside a meeting. */
+  window.__webroomTestElapsed = function (ms) {
+    if (!session || !session.joinedAt) return null;
+    session.joinedAt = Date.now() - ms;
+    renderElapsedDuration();
+    return meetingDurationText.textContent;
+  };
+
   /* Host-muted 的接缝：标题下提示的出现和关掉、以及底栏自己再打开。
      apply 立刻能读到提示和麦镜状态；restore 要等 replaceTrack，所以返回 Promise。
      expire 走和自动消失同一个函数。 */
@@ -2735,7 +2891,7 @@
     if (session.ws) {
       session.ws.onclose = null;
       session.ws.onerror = null;
-      try { session.ws.close(); } catch (e) { /* 已关 */ }
+      try { session.ws.close(); } catch (e) { /* 已关；already closed */ }
       session.ws = null;
     }
   };
@@ -2768,6 +2924,17 @@
     return true;
   };
 
+  /* 测试钩子：经客户端发帧的真实路径发一帧，用来绕过界面直接验证协议层拒绝
+     （重复 share_start、未协商时发 share_start）。 */
+  /* A test hook that sends one frame through the client's real send path, so
+     tests can bypass the UI and exercise protocol-level refusals (a repeated
+     share_start, or a share_start before negotiation). */
+  window.__webroomTestSend = function (frame) {
+    if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) return false;
+    sendFrame(frame);
+    return true;
+  };
+
   /* 测试钩子：直接把一条流当成某个 mid 的下行流。存在的理由是「resolved 由真变假时
      必须清掉画面」这条断言要先有画面才能观察，而在 ICE 建不起来的环境里真实下行流永远
      不会出现。断言的对象是占位的取舍，不是包从哪来。
@@ -2777,6 +2944,7 @@
      arrives. What is under test is the placeholder decision, not where packets come
      from. */
   window.__webroomTestRemoteStream = function (mid, stream) {
+    if (!session) return;
     session.remoteStreams[mid] = stream;
     /* 锁住这个 mid：真实 ontrack 可能比这次注入更晚到达（协商与 ICE 都是异步的），
        覆盖掉注入的流会让「只有音频轨」的断言变成「有视频轨」而失败（实测 1/3 概率）。
@@ -2786,7 +2954,13 @@
        video" and failing (measured: 1 in 3 runs). The assertion is about the injected
        shape, so real tracks stop rewriting this mid afterwards. */
     if (!session.testLockedMids) session.testLockedMids = Object.create(null);
-    session.testLockedMids[mid] = true;    var seatID = session.seatMids && session.seatMids.byMid[mid];
+    session.testLockedMids[mid] = true;
+    if (isShareMid(mid)) {
+      syncShareVisuals();
+      if (session.seatsReady) renderLayout();
+      return;
+    }
+    var seatID = session.seatMids && session.seatMids.byMid[mid];
     if (!seatID) return;
     attachStreamToSeat(mid);
     var tile = session.tiles[seatID];
@@ -2796,6 +2970,8 @@
   function resetSession() {
     if (!session) return;
     if (session.pingTimer) clearInterval(session.pingTimer);
+    if (session.elapsedTimer) clearInterval(session.elapsedTimer);
+    if (session.shareAudioTimer) clearInterval(session.shareAudioTimer);
     /* 两个循环必须先停：它们持有 session 引用，退会后还会跑一次 tick，
        那时 session 已空，会抛。 */
     /* The loops stop first: they hold a session reference and would run one more tick after
@@ -2827,7 +3003,11 @@
     if (session.localStream) {
       session.localStream.getTracks().forEach(function (t) { t.stop(); });
     }
+    meetingScreen.classList.remove('share-zoom');
+    cleanupLocalShareMedia();
+    removeShareElements();
     session = null;
+    renderShareButton();
   }
 
   function leaveMeeting(reason) {
@@ -2861,10 +3041,13 @@
     peopleCount.textContent = '';
     paneChat.hidden = true;
     panePeople.hidden = false;
+    /* 每次退会都回到入会默认：侧栏收起、聊天页签回到参会者，红点全清。 */
+    /* Every departure returns to the admission default: column collapsed, chat tab back
+       to participants, every dot cleared. */
     sidebarOpen = false;
-    sidebar.classList.remove('open');
-    chatDot.hidden = true;
+    applySidebarState();
     chatTabDot.hidden = true;
+    if (sidebarHandleDot) sidebarHandleDot.hidden = true;
     /* 聊天可用性回到默认（可发送）。resetSession 已把 session 置空，canSendChat 因此返回
        可发送；显式调用是为了让输入框与提示复位，不依赖"下次入会时总会重算"这个假设。
        Chat availability returns to its default (sendable). resetSession already cleared
@@ -2991,6 +3174,7 @@
     session.localStream = media.stream;
     session.pc = pc;
     session.layout = accept.layout;
+    session.shareMids = buildShareMidMap(accept.layout);
     session.roomID = accept.room_id;
     session.userID = accept.user_id;
     session.joined = true;
@@ -3074,7 +3258,7 @@
     /* A host_mute that arrived while media was being captured is overwritten
        when micOn is set from the new tracks. Re-apply it here so joining does
        not clear Host-muted. */
-    if (session === mine && (session.hostMutedAudio || session.hostMutedVideo)) {
+    if (session && (session.hostMutedAudio || session.hostMutedVideo)) {
       if (session.hostMutedAudio) {
         session.micOn = false;
         if (session.audioTrack) session.audioTrack.enabled = false;
@@ -3082,6 +3266,1213 @@
       if (session.hostMutedVideo) session.camOn = false;
       publishHostMuteTracks(!!session.hostMutedAudio, !!session.hostMutedVideo);
     }
+  }
+
+  /* ---------------- 屏幕共享 ---------------- */
+  /* ---------------- Screen share ---------------- */
+
+  /* 共享连接是会议之外按需建的第二条短命 RTCPeerConnection：一条视频 sendonly、
+     零条或一条音频 sendonly、没有 DataChannel；会议连接不重新协商。共享画面与
+     声音节点独立于 session.tiles，下一次 seat_update 不会把它们当座位窗格删掉。
+     The share connection is an on-demand second short-lived RTCPeerConnection beside
+     the meeting: one sendonly video, zero or one sendonly audio, no DataChannel; the
+     meeting connection never renegotiates. Share picture and audio nodes are independent
+     of session.tiles so the next seat_update cannot delete them as Seat tiles. */
+
+  var SHARE_ICON_HTML = '<svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16.5V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5"/><path d="M3 20.5h.01"/><path d="M3 17.5a3.5 3.5 0 0 1 3.5 3.5"/><path d="M3 14a7 7 0 0 1 7 7"/></svg>';
+
+  var shareTxnSeq = 0;
+
+  function nextShareTxn(prefix) {
+    shareTxnSeq += 1;
+    return prefix + shareTxnSeq;
+  }
+
+  function clearShareTimer() {
+    if (session && session.shareTimer) {
+      clearTimeout(session.shareTimer);
+      session.shareTimer = null;
+    }
+  }
+
+  /* 当前页面上显示的共享者：本地捕获一成功就立即算自己，不等服务端快照绕一圈；
+     服务端快照确认后仍是同一个人。
+     The sharer currently shown on the page: the local capture counts as self the
+     moment it succeeds, without waiting for a round trip; once the server snapshot
+     confirms it is still the same user. */
+  function effectiveShareOwner() {
+    if (!session) return '';
+    if (session.shareLocalActive) return session.userID || '';
+    return session.shareUserID || '';
+  }
+
+  /* 本页是否正在共享自己的屏幕：本地捕获进行中或服务端快照把自己记为共享者。
+     所有「停止自己的共享」「切换停止按钮」的判断都走这里，不再各写一份。
+     Whether this page is sharing its own screen: local capture is active or
+     the server snapshot names this user as the sharer. Every check for
+     stopping one's own share or switching the stop button goes through here. */
+  function isOwnShareActive() {
+    if (!session) return false;
+    if (session.shareLocalActive) return true;
+    return !!(session.userID && session.shareUserID === session.userID);
+  }
+
+  /* 从入会 Layout 里取 Share Slot 那对 mid。它 seat_id 为空、kind 为 share，
+     既不进 seatMids 也不被当成 Seat。 */
+  /* The Share Slot mid pair from the join Layout. Its seat_id is null and its kind is
+     share, so it enters neither seatMids nor the Seat list. */
+  function buildShareMidMap(layout) {
+    var out = { videoMid: null, audioMid: null };
+    if (!layout || !layout.mids) return out;
+    layout.mids.forEach(function (m) {
+      if (m.kind !== 'share') return;
+      if (m.type === TYPE_VIDEO) out.videoMid = m.mid;
+      else if (m.type === TYPE_AUDIO) out.audioMid = m.mid;
+    });
+    return out;
+  }
+
+  function shareMidsOf() {
+    if (!session) return null;
+    if (!session.shareMids) session.shareMids = buildShareMidMap(session.layout);
+    return session.shareMids;
+  }
+
+  function isShareMid(mid) {
+    var mids = shareMidsOf();
+    return !!(mids && mid && (mid === mids.videoMid || mid === mids.audioMid));
+  }
+
+  /* 给共享按钮的 SVG 补统一的 .icon 类，避免各处各自做一次字符串替换。 */
+  /* Adds the shared .icon class to an SVG string once instead of per call site. */
+  function withIconClass(svg) {
+    return svg.replace('<svg ', '<svg class="icon" ');
+  }
+
+  function ensureShareElements() {
+    if (!session) return;
+    if (!session.shareAudio) {
+      var audio = document.createElement('audio');
+      audio.autoplay = true;
+      audio.hidden = true;
+      audio.className = 'share-audio';
+      audio.setAttribute('data-share-audio', '1');
+      /* 挂到会议屏而不是窗格节点里：共享画面缩到底条或切成网格时，声音元素不被搬走。 */
+      /* Attached to the meeting screen rather than a tile: shrinking to the strip or
+         switching to the grid never moves the audio element away. */
+      meetingScreen.appendChild(audio);
+      session.shareAudio = audio;
+    }
+    if (!session.shareTile) {
+      var element = document.createElement('div');
+      element.className = 'tile share-tile';
+      element.dataset.mid = 'share';
+      element.setAttribute('data-share', '1');
+
+      var video = document.createElement('video');
+      video.autoplay = true;
+      video.playsInline = true;
+      /* 共享画面统一静音：本地预览不听自己的捕获声，远端声音走独立隐藏 audio 元素。 */
+      /* The share picture is always muted: local preview never plays its own capture,
+         and remote sound uses the separate hidden audio element. */
+      video.muted = true;
+      element.appendChild(video);
+
+      var hint = document.createElement('span');
+      hint.className = 'tile-hint share-hint';
+      element.appendChild(hint);
+
+      var label = document.createElement('span');
+      label.className = 'share-label';
+      element.appendChild(label);
+
+      /* 共享操作只在共享画面悬浮或焦点进入时出现；文字信息（谁在共享、是否就绪）
+         仍由左下角标签与中央占位承担，不重复一份。 */
+      /* Share actions appear only while the shared picture is hovered or holds focus;
+         the who/ready text stays on the corner label and centre placeholder. */
+      var actions = document.createElement('div');
+      actions.id = 'share-overlay';
+      actions.className = 'share-overlay';
+      actions.hidden = true;
+
+      var stopButton = document.createElement('button');
+      stopButton.type = 'button';
+      stopButton.id = 'share-overlay-stop';
+      stopButton.className = 'share-overlay-stop';
+      stopButton.hidden = true;
+      stopButton.innerHTML = withIconClass(UI_ICONS.stop) +
+        '<span class="rail-text">停止共享</span>';
+      stopButton.setAttribute('aria-label', '停止共享');
+      stopButton.title = '停止共享';
+      stopButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session) return;
+        var owner = effectiveShareOwner();
+        if (!owner) return;
+        if (owner === session.userID) {
+          stopOwnShareFromUi();
+          return;
+        }
+        if (!isSessionHost()) return;
+        if (session.shareUserID !== owner) return;
+        var stopTxn = nextShareTxn('host-share-stop-');
+        session.hostShareStopTxn = stopTxn;
+        sendFrame({
+          method: 'host_share_stop',
+          transaction_id: stopTxn,
+          user_id: owner
+        });
+      });
+      actions.appendChild(stopButton);
+
+      var recordButton = document.createElement('button');
+      recordButton.type = 'button';
+      recordButton.id = 'share-overlay-record';
+      recordButton.className = 'share-overlay-record';
+      recordButton.hidden = true;
+      recordButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session || !isSessionHost()) return;
+        if (!session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+        if (session.recordingShare) {
+          if (!session.recordingUserID) return;
+          sendFrame({ method: 'record_stop', user_id: session.recordingUserID });
+          return;
+        }
+        var seq = (session.shareRecordSeq = (session.shareRecordSeq || 0) + 1);
+        var txn = 'share-record-' + seq;
+        session.shareRecordTxn = txn;
+        sendFrame({ method: 'record_start', share: true, transaction_id: txn });
+      });
+      actions.appendChild(recordButton);
+
+      /* 静音共享声音只给非共享者用：本端开关，翻自己这端的隐藏 audio 元素，
+         不发任何帧。共享者的本地预览从不播共享声，按钮对他是空的，由
+         renderShareActions 隐藏。 */
+      /* The mute-share-sound button is for viewers only: a local switch that
+         flips this page's hidden audio element and sends no frames. The
+         sharer's local preview never plays its own capture, so the button is
+         empty for them and renderShareActions keeps it hidden. */
+      var muteButton = document.createElement('button');
+      muteButton.type = 'button';
+      muteButton.id = 'share-overlay-mute';
+      muteButton.className = 'share-overlay-mute';
+      muteButton.hidden = true;
+      muteButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleShareAudioMuted();
+      });
+      actions.appendChild(muteButton);
+
+      /* 共享画质只给共享者：三档菜单复用底栏设备菜单的 openMenu，选档走共享
+         sender 的编码参数，不重开采集、不动 SDP；观看者看不到这个入口。 */
+      /* The share quality menu is for the sharer only: the three-tier menu
+         reuses the dock device menus' openMenu, a pick writes the share
+         sender's encoding parameters, and neither the capture nor the SDP
+         moves; viewers get no entry. */
+      var resolutionButton = document.createElement('button');
+      resolutionButton.type = 'button';
+      resolutionButton.id = 'share-overlay-resolution';
+      resolutionButton.className = 'share-overlay-resolution';
+      resolutionButton.hidden = true;
+      resolutionButton.innerHTML = withIconClass(UI_ICONS.tier) +
+        '<span class="rail-text share-overlay-resolution-text">分辨率</span>';
+      resolutionButton.setAttribute('aria-label', '分辨率');
+      resolutionButton.title = '分辨率';
+      resolutionButton.setAttribute('aria-haspopup', 'listbox');
+      resolutionButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        openMenu(resolutionButton, resolutionSelect);
+      });
+      actions.appendChild(resolutionButton);
+
+      var resolutionSelect = document.createElement('select');
+      resolutionSelect.id = 'select-share-resolution';
+      resolutionSelect.hidden = true;
+      SHARE_TIERS.forEach(function (tier) {
+        var option = document.createElement('option');
+        option.value = tier.id;
+        option.textContent = tier.label;
+        resolutionSelect.appendChild(option);
+      });
+      resolutionSelect.addEventListener('change', function () {
+        applyShareTier(resolutionSelect.value);
+      });
+      actions.appendChild(resolutionSelect);
+
+      /* 放大/退出放大是网页内模式：同一个按钮切换，普通观看者也能用，只在共享画面
+         悬浮或焦点进入时出现。 */
+      /* The in-page zoom toggle: one button switches enter/exit and every viewer gets it,
+         shown only while the shared picture is hovered or holds focus. */
+      var fullscreenButton = document.createElement('button');
+      fullscreenButton.type = 'button';
+      fullscreenButton.id = 'share-overlay-fullscreen';
+      fullscreenButton.className = 'share-overlay-fullscreen';
+      fullscreenButton.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!session || !effectiveShareOwner()) return;
+        if (session.shareZoom) exitShareZoom();
+        else enterShareZoom();
+        renderLayout();
+      });
+      actions.appendChild(fullscreenButton);
+      element.appendChild(actions);
+
+      grid.appendChild(element);
+      session.shareTile = {
+        element: element, video: video, hint: hint, label: label,
+        actions: actions, stopButton: stopButton, recordButton: recordButton,
+        muteButton: muteButton,
+        resolutionButton: resolutionButton, resolutionSelect: resolutionSelect,
+        fullscreenButton: fullscreenButton,
+        videoStream: null
+      };
+    }
+  }
+
+  function detachShareTileMedia() {
+    if (!session) return;
+    if (session.shareTile) {
+      if (session.shareTile.video) {
+        try { session.shareTile.video.pause(); } catch (err) { /* 未播放；not playing */ }
+        session.shareTile.video.srcObject = null;
+      }
+      session.shareTile.videoStream = null;
+    }
+    if (session.shareAudio) {
+      try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
+      session.shareAudio.srcObject = null;
+    }
+    /* 结束或换人时只摘掉节点上的画面和声音。共享那对接收轨还留在
+       remoteStreams 里：会议连接不会为同一条 transceiver 再发一次 ontrack，
+       删掉缓存之后下一路共享就挂不回去。上一路的画面已经从节点上拿掉，
+       不会继续显示。 */
+    /* When a share ends or changes hands, only the picture and sound leave the
+       nodes. The two receive tracks reserved for sharing stay in remoteStreams:
+       the meeting connection does not fire ontrack again for the same
+       transceiver, so dropping the cache would leave the next share unable to
+       attach. The previous picture is already gone from the nodes, so it cannot
+       keep showing. */
+  }
+
+  function removeShareElements() {
+    if (!session) return;
+    /* 先记下当前菜单是不是这块即将拆掉的共享节点打开的。拆完节点后
+       shareTile 已空，再判断就对不上原画质菜单。 */
+    /* Record whether the current menu was opened by the share node about to
+       leave. After the nodes are gone shareTile is empty, so the check would
+       miss the original quality menu. */
+    var shareOpenedMenu = !!(menuOpener && session.shareTile && session.shareTile.element
+      && session.shareTile.element.contains(menuOpener));
+    detachShareTileMedia();
+    if (session.shareTile) {
+      if (session.shareTile.element && session.shareTile.element.parentNode) {
+        session.shareTile.element.parentNode.removeChild(session.shareTile.element);
+      }
+      session.shareTile = null;
+    }
+    if (session.shareAudio) {
+      if (session.shareAudio.parentNode) session.shareAudio.parentNode.removeChild(session.shareAudio);
+      session.shareAudio = null;
+    }
+    /* 共享画质菜单挂在会议屏上，节点拆掉后若还开着会浮在原坐标。底栏菜单的
+       打开按钮不在共享节点里，这次拆除不动它。 */
+    /* The share quality menu lives on the meeting screen, so if it stays open
+       after the nodes leave it floats at the old coordinates. Dock menu opener
+       buttons are not inside the share node, so this teardown leaves them alone. */
+    if (shareOpenedMenu) closeMenu();
+  }
+
+  function playIfPaused(element) {
+    if (!element || !element.paused) return;
+    try {
+      var played = element.play();
+      if (played && played.catch) played.catch(function () { /* 交给浏览器策略；left to browser policy */ });
+    } catch (err) { /* 播放被拒；play rejected */ }
+  }
+
+  function syncShareMedia(owner) {
+    if (!session || !session.shareTile) return;
+    var tile = session.shareTile;
+    var isLocalView = !!session.shareLocalActive && owner === session.userID;
+    tile.label.textContent = owner === session.userID ? '你的屏幕' : owner + '的屏幕';
+
+    var mids = shareMidsOf();
+    var videoTrack = null;
+    if (isLocalView) {
+      videoTrack = session.shareVideoTrack || null;
+    } else if (mids && mids.videoMid) {
+      var remote = session.remoteStreams[mids.videoMid];
+      if (remote && remote.getVideoTracks) videoTrack = remote.getVideoTracks()[0] || null;
+    }
+    /* 本地捕获立刻出画；远端必须等共享源就绪（share_resolved）且拿到视频轨。 */
+    /* Local capture shows at once; remote waits for share_resolved and a video track. */
+    var ready = isLocalView ? !!videoTrack : (!!session.shareResolved && !!videoTrack);
+    if (ready && videoTrack) {
+      if (!tile.videoStream || tile.videoStream.getVideoTracks()[0] !== videoTrack) {
+        tile.videoStream = new MediaStream([videoTrack]);
+      }
+      if (tile.video.srcObject !== tile.videoStream) tile.video.srcObject = tile.videoStream;
+      tile.video.muted = true;
+      tile.video.hidden = false;
+      playIfPaused(tile.video);
+      tile.hint.hidden = true;
+      tile.hint.textContent = '';
+      tile.element.classList.remove('waiting');
+    } else {
+      if (tile.video.srcObject) tile.video.srcObject = null;
+      tile.videoStream = null;
+      tile.video.hidden = true;
+      tile.hint.hidden = false;
+      tile.hint.textContent = '正在接入共享…';
+      tile.element.classList.add('waiting');
+    }
+
+    if (session.shareAudio) {
+      var audioStream = null;
+      if (!isLocalView && mids && mids.audioMid) {
+        var remoteAudio = session.remoteStreams[mids.audioMid];
+        if (remoteAudio && remoteAudio.getAudioTracks && remoteAudio.getAudioTracks().length) {
+          audioStream = remoteAudio;
+        }
+      }
+      if (audioStream) {
+        if (session.shareAudio.srcObject !== audioStream) session.shareAudio.srcObject = audioStream;
+        session.shareAudio.hidden = true;
+        /* 静音属于本端：观看者自己关掉的共享声音，重挂回放时保持关着。 */
+        /* The mute belongs to this end: a share sound the viewer turned off stays
+           off when the stream is re-attached. */
+        session.shareAudio.muted = !!session.shareAudioMuted;
+        playIfPaused(session.shareAudio);
+        /* 轨的 unmute 只当「包到了，马上查一次」的提示，判定本身永远由包计数
+           轮询给出——unmute 自己粘滞，不能当判据。同一条接收轨跨共享复用
+           （mid 稳定），标记防止重复挂监听。 */
+        /* The track's unmute is only a "packets may have arrived, check now"
+           nudge; the verdict always comes from the packet-count poll — unmute
+           itself is sticky and cannot be the judge. The same receiver track is
+           reused across shares (the mid is stable), so a flag keeps the listener
+           single. */
+        var shareAudioTrack = audioStream.getAudioTracks()[0];
+        if (shareAudioTrack && !shareAudioTrack.__shareAudioWatched) {
+          shareAudioTrack.__shareAudioWatched = true;
+          shareAudioTrack.addEventListener('unmute', function () {
+            if (session) pollShareAudioFlowing();
+          });
+        }
+      } else {
+        if (session.shareAudio.srcObject) session.shareAudio.srcObject = null;
+        try { session.shareAudio.pause(); } catch (err) { /* 未播放；not playing */ }
+      }
+    }
+  }
+
+  /* 共享画面悬浮层。有 Share 时对所有观看者都显示：放大/退出全屏按钮人人都能用；
+     共享者本人和 Host 另有「停止共享」，Host 另见「录制共享」/「停止录制」。 */
+  /* The share overlay. While a Share is active every viewer gets it: the zoom/exit button
+     is for everyone; the sharer and the Host also get 「停止共享」, and the Host gets the
+     record control. */
+  function paintShareRecordButton(recording) {
+    if (!session || !session.shareTile || !session.shareTile.recordButton) return;
+    var button = session.shareTile.recordButton;
+    var text = recording ? '停止录制' : '录制共享';
+    button.innerHTML = withIconClass(recording ? UI_ICONS.stop : UI_ICONS.record) +
+      '<span class="rail-text share-overlay-record-text">' + text + '</span>';
+    button.setAttribute('aria-label', text);
+    button.title = text;
+  }
+
+  /* 清空录制按钮的内容与状态；非 Host 页连按钮内容都不留。 */
+  /* Clears the record button content and state; a non-Host page keeps none of it. */
+  function clearShareRecordButton() {
+    if (!session || !session.shareTile || !session.shareTile.recordButton) return;
+    var button = session.shareTile.recordButton;
+    button.innerHTML = '';
+    button.removeAttribute('aria-label');
+    button.removeAttribute('title');
+  }
+
+  /* 共享放大按钮的图标与文字跟着 session.shareZoom 走；同一按钮负责进入与退出。 */
+  /* The zoom button's icon and words follow session.shareZoom; the same button enters and
+     exits. */
+  function paintShareFullscreenButton() {
+    if (!session || !session.shareTile || !session.shareTile.fullscreenButton) return;
+    var button = session.shareTile.fullscreenButton;
+    var zoomed = !!session.shareZoom;
+    var text = zoomed ? '退出全屏' : '全屏';
+    button.innerHTML = withIconClass(zoomed ? UI_ICONS.fullscreenExit : UI_ICONS.fullscreen) +
+      '<span class="rail-text share-overlay-fullscreen-text">' + text + '</span>';
+    button.setAttribute('aria-label', text);
+    button.title = text;
+    button.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
+  }
+
+  /* 共享声音的轮询间隔：包计数隔两三秒比一次，就够分辨「还在收包」与「停在
+     旧值」，再快只是把 getStats 的开销白花。 */
+  /* The share audio poll cadence: comparing the packet count every two to three
+     seconds is enough to tell "still flowing" from "frozen at the old value";
+     anything faster just spends getStats calls for nothing. */
+  var SHARE_AUDIO_POLL_MS = 2000;
+
+  /* 观看端怎么知道共享带了声音：数音频接收器真实收到的 RTP 包。WebRTC 的两个
+     现成信号都不够格——「有音轨」不行，协商一完成每条接收槽就挂着一条占位轨；
+     「轨的 muted」也不行，浏览器把断流翻回 muted 的时机没有保证，上一路共享
+     留下的状态会粘到下一路上。包计数不会说谎：带声共享持续增长，纯视频共享
+     停在旧值。getStats 读不到时维持上一次的判定。 */
+  /* How a viewer knows the share carries sound: count the RTP packets the audio
+     receiver actually got. Neither ready-made WebRTC signal qualifies — "has a
+     track" does not (every receive slot carries a placeholder track from the
+     moment the answer lands), and the track's muted does not either (the browser
+     gives no deadline for flipping it back after packets stop, so a previous
+     share's state sticks to the next one). The packet count does not lie: it
+     grows with audio and freezes on a video-only share. When getStats cannot be
+     read, the last verdict stands. */
+  function readShareAudioPackets() {
+    /* 测试可以从这里喂包计数：真实收包之外的确定性缝，与喂下行流的钩子同类。 */
+    /* Tests can feed the packet count from here: a deterministic seam beside
+       real packet flow, the same kind as the downlink stream-feeding hook. */
+    if (window.__webroomTestShareAudioStats) {
+      return Promise.resolve(window.__webroomTestShareAudioStats());
+    }
+    var mids = shareMidsOf();
+    if (!mids || !mids.audioMid || !session.pc || !session.pc.getTransceivers) return null;
+    /* 用 transceiver 的 mid 找接收器：协商后它必定有值，接收器自己的 mid 各家
+       浏览器填得早晚不一。 */
+    /* Find the receiver through its transceiver's mid: that one is always set
+       once negotiation finishes, while the receiver's own mid is filled at
+       varying times across browsers. */
+    var transceivers = session.pc.getTransceivers();
+    var receiver = null;
+    for (var i = 0; i < transceivers.length; i++) {
+      if (transceivers[i] && transceivers[i].mid === mids.audioMid) {
+        receiver = transceivers[i].receiver;
+        break;
+      }
+    }
+    if (!receiver || typeof receiver.getStats !== 'function') return null;
+    return receiver.getStats().then(function (report) {
+      var count = null;
+      report.forEach(function (stats) {
+        if (stats && stats.type === 'inbound-rtp' && stats.packetsReceived !== undefined) {
+          count = stats.packetsReceived;
+        }
+      });
+      return count;
+    }).catch(function () { return null; });
+  }
+
+  /* 一次轮询：包计数比上次多就是「这路共享带声音」，原样不动就是「没带」。
+     只有判定翻转才重画，避免每个轮询周期都动一遍悬浮层。 */
+  /* One poll: more packets than last time means this share carries sound; no
+     movement means it does not. Only a flip repaints, so the overlay is not
+     touched on every poll cycle. */
+  function pollShareAudioFlowing() {
+    if (!session) return;
+    var mine = session;
+    var pending = readShareAudioPackets();
+    if (!pending || !pending.then) return;
+    pending.then(function (count) {
+      if (!session || session !== mine || count === null) return;
+      var flowing = session.shareAudioPackets === null
+        ? count > 0
+        : count > session.shareAudioPackets;
+      session.shareAudioPackets = count;
+      if (flowing !== !!session.shareHasAudio) {
+        session.shareHasAudio = flowing;
+        renderShareActions();
+      }
+    });
+  }
+
+  /* 轮询只在有人共享时跑：共享出现即起，无共享者时由 syncShareVisuals 停；直接
+     换共享者时继续跑，新共享正需要它。 */
+  /* The poll runs only while somebody shares: it starts when a share appears
+     and syncShareVisuals stops it when no share is active; a direct handover to
+     a new sharer keeps it running, which is what the new share wants. */
+  function ensureShareAudioPolling() {
+    if (!session || session.shareAudioTimer) return;
+    session.shareAudioTimer = setInterval(function () {
+      if (!session) return;
+      pollShareAudioFlowing();
+    }, SHARE_AUDIO_POLL_MS);
+    pollShareAudioFlowing();
+  }
+
+  function stopShareAudioPolling() {
+    if (!session || !session.shareAudioTimer) return;
+    clearInterval(session.shareAudioTimer);
+    session.shareAudioTimer = null;
+  }
+
+  /* 静音按钮的图标与文字跟着 session.shareAudioMuted 走：图标跟状态（关着＝斜线），
+     文字仍是下一步动作，与轨按钮同一套规矩。 */
+  /* The mute button's icon and words follow session.shareAudioMuted: the icon
+     follows the state (off is the slash glyph) and the words name the next
+     action, the same rule the rail buttons use. */
+  function paintShareMuteButton() {
+    if (!session || !session.shareTile || !session.shareTile.muteButton) return;
+    var button = session.shareTile.muteButton;
+    var muted = !!session.shareAudioMuted;
+    var text = muted ? '取消静音' : '静音共享';
+    var label = muted ? '恢复共享声音' : '静音共享声音';
+    button.innerHTML = withIconClass(muted ? UI_ICONS.volumeOff : UI_ICONS.volumeOn) +
+      '<span class="rail-text share-overlay-mute-text">' + text + '</span>';
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.setAttribute('aria-pressed', muted ? 'true' : 'false');
+  }
+
+  /* 观看者关掉/恢复共享声音：只翻本端的 audio 元素，不发任何帧。共享者没有这个
+     入口，本地预览从不播自己的捕获声。 */
+  /* The viewer turns the share sound off or restores it: only this page's audio
+     element flips and no frame is sent. The sharer has no such entry — the local
+     preview never plays its own capture. */
+  function toggleShareAudioMuted() {
+    if (!session || !session.shareAudio) return;
+    var owner = effectiveShareOwner();
+    if (!owner || owner === session.userID) return;
+    session.shareAudioMuted = !session.shareAudioMuted;
+    session.shareAudio.muted = !!session.shareAudioMuted;
+    paintShareMuteButton();
+  }
+
+  function renderShareActions() {
+    if (!session || !session.shareTile) return;
+    var tile = session.shareTile;
+    var actions = tile.actions;
+    if (!actions) return;
+    var owner = effectiveShareOwner();
+    if (!owner) {
+      actions.hidden = true;
+      if (tile.stopButton) tile.stopButton.hidden = true;
+      if (tile.recordButton) {
+        tile.recordButton.hidden = true;
+        clearShareRecordButton();
+      }
+      if (tile.muteButton) tile.muteButton.hidden = true;
+      if (tile.resolutionButton) tile.resolutionButton.hidden = true;
+      if (tile.fullscreenButton) tile.fullscreenButton.hidden = true;
+      return;
+    }
+    var self = owner === session.userID;
+    var host = isSessionHost();
+    tile.stopButton.hidden = !(self || host);
+    if (tile.recordButton) {
+      tile.recordButton.hidden = !host;
+      if (host) {
+        paintShareRecordButton(!!session.recordingShare);
+        /* 未就绪也能点：服务端会回 RECORDING_GATE，页面用会议用语说明；录着时
+           永远保留停止录制入口。 */
+        /* Clicking while not ready still reaches the server's RECORDING_GATE and
+           the page explains it in meeting words; while recording, the stop entry
+           always stays available. */
+        tile.recordButton.disabled = false;
+      } else {
+        clearShareRecordButton();
+      }
+    }
+    if (tile.muteButton) {
+      tile.muteButton.hidden = self || !session.shareHasAudio;
+      if (!tile.muteButton.hidden) paintShareMuteButton();
+    }
+    if (tile.resolutionButton) {
+      tile.resolutionButton.hidden = !self;
+      if (!tile.resolutionButton.hidden) syncShareTierSelect();
+    }
+    if (tile.fullscreenButton) {
+      tile.fullscreenButton.hidden = false;
+      paintShareFullscreenButton();
+    }
+    /* 普通观看者也有可用控件（放大），所以有共享时悬浮层始终存在。 */
+    /* A plain viewer has a usable control too (zoom), so the overlay exists whenever a
+       share does. */
+    actions.hidden = false;
+  }
+
+  function syncShareTileBadges(owner) {
+    if (!session) return;
+    document.querySelectorAll('.tile-badge.sharing').forEach(function (badge) { badge.remove(); });
+    if (!owner) return;
+    var tile = tileElementForUser(owner);
+    if (!tile) return;
+    var meta = tile.querySelector('.tile-meta');
+    if (!meta) return;
+    meta.appendChild(makeStatusBadge('sharing', '', '共享中'));
+  }
+
+  function renderShareButton() {
+    if (!btnShare) return;
+    var sharing = isOwnShareActive();
+    var state = sharing ? '1' : '0';
+    if (btnShare.dataset.shareState === state) return;
+    btnShare.dataset.shareState = state;
+    if (sharing) {
+      btnShare.classList.add('live');
+      btnShare.classList.remove('off');
+      btnShare.innerHTML = withIconClass(UI_ICONS.stopDock) +
+        '<span class="meeting-btn-text">停止共享</span>';
+      btnShare.setAttribute('aria-label', '停止共享');
+      btnShare.title = '停止共享';
+      btnShare.setAttribute('aria-pressed', 'true');
+    } else {
+      btnShare.classList.remove('live');
+      btnShare.classList.remove('off');
+      btnShare.innerHTML = SHARE_ICON_HTML + '<span class="meeting-btn-text">共享屏幕</span>';
+      btnShare.setAttribute('aria-label', '共享屏幕');
+      btnShare.title = '共享屏幕';
+      btnShare.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  function syncShareVisuals() {
+    if (!session) return;
+    var owner = effectiveShareOwner();
+    /* 两个标志都只对当前这一路共享负责：换共享者或共享结束都算新的一份。静音
+       回到「开着」；「带了声音」回到「没有」，由包计数轮询给出新答案。同一共享
+       的重挂（stream_changed 重连）不算换路。 */
+    /* Both flags belong to the current share only: a new sharer or an ended
+       share is a new one. The mute returns to "on", and "carries sound" returns
+       to "no" until the packet-count poll answers again. Re-attaching the same
+       share (a stream_changed resync) is not a new one. */
+    if ((owner || '') !== session.shareAudioMutedFor) {
+      session.shareAudioMuted = false;
+      session.shareAudioMutedFor = owner || '';
+      session.shareHasAudio = false;
+    }
+    if (!owner) {
+      stopShareAudioPolling();
+      exitShareZoom();
+      meetingScreen.classList.remove('share-zoom');
+      removeShareElements();
+      syncShareTileBadges('');
+      renderShareButton();
+      return;
+    }
+    ensureShareElements();
+    ensureShareAudioPolling();
+    syncShareMedia(owner);
+    syncShareTileBadges(owner);
+    renderShareButton();
+    renderShareActions();
+  }
+
+  function cleanupLocalShareMedia() {
+    if (!session) return;
+    clearShareTimer();
+    if (session.shareVideoTrack) session.shareVideoTrack.onended = null;
+    if (session.shareStream && session.shareStream.getTracks) {
+      session.shareStream.getTracks().forEach(function (track) {
+        track.onended = null;
+        try { track.stop(); } catch (err) { /* 已停；already stopped */ }
+      });
+    }
+    if (session.shareVideoTrack) {
+      try { session.shareVideoTrack.stop(); } catch (err) { /* 已停；already stopped */ }
+    }
+    if (session.shareAudioTrack) {
+      try { session.shareAudioTrack.stop(); } catch (err) { /* 已停；already stopped */ }
+    }
+    session.shareStream = null;
+    session.shareVideoTrack = null;
+    session.shareAudioTrack = null;
+    session.shareVideoSender = null;
+    if (session.sharePc) {
+      var pc = session.sharePc;
+      session.sharePc = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      try { pc.close(); } catch (err) { /* 已关；already closed */ }
+    }
+    session.shareLocalActive = false;
+    session.shareStartSent = false;
+  }
+
+  function abortLocalShareAttempt() {
+    if (!session) return;
+    clearShareTimer();
+    session.shareTxn = null;
+    session.shareStartSent = false;
+    session.shareStopPending = false;
+    cleanupLocalShareMedia();
+    if (isOwnShareActive()) {
+      session.shareUserID = '';
+      session.shareResolved = false;
+    }
+    var owner = effectiveShareOwner();
+    if (owner !== session.shareViewOwner) {
+      session.pinned = WebRoomLayout.pinnedOnShareChange(
+        session.pinned, session.shareViewOwner, owner);
+      if (owner) session.frontPins = [];
+      if (owner) exitShareZoom();
+      session.shareViewOwner = owner;
+    }
+    if (!owner) detachShareTileMedia();
+    syncShareVisuals();
+    if (session.seatsReady) renderLayout();
+    renderSidebar();
+  }
+
+  function stopShare(sendStop, toastMessage) {
+    if (!session) return;
+    var isLocal = !!(isOwnShareActive() || session.sharePc);
+    if (!isLocal) return;
+    clearShareTimer();
+    var sent = false;
+    if (sendStop && session.ws && session.ws.readyState === WebSocket.OPEN && session.joined) {
+      var txn = nextShareTxn('share-stop-');
+      session.shareStopTxn = txn;
+      try {
+        sendFrame({ method: 'share_stop', transaction_id: txn });
+        sent = true;
+      } catch (err) { sent = false; }
+    }
+    /* 还没拿到 share_answer 就开始被停掉时，记下那次 share_start 的
+       transaction_id：服务端稍后为它回的 error 属于已经拆掉的尝试，不能再弹
+       第二条提示盖掉这次停止的文案。 */
+    /* When a start is stopped before share_answer arrives, remember that
+       share_start's transaction_id: a later error the server sends for it
+       belongs to an attempt already torn down and must not raise a second
+       notice over the one this stop showed. */
+    if (session.shareTxn) session.abortedShareStartTxn = session.shareTxn;
+    session.shareStopPending = sent;
+    session.shareTxn = null;
+    cleanupLocalShareMedia();
+    session.shareUserID = '';
+    session.shareResolved = false;
+    exitShareZoom();
+    session.shareViewOwner = '';
+    /* 共享结束清掉 Pinned：共享者即使刚才把某位 Member 钉在大窗，也回到无共享视图。 */
+    /* Ending a share clears Pinned: even if the sharer had pinned a Member on stage, the
+       view returns to its no-share shape. */
+    session.pinned = null;
+    detachShareTileMedia();
+    syncShareVisuals();
+    if (session.seatsReady) renderLayout();
+    renderSidebar();
+    if (toastMessage) showToast(toastMessage);
+  }
+
+  function isShareCancel(err) {
+    return !!(err && (err.name === 'NotAllowedError' || err.name === 'AbortError'));
+  }
+
+  /* 请求屏幕捕获：先带声音与浏览器开关项，被浏览器拒绝请求形状时退回纯画面；
+     用户取消选择器（NotAllowedError / AbortError）静默返回 null。 */
+  /* Requests screen capture with sound and the browser options first, falling back to
+     video-only when the browser rejects the shape; a cancelled picker (NotAllowedError or
+     AbortError) returns null silently. */
+  async function requestDisplayStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      var unsupported = new Error('getDisplayMedia is unavailable');
+      unsupported.name = 'NotSupportedError';
+      throw unsupported;
+    }
+    function constraints(audio) {
+      return {
+        video: {
+          width: {
+            ideal: SHARE_VIDEO_CONSTRAINTS.width.ideal,
+            max: SHARE_VIDEO_CONSTRAINTS.width.max
+          },
+          height: {
+            ideal: SHARE_VIDEO_CONSTRAINTS.height.ideal,
+            max: SHARE_VIDEO_CONSTRAINTS.height.max
+          },
+          frameRate: {
+            ideal: SHARE_VIDEO_CONSTRAINTS.frameRate.ideal,
+            max: SHARE_VIDEO_CONSTRAINTS.frameRate.max
+          }
+        },
+        audio: audio,
+        selfBrowserSurface: 'exclude',
+        surfaceSwitching: 'include',
+        systemAudio: 'include'
+      };
+    }
+    try {
+      return await navigator.mediaDevices.getDisplayMedia(constraints(true));
+    } catch (err) {
+      if (isShareCancel(err)) return null;
+      try {
+        return await navigator.mediaDevices.getDisplayMedia(constraints(false));
+      } catch (err2) {
+        if (isShareCancel(err2)) return null;
+        throw err2;
+      }
+    }
+  }
+
+  /* 按实际捕获尺寸算需要缩小的倍数，缩到当前档位的上限；Chrome 可能忽略
+     getDisplayMedia 的宽高约束，编码前用 sender 的 scaleResolutionDownBy 等比缩。
+     getSettings() 在首帧到达前可能只报约束尺寸，所以这个倍数只作为不支持绝对
+     上限的浏览器回退。 */
+  /* Scale factor from the actual capture size down to the current tier's cap;
+     Chrome may ignore the getDisplayMedia width/height caps, so the sender scales
+     down before encoding. Before the first frame getSettings() can report the
+     requested size, so this ratio is only the fallback for browsers without the
+     absolute cap. */
+  function shareScaleFactor(tier) {
+    if (!session || !session.shareVideoTrack ||
+        typeof session.shareVideoTrack.getSettings !== 'function') return 1;
+    var settings;
+    try {
+      settings = session.shareVideoTrack.getSettings();
+    } catch (err) {
+      return 1;
+    }
+    if (!settings || !settings.width || !settings.height) return 1;
+    return Math.max(settings.width / tier.width,
+        settings.height / tier.height, 1);
+  }
+
+  /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。宽高与码率跟
+     当前档位走：绝对上限让编码输出不依赖首帧前 getSettings() 返回的采集尺寸，
+     不支持它的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动调用点
+     （建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；encodings
+     尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
+     null 表示 encodings 还没生成（交给 answer 后的重试），写成与否一律是
+     promise——false 就是这次没写成，选档路径据此回退。 */
+  /* Tune only the share sender, never the meeting camera sender. The cap and
+     the bitrate follow the current tier: the absolute limit keeps the encoded
+     size independent of the capture size getSettings() reports before the first
+     frame, and browsers without it ignore that member and still use the
+     scaleResolutionDownBy ratio fallback. The automatic call sites (after the
+     sender is built and after share_answer lands) log failures to the console
+     only and never end the share; when encodings are not populated yet, the
+     tune waits for the post-answer retry. The return value serves the tier
+     picker only: null means the encodings are not there yet (the post-answer
+     retry owns it); every real attempt resolves to a promise — false means it
+     did not land, and the tier picker rolls back on that. */
+  function tuneShareSender(sender) {
+    if (!sender || typeof sender.getParameters !== 'function' ||
+        typeof sender.setParameters !== 'function') return null;
+    var params;
+    try {
+      params = sender.getParameters();
+    } catch (err) {
+      webroomLog('warn', 'share sender parameters read failed', { message: err && err.message });
+      return Promise.resolve(false);
+    }
+    if (!params || !params.encodings || !params.encodings.length) return null;
+    var tier = shareTierById(session.shareTier);
+    try {
+      params.degradationPreference = 'maintain-resolution';
+      params.encodings[0].scaleResolutionDownTo = {
+        maxWidth: tier.width,
+        maxHeight: tier.height
+      };
+      params.encodings[0].scaleResolutionDownBy = shareScaleFactor(tier);
+      params.encodings[0].maxBitrate = tier.maxBitrate;
+      params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
+      var pending = sender.setParameters(params);
+      if (pending && pending.then) {
+        return pending.then(function () { return true; }, function (err) {
+          webroomLog('warn', 'share sender parameters rejected', { message: err && err.message });
+          return false;
+        });
+      }
+      return Promise.resolve(true);
+    } catch (err) {
+      webroomLog('warn', 'share sender parameters failed', { message: err && err.message });
+      return Promise.resolve(false);
+    }
+  }
+
+  /* 选档：只写共享 sender 的编码参数，不重开采集、不动 SDP。这次没写成（读参数
+     抛错、setParameters 同步抛错或异步拒绝）都回退档位与菜单选中项并提示；
+     encodings 还没生成（share_answer 前）不算失败，档位先记下，answer 应用后的
+     重试按它落参数。等待期间共享结束或换了一路时不再动状态：迟到的拒绝属于
+     已经不在的共享，不能把新共享刚复位的档位改回去。 */
+  /* Pick a tier: only the share sender's encoding parameters are written; the
+     capture is never reopened and no SDP moves. A failed attempt (a parameter
+     read throwing, setParameters throwing or rejecting) rolls the tier and the
+     menu selection back with a toast; missing encodings (before share_answer)
+     is not a failure — the choice is recorded and the post-answer retry lands
+     it. When the share ends or is replaced while the attempt is in flight, the
+     late refusal belongs to a share that is no longer there and must not stomp
+     the tier the new share just reset. */
+  async function applyShareTier(tierID) {
+    if (!session || !session.shareVideoSender) {
+      syncShareTierSelect();
+      return false;
+    }
+    var tier = shareTierById(tierID);
+    if (tier.id !== tierID) return false;
+    var mine = session;
+    var sharePc = session.sharePc;
+    var previous = session.shareTier || DEFAULT_SHARE_TIER;
+    session.shareTier = tierID;
+    var pending = tuneShareSender(session.shareVideoSender);
+    if (pending && pending.then) {
+      var landed = await pending;
+      if (!session || session !== mine || session.sharePc !== sharePc) return false;
+      if (landed === false) {
+        session.shareTier = previous;
+        syncShareTierSelect();
+        showToast('切换到 ' + tier.label + ' 失败，已保留原画质');
+        return false;
+      }
+    }
+    syncShareTierSelect();
+    return true;
+  }
+
+  /* 菜单选中项永远跟着 session.shareTier：换人复用同一个悬浮层节点，选档路径
+     的回退也在这里落回。 */
+  /* The menu selection always follows session.shareTier: the overlay node is
+     reused across shares and the tier picker's rollback lands back here too. */
+  function syncShareTierSelect() {
+    if (!session || !session.shareTile || !session.shareTile.resolutionSelect) return;
+    session.shareTile.resolutionSelect.value = session.shareTier || DEFAULT_SHARE_TIER;
+  }
+
+  async function startShare() {
+    if (!session) return;
+    /* 还没入会，或会议连接还没协商完，都不能开始共享：按共享错误用会议里的话
+       提示，不取屏幕，也不触及会议连接。 */
+    /* Not admitted yet, or the meeting connection has not finished negotiating:
+       a share cannot start; tell the user in meeting words, capture nothing, and
+       never touch the meeting connection. */
+    if (!session.joined || !session.negotiated) {
+      showToast(shareErrorText('INVALID_ARGUMENT'));
+      return;
+    }
+    var mine = session;
+    if (session.shareStarting) return;
+    if (isOwnShareActive()) {
+      stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
+      return;
+    }
+    if (session.shareUserID && session.shareUserID !== session.userID) {
+      showToast('已经有人在共享');
+      return;
+    }
+    session.shareStarting = true;
+    var stream = null;
+    try {
+      stream = await requestDisplayStream();
+    } catch (err) {
+      if (session === mine) session.shareStarting = false;
+      if (session !== mine) return;
+      if (err && err.name === 'NotSupportedError') showToast('当前浏览器不支持共享屏幕');
+      else showToast('无法共享屏幕，请重试');
+      return;
+    }
+    if (session !== mine) {
+      if (stream) stream.getTracks().forEach(function (track) { track.stop(); });
+      return;
+    }
+    session.shareStarting = false;
+    if (!stream) return;
+    if (!session || !session.joined) {
+      stream.getTracks().forEach(function (track) { track.stop(); });
+      return;
+    }
+    var videoTrack = stream.getVideoTracks()[0] || null;
+    var audioTrack = stream.getAudioTracks()[0] || null;
+    if (!videoTrack) {
+      stream.getTracks().forEach(function (track) { track.stop(); });
+      showToast('无法共享屏幕，请重试');
+      return;
+    }
+
+    /* 共享轨按细节保真编码；最低 5fps 防止静止画面掉到 0Hz 再叠额外延迟，
+       applyConstraints 失败不中断共享。 */
+    /* Mark the share track for detail; keep at least 5fps so a still picture does not
+       fall to 0Hz and add latency. A failed applyConstraints never ends the share. */
+    if ('contentHint' in videoTrack) videoTrack.contentHint = 'detail';
+    if (typeof videoTrack.applyConstraints === 'function') {
+      try {
+        var frameConstraint = videoTrack.applyConstraints({
+          frameRate: { min: SHARE_VIDEO_MIN_FRAMERATE, max: SHARE_VIDEO_MAX_FRAMERATE }
+        });
+        if (frameConstraint && frameConstraint.catch) {
+          frameConstraint.catch(function (err) {
+            webroomLog('warn', 'share frame-rate constraint rejected', { message: err && err.message });
+          });
+        }
+      } catch (err) {
+        webroomLog('warn', 'share frame-rate constraint failed', { message: err && err.message });
+      }
+    }
+    if (typeof videoTrack.getSettings === 'function') {
+      var captured = videoTrack.getSettings();
+      if (captured && ((captured.width && captured.width > SHARE_VIDEO_MAX_WIDTH * SHARE_CAPTURE_WARN_RATIO) ||
+          (captured.height && captured.height > SHARE_VIDEO_MAX_HEIGHT * SHARE_CAPTURE_WARN_RATIO))) {
+        webroomLog('warn', 'share capture exceeds 1080p', {
+          width: captured.width, height: captured.height
+        });
+      }
+    }
+
+    session.shareStream = stream;
+    session.shareVideoTrack = videoTrack;
+    session.shareAudioTrack = audioTrack;
+    session.shareLocalActive = true;
+    session.shareStartSent = false;
+    session.shareStopPending = false;
+    session.shareResolved = false;
+    /* 每路共享从超清起：上一路选过的档位不带到下一路。 */
+    /* Every share starts at the top tier: a tier picked on an earlier share is
+       not carried over. */
+    session.shareTier = DEFAULT_SHARE_TIER;
+    session.shareTxn = null;
+    session.pinned = 'share';
+    session.frontPins = [];
+    session.shareZoom = false;
+    session.shareZoomReturn = null;
+    session.shareViewOwner = session.userID || '';
+
+    videoTrack.onended = function () {
+      if (!session || session !== mine || !session.shareLocalActive) return;
+      stopShare(session.shareStartSent, '');
+    };
+
+    syncShareVisuals();
+    if (session.seatsReady) renderLayout();
+    renderSidebar();
+
+    var pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: session.iceServers || [] });
+    } catch (err) {
+      stopShare(false, '无法共享屏幕，请重试');
+      return;
+    }
+    session.sharePc = pc;
+    var shareVideoSender = pc.addTransceiver(videoTrack, { direction: 'sendonly' }).sender;
+    session.shareVideoSender = shareVideoSender;
+    tuneShareSender(shareVideoSender);
+    if (audioTrack) pc.addTransceiver(audioTrack, { direction: 'sendonly' });
+
+    var connectionFailed = false;
+    /* 连接逻辑状态与 ICE 状态共用一条处理：真正建立（connected/completed）才清
+       除共享超时计时器，失败或断开仍按既有逻辑只结束这一路共享。answer 回来不再
+       提前清计时器，否则 ICE/DTLS 停在非失败状态时会永久挂住。
+       One handler for connection and ICE state: the share timeout is cleared only
+       once the transport is truly established (connected/completed), while
+       failure or disconnect still ends only this share as before. Receiving the
+       answer no longer clears the timer early, or a stuck non-failed ICE/DTLS
+       state would hang forever. */
+    var onShareTransportState = function () {
+      if (!session || session !== mine || session.sharePc !== pc) return;
+      if (connectionFailed) return;
+      var ice = pc.iceConnectionState;
+      var conn = pc.connectionState;
+      if (ice === 'failed' || ice === 'disconnected') {
+        connectionFailed = true;
+        stopShare(!!session.shareStartSent, '共享中断');
+        return;
+      }
+      if (ice === 'connected' || ice === 'completed' ||
+          conn === 'connected' || conn === 'completed') {
+        clearShareTimer();
+      }
+    };
+    pc.oniceconnectionstatechange = onShareTransportState;
+    pc.onconnectionstatechange = onShareTransportState;
+
+    if (session.shareTimer) clearTimeout(session.shareTimer);
+    session.shareTimer = setTimeout(function () {
+      if (!session || session !== mine || session.sharePc !== pc) return;
+      stopShare(!!session.shareStartSent, '共享连接超时');
+    }, CONNECT_TIMEOUT_MS);
+
+    try {
+      var offer = await pc.createOffer();
+      if (!session || session !== mine || session.sharePc !== pc || !session.shareLocalActive) return;
+      await pc.setLocalDescription(offer);
+      if (!session || session !== mine || session.sharePc !== pc || !session.shareLocalActive) return;
+    } catch (err) {
+      if (session && session === mine && session.sharePc === pc) {
+        stopShare(!!session.shareStartSent, '共享失败，请重试');
+      }
+      return;
+    }
+    if (!session || session !== mine || session.sharePc !== pc || !session.shareLocalActive) return;
+    var txn = nextShareTxn('share-start-');
+    session.shareTxn = txn;
+    session.shareStartSent = true;
+    try {
+      sendFrame({
+        method: 'share_start',
+        transaction_id: txn,
+        sdp: pc.localDescription.sdp
+      });
+    } catch (err) {
+      stopShare(false, '共享失败，请重试');
+    }
+  }
+
+  /* 共享错误码与入会错误码共用同一句的两项，避免两处表各自漂移；其余文案
+     仍按所处场景区分。
+     Codes whose wording is identical in share and join contexts live here so the
+     two tables cannot drift; the rest stay context-specific. */
+  var SHARED_ERROR_TEXT = {
+    SHARE_BUSY: '已经有人在共享',
+    NOT_SHARING: '对方没有在共享'
+  };
+
+  function shareErrorText(code) {
+    if (Object.prototype.hasOwnProperty.call(SHARED_ERROR_TEXT, code)) {
+      return SHARED_ERROR_TEXT[code];
+    }
+    switch (code) {
+      case 'INVALID_ARGUMENT':
+        return '共享请求无效，请重试';
+      case 'BAD_LAYOUT':
+      case 'BAD_DIRECTION':
+        return '共享连接参数不正确';
+      case 'ZLM_ERROR':
+        return '共享服务出错，请稍后重试';
+      case 'NOT_HOST':
+        return '只有 Host 可以停止别人的共享';
+      default:
+        return '共享失败，请稍后重试';
+    }
+  }
+
+  function applyShareUpdateFromServer(shareUserID, shareResolved) {
+    if (!session) return;
+    var prevOwner = effectiveShareOwner();
+    var nextUser = shareUserID || '';
+
+    /* 刚发过 share_stop 时，旧共享还在飞的 share_start 快照可能晚到；它不能把刚
+       停掉的共享重新画回来。等空共享或另一个共享者确认后停止忽略。 */
+    /* Right after share_stop, an in-flight share_start snapshot of the old share may
+       still arrive; it must not paint the stopped share back. Stop ignoring once an
+       empty snapshot or another sharer confirms the stop. */
+    if (!session.shareLocalActive && session.shareStopPending) {
+      if (nextUser && nextUser === session.userID) return;
+      session.shareStopPending = false;
+    }
+
+    session.shareUserID = nextUser;
+    session.shareResolved = !!shareResolved;
+
+    if (session.shareLocalActive) {
+      /* 本地捕获正在共享时，共享画面来自本地流，快照只记下服务端的共享字段供本次
+         尝试失败后的回落使用；旧共享的迟到快照不能撤掉本地预览或提前确认本次开始。 */
+      /* While local capture is sharing, the picture comes from the local stream; the
+         snapshot only records server share fields for fallback after this attempt fails.
+         Late snapshots of an old share cannot withdraw local preview or confirm this start. */
+      return;
+    }
+
+    var owner = effectiveShareOwner();
+    if (owner !== session.shareViewOwner) {
+      session.pinned = WebRoomLayout.pinnedOnShareChange(
+        session.pinned, session.shareViewOwner, owner);
+      if (owner) session.frontPins = [];
+      if (owner) exitShareZoom();
+      session.shareViewOwner = owner;
+    }
+    if (!owner || owner !== prevOwner) detachShareTileMedia();
+    syncShareVisuals();
   }
 
   /*
@@ -3246,6 +4637,7 @@
      rail share it, so the gates are not copied. */
   function sendRecordToggle(target) {
     if (!isSessionHost()) return;
+    if (session.recordingShare) return;
     if (!target || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
     if (session.recordingUserID && session.recordingUserID !== target) return;
     sendFrame({
@@ -3298,13 +4690,17 @@
     return null;
   }
 
-  /* 红点加「录制中」，只画在当前 Host 的页面上，贴在被录的那个人的窗格左上角。 */
-  /* A red dot plus 「录制中」, drawn only on the current Host's page, on the
-     recorded person's tile, top left. */
+  /* 红点加「录制中」，只画在当前 Host 的页面上：录 Uplink 时贴在被录成员的
+     窗格左上角，录 Share 时贴在共享画面左上角，与摄像头同款且始终可见。 */
+  /* A red dot plus 「录制中」, drawn only on the current Host's page: on the
+     recorded member's tile top left for an Uplink, and on the Share tile top
+     left for a Share, using the same always-visible capsule. */
   function paintRecordingMark() {
     document.querySelectorAll('.tile-recording').forEach(function (el) { el.remove(); });
     if (!session || !session.recordingUserID || !isSessionHost()) return;
-    var tile = tileElementForUser(session.recordingUserID);
+    var tile = session.recordingShare
+      ? (session.shareTile && session.shareTile.element)
+      : tileElementForUser(session.recordingUserID);
     if (!tile) return;
     var mark = document.createElement('span');
     mark.className = 'tile-recording';
@@ -3329,6 +4725,7 @@
   function syncRecordingChrome() {
     if (!session) return;
     var target = session.recordingUserID || '';
+    var shareRecording = !!session.recordingShare;
     var isHost = isSessionHost();
     paintRecordingMark();
     if (target) closeRecordTray();
@@ -3344,7 +4741,12 @@
     });
     document.querySelectorAll('.tile-record').forEach(function (button) {
       var id = button.dataset.userId || '';
-      var stopping = !!target && id === target;
+      /* 录 Share 时录制槽不是任何人的摄像头 Uplink：所有窗格录制按钮禁用，
+         不把共享者 Tile 显示成「停止」；停录入口在共享画面悬浮层里。 */
+      /* While recording a Share the slot is not anyone's camera Uplink: every
+         tile record button is disabled and the sharer's tile never reads
+         "stop"; the stop entry is in the share overlay. */
+      var stopping = !!target && !shareRecording && id === target;
       button.disabled = !isHost || (!!target && !stopping);
       /* 录↔停的图标随动作同翻（票 08）：录制＝圆点，停止＝方块停止符。 */
       /* The record/stop icon flips with the action (ticket 08): record is the dot,
@@ -3352,6 +4754,7 @@
       setRailButtonContent(button, stopping ? UI_ICONS.stop : UI_ICONS.record,
         stopping ? '停止' : '录制', stopping ? '停止录制' : '录制');
     });
+    renderShareActions();
   }
 
   /* 只接受信令发来的同源 /record/ 路径。带 secret、file_path 或别的主机的地址不挂上播放器。 */
@@ -3394,6 +4797,10 @@
         recordTrayDownload.setAttribute('download', 'uplink.mp4');
       }
     }
+    /* 录像预览托盘在侧栏里：默认收起时主动展开，Host 停录后不用再手动找入口。 */
+    /* The recording tray lives in the sidebar: expand it when collapsed so the Host sees
+       the preview as soon as recording stops. */
+    if (!sidebarOpen) openSidebar();
     recordTray.hidden = false;
   }
 
@@ -3444,6 +4851,15 @@
       kind: event.track.kind,
       muted: event.track.muted,
     };
+    /* Share Slot 的 mid 不在 seatMids 里：视频与音频分别挂到独立的共享节点，
+       不建座位窗格，也不被下一次 seat_update 当成 Seat。 */
+    /* Share Slot mids are not in seatMids: video and audio attach to the independent
+       share nodes, no Seat tile is built, and the next seat_update never treats it as
+       a Seat. */
+    if (isShareMid(mid)) {
+      syncShareVisuals();
+      return;
+    }
     var seatID = session.seatMids && session.seatMids.byMid[mid];
     if (!seatID) return;
 
@@ -3498,7 +4914,7 @@
       tile.audio.srcObject = stream;
       if (tile.audio.paused) {
         var played = tile.audio.play();
-        if (played && played.catch) played.catch(function () { /* 交给浏览器策略 */ });
+        if (played && played.catch) played.catch(function () { /* 交给浏览器策略；left to browser policy */ });
       }
     }
 
@@ -3856,20 +5272,23 @@
     if (!tile.rail) return;
     var canAct = isSessionHost() && !!userID && userID !== session.userID;
     tile.rail.hidden = !canAct;
-    var buttons = tile.rail.querySelectorAll('.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
+    var buttons = tile.rail.querySelectorAll(
+      '.tile-transfer, .tile-mute-audio, .tile-mute-video, .tile-record');
     Array.prototype.forEach.call(buttons, function (button) {
       button.dataset.userId = userID || '';
     });
   }
 
   /* 界面图标库（票 08 起唯一来源）。麦/摄四枚两处共用——侧栏名单与轨按钮画的是同一枚
-     斜线关态，视觉语言只有一份，改风格只改这里；录制、停止、转让三枚按同一风格新画：
-     24 视窗、1.8 描边、fill none（录制的内点沿用信号柱的 fill currentColor）。
+     斜线关态，视觉语言只有一份，改风格只改这里；录制、停止、转让按同一风格新画：
+     24 视窗、1.8 描边、fill none（录制的内点沿用信号柱的 fill currentColor）；
+     stopDock 是底栏共享按钮专用的 16px 停止方块，悬停轨与共享悬浮层仍用 14px stop。
      The UI icon set (the single source since ticket 08). The mic/cam four are shared by
      two places — the participant rows and the rail buttons draw the same slashed-off
      variant, one visual language held in one place, a restyle lands here alone; record,
-     stop and transfer are drawn new in the same style: a 24 box, 1.8 stroke, fill none
-     (the record dot borrows the signal bars' fill currentColor). */
+     stop and transfer are drawn in the same style: a 24 box, 1.8 stroke, fill none
+     (the record dot borrows the signal bars' fill currentColor); stopDock is the 16px
+     stop square for the dock share button, while the rails keep the 14px stop icon. */
   var UI_ICONS = {
     micOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M14 10.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2"/><path d="M19 10v2a7 7 0 0 1-.11 1.23"/><path d="M12 19v3"/><path d="m2 2 20 20"/></svg>',
     micOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20h6"/></svg>',
@@ -3877,7 +5296,21 @@
     camOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h10v10H3z"/><path d="M15 11l6-3v8l-6-3"/><path d="M2 2l20 20"/></svg>',
     record: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/></svg>',
     stop: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>',
+    /* 底栏专用 16px 停止方块：与底栏其它图标同尺寸，方块本身比悬停轨的 14px 版更大。 */
+    /* Dock-only 16px stop square: matches the other dock icons and draws a larger square
+       than the 14px rail variant. */
+    stopDock: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>',
     transfer: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg>',
+    fullscreen: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5"/><path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M16 21h5v-5"/></svg>',
+    fullscreenExit: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h5V3"/><path d="M16 3v5h5"/><path d="M21 16h-5v5"/><path d="M8 21v-5H3"/></svg>',
+    /* 共享声音开关用喇叭而不是麦：关的是这路流的声音，不是谁的麦克风。 */
+    /* The share sound toggle uses a speaker, not a mic: what is being switched is
+       the sound of that stream, not anybody's microphone. */
+    volumeOn: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
+    volumeOff: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9.5 5 5"/><path d="m21 9.5-5 5"/></svg>',
+    /* 共享画质菜单用底栏「分辨率」同一副线稿。 */
+    /* The share quality menu uses the dock resolution button's own glyph. */
+    tier: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 12h8"/></svg>',
   };
 
   /* 轨按钮的内容一颗心（票 08）：图标+文字一次写全，title/aria-label 恒为全文——文字
@@ -4163,6 +5596,10 @@
     var local = document.querySelector('.tile[data-mid="local"]');
     if (local && !local.hidden) result.push({ id: 'local', element: local });
 
+    if (session.shareTile && !session.shareTile.element.hidden) {
+      result.push({ id: 'share', element: session.shareTile.element });
+    }
+
     Object.keys(session.tiles).forEach(function (seatID) {
       var element = session.tiles[seatID].element;
       if (element.hidden) return;
@@ -4174,6 +5611,7 @@
 
   function tileIDOf(element) {
     if (element.dataset.mid === 'local') return 'local';
+    if (element.dataset.mid === 'share') return 'share';
     return element.dataset.seatId || '';
   }
 
@@ -4184,8 +5622,9 @@
    * 位置都保留（HTML 规范如此，只有 load() 才会重置）。重建会丢掉已挂的流，而流是
    * 缓存在 session.remoteStreams 里的，重建后要重新 attach，多一条会出错的路径。
    *
-   * 三种视图都由 layout.js 的 viewFor 算出来，这里不判断，只执行。因此「被 pin 者
-   * 离开自动还原」不需要额外分支：id 不在可见集合里，viewFor 就返回网格。
+   * 视图形状（网格、主舞台、底条、两人小窗、切换按钮）都由 layout.js 的 planView 算出来，
+   * 这里不判断，只执行。因此「被 pin 者离开自动清掉 Pin」不需要额外分支：id 不在可见
+   * 集合里 planView 就清掉它（共享期间则回到 Share 大窗）。
    *
    * Places tiles into the grid, the stage, or the strip according to the pin state.
    *
@@ -4194,10 +5633,40 @@
    * Rebuilding would drop the attached stream, which is cached in session.remoteStreams,
    * adding a path that can go wrong.
    *
-   * All three views come from layout.js's viewFor; this only executes them. So "unpin when
-   * the pinned person leaves" needs no extra branch: an id absent from the visible set makes
-   * viewFor return the grid.
+   * The view shape (grid, stage, strip, two-person pip, view switch) all comes from
+   * layout.js's planView; this only executes it. So "clear the pin when the pinned person
+   * leaves" needs no extra branch: an id absent from the visible set is cleared by planView
+   * (and with a share active the stage falls back to Share).
    */
+  /* 侧栏收起标签的顶边跟当前可见窗格的顶边对齐：网格居中留白时，窗格顶边低于网格容器
+     顶边，所以量第一个可见窗格而不是写死容器偏移。没有窗格时退回 12px。 */
+  /* The collapsed-column tab's top edge follows the top of the visible tiles: when the grid
+     centers with slack, the tiles start below the grid container, so measure the first
+     visible tile instead of hardcoding the container offset. Falls back to 12px without
+     tiles. */
+  function positionSidebarHandle() {
+    if (!btnSidebarOpen) return;
+    var stageEl = document.querySelector('.meeting-stage');
+    if (!stageEl) return;
+    var top = 12;
+    var container = stageView.hidden ? grid : stage;
+    var list = container.querySelectorAll('.tile');
+    var tile = null;
+    for (var i = 0; i < list.length; i++) {
+      var rect = list[i].getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        tile = list[i];
+        break;
+      }
+    }
+    if (tile) {
+      var stageRect = stageEl.getBoundingClientRect();
+      var tileRect = tile.getBoundingClientRect();
+      top = Math.round(Math.max(0, tileRect.top - stageRect.top));
+    }
+    btnSidebarOpen.style.top = top + 'px';
+  }
+
   function renderLayout() {
     if (!session) return;
 
@@ -4210,6 +5679,12 @@
       return;
     }
     if (meetingJoining) meetingJoining.hidden = true;
+    /* 共享节点与按钮、徽标每次重排前对齐到当前共享状态：座位快照、共享就绪翻转、
+       本地预览开始/结束都汇到这里，视图不会读到陈旧节点。 */
+    /* Align share nodes, button and badges to the current share state before every layout:
+       seat snapshots, share-ready flips, and local preview start/end all converge here, so
+       the view never reads stale nodes. */
+    syncShareVisuals();
 
     var tiles = visibleTiles();
     var byID = Object.create(null);
@@ -4219,40 +5694,28 @@
       order.push(t.id);
     });
     syncSoloNameVisibility(order.length);
-    /* 单人归一成网格（票 06）：两人时钉了自己、对方离开，画面会停在主舞台——而按钮组
-       已藏、点击已拦，再没有回网格的路。回到单人即清 pin，不变式「单人 ⇒ 网格」。
-       Normalize to the grid whenever one person is left (ticket 06): pinned while the other
-       left, the stage would stay up with the switch hidden and the click blocked — no way
-       back to the grid. Clearing the pin on the way back to solo keeps the invariant "solo
-       means grid". */
-    if (order.length === 1) session.pinned = null;
-
-    var view = WebRoomLayout.viewFor(order, session.pinned);
-    /* 被 pin 的人走了：pin 状态必须一起清掉。viewFor 已经把「不在可见集合里」当成没有
-       pin（所以画面上不会留着空主舞台），但 session.pinned 本身还记着那个已经不在的人。
-       状态留着会有两个后果：__webroomTestView 报出来的 pinned 不是 null，而且下一个人进来
-       时 viewFor 要先把这个陈旧身份判掉，多绕一圈。
-       The pinned person left: the pin state has to go with them. viewFor already treats
-       "absent from the visible set" as "not pinned" (so no empty big window is left on
-       screen), but session.pinned itself still remembers someone who is gone. Leaving it
-       behind has two consequences: __webroomTestView reports a pinned that is not null, and the
-       next person to join makes viewFor discard the stale identity first, one extra round
-       trip. */
-    if (session.pinned && view.pinned === null) session.pinned = null;
-    /* 正好两人且还没点过：默认对方在大窗。不把这个默认写进 pinned，点过之后才记住。
-       Exactly two people and nothing clicked yet: the other person takes the stage.
-       That default is not stored in pinned; a click is what remembers it. */
-    if (order.length === 2 && view.grid) {
-      var fallback = order[0] === 'local' && order.length > 1 ? order[1] : order[0];
-      view = WebRoomLayout.viewFor(order, fallback);
-    } else {
-      session.pinned = view.pinned;
-    }
+    /* 视图规则都集中到 layout.js 的 planView：单人归一网格并清 Pin；共享期间没有
+       Pinned Member 时大窗是 Share（被 Pin 的 Member 走了也回到 Share）；钉住某位
+       Member 时该 Member 在大窗、Share 进底条；两人无共享且还没点时默认对方在大窗
+       （这个默认不写回 Pin）。这里只执行算出来的结果。
+       All view rules are centralized in layout.js's planView: solo normalizes to the grid
+       and drops the pin; during a share the stage is Share when no Member is pinned (a
+       departed pin returns to Share); pinning a Member puts that Member on stage with Share
+       in the strip; two people without a share default the other person to the stage
+       (without storing that default as a pin). This only executes the result. */
+    var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner(),
+      !!session.shareZoom);
+    session.pinned = plan.pinned;
+    /* 共享放大模式隐藏侧栏（含右上角标签），只留窗格区；顶栏、底栏与窗格本身不动。 */
+    /* Share zoom hides the right column (and its top-right tab) and leaves the tile area;
+       the top bar, dock and tiles stay as they are. */
+    meetingScreen.classList.toggle('share-zoom', !!plan.zoom);
 
     webroomLog('info', 'layout', {
       order: order.slice(),
-      stage: view.stage,
-      grid: !!view.grid,
+      stage: plan.stage,
+      grid: !!plan.grid,
+      zoom: !!plan.zoom,
       pinned: session.pinned,
     });
 
@@ -4266,7 +5729,7 @@
       if (oldPin) oldPin.remove();
     });
 
-    if (view.grid) {
+    if (plan.grid) {
       stageView.hidden = true;
       grid.hidden = false;
       /* 网格里按 order 重排一次：pin 期间搬走的元素要回到网格，原位置已经在它后面了。
@@ -4278,8 +5741,9 @@
       /* appendChild on an element already in the grid moves it, never copies it. */
       order.forEach(function (id) { grid.appendChild(byID[id]); });
       relayoutGrid();
-      renderViewSwitch(order, view);
+      renderViewSwitch(plan);
       renderSidebar();
+      positionSidebarHandle();
       return;
     }
 
@@ -4292,13 +5756,15 @@
 
     stage.textContent = '';
     strip.textContent = '';
-    stage.appendChild(byID[view.stage]);
+    stage.appendChild(byID[plan.stage]);
 
-    /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。
-       Two people: the small window sits on the stage's bottom-right (or wherever it was
-       dragged). There is no strip. */
-    if (order.length === 2 && view.strip.length === 1) {
-      var pip = byID[view.strip[0]];
+    /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。有共享时把 plan.pip 置假：
+       Share 不落两人小窗，大窗加底条。 */
+    /* Two people: the small window sits on the stage's bottom-right (or wherever it was
+       dragged). There is no strip. With a share plan.pip is false: Share never uses the
+       two-person pip and the stage keeps the strip. */
+    if (plan.pip) {
+      var pip = byID[plan.strip[0]];
       pip.classList.add('pip-float');
       stage.appendChild(pip);
       if (session.pip) {
@@ -4318,82 +5784,78 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = true;
-      renderViewSwitch(order, view);
+      renderViewSwitch(plan);
       renderSidebar();
+      positionSidebarHandle();
       return;
     }
 
-    strip.hidden = false;
-    var stripIDs = WebRoomLayout.orderStrip(view.strip, session.frontPins);
+    strip.hidden = !!plan.zoom;
+    var stripIDs = WebRoomLayout.orderStrip(plan.strip, session.frontPins);
     stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
     /* 小窗固定 200px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
        Small windows stay 200px. They center when they fit; past that the row scrolls and
        each small window grows a pin. */
-    var need = stripIDs.length * 200 + Math.max(0, stripIDs.length - 1) * 8;
-    var scrolling = need > strip.clientWidth + 1;
-    strip.classList.toggle('is-scroll', scrolling);
-    if (scrolling) {
-      stripIDs.forEach(function (id) {
-        var pin = document.createElement('button');
-        pin.type = 'button';
-        pin.className = 'tile-pin' + (session.frontPins.indexOf(id) >= 0 ? ' on' : '');
-        pin.setAttribute('data-pin', id);
-        pin.setAttribute('aria-label', session.frontPins.indexOf(id) >= 0 ? '取消固定' : '固定到最前');
-        pin.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v2l-1 5h3v2h-5.2L12 20l-.8-7H6v-2h3L8 6z"/></svg>';
-        byID[id].appendChild(pin);
-      });
+    if (!plan.zoom) {
+      var need = stripIDs.length * 200 + Math.max(0, stripIDs.length - 1) * 8;
+      var scrolling = need > strip.clientWidth + 1;
+      strip.classList.toggle('is-scroll', scrolling);
+      if (scrolling) {
+        stripIDs.forEach(function (id) {
+          var pin = document.createElement('button');
+          pin.type = 'button';
+          pin.className = 'tile-pin' + (session.frontPins.indexOf(id) >= 0 ? ' on' : '');
+          pin.setAttribute('data-pin', id);
+          pin.setAttribute('aria-label', session.frontPins.indexOf(id) >= 0 ? '取消固定' : '固定到最前');
+          pin.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v2l-1 5h3v2h-5.2L12 20l-.8-7H6v-2h3L8 6z"/></svg>';
+          byID[id].appendChild(pin);
+        });
+      }
     }
-    renderViewSwitch(order, view);
+    renderViewSwitch(plan);
     renderSidebar();
+    positionSidebarHandle();
   }
 
   /*
    * 视图切换控件。它显示的是「谁被钉住了」这一个状态，不是第二套真相：钉住即演讲，
    * 取消钉住即网格。点按钮只是把钉住状态改掉，所以按钮的按下态永远跟画面一致。
-   *
-   * 不超过两人时整个控件藏起来：两人固定成「一个大窗 + 一个角落小窗」，一人只有一窗，
-   * 都没有第二种视图可切，留一个按了没反应的按钮比没有更糟。单人连点击也一并拦下
-   * （见 meetingScreen 的点击处理器）。票 06 翻面：此前一轮曾允许单人切换，实测判定
-   * 「没有可切的对象」——按钮带点击一起禁。
+   * 显示与按下态来自 layout.js 的 planView：不超过两人且没有共享时藏起来，有共享时
+   * 即使只有两格（包括 solo + Share）也保持可见可用。
    *
    * The view switch. It shows the one state that is "who is pinned" rather than a second
    * source of truth: pinned means speaker, unpinned means grid. The buttons only change the
-   * pin, so the pressed state always agrees with what is on screen.
-   *
-   * With at most two people the whole control is hidden: two people are fixed as one big
-   * window plus one corner window, one person has a single tile — neither has a second
-   * view to switch to, and a button that does nothing is worse than no button. Solo
-   * blocks the click as well (see the meetingScreen click handler). Ticket 06 flipped this
-   * round's earlier allowance: field use decided there is nothing to switch — buttons and
-   * click are both off.
+   * pin, so the pressed state always agrees with what is on screen. Visibility and pressed
+   * state come from layout.js's planView: hidden at two or fewer tiles without a share, and
+   * visible and usable with a share even at two tiles (including solo plus Share).
    */
-  function renderViewSwitch(order, view) {
-    if (order.length <= 2) {
+  function renderViewSwitch(plan) {
+    if (plan.switchHidden) {
       viewSeg.hidden = true;
       return;
     }
     viewSeg.hidden = false;
-    var speaker = !view.grid;
-    btnViewGrid.setAttribute('aria-pressed', speaker ? 'false' : 'true');
-    btnViewFocus.setAttribute('aria-pressed', speaker ? 'true' : 'false');
+    btnViewGrid.setAttribute('aria-pressed', plan.gridPressed ? 'true' : 'false');
+    btnViewFocus.setAttribute('aria-pressed', plan.focusPressed ? 'true' : 'false');
   }
 
   /*
    * 参会者列表。只读。转让不在这里，在 Tile 的悬停轨上。
    *
-   * 每一行同一行：Host 徽标、名字、麦克风、摄像头、信号格；本地那个标「你」。
+   * 每一行同一行：Host 徽标、名字、「共享中」徽标、麦克风、摄像头、信号格；本地那个标「你」。
    * Host 那一行在最前，其余人保持「自己，再按座位号」的先后。
-   * 徽标只跟着快照里的 host_user_id，不自己猜。没有屏幕共享，不画那个标记。
+   * 徽标只跟着快照里的 host_user_id 与当前共享者，不自己猜。有共享时共享者那一行标「共享中」。
    *
    * 麦克风来自 state 的 audio_muted，摄像头来自同一帧的 video_muted。表里没有这个人，
    * 说明他还没自报过——那是「不知道」，不是「关掉」，所以图标画成灰的。
    *
    * The participants list. Read-only. Transfer is not here; it is on the Tile hover rail.
    *
-   * Each row is one line: Host badge, name, microphone, camera, signal bars; the local
-   * one is marked "you". The Host row is first; everyone else stays in the order
-   * "you, then the others by seat number". The badge follows host_user_id from the snapshot and is not
-   * guessed. There is no screen sharing, so that marker is not drawn.
+   * Each row is one line: Host badge, name, 「共享中」 badge, microphone, camera, signal bars;
+   * the local one is marked "you". The Host row is first; everyone else stays in the order
+   * "you, then the others by seat number". The badge follows host_user_id from the snapshot
+   * and the current sharer, and is not guessed. While a share runs its sharer's row carries
+   * 「共享中」.
    *
    * The microphone comes from audio_muted and the camera from video_muted on the same
    * state frame. Somebody missing from that table has not reported yet — that is
@@ -4401,6 +5863,7 @@
    */
   function renderSidebar() {
     if (!session) return;
+    var shareOwner = effectiveShareOwner();
 
     /* 先放自己，再按座位号放别人，然后把 Host 提到第一行。其余人的先后不动。 */
     /* List yourself first, then the others by seat number, then move the Host
@@ -4410,6 +5873,7 @@
       name: session.userID,
       self: true,
       host: isSessionHost(),
+      sharing: !!shareOwner && shareOwner === session.userID,
       muted: !session.micOn,
       cameraOff: !session.camOn,
       /* 自己的档位来自上行统计（tickQuality 每 5 秒写 selfQualityLevel），不再写死
@@ -4428,6 +5892,7 @@
         name: userID,
         self: false,
         host: isUserHost(userID),
+        sharing: !!shareOwner && shareOwner === userID,
         muted: !!(session.mutedUsers && session.mutedUsers[userID] === true),
         cameraOff: !!(session.videoMuted && session.videoMuted[userID] === true),
         quality: (tile && qualityLevelOf(tile)) || 'unknown',
@@ -4475,11 +5940,19 @@
       'hsl(' + avatarHue(person.name) + ' 45% 55%)');
     item.appendChild(avatar);
 
-    /* 左：主持徽标、名字、「你」。右：麦、摄、信号格。一行，不换行。 */
-    /* Left: Host badge, name, "you". Right: mic, camera, signal bars. One line. */
+    /* 左：主持徽标、共享中徽标、名字、「你」。右：麦、摄、信号格。一行，不换行。
+       共享中与主持一样放在名字前。 */
+    /* Left: Host badge, sharing badge, name, "you". Right: mic, camera, signal bars. One
+       line. The sharing badge sits before the name, like the Host badge. */
     var ident = document.createElement('span');
     ident.className = 'people-ident';
     if (person.host) ident.appendChild(makeHostBadge(false));
+    if (person.sharing) {
+      var shareBadge = document.createElement('span');
+      shareBadge.className = 'people-share-badge';
+      shareBadge.textContent = '共享中';
+      ident.appendChild(shareBadge);
+    }
     var name = document.createElement('span');
     name.className = 'people-name';
     name.textContent = person.name;
@@ -4560,8 +6033,44 @@
                    join screen without waiting for local tracks. joined still means the tracks
                    are attached; the state report and the leave on page hide keep reading it. */
                 admitted: false,
+                /* 收到 join_accept 时的本地墙钟毫秒数，「已加入时长」从它起算。 */
+                /* The local wall-clock milliseconds at join_accept; the joined duration is
+                   measured from it. */
+                joinedAt: 0,
                 joinedWithoutVideo: false,
                 pc: null, localStream: null,
+                /* 入会应答里的 ICE 服务器，共享连接复用同一组。 */
+                /* ICE servers from join_accept, reused by the share connection. */
+                iceServers: [],
+                /* 共享状态。shareUserID/shareResolved 来自 seat_update；本地捕获与共享
+                   PC 的凭据留在本页，直到停止或清理。 */
+                /* Share state. shareUserID/shareResolved come from seat_update; the local
+                   capture and share PC credentials stay on this page until stopped or cleaned. */
+                shareUserID: '', shareResolved: false,
+                sharePc: null, shareStream: null,
+                shareVideoTrack: null, shareAudioTrack: null, shareVideoSender: null,
+                shareLocalActive: false,
+                shareStarting: false, shareStartSent: false,
+                shareStopPending: false,
+                shareTxn: null, shareStopTxn: null, shareTimer: null,
+                abortedShareStartTxn: null, hostShareStopTxn: null,
+                shareTile: null, shareAudio: null, shareMids: null, shareViewOwner: '',
+                /* 观看者本端的共享声音开关。shareAudioMutedFor 记它属于哪位共享者，
+                   换人或共享结束就复位。shareHasAudio 由包计数轮询维护，
+                   shareAudioPackets 是上一轮读到的累计包数。 */
+                /* The viewer-side share sound switch. shareAudioMutedFor remembers
+                   which sharer it belongs to and resets when that changes.
+                   shareHasAudio is maintained by the packet-count poll;
+                   shareAudioPackets is the cumulative count it read last. */
+                shareAudioMuted: false, shareAudioMutedFor: '',
+                shareHasAudio: false, shareAudioPackets: null, shareAudioTimer: null,
+                /* 共享画质档位，唯一事实源：startShare 复位，选档路径读写，tuneShareSender
+                   按它落编码参数。 */
+                /* The share quality tier, the single source of truth: startShare
+                   resets it, the tier picker reads and writes it, and
+                   tuneShareSender lands the encoding parameters from it. */
+                shareTier: DEFAULT_SHARE_TIER,
+                shareZoom: false, shareZoomReturn: null,
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -4619,10 +6128,17 @@
                 /* The current Host's user_id, from seat_update's host_user_id. Empty means
                    none yet. */
                 hostUserID: '',
-                /* 正在录制的 user_id，来自 seat_update 的 recording_user_id。空表示没有。 */
+                /* 正在录制的 user_id，来自 seat_update 的 recording_user_id。空表示没有。
+                   recordingShare 为真表示这路录制指向当前 Share Source 而不是目标的
+                   Uplink；两个字段都只见于 Host 的帧。 */
                 /* The user_id being recorded, from seat_update's recording_user_id.
-                   Empty means none. */
+                   Empty means none. recordingShare true means the recording targets
+                   the active Share Source rather than the target's Uplink; both fields
+                   appear only in Host frames. */
                 recordingUserID: '',
+                recordingShare: false,
+                shareRecordTxn: null,
+                shareRecordSeq: 0,
                 /* Host-muted 只记在这个客户端上。信令不保存它，自己打开麦或摄像头就清掉。 */
                 /* Host-muted lives only on this client. Signaling does not store it,
                    and turning the mic or camera back on clears it. */
@@ -4636,7 +6152,8 @@
                 blackCanvasTimer: null,
                 lastSelfState: null,
                 speechTimer: null,
-                qualityTimer: null };
+                qualityTimer: null,
+                elapsedTimer: null };
 
     /* 两段各 CONNECT_TIMEOUT_MS。第一段从这里开始，套接字打不开（端口没开、反代挂了）就超时。
        打开后 onopen 拆掉这一段并重新计时，第二段等 join_accept。每武装或拆掉一次都把记号加一：
@@ -4743,18 +6260,31 @@
            local tracks are attached, and using it would leave the user behind the overlay
            for the whole capture. */
         session.admitted = true;
+        /* 「已加入时长」从会议屏出现这一刻起算；重新入会是全新会话，自然归零。 */
+        /* The joined duration starts when the meeting screen appears; a rejoin is a fresh
+           session, so it starts over. */
+        session.joinedAt = Date.now();
+        renderElapsedDuration();
+        if (session.elapsedTimer) clearInterval(session.elapsedTimer);
+        session.elapsedTimer = setInterval(renderElapsedDuration, 1000);
         session.roomID = msg.room_id;
         session.userID = msg.user_id;
+        session.iceServers = msg.ice_servers || [];
         meetingRoomName.textContent = msg.room_id;
         joinScreen.hidden = true;
         meetingScreen.hidden = false;
         showEnteringOverlay();
         webroomLog('info', 'join_accept', { room: msg.room_id, user: msg.user_id });
-        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀。
-           Reset chat on admission and sync the title once: the previous room may have left an
-           unread prefix behind. */
+        /* 入会时把聊天状态归零并同步一次标题：上一个房间可能留了未读前缀；侧栏也
+           按入会默认收起，只留视频区右上角的打开标签。 */
+        /* Reset chat on admission and sync the title once: the previous room may have left an
+           unread prefix behind. The column also starts collapsed, with only the top-right tab
+           visible. */
         chatState = WebRoomChat.initialState();
-        document.title = WebRoomChat.titleFor(chatState, msg.room_id);
+        renderChatState();
+        sidebarOpen = false;
+        applySidebarState();
+        meetingScreen.classList.remove('share-zoom');
         /* 取流还要很久。通道要等协商完才开，这段时间输入必须已经禁用。
            Capture still takes a while. The channel opens only after negotiation, and the
            composer must already be disabled for that whole wait. */
@@ -4805,6 +6335,36 @@
         break;
       }
 
+      case 'share_answer': {
+        var shareMine = session;
+        var sharePc = session.sharePc;
+        if (!sharePc) break;
+        /* 还没有发出去或已经停掉的尝试没有未完成事务；旧尝试迟到的 answer 不能
+           套到下一次开始的共享 PC 上（否则真正的 answer 会被 stable 状态拒掉）。 */
+        /* No outstanding transaction means this attempt was stopped or has not sent
+           yet; a stale answer must not land on the next share PC (the real answer
+           would then fail in the stable state). */
+        if (!session.shareTxn) break;
+        if (msg.transaction_id && msg.transaction_id !== session.shareTxn) break;
+        /* 计时器继续跑到共享连接真正 connected/completed 或超时，answer 到位不等于
+           连接已建立。
+           Keep the timer running until the share connection is truly
+           connected/completed or times out; an answer is not a live connection. */
+        session.shareTxn = null;
+        var shareDesc = { type: 'answer', sdp: msg.sdp };
+        sharePc.setRemoteDescription(shareDesc).then(function () {
+          if (session !== shareMine || session.sharePc !== sharePc) return;
+          if (!session.shareLocalActive) return;
+          tuneShareSender(session.shareVideoSender);
+          syncShareVisuals();
+          if (session.seatsReady) renderLayout();
+        }).catch(function () {
+          if (session !== shareMine || session.sharePc !== sharePc) return;
+          stopShare(!!session.shareStartSent, '共享连接协商失败');
+        });
+        break;
+      }
+
       case 'seat_update':
         /* 整房快照，不是增量。渲染是幂等的，所以重复或乱序到达都不会让视图长期错位。
            host_user_id 跟 seats 一起到，徽标不单独轮询。
@@ -4814,15 +6374,20 @@
         if (Object.prototype.hasOwnProperty.call(msg, 'host_user_id')) {
           applyHostUserID(msg.host_user_id);
         }
-        /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉。 */
+        /* 整房快照。没有 recording_user_id 就是没在录，停掉之后这个字段会被省掉；
+           recording_share 只在 Host 的快照里出现，表示录的是 Share。 */
         /* Whole-room snapshot. No recording_user_id means nothing is recording;
-           the field is omitted after stop. */
+           the field is omitted after stop. recording_share appears only in Host
+           snapshots and marks the recording as the Share Source. */
         session.recordingUserID = msg.recording_user_id || '';
+        session.recordingShare = msg.recording_share === true;
+        if (session.recordingShare) session.shareRecordTxn = null;
+        applyShareUpdateFromServer(msg.share_user_id || '', msg.share_resolved === true);
         renderSeats(msg.seats || []);
         showRecordTray(msg.record_file);
         break;
 
-      case 'error':
+      case 'error': {
         /* 三种处境，两种处置。入会屏与会议屏之间那一段（已收到 join_accept、协商还没
            完成）收到这帧，意味着服务端已经拒了这次入会——协商报文被拒或媒体面入会
            失败都只回这一帧、连接还开着——停在「正在进入会议…」遮罩后面就是把人困住。
@@ -4831,6 +6396,8 @@
            屏并说明原因，按钮随表单复位，改完就能再试。协商完成后还在会里，error 是
            会中的普通失败（比如转让被拒），toast 就够：入会屏是藏着的，不能把人踢出
            会议。
+           共享事务的错误按 transaction_id 归属：未确认的开始失败只清理这一次共享
+           并留在会议里；未协商前的主连接 offer 失败仍按原逻辑回入会屏。
            Three situations, two dispositions. Between the join screen and the meeting
            screen — join_accept received, negotiation not finished — this frame means the
            server has already refused the join: a rejected offer and a failed media-plane
@@ -4842,14 +6409,85 @@
            the reason, the button reset by the form, so the input can be fixed and the join
            retried. Once negotiation is done, an error is an ordinary in-meeting failure (a
            rejected transfer, say) and a toast is enough: the join screen is hidden, and
-           nobody gets evicted over it. */
+           nobody gets evicted over it.
+           Share-transaction errors are scoped by transaction_id: a failed unconfirmed start
+           tears down only this share and stays in the meeting, while a pre-negotiation
+           meeting offer failure still returns to the join screen. */
         webroomLog('warn', 'error', { code: msg.code, reason: msg.reason || '' });
+        var txn = msg.transaction_id || '';
+        var isShareTxn = !!(txn && (txn.indexOf('share-start-') === 0 || txn.indexOf('share-stop-') === 0));
+        /* 已经被停掉的开始尝试晚到的 error 只属于过去：忽略，别盖掉停止时给出的提示。 */
+        /* A late error for a start attempt already stopped belongs to the past:
+           ignore it so it cannot replace the notice shown when stopping. */
+        if (txn && session.abortedShareStartTxn && txn === session.abortedShareStartTxn) {
+          session.abortedShareStartTxn = null;
+          break;
+        }
+        /* 录 Share 的请求带自己的 transaction_id：未就绪时服务端回 RECORDING_GATE，
+           这里用共享的会议用语说明，而不是 Uplink 的「对方尚未就绪」。其余拒绝
+           （例如槽已有一路录制）继续走通用错误文案。 */
+        /* A record-share request carries its own transaction_id: when the Share
+           Source is not ready the server answers RECORDING_GATE, which is worded
+           here for the Share rather than for an Uplink target. Other refusals
+           (a busy recording slot, for example) keep the shared error text. */
+        if (txn && session.shareRecordTxn && txn === session.shareRecordTxn) {
+          session.shareRecordTxn = null;
+          if (msg.code === 'RECORDING_GATE') {
+            showToast('共享尚未就绪，请稍后再试');
+            break;
+          }
+        }
+        var shareStartErr = !!(txn && session.shareTxn && txn === session.shareTxn);
+        var shareStopErr = !!(txn && session.shareStopTxn && txn === session.shareStopTxn);
+        var hostShareStopErr = !!(txn && session.hostShareStopTxn && txn === session.hostShareStopTxn);
+        if (shareStartErr) {
+          abortLocalShareAttempt();
+          showToast(shareErrorText(msg.code));
+          break;
+        }
+        if (shareStopErr) {
+          session.shareStopPending = false;
+          showToast(shareErrorText(msg.code));
+          break;
+        }
+        if (hostShareStopErr) {
+          session.hostShareStopTxn = null;
+          showToast(shareErrorText(msg.code));
+          break;
+        }
+        /* 不属于当前未确认尝试的共享事务错误（绕过界面重复发 share_start，或
+           还没协商就发了共享帧）只提示、留在会里：不能拆掉已经在进行的共享，
+           也不能当成入会失败退会。会议主 offer 不带 transaction_id，所以协商
+           完成前带 transaction_id 的错误也只能是共享事务的。 */
+        /* A share-transaction error that does not belong to the current
+           unconfirmed attempt (a bypassed repeated share_start, or a share frame
+           sent before negotiation) only toasts and stays in the meeting: it must
+           not tear down an active share or read as a join failure. The meeting
+           offer carries no transaction_id, so before negotiation an error with
+           one can only belong to a share transaction. */
+        if (isShareTxn || (txn && (!session.joined || !session.negotiated))) {
+          showToast(shareErrorText(msg.code));
+          break;
+        }
+        if (msg.code === 'NOT_SHARING' || msg.code === 'SHARE_BUSY') {
+          /* 走到这里的 SHARE_BUSY 不属于当前未确认的 share_start（属于它的已在
+             上面按 transaction_id 清理）：用其他事务号绕过界面重复开始，或已确认
+             的共享收到重复开始拒绝，都只提示，不动本地画面、共享 PC 与待应答事务。 */
+          /* A SHARE_BUSY reaching here does not belong to the current
+             unconfirmed share_start (one that does was torn down above by
+             transaction_id): a bypassed repeated start with another
+             transaction id, or a confirmed share, only gets the toast; local
+             capture, share PC and the pending transaction stay untouched. */
+          showToast(shareErrorText(msg.code));
+          break;
+        }
         if (!session.joined || !session.negotiated) {
           leaveMeeting(rejectText(msg.code, msg.reason));
         } else {
           showToast(rejectText(msg.code, msg.reason));
         }
         break;
+      }
 
       case 'pong':
         break;
@@ -4868,6 +6506,22 @@
            none of this client's business and must not open this uplink. */
         if (msg.user_id && session.userID && msg.user_id !== session.userID) break;
         applyHostUnmute(!!msg.audio, !!msg.video);
+        break;
+
+      case 'host_share_stop':
+        /* 只处理指名自己的中继：缺 user_id、别人的或伪造的 user_id 一律忽略。不在
+           共享时也安全忽略。自己正在共享才走本地停止并发 share_stop，服务端到那时
+           才清槽并广播；cleanup 先摘掉回调，停止后不会叠出「共享中断」等第二条提示。 */
+        /* Only a relay naming this client applies: a missing, someone else's, or
+           forged user_id is ignored, and so is the frame while not sharing. When
+           this client is sharing it runs the local stop and sends share_stop, and
+           the server clears and broadcasts at that point; cleanup detaches the
+           callbacks first so stopping cannot stack a second notice such as
+           "共享中断". */
+        if (!msg.user_id || !session.userID || msg.user_id !== session.userID) break;
+        var hostStopLocalSharing = !!(isOwnShareActive() || session.sharePc);
+        if (!hostStopLocalSharing) break;
+        stopShare(true, '主持人已停止你的共享');
         break;
 
       default:
@@ -4899,6 +6553,9 @@
    * an existing user_id is takeover, so "name taken" never reaches a rejection.
    */
   function rejectText(code, reason) {
+    if (Object.prototype.hasOwnProperty.call(SHARED_ERROR_TEXT, code)) {
+      return SHARED_ERROR_TEXT[code];
+    }
     switch (code) {
       case 'AUTH_FAILED':
         return '房间口令不正确';
@@ -4908,6 +6565,9 @@
         }
         if (reason && reason.indexOf('record') !== -1) {
           return '只有 Host 可以录制';
+        }
+        if (reason && reason.indexOf('share') !== -1) {
+          return '只有 Host 可以停止别人的共享';
         }
         return '只有 Host 可以转让';
       case 'RECORDING_BUSY':
@@ -5021,7 +6681,7 @@
   var pipDrag = null;
   document.addEventListener('pointerdown', function (event) {
     var tile = event.target.closest('.pip-float');
-    if (!tile || !session || event.target.closest('.tile-pin, .tile-rail')) return;
+    if (!tile || !session || event.target.closest('.tile-pin, .tile-rail, .share-overlay')) return;
     var rect = tile.getBoundingClientRect();
     pipDrag = {
       pointer: event.pointerId,
@@ -5167,12 +6827,20 @@
   sidebarResizer.addEventListener('pointerup', function (event) { endSidebarDrag(event, false); });
   sidebarResizer.addEventListener('pointercancel', function (event) { endSidebarDrag(event, true); });
 
+  /* 记下当前展开菜单的按钮：关闭时只复位它，动态创建的菜单按钮（共享画质）与
+     底栏三个一样处理。 */
+  /* Remember which button opened the current menu: closing resets exactly that
+     one, so dynamically created menu buttons (the share quality one) are
+     handled like the dock's three. */
+  var menuOpener = null;
+
   function closeMenu() {
     menuPop.hidden = true;
     menuPop.textContent = '';
-    [btnMicDevice, btnCamDevice, btnTier].forEach(function (button) {
-      if (button) button.setAttribute('aria-expanded', 'false');
-    });
+    if (menuOpener) {
+      menuOpener.setAttribute('aria-expanded', 'false');
+      menuOpener = null;
+    }
   }
 
   function openMenu(button, select) {
@@ -5192,6 +6860,7 @@
       menuPop.appendChild(item);
     });
     menuPop.hidden = false;
+    menuOpener = button;
     button.setAttribute('aria-expanded', 'true');
     var rect = button.getBoundingClientRect();
     var width = menuPop.offsetWidth || 220;
@@ -5206,20 +6875,32 @@
     try { localStorage.setItem(key, value); } catch (err) {}
   }
 
+  function syncLabelsButton() {
+    var on = document.documentElement.getAttribute('data-labels') === 'on';
+    btnLabels.setAttribute('aria-pressed', on ? 'true' : 'false');
+    var label = on ? '隐藏按钮文字' : '显示按钮文字';
+    btnLabels.setAttribute('aria-label', label);
+    btnLabels.title = label;
+  }
+
   btnLabels.addEventListener('click', function () {
     var on = document.documentElement.getAttribute('data-labels') !== 'on';
     document.documentElement.setAttribute('data-labels', on ? 'on' : 'off');
-    btnLabels.setAttribute('aria-pressed', on ? 'true' : 'false');
+    syncLabelsButton();
     remember('webroom-labels', on ? 'on' : 'off');
   });
-  btnLabels.setAttribute('aria-pressed', document.documentElement.getAttribute('data-labels') === 'on' ? 'true' : 'false');
+  syncLabelsButton();
 
   btnMicDevice.addEventListener('click', function () { openMenu(btnMicDevice, selectMic); });
   btnCamDevice.addEventListener('click', function () { openMenu(btnCamDevice, selectCam); });
   btnTier.addEventListener('click', function () { openMenu(btnTier, selectTier); });
   document.addEventListener('click', function (event) {
     if (menuPop.hidden) return;
-    if (event.target.closest('#menu-pop, #btn-mic-device, #btn-cam-device, #btn-tier')) return;
+    /* 弹层本身与当前展开菜单的按钮不关菜单；按钮名单不必再枚举一遍。 */
+    /* The popover itself and whichever button opened the current menu keep it
+       open; the button list does not need a second enumeration. */
+    if (event.target.closest('#menu-pop') ||
+        (menuOpener && menuOpener.contains(event.target))) return;
     closeMenu();
   });
 
@@ -5231,20 +6912,21 @@
   });
 
   /*
-   * 跨过 900px 时侧栏在「常驻」与「抽屉」之间换形态，窗格区的宽度随之从「视口减 320」
-   * 变成全宽（或反过来），所以列数要重算。宽下来的时候顺手把抽屉关掉——常驻的侧栏
-   * 不需要「关」这个动作。
+   * 跨过 900px 时侧栏在「停靠列」与「抽屉」之间换形态，窗格区的宽度随之从「视口减 320」
+   * 变成全宽（或反过来），所以列数要重算；展开态也收回到默认标签，避免抽屉或停靠列
+   * 在换形态时突然弹出来。
    *
    * Crossing 900px switches the column between docked and drawer, and the tile area's
    * width goes from "the viewport minus 320" to the full width (or back), so the column
-   * count has to be recomputed. Coming back up, the drawer is closed on the way: a docked
-   * column has no "close" action.
+   * count has to be recomputed. Any expanded state is also folded back to the default
+   * tab so the drawer or docked column does not pop open across the change.
    */
   narrowQuery.addEventListener('change', function () {
     if (!session) return;
-    if (!isNarrow()) {
+    if (sidebarOpen) {
       sidebarOpen = false;
-      sidebar.classList.remove('open');
+      applySidebarState();
+      if (chatState.tab === 'chat') selectSidebarTab('people');
     }
     renderLayout();
   });
@@ -5257,15 +6939,12 @@
     leaveMeeting('');
   });
 
-  btnChat.addEventListener('click', function () {
-    if (!session) return;
-    toggleChat();
-  });
-
-  btnPeople.addEventListener('click', function () {
-    if (!session) return;
-    openPeople();
-  });
+  if (btnSidebarOpen) {
+    btnSidebarOpen.addEventListener('click', function () {
+      if (!session) return;
+      openSidebar();
+    });
+  }
 
   tabPeople.addEventListener('click', function () {
     if (!session) return;
@@ -5280,9 +6959,9 @@
   btnSidebarClose.addEventListener('click', function () {
     if (!session) return;
     closeSidebar();
-    /* 焦点回到按钮：抽屉收起后焦点留在已隐藏的输入框里会让键盘用户困住。
-       Return focus to the button: leaving it inside a hidden textarea traps keyboard users. */
-    btnPeople.focus();
+    /* 焦点回到把手：抽屉收起后焦点留在已隐藏的输入框里会让键盘用户困住。
+       Return focus to the handle: leaving it inside a hidden textarea traps keyboard users. */
+    if (btnSidebarOpen) btnSidebarOpen.focus();
   });
 
   /*
@@ -5295,12 +6974,24 @@
    */
   btnViewGrid.addEventListener('click', function () {
     if (!session) return;
+    /* 放大模式里点视图切换先退出放大，再执行所点的视图。 */
+    /* Clicking a view switch while zoomed leaves zoom first, then applies the chosen view. */
+    exitShareZoom();
     session.pinned = null;
     renderLayout();
   });
 
   btnViewFocus.addEventListener('click', function () {
     if (!session) return;
+    exitShareZoom();
+    /* 共享期间点「演讲」回到 Share 大窗，而不是钉住正在说话的人。 */
+    /* While a share is active「演讲」returns to the Share stage instead of pinning the
+       speaker. */
+    if (effectiveShareOwner()) {
+      session.pinned = 'share';
+      renderLayout();
+      return;
+    }
     var order = visibleTiles().map(function (t) { return t.id; });
     if (!order.length) return;
     var speaker = null;
@@ -5311,8 +7002,44 @@
     renderLayout();
   });
 
+  /* 底栏按钮与共享画面悬浮层里的「停止共享」共用一个入口：只有自己的共享能停，
+     是否发 share_stop 取决于是否已经发过开始或服务端已把自己记成共享者。 */
+  /* The dock button and the block's 「停止共享」 share one entry: only your own share
+     can stop, and share_stop is sent when a start was already sent or the server already
+     records you as the sharer. */
+  function stopOwnShareFromUi() {
+    if (!session) return;
+    if (isOwnShareActive()) {
+      stopShare(session.shareStartSent || session.shareUserID === session.userID, '');
+    }
+  }
+
+  if (btnShare) {
+    btnShare.addEventListener('click', function () {
+      if (!session) return;
+      if (isOwnShareActive()) {
+        stopOwnShareFromUi();
+        return;
+      }
+      if (session.shareUserID && session.shareUserID !== session.userID) {
+        showToast('已经有人在共享');
+        return;
+      }
+      startShare();
+    });
+  }
+
   btnChatSend.addEventListener('click', function () {
     sendChat();
+  });
+
+  /* Esc 退出共享放大模式；只认放大状态，不拦截其它按键。 */
+  /* Esc leaves the share zoom mode; it only acts while zoomed and touches no other keys. */
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape' || !session || !session.shareZoom) return;
+    event.preventDefault();
+    exitShareZoom();
+    renderLayout();
   });
 
   chatInput.addEventListener('keydown', function (event) {
@@ -5386,7 +7113,10 @@
        their controls must not change the layout. **The column has to be on the list**: every
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
-    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail')) return;
+    if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail, .share-overlay')) return;
+    /* 共享放大期间窗格点击不改 Pin：退出放大要恢复原来的视图。 */
+    /* Tile clicks do not edit the pin during share zoom: leaving zoom restores that view. */
+    if (session.shareZoom) return;
 
     var pin = event.target.closest('[data-pin]');
     if (pin) {
@@ -5416,20 +7146,14 @@
        layout consequence at all — not even a hidden pin, which would suddenly decide who
        takes the big window when a second person joins. */
     if (visible.length === 1) return;
-    if (visible.length === 2) {
-      var current = session.pinned;
-      if (!current || visible.every(function (t) { return t.id !== current; })) {
-        current = visible[0].id === 'local' && visible[1] ? visible[1].id : visible[0].id;
-      }
-      if (id === current) {
-        var other = visible[0].id === id ? visible[1].id : visible[0].id;
-        session.pinned = other;
-      } else {
-        session.pinned = id;
-      }
-    } else {
-      session.pinned = WebRoomLayout.nextPinned(session.pinned, id);
-    }
+    var visibleIDs = visible.map(function (t) { return t.id; });
+    /* 两人无共享时点哪格换谁上大窗，共享期间按普通 Pin 规则（点 Share 格回到 Share 大窗），
+       规则由 layout.js 的 nextPinForClick 统一给出。 */
+    /* Two people without a share toggle who is on stage; during a share the normal pin rule
+       applies (clicking the Share tile returns to the Share stage). layout.js's
+       nextPinForClick owns the rule. */
+    session.pinned = WebRoomLayout.nextPinForClick(
+      visibleIDs, session.pinned, id, !!effectiveShareOwner());
     renderLayout();
   });
 
@@ -5588,6 +7312,10 @@
      button path would be refused. After the socket drops, signaling stops the
      recording itself and does not hand it to the next Host. */
   window.addEventListener('pagehide', function () {
+    if (session) {
+      cleanupLocalShareMedia();
+      removeShareElements();
+    }
     if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN || !session.joined) return;
     if (session.recordingUserID && isSessionHost()) return;
     try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }

@@ -17,12 +17,15 @@
 - 变了的行先拆掉旧座位，再写入新的 `SeatBinding`，然后按 `(vhost, app, stream)` 查找 RTSP 源。查找失败不失败这次调用。`bound` 仍可以是 true，`resolved` 是 false。见 [ADR 0003](../../adr/0003-webroom-seat-source-resolution.md)。
 - 表里有、这次数组里没有的 `seat_id` 被拆掉。
 - `rtp_id` 为空表示空座，`stream` 一并清空。
+- `seat_id` 是任意非空字符串，不要求数字。信令服务整表里的保留行 `seat_id:"share"` 与其它行一样按字符串键处理；没有共享或接收者是共享者本人时 `rtp_id` 为空，按空座同样处理，两条 mid 对应 Layout 尾部的 recvonly 一对。有共享时非共享者的这一行 `rtp_id` 与 `stream` 都是 `<共享者 user_id>.share`，媒体面按普通 `(vhost, app, stream)` 查找 Share Source；流名里的点和非数字 `seat_id` 都无需特殊处理。源没登记时这一行 `bound=true`、`resolved=false`，源注册/注销后由同一个 `kBroadcastMediaChanged` 监听与 `reconcile` 挂上或摘掉 reader。共享者自己那一行保持空声明，所以他的观看连接不会订阅自己的 Share Source。共享连接的 offer 只有一条视频（可选一条音频）、没有 application 或 DataChannel 时，同样走 `room_plugin` 与 `getSeatInfos`，媒体面无额外分支。
 
 参数不合法时在改表之前失败，整次不生效。这包括空的 `seat_id`、两条 mid 相同或对不上 answer、方向不能发送、同一次请求里 mid 重复、有 `rtp_id` 却没有 `stream`。
 
 源缺失不失败这次调用，与头文件和 [ADR 0003](../../adr/0003-webroom-seat-source-resolution.md) 一致。参数不合法仍在改表之前失败，整次不生效。
 
 每个传输只挂一个 `kBroadcastMediaChanged` 监听。匹配的是 schema、app、vhost 和 `binding.stream`。只认 RTSP schema 的事件：兄弟源（见 `GLOSSARY.md` 的 **Sibling source**）与座位读的那颗源共享 tuple、各自注册注销，差量启停一种录制（`startRecord`/`stopRecord`）就会让一个兄弟先死，只按 tuple 匹配会把它的注销当成座位那颗源之死，拆掉仍然有效的 reader。回调按值拷出 tuple、schema 与事件类型再派发回 transport 线程；schema 与 tuple 一样在注销时机（`~MediaSource` 内的 `unregist()`）可安全读，sender 引用不能带进异步任务。绑定直连的补解析不走这条入口，其查找本就只查 RTSP 表。RTSP 源注销时丢掉读环和源的弱引用，但保留 `rtp_id`、`stream` 和 mid，所以 Occupant 还在，只是 `resolved` 变回 false。再次登记到另一颗实例时打日志 `[seat=<id>] reconcile source_switch`，并重新挂读环。主持人重声明座位表导致的换源另打 `[seat=<id>] source_switch`，座位空出去不打换源日志。
+
+如果两条绑定行指向同一个 `stream`，`MediaSource::find` 返回同一颗源；一个 `share` 行的 `stream` 是 `<共享者>.share`，不会与成员自己的上行流 `userId` 撞名（`userId` 不含点）。源注销时同样保留 `rtp_id` 与 `stream` 只把 `resolved` 翻假；源再次登记时 `reconcile` 重新挂上 reader。信令服务的 `on_stream_changed` 对 `.share` 流只翻 `share_resolved`，不改 Seat Resolution，这一区分只在 Go 侧；媒体面对 `share` 行与普通座位行使用同一套绑定、查找与换源逻辑。
 
 vhost 的归一化必须与 `MediaSource` 构造同口径：只有**关闭虚拟主机**（`enableVhost=0`）或 vhost 为空时才折叠成默认 vhost。写反的后果是开关两侧都被折叠，过滤整体失效——另一个 vhost 下同名 app+stream 的注销会被当成这颗源之死。归一化与座位源查找（`MediaSource::find`）也必须同源，否则事件能匹配上、查找却落到另一个 vhost。
 
@@ -38,7 +41,7 @@ flush 之所以必须随批：ICE 选中五元组后 socket 的自动 flush 被�
 
 ## DataChannel 中继
 
-`ENABLE_SCTP` 下，webroom 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=room` 无效。`conf/config.ini:641`
+`ENABLE_SCTP` 下，webroom 传输覆盖 SCTP 接收，不调用基类。所以 `[rtc] datachannel_echo` 对 `type=room` 无效。`conf/config.ini:625`
 
 没有 usrsctp 的环境也能编过整个 webrtc 目标：宏关闭后接收覆写与中继都不参与编译，datachannel 降级为一条告警日志（`webrtc/WebRtcTransport.cpp:614`）。
 

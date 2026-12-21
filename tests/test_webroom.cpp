@@ -27,10 +27,12 @@ void expect(bool cond, const string &msg) {
 }
 
 // 满员会议的 layout：Uplink 占前两条(audio、video 各一条 sendonly)，
-// 每个下行 Seat 一对 recvonly m-line(video 在前、audio 在后)，共 2 * max_peers 条。
+// 每个下行 Seat 一对 recvonly m-line(video 在前、audio 在后)，尾部再有一对
+// recvonly 的 Share Slot(video 在前、audio 在后)，共 2 * max_peers + 2 条。
 // Full-occupancy conference layout: the Uplink takes the first two m-lines
 // (one sendonly audio + one sendonly video); every downlink Seat takes a
-// recvonly pair (video first, audio second). Total: 2 * max_peers m-lines.
+// recvonly pair (video first, audio second), and the tail carries one recvonly
+// Share Slot pair (video first, audio second). Total: 2 * max_peers + 2 m-lines.
 const int kMaxPeers = 9;
 
 string makeMline(int mid, const char *type, const char *direction, const char *payloads,
@@ -73,7 +75,7 @@ string makeRoomOffer() {
     s += "s=-\r\n";
     s += "t=0 0\r\n";
     string bundle = "a=group:BUNDLE";
-    for (int mid = 0; mid < 2 * kMaxPeers; ++mid) {
+    for (int mid = 0; mid < 2 * kMaxPeers + 2; ++mid) {
         bundle += " " + to_string(mid);
     }
     s += bundle + "\r\n";
@@ -88,6 +90,10 @@ string makeRoomOffer() {
         s += makeVideoMline(2 * seat, "recvonly");
         s += makeAudioMline(2 * seat + 1, "recvonly");
     }
+    // Share Slot：尾部一对 recvonly，mid 从 2 * kMaxPeers 起，先视频后音频
+    // Share Slot: the tail recvonly pair starts at mid 2 * kMaxPeers, video first
+    s += makeVideoMline(2 * kMaxPeers, "recvonly");
+    s += makeAudioMline(2 * kMaxPeers + 1, "recvonly");
     return s;
 }
 
@@ -97,7 +103,7 @@ void testRoomAnswerMirrorsOffer() {
     RtcSession offer;
     offer.loadFrom(makeRoomOffer());
 
-    expect(offer.media.size() == 2 * kMaxPeers, "offer should have 2 * max_peers m-lines");
+    expect(offer.media.size() == 2 * kMaxPeers + 2, "offer should have 2 * max_peers + 2 m-lines");
     int audio_count = 0, video_count = 0, sendonly_count = 0, recvonly_count = 0;
     for (auto &m : offer.media) {
         audio_count += m.type == TrackAudio;
@@ -105,10 +111,19 @@ void testRoomAnswerMirrorsOffer() {
         sendonly_count += m.direction == RtpDirection::sendonly;
         recvonly_count += m.direction == RtpDirection::recvonly;
     }
-    expect(audio_count == kMaxPeers, "offer should have max_peers audio m-lines");
-    expect(video_count == kMaxPeers, "offer should have max_peers video m-lines");
+    expect(audio_count == kMaxPeers + 1, "offer should have max_peers + 1 audio m-lines");
+    expect(video_count == kMaxPeers + 1, "offer should have max_peers + 1 video m-lines");
     expect(sendonly_count == 2, "offer uplink should be exactly two sendonly m-lines");
-    expect(recvonly_count == 2 * (kMaxPeers - 1), "offer downlink should be max_peers - 1 recvonly pairs");
+    expect(recvonly_count == 2 * (kMaxPeers - 1) + 2,
+           "offer downlink should be max_peers - 1 recvonly pairs plus the Share Slot pair");
+    auto &share_video = offer.media[2 * kMaxPeers];
+    expect(share_video.mid == to_string(2 * kMaxPeers) && share_video.type == TrackVideo &&
+               share_video.direction == RtpDirection::recvonly,
+           "tail Share Slot should start with video recvonly at mid 2 * max_peers");
+    auto &share_audio = offer.media[2 * kMaxPeers + 1];
+    expect(share_audio.mid == to_string(2 * kMaxPeers + 1) && share_audio.type == TrackAudio &&
+               share_audio.direction == RtpDirection::recvonly,
+           "tail Share Slot should end with audio recvonly at mid 2 * max_peers + 1");
 
     SdpAttrFingerprint local_fingerprint;
     local_fingerprint.algorithm = "sha-256";

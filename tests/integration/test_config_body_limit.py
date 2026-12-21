@@ -15,9 +15,15 @@ body is handed to `onRecvUnlimitedContent`, whose base implementation closes the
 POST this is a hard cap that drops the connection without any HTTP status. That is why a full room
 joining at 40960 fails with no diagnostic.
 
+下面的余量刻意留得很宽。沙箱里实测的满员 offer 在零 ICE 候选下是 33131 字节
+（ICE 在这里绑不了 UDP），所以还没有触碰上限。真实浏览器会为它的 20 条媒体
+m-line 各加 host 和 server-reflexive 候选行，再多几 KB。票面引用的是 ~48KB。
+无论具体数字是多少，131072 留了很宽的余量，40960 不够，所以这项检查看的是
+余量，不是精确字节数。
+
 The margins below are deliberately loose. The measured full-room offer in this sandbox is 33131
 bytes with zero ICE candidates gathered (ICE cannot bind UDP here), so it does not exercise the cap
-at all. A real browser adds host and server-reflexive candidate lines for each of its 18 media
+at all. A real browser adds host and server-reflexive candidate lines for each of its 20 media
 m-lines, a few KB and up. The ticket quotes ~48KB. Whatever the exact figure, 131072 keeps a wide
 margin and 40960 does not, so the check is about headroom, not a precise byte count.
 """
@@ -32,9 +38,13 @@ CONFIG = ROOT / "conf" / "config.ini"
 # The ticket's figure for a full-room offer, used only to state the requirement being guarded.
 TICKET_FULL_ROOM_OFFER_BYTES = 48 * 1024
 
-# A full 9-Seat room: 8 remote Seats plus the local one, two m-lines each, plus one application
-# m-line for the chat data channel. Kept next to the figure it explains.
-FULL_ROOM_MLINES = 2 * 9 + 1
+# 满员 9 座房间：自己的 Uplink 加 8 个远端 Seat，各两条 m-line；再加一对
+# Share Slot（先视频后音频）和聊天 data channel 的一条 application m-line。
+# 记在它所解释的算术旁边。
+# A full 9-Seat room: one Uplink plus eight remote Seats, two m-lines each, plus one Share Slot
+# pair (video then audio), plus one application m-line for the chat data channel. Kept next to
+# the figure it explains.
+FULL_ROOM_MLINES = 2 * 9 + 2 + 1
 
 
 def http_section(text):
@@ -121,8 +131,8 @@ def check_the_offer_actually_needs_a_raised_limit():
     raised limit would become an unexplained number. Recomputing the m-line count here keeps the
     two facts tied together.
     """
-    assert FULL_ROOM_MLINES == 19, (
-        "the arithmetic behind the 131072 limit assumed 19 m-lines for a full room; it changed: %r"
+    assert FULL_ROOM_MLINES == 21, (
+        "the arithmetic behind the 131072 limit assumed 21 m-lines for a full room; it changed: %r"
         % (FULL_ROOM_MLINES,))
 
 

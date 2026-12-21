@@ -1,5 +1,7 @@
 # 单 Transport 承载 webroom 视频会议
 
+> **修订（2026-12-18）**：屏幕共享在同一条信令上按需另建一条短命第二传输（一条视频 `sendonly`、零或一条音频 `sendonly`，无 DataChannel），会议连接仍一次协商、不重协商。见 [ADR 0015](0015-webroom-screen-share.md)。
+>
 > **修订（2026-12-10）**：webroom 上行不按 rid 分流。offer 让 answer 带上 `rtp_rids` 或 `rtp_ssrc_sim` 时，DTLS 完成后、写上行 SDP 之前先 `onShutdown`（清上行源、置 `_ex`、从管理器摘掉），再用与 `WebRtcTalk` / `WebRtcPlayerClient` 相同的 `CHECK(!_answer_sdp->supportSimulcast())` 关掉当前套接字。只抛断言不够：套接字关掉后传输还在，下一次 STUN 会重新绑上，多层 RTP 仍会写入同一颗上行源。
 
 9 人以内的视频会议，每个参会者只建一条 `RTCPeerConnection`：自己的上行与全部下行复用同一条 BUNDLE 连接，入会时一次协商固定到会议结束，中途换座不重新协商（换源由 `RtpSwitchCorrector` 抹平 seq/ts）。选它是因为单连接省去多连接的 ICE/DTLS 开销，且与「mid 即座位」的模型天然吻合。

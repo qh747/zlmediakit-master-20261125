@@ -82,6 +82,22 @@ type session struct {
 	// rolls back its freshly negotiated transport instead of committing the
 	// credentials.
 	deposed bool
+	// pendingRecordNote 是 Takeover 结束这路 Share 时生成的预览，等新连接走完
+	// offer 绑定、推自己的 setup 表时交给仍在的 Host（被接管者就是 Host 时
+	// 就是这条新连接）。
+	// pendingRecordNote is the preview generated when a Takeover ends a Share
+	// recording; it is handed to the Host still present when the new connection
+	// finishes its offer bind and publishes its setup table (the new connection
+	// itself when the deposed Member was the Host).
+	pendingRecordNote *recordFileNote
+	// takeoverShareAnnounced 表示这次接管清掉活动共享时已经把剩余成员的空共享
+	// 重绑与广播立即做完了；新连接 offer 成功后只给自己发初始表，不再重复广播
+	// 或重复预览。
+	// takeoverShareAnnounced marks a takeover that cleared an active share and
+	// already rebound and broadcast the remaining Members' empty share state
+	// immediately; once the new connection's offer succeeds only its own
+	// initial table is sent, with no duplicate broadcast or preview.
+	takeoverShareAnnounced bool
 }
 
 // joinedNow 报告这条连接当前是否持有 Membership，读取走锁。
@@ -166,6 +182,12 @@ func (s *session) handle(payload []byte) {
 		s.handleHostMute(msg)
 	case protocol.MethodHostUnmute:
 		s.handleHostUnmute(msg)
+	case protocol.MethodShareStart:
+		s.handleShareStart(msg)
+	case protocol.MethodShareStop:
+		s.handleShareStop(msg)
+	case protocol.MethodHostShareStop:
+		s.handleHostShareStop(msg)
 	case protocol.MethodPing:
 		s.writeJSON(protocol.Pong{Header: protocol.Header{Method: protocol.MethodPong, TransactionID: msg.TransactionID}})
 	default:
