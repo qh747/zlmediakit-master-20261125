@@ -19,6 +19,7 @@
 - [ADR 0013](../../adr/0013-webroom-hook-secret.md)。分机 hook 用 hook secret。回环免检。密钥为空时仍只认回环。
 - [ADR 0014](../../adr/0014-webroom-names.md)。类、插件键、页面文档、信令进程各用各的名字。
 - [ADR 0015](../../adr/0015-webroom-screen-share.md)。屏幕共享按需再建一条短命第二传输；会议连接不重协商。单共享槽、Layout 尾部 Share Slot、整表保留 `share` 行、`.share` 流名与窄回滚。
+- [ADR 0016](../../adr/0016-webroom-share-quality-tiers.md)。共享画质三档「高清 / 超清 / 原画」；原画不设分辨率封顶，采集只限帧率，推翻整屏 4K 收成 1080p 的旧取舍。
 
 术语表是仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md)。
 
