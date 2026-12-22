@@ -6814,9 +6814,9 @@ async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     assert overlay_ignored == {"raw": "none", "scale": 1, "zoomScale": 1}, overlay_ignored
 
     # 以中心双击放大后，把某位 Member 钉上大窗：Share 进底条，缩放保持；底条里的
-    # Share 格宽度是普通小窗的两倍。
+    # Share 格与普通小窗同尺寸。
     # Zoom at the centre, then pin a Member: Share moves to the strip with zoom kept, and
-    # the strip's Share tile is twice as wide as an ordinary small window.
+    # the strip's Share tile matches an ordinary small window in size.
     await page.mouse.dblclick(center_x, center_y)
     await page.wait_for_function(
         "() => Math.abs(window.__readShareTransform().scale - 4) < 0.01", timeout=5000)
@@ -6837,8 +6837,8 @@ async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     assert moved["tx"] == 0 and moved["ty"] == 0, moved
     assert moved["pinned"] == "101" and moved["stageIDs"] == ["101"], moved
     assert "share" in moved["stripIDs"], moved
-    assert abs(moved["shareWidth"] - 2 * moved["localWidth"]) <= 1.0, moved
-    assert abs(moved["shareWidth"] - 400) <= 1.0, moved
+    assert abs(moved["shareWidth"] - moved["localWidth"]) <= 1.0, moved
+    assert abs(moved["shareWidth"] - 200) <= 1.0, moved
 
     # 在底条里拖拽 Share：平移超过阈值、不带平滑过渡，而且随后的点击被吃掉，
     # Pinned 不被这次拖拽改成 Share。底条里的 Share 格只有 112px 高，居中的悬浮层
@@ -7037,14 +7037,16 @@ async def test_share_touch_pinch_drag_and_double_tap(page, stack):
     assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
     await page.wait_for_function(
         "() => window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
-    # 2 倍下 16:9 画面在 400×112 的底条里仍比格子窄，横向边界为 0：进入底条后横向
-    # 平移被重新钳到 0，纵向 15px 仍在边界内保留。
-    # At 2x the 16:9 picture stays narrower than the 400x112 strip box, so the horizontal
-    # bound is zero: entering the strip re-clamps the horizontal pan to 0 while the 15px
-    # vertical pan stays inside its bound.
+    # 2 倍下 16:9 画面在 200×112 的底条里比格子宽，新横向边界约 (398-200)/2：进入
+    # 底条后原平移 60px / 15px 仍在新边界内，保持不变。
+    # At 2x the 16:9 picture is wider than the 200x112 strip box, so the new horizontal
+    # bound is about (398-200)/2: the existing 60px / 15px pan stays inside it after
+    # entering the strip.
     in_strip = await page.evaluate("() => window.__readShareTransform()")
+    strip_bounds = await page.evaluate("() => window.__readShareBounds()")
     assert abs(in_strip["scale"] - 2) < 0.01, in_strip
-    assert abs(in_strip["tx"]) <= 1 and abs(in_strip["ty"] - 15) <= 1, in_strip
+    assert strip_bounds["maxX"] > 60 and strip_bounds["maxY"] > 15, strip_bounds
+    assert abs(in_strip["tx"] - 60) <= 1 and abs(in_strip["ty"] - 15) <= 1, in_strip
     strip_box = await page.evaluate("""() => {
       const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
       return { left: r.left, top: r.top, width: r.width, height: r.height };
@@ -7060,7 +7062,7 @@ async def test_share_touch_pinch_drag_and_double_tap(page, stack):
       document.querySelector('.tile[data-mid="share"]').click();
     }""", {"x": tx0, "y": ty0})
     after_drag_click = await page.evaluate("() => window.__readShareTransform()")
-    assert abs(after_drag_click["tx"]) <= 1 and abs(after_drag_click["ty"] - 25) <= 1, \
+    assert abs(after_drag_click["tx"] - 80) <= 1 and abs(after_drag_click["ty"] - 25) <= 1, \
         after_drag_click
     assert after_drag_click["pinned"] == "101" and after_drag_click["stageIDs"] == ["101"], \
         "touch drag must swallow the following click: %r" % (after_drag_click,)
@@ -7334,10 +7336,10 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     assert abs(dragged["zoomY"]) <= stage_bounds["maxY"] + 1.5, (dragged, stage_bounds)
     assert abs(dragged["zoomX"]) <= 1.5, (dragged, stage_bounds)
 
-    # 换成 16:9 共享画面：从右下角往左上拖到边角，再缩进 400×112 底条，旧平移量
+    # 换成 16:9 共享画面：从右下角往左上拖到边角，再缩进 200×112 底条，旧平移量
     # 必须被重新钳进更小的新边界，画面不会完全出可视区。
     # Switch to a 16:9 share picture: drag from the bottom-right corner to the top-left
-    # corner, then shrink into the 400x112 strip; the old pan must be re-clamped to the
+    # corner, then shrink into the 200x112 strip; the old pan must be re-clamped to the
     # smaller new bounds so the picture cannot leave the visible area.
     await page.evaluate("""() => {
       const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
@@ -7371,8 +7373,8 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     assert abs(dragged_wide["zoomX"] + wide_stage["maxX"]) <= 3, (dragged_wide, wide_stage)
     assert abs(dragged_wide["zoomY"] + wide_stage["maxY"]) <= 3, (dragged_wide, wide_stage)
 
-    # 把成员钉上大窗：Share 缩进 400×112 底条，旧平移量被重新钳进新边界。
-    # Pin a member: Share shrinks into the 400x112 strip and the old pan is re-clamped to
+    # 把成员钉上大窗：Share 缩进 200×112 底条，旧平移量被重新钳进新边界。
+    # Pin a member: Share shrinks into the 200x112 strip and the old pan is re-clamped to
     # the new bounds.
     assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
     await page.wait_for_function(
@@ -7380,7 +7382,7 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     await page.wait_for_function(
         """() => {
           const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
-          return Math.abs(r.width - 400) <= 1 && Math.abs(r.height - 112) <= 1;
+          return Math.abs(r.width - 200) <= 1 && Math.abs(r.height - 112) <= 1;
         }""", timeout=5000)
     strip_bounds = await page.evaluate("() => window.__readShareBounds()")
     shrunk = await page.evaluate("() => window.__readShareTransform()")

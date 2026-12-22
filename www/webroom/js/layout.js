@@ -82,19 +82,16 @@
   var PIP_H = 169;
 
   /*
-   * 底条小窗宽度。**定义在这里**，渲染层按它们判断底条是否放得下、要不要出滚动条
-   * 与图钉；CSS 的 .strip > .tile 和 .strip > .tile.share-tile 里另有一份像素宽度。
-   * Share 在底条里比其他小窗宽一倍，演示被挤到底条时仍看得清轮廓；两份拷贝由单测
-   * 钉在一起。
+   * 底条小窗宽度。**定义在这里**，渲染层按它判断底条是否放得下、要不要出滚动条
+   * 与图钉；CSS 的 .strip > .tile 里另有一份像素宽度。Share 格与普通小窗同尺寸，
+   * 没有单独宽度；两份拷贝由单测钉在一起。
    *
-   * Strip tile widths. **Defined here**; the renderer uses them to decide whether the strip
-   * fits or needs scrolling and pin buttons. The CSS rules for .strip > .tile and
-   * .strip > .tile.share-tile carry another copy in pixels. Share is twice as wide as the
-   * other strip tiles so the demo stays legible while squeezed into the strip; a unit test
-   * pins the two copies together.
+   * Strip tile width. **Defined here**; the renderer uses it to decide whether the strip
+   * fits or needs scrolling and pin buttons. The CSS rule for .strip > .tile carries
+   * another copy in pixels. The Share tile uses the same size as an ordinary strip tile
+   * and has no width of its own; a unit test pins the two copies together.
    */
   var STRIP_TILE_W = 200;
-  var SHARE_STRIP_TILE_W = 400;
 
   /* 行数由人数与列数推出，向上取整：5 人排 3 列得 2 行，末行两个窗格留一个空位。
      Rows follow from count and columns, rounded up: 5 people in 3 columns is 2 rows with
@@ -442,7 +439,6 @@
     PIP_W: PIP_W,
     PIP_H: PIP_H,
     STRIP_TILE_W: STRIP_TILE_W,
-    SHARE_STRIP_TILE_W: SHARE_STRIP_TILE_W,
     rowsFor: rowsFor,
     gridFor: gridFor,
     nextPinned: nextPinned,

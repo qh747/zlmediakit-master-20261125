@@ -574,12 +574,12 @@ test('the CSS pip size matches the constants', () => {
     'the CSS pip height and layout.js disagree');
 });
 
-test('the strip Share tile is twice as wide as an ordinary strip tile', () => {
-  // 底条里 Share 格宽度是普通小窗的两倍（200 → 400），其余小窗尺寸不变；CSS 与
-  // layout.js 的常量各有一份，这里把两边钉住，顺便锁住底条滚动计算用的宽度。
-  // The strip's Share tile is twice an ordinary strip tile (200 → 400) and the other
-  // strip tiles keep their size. CSS and the layout.js constants carry one copy each;
-  // this pins both together and locks the widths the strip scroll arithmetic uses.
+test('the strip Share tile is the same size as an ordinary strip tile', () => {
+  // 底条里 Share 格与普通摄像头小窗同尺寸（200×112），没有单独的加宽覆写；CSS 与
+  // layout.js 只留一份尺寸，底条滚动计算也只用这一个宽度。
+  // The strip's Share tile matches an ordinary camera strip tile (200x112) with no separate
+  // wider override; CSS and layout.js keep one size and the strip scroll arithmetic uses
+  // that single width.
   const fs = require('node:fs');
   const path = require('node:path');
   const css = fs.readFileSync(
@@ -593,43 +593,22 @@ test('the strip Share tile is twice as wide as an ordinary strip tile', () => {
   assert.ok(baseWidth, 'the ordinary strip tile rule must carry a width');
   assert.strictEqual(Number(baseWidth[1]), layout.STRIP_TILE_W,
     'the CSS strip tile width and layout.js disagree');
+  assert.strictEqual(layout.STRIP_TILE_W, 200,
+    'ordinary strip tiles stay 200px wide');
 
-  const share = css.match(/(?:^|\n)\.strip\s*>\s*\.tile\.share-tile\s*\{([^}]*)\}/);
-  assert.ok(share, 'the CSS must size the Share strip tile');
-  const shareWidth = share[1].match(/(?:^|[\s;])width:\s*([0-9]+)px/);
-  assert.ok(shareWidth, 'the Share strip tile rule must carry a width');
-  assert.strictEqual(Number(shareWidth[1]), layout.SHARE_STRIP_TILE_W,
-    'the CSS Share strip tile width and layout.js disagree');
-  assert.strictEqual(layout.SHARE_STRIP_TILE_W, layout.STRIP_TILE_W * 2,
-    'the Share strip tile must be twice as wide as an ordinary strip tile');
-});
-
-test('the strip Share tile is the same height as an ordinary strip tile', () => {
-  // 底条里的 Share 格只把宽度加倍，高度与普通小窗一致：挤到底条时它的上下两边与同排
-  // 的摄像头小窗对齐，不再上下探出。
-  // The strip's Share tile doubles only its width and keeps the same height as an ordinary
-  // strip tile: squeezed into the strip, its top and bottom edges align with the camera
-  // tiles in the same row instead of sticking out above and below them.
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const css = fs.readFileSync(
-    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
-
-  const base = Array.from(
-    css.matchAll(/(?:^|\n)\.strip\s*>\s*\.tile\s*\{([^}]*)\}/g))
-    .find(m => /(?:^|[\s;])height:/.test(m[1]));
-  assert.ok(base, 'the CSS must size ordinary strip tiles');
   const baseHeight = base[1].match(/(?:^|[\s;])height:\s*([0-9]+)px/);
   assert.ok(baseHeight, 'the ordinary strip tile rule must carry a height');
   assert.strictEqual(Number(baseHeight[1]), 112,
     'ordinary strip tiles keep their 16:9 height of 112px');
 
-  const share = css.match(/(?:^|\n)\.strip\s*>\s*\.tile\.share-tile\s*\{([^}]*)\}/);
-  assert.ok(share, 'the CSS must size the Share strip tile');
-  const shareHeight = share[1].match(/(?:^|[\s;])height:\s*([0-9]+)px/);
-  assert.ok(shareHeight, 'the Share strip tile rule must carry a height');
-  assert.strictEqual(Number(shareHeight[1]), Number(baseHeight[1]),
-    'the Share strip tile height must match an ordinary strip tile so their edges align');
+  assert.strictEqual(layout.SHARE_STRIP_TILE_W, undefined,
+    'the Share strip tile must not keep a separate width constant');
+  const shareOverrides = Array.from(
+    css.matchAll(/(?:^|\n)\.strip\s*>\s*\.tile\.share-tile\s*\{([^}]*)\}/g));
+  shareOverrides.forEach(m => {
+    assert.ok(!/(?:^|[\s;])(width|height|flex)\s*:/.test(m[1]),
+      'the Share strip tile must not override the ordinary strip tile size');
+  });
 });
 
 test('fullscreen share rules are split per vendor pseudo-class', () => {

@@ -5915,18 +5915,15 @@
       if (byID[id] === fullscreenShare) return;
       strip.appendChild(byID[id]);
     });
-    /* 底条小窗：普通 200px，Share 格 400px、高度与普通小窗一致，一排的上下边对齐。
-       放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
-       Small strip windows: ordinary ones stay 200px and the Share tile is 400px wide
-       with the same height so the row's top and bottom edges align. They center when
-       they fit; past that the row scrolls and each small window grows a pin. */
+    /* 底条小窗统一 200px 宽，Share 格与普通小窗同尺寸。放得下就居中；放不下出滚动条，
+       并给每个小窗一个图钉。
+       Small strip windows all stay 200px wide, Share included. They center when they
+       fit; past that the row scrolls and each small window grows a pin. */
     if (!plan.zoom) {
       var need = 0;
       stripIDs.forEach(function (id, index) {
         if (index > 0) need += 8;
-        need += id === 'share'
-          ? WebRoomLayout.SHARE_STRIP_TILE_W
-          : WebRoomLayout.STRIP_TILE_W;
+        need += WebRoomLayout.STRIP_TILE_W;
       });
       var scrolling = need > strip.clientWidth + 1;
       strip.classList.toggle('is-scroll', scrolling);
