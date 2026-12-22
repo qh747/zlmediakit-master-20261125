@@ -91,7 +91,7 @@
     return vendor.error;
   });
 
-  var host = null;
+  var callbacks = null;
   var listenersBound = false;
   var fullscreenPendingCleanup = null;
 
@@ -203,19 +203,19 @@
   }
 
   function tileOf() {
-    return host && typeof host.getTile === 'function' ? host.getTile() : null;
+    return callbacks && typeof callbacks.getTile === 'function' ? callbacks.getTile() : null;
   }
 
   function log(level, event, detail) {
-    if (host && typeof host.log === 'function') host.log(level, event, detail);
+    if (callbacks && typeof callbacks.log === 'function') callbacks.log(level, event, detail);
   }
 
   function fallbackToPageZoom() {
-    if (host && typeof host.fallbackToPageZoom === 'function') host.fallbackToPageZoom();
+    if (callbacks && typeof callbacks.fallbackToPageZoom === 'function') callbacks.fallbackToPageZoom();
   }
 
   function paintButton() {
-    if (host && typeof host.paintButton === 'function') host.paintButton();
+    if (callbacks && typeof callbacks.paintButton === 'function') callbacks.paintButton();
   }
 
   function isFullscreen() {
@@ -749,40 +749,35 @@
        the share tile held in place during fullscreen lands in the current view. */
     FULLSCREEN_CHANGE_EVENTS.forEach(function (type) {
       doc.addEventListener(type, function () {
-        if (!host) return;
+        if (!callbacks) return;
         paintButton();
         if (tileOf()) applyTransform(false);
-        if (!isFullscreen() && typeof host.relayoutAfterFullscreenExit === 'function') {
+        if (!isFullscreen() && typeof callbacks.relayoutAfterFullscreenExit === 'function') {
           setTimeout(function () {
-            host.relayoutAfterFullscreenExit();
+            callbacks.relayoutAfterFullscreenExit();
           }, 0);
         }
       });
     });
   }
 
-  function attach(nextHost) {
-    host = nextHost || null;
+  function attach(nextCallbacks) {
+    callbacks = nextCallbacks || null;
     bindDocumentListeners();
   }
 
   return {
-    ZOOM_MIN: ZOOM_MIN,
-    ZOOM_MAX: ZOOM_MAX,
     pictureSize: pictureSize,
     clampPan: clampPan,
     clampScale: clampScale,
     requestMethod: requestMethod,
     exitMethod: exitMethod,
-    fullscreenElement: fullscreenElement,
     attach: attach,
     isFullscreen: isFullscreen,
     requestFullscreen: requestFullscreen,
     exitFullscreenIfOwned: exitFullscreenIfOwned,
     applyTransform: applyTransform,
     resetZoom: resetZoom,
-    wireGestures: wireGestures,
-    activeDrag: activeDrag,
-    endPointerDrag: endPointerDrag
+    wireGestures: wireGestures
   };
 });
