@@ -35,6 +35,15 @@
   var ZOOM_MAX = 8;
   var ZOOM_DOUBLE_CLICK_SCALE = 4;
   var ZOOM_WHEEL_SENSITIVITY = 0.0015;
+  /* 滚轮事件按 deltaMode 换算成像素：行模式一行按 33px 算（像素模式一格约 100px，
+     三行正好是这个量级），页模式按一屏高度，取不到视口高度时用 800px；像素模式与
+     未知模式原样返回。 */
+  /* Wheel events are normalised to pixels by deltaMode: a line counts as 33px
+     (pixel-mode notches are about 100px, so three lines match that), a page as one
+     viewport height and 800px when no viewport height is available; pixel and unknown
+     modes pass through unchanged. */
+  var ZOOM_WHEEL_LINE_PIXELS = 33;
+  var ZOOM_WHEEL_PAGE_FALLBACK = 800;
   var ZOOM_DRAG_THRESHOLD = 5;
   var ZOOM_DOUBLE_TAP_MS = 350;
   var ZOOM_DOUBLE_TAP_DISTANCE = 30;
@@ -132,6 +141,14 @@
 
   function clampScale(scale) {
     return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, scale));
+  }
+
+  function wheelDeltaPixels(deltaY, deltaMode, pageHeight) {
+    if (deltaMode === 1) return deltaY * ZOOM_WHEEL_LINE_PIXELS;
+    if (deltaMode === 2) {
+      return deltaY * (pageHeight > 0 ? pageHeight : ZOOM_WHEEL_PAGE_FALLBACK);
+    }
+    return deltaY;
   }
 
   function firstMethod(target, names) {
@@ -526,7 +543,12 @@
       if (!gestureAllowed(event)) return;
       event.preventDefault();
       var scale = tile.zoomScale || 1;
-      var factor = Math.exp(-event.deltaY * ZOOM_WHEEL_SENSITIVITY);
+      /* 行/页模式的滚轮先换算成像素，否则 Firefox 真实鼠标滚轮几乎不缩放。 */
+      /* Line/page wheel events are converted to pixels first; otherwise a real
+         Firefox mouse wheel barely zooms. */
+      var pageHeight = (typeof window !== 'undefined' && window.innerHeight) || 0;
+      var pixels = wheelDeltaPixels(event.deltaY, event.deltaMode, pageHeight);
+      var factor = Math.exp(-pixels * ZOOM_WHEEL_SENSITIVITY);
       var clamped = clampScale(scale * factor);
       zoomAt(event.clientX, event.clientY, clamped, false);
     }, { passive: false });
@@ -770,6 +792,7 @@
     pictureSize: pictureSize,
     clampPan: clampPan,
     clampScale: clampScale,
+    wheelDeltaPixels: wheelDeltaPixels,
     requestMethod: requestMethod,
     exitMethod: exitMethod,
     attach: attach,

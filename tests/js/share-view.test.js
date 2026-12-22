@@ -75,6 +75,17 @@ test('倍率夹在 1 到 8 之间', () => {
   assert.strictEqual(shareView.clampScale(12), 8);
 });
 
+test('滚轮行模式每行按 33px 换算，像素模式原样', () => {
+  assert.strictEqual(shareView.wheelDeltaPixels(-3, 1, 800), -99);
+  assert.strictEqual(shareView.wheelDeltaPixels(2, 1, 800), 66);
+  assert.strictEqual(shareView.wheelDeltaPixels(-100, 0, 800), -100);
+});
+
+test('滚轮页模式按一屏高度换算，没有视口高度时用 800px 兜底', () => {
+  assert.strictEqual(shareView.wheelDeltaPixels(1, 2, 720), 720);
+  assert.strictEqual(shareView.wheelDeltaPixels(-1, 2, 0), -800);
+});
+
 test('全屏请求优先用标准接口，没有时再走 webkit 前缀', () => {
   assert.strictEqual(
     shareView.requestMethod({

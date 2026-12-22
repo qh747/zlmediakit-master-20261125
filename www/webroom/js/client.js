@@ -153,6 +153,21 @@
   var btnCamDevice = document.getElementById('btn-cam-device');
   var btnTier = document.getElementById('btn-tier');
   var menuPop = document.getElementById('menu-pop');
+  /* 菜单浮层平时挂在会议屏下；从共享格内按钮打开时临时搬进共享格，真全屏才显示，
+     关闭时搬回这里。 */
+  /* The menu popover normally lives on the meeting screen; when opened from a button
+     inside the share tile it temporarily moves into the tile so real fullscreen shows
+     it, and comes back here on close. */
+  var menuPopHome = menuPop.parentNode;
+  /* 画质菜单在真全屏期间临时挂进共享格，菜单里的点击、滚轮和指针事件不能再冒泡
+     到共享格的窗格点击与缩放手势。 */
+  /* While the quality menu is temporarily inside the share tile during real fullscreen,
+     its clicks, wheels and pointer events must not bubble into the tile's click and zoom
+     gestures. */
+  ['click', 'dblclick', 'pointerdown', 'touchstart', 'touchmove', 'touchend', 'touchcancel',
+    'wheel'].forEach(function (type) {
+    menuPop.addEventListener(type, function (event) { event.stopPropagation(); });
+  });
   var selectTier = document.getElementById('select-tier');
   var selectMic = document.getElementById('select-mic');
   var selectCam = document.getElementById('select-cam');
@@ -6952,6 +6967,7 @@
   function closeMenu() {
     menuPop.hidden = true;
     menuPop.textContent = '';
+    if (menuPop.parentNode !== menuPopHome) menuPopHome.appendChild(menuPop);
     if (menuOpener) {
       menuOpener.setAttribute('aria-expanded', 'false');
       menuOpener = null;
@@ -6974,6 +6990,15 @@
       });
       menuPop.appendChild(item);
     });
+    /* 共享格内按钮打开的画质菜单挂进共享格：真全屏只渲染全屏元素及其后代，
+       留在会议屏的菜单会被 top layer 盖住。 */
+    /* A quality menu opened from a button inside the share tile is attached to the
+       tile: real fullscreen renders only the fullscreen element and its descendants, so
+       a menu left on the meeting screen would sit behind the top layer. */
+    var shareTile = session && session.shareTile;
+    if (shareTile && shareTile.element && shareTile.element.contains(button)) {
+      shareTile.element.appendChild(menuPop);
+    }
     menuPop.hidden = false;
     menuOpener = button;
     button.setAttribute('aria-expanded', 'true');
@@ -7459,6 +7484,14 @@
     },
     paintButton: paintShareFullscreenButton,
     relayoutAfterFullscreenExit: function () {
+      /* 退出真全屏时把临时挂进共享格的画质菜单关掉，浮层搬回会议屏。 */
+      /* Leaving real fullscreen closes a quality menu temporarily moved into the share
+         tile, moving the popover back to the meeting screen. */
+      var shareTile = session && session.shareTile;
+      if (menuOpener && shareTile && shareTile.element &&
+          shareTile.element.contains(menuOpener)) {
+        closeMenu();
+      }
       if (!session || !session.seatsReady) return;
       renderLayout();
     }

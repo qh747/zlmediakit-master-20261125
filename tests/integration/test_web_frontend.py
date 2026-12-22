@@ -20,6 +20,7 @@ Usage: test_web_frontend.py --media-server <MediaServer binary> \
 import argparse
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -6768,6 +6769,29 @@ async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     await page.wait_for_function(
         "() => window.__readShareTransform().raw === 'none'", timeout=3000)
 
+    # Firefox 行模式滚轮（deltaMode=1，每格 3 行）每行按 33px 归一：一格约等于像素
+    # 模式 99px 的缩放量，而不是原始的 3px。
+    # A Firefox line-mode wheel (deltaMode=1, 3 lines per notch) normalises each line to
+    # 33px: one notch zooms like 99px in pixel mode instead of the raw 3px.
+    line_wheeled = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const rect = tile.getBoundingClientRect();
+      tile.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true, cancelable: true, deltaY: -3, deltaMode: 1,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }));
+      const t = window.__readShareTransform();
+      return { scale: t.scale, zoomScale: t.zoomScale, tx: t.tx, ty: t.ty };
+    }""")
+    expected_line_scale = math.exp(3 * 33 * 0.0015)
+    assert abs(line_wheeled["scale"] - expected_line_scale) < 0.01, line_wheeled
+    assert abs(line_wheeled["zoomScale"] - expected_line_scale) < 0.01, line_wheeled
+    assert abs(line_wheeled["tx"]) < 1 and abs(line_wheeled["ty"]) < 1, line_wheeled
+    await page.mouse.wheel(0, 200000)
+    await page.wait_for_function(
+        "() => window.__readShareTransform().raw === 'none'", timeout=3000)
+
     # 悬浮层上的滚轮与双击不触发缩放手势。
     # Wheel and double-click on the hover overlay do not trigger zoom gestures.
     await page.hover('.tile[data-mid="share"]')
@@ -8352,6 +8376,114 @@ async def test_share_overlay_resolution_menu_tiers_and_rollback(page, stack):
     menu_after = await page.evaluate("() => document.getElementById('menu-pop').hidden")
     assert menu_after is True, menu_after
     print("ok the sharer's tier menu writes sender parameters and rolls back on rejection", flush=True)
+
+
+async def test_share_quality_menu_inside_real_fullscreen(page, stack):
+    """真全屏期间打开共享画质菜单：菜单临时挂进共享格可见可选，退出全屏后关掉并搬回会议屏。
+
+    The sharer's quality menu opened while the share tile is in real fullscreen is
+    temporarily attached to the tile so it renders above the top layer, and a pick still
+    switches the tier; leaving fullscreen closes it and moves it back to the meeting screen.
+    """
+    await install_fake_fullscreen(page)
+    user = USER_ID + "-fs-quality"
+    await install_fake_display(page, mode="ok", with_audio=False)
+    await record_peer_connections(page)
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-fs-quality")
+    await await_first_layout(page)
+
+    await page.click("#btn-share")
+    await page.wait_for_function(
+        "() => { const s = window.__webroomTestShare(); return s && s.localActive && s.hasTile && s.pendingTxn === ''; }",
+        timeout=15000)
+
+    # 经全屏菜单选「全屏」：共享格进入真全屏。
+    # Pick 全屏 from the fullscreen menu: the share tile enters real fullscreen.
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function(
+        "() => !document.getElementById('menu-pop').hidden", timeout=3000)
+    await page.click("#menu-pop .menu-opt:nth-child(2)")
+    await page.wait_for_function(
+        """() => window.__webroomTestShare().fullscreen === true &&
+          window.__fakeFullscreen.requests.length === 1""", timeout=5000)
+
+    # 真全屏中悬停共享画面点「分辨率」：菜单挂进共享格且可见，选「原画」生效。
+    # Hover the share picture in real fullscreen and click 分辨率: the menu is attached
+    # inside the share tile and visible, and picking 原画 takes effect.
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-resolution")
+    inside = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      const pop = document.getElementById('menu-pop');
+      return {
+        hidden: pop.hidden,
+        insideTile: tile.contains(pop),
+        items: Array.from(pop.querySelectorAll('.menu-opt')).map(b => b.textContent),
+      };
+    }""")
+    assert inside == {
+        "hidden": False, "insideTile": True, "items": ["高清", "超清", "原画"],
+    }, inside
+    # 菜单里的滚轮不会传给共享格缩放手势，也不把菜单移出全屏。
+    # A wheel over the menu does not reach the share tile's zoom gesture and does not
+    # move the menu out of fullscreen.
+    await page.evaluate("""() => {
+      const item = document.querySelector('#menu-pop .menu-opt');
+      item.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true, cancelable: true, deltaY: -800,
+      }));
+    }""")
+    wheel_on_menu = await page.evaluate(
+        "() => ({ zoom: window.__webroomTestShare().zoomScale, fullscreen: window.__webroomTestShare().fullscreen })")
+    assert wheel_on_menu == {"zoom": 1, "fullscreen": True}, wheel_on_menu
+    await page.click("#menu-pop .menu-opt:nth-child(3)")
+    picked = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const pop = document.getElementById('menu-pop');
+      const tile = document.querySelector('.tile[data-mid="share"]');
+      return {
+        tier: s.shareTier, hidden: pop.hidden, fullscreen: s.fullscreen,
+        backOnScreen: pop.parentNode === document.getElementById('meeting-screen'),
+        stillInTile: tile.contains(pop),
+      };
+    }""")
+    assert picked == {
+        "tier": "original", "hidden": True, "fullscreen": True,
+        "backOnScreen": True, "stillInTile": False,
+    }, picked
+
+    # 真全屏中再次打开菜单，浏览器原生 Esc 退出（只派发 fullscreenchange）：菜单关掉
+    # 并搬回会议屏，共享仍继续。
+    # Open the menu again in real fullscreen and leave with the browser's native Esc
+    # (only a fullscreenchange event): the menu closes, moves back to the meeting screen,
+    # and the share continues.
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-resolution")
+    await page.wait_for_function(
+        "() => document.getElementById('menu-pop').hidden === false", timeout=3000)
+    await page.evaluate("""() => {
+      window.__fakeFullscreen.el = null;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    }""")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          const pop = document.getElementById('menu-pop');
+          return s.fullscreen === false && s.localActive === true &&
+            pop.hidden === true &&
+            pop.parentNode === document.getElementById('meeting-screen');
+        }""", timeout=5000)
+    print("ok the share quality menu stays visible and works in real fullscreen", flush=True)
 
 
 async def test_relayout_without_share_keeps_dock_menu_open(page, stack):
@@ -10374,6 +10506,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_share_owner_sees_no_mute_button,
                         test_share_viewer_mute_button_follows_real_share_audio,
                         test_share_overlay_resolution_menu_tiers_and_rollback,
+                        test_share_quality_menu_inside_real_fullscreen,
                         test_relayout_without_share_keeps_dock_menu_open,
                         test_share_end_keeps_dock_menu_open,
                         test_device_switching_does_not_renegotiate,
