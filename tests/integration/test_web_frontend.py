@@ -7111,10 +7111,10 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     assert abs(dragged["zoomY"]) <= stage_bounds["maxY"] + 1.5, (dragged, stage_bounds)
     assert abs(dragged["zoomX"]) <= 1.5, (dragged, stage_bounds)
 
-    # 换成 16:9 共享画面：从右下角往左上拖到边角，再缩进 400×225 底条，旧平移量
+    # 换成 16:9 共享画面：从右下角往左上拖到边角，再缩进 400×112 底条，旧平移量
     # 必须被重新钳进更小的新边界，画面不会完全出可视区。
     # Switch to a 16:9 share picture: drag from the bottom-right corner to the top-left
-    # corner, then shrink into the 400x225 strip; the old pan must be re-clamped to the
+    # corner, then shrink into the 400x112 strip; the old pan must be re-clamped to the
     # smaller new bounds so the picture cannot leave the visible area.
     await page.evaluate("""() => {
       const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
@@ -7148,8 +7148,8 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     assert abs(dragged_wide["zoomX"] + wide_stage["maxX"]) <= 3, (dragged_wide, wide_stage)
     assert abs(dragged_wide["zoomY"] + wide_stage["maxY"]) <= 3, (dragged_wide, wide_stage)
 
-    # 把成员钉上大窗：Share 缩进 400×225 底条，旧平移量被重新钳进新边界。
-    # Pin a member: Share shrinks into the 400x225 strip and the old pan is re-clamped to
+    # 把成员钉上大窗：Share 缩进 400×112 底条，旧平移量被重新钳进新边界。
+    # Pin a member: Share shrinks into the 400x112 strip and the old pan is re-clamped to
     # the new bounds.
     assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
     await page.wait_for_function(
@@ -7157,7 +7157,7 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     await page.wait_for_function(
         """() => {
           const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
-          return Math.abs(r.width - 400) <= 1 && Math.abs(r.height - 225) <= 1;
+          return Math.abs(r.width - 400) <= 1 && Math.abs(r.height - 112) <= 1;
         }""", timeout=5000)
     strip_bounds = await page.evaluate("() => window.__readShareBounds()")
     shrunk = await page.evaluate("() => window.__readShareTransform()")

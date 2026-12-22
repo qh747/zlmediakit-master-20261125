@@ -129,7 +129,7 @@ Host 停别人共享的入口在共享画面悬浮层的「停止共享」按钮
 
 - 有 Share 且没有 Pinned Member：`planView` 把 `'share'` 放上 `#stage`，其他 Tile 进 `#strip`。共享开始、换成另一位共享者或结束走 `pinnedOnShareChange`：开始与换人清掉旧 Member Pin 并把大窗交给新 Share，同一共享者的后续快照不动当前 Pin，结束清掉 Pin 且不恢复共享开始前的 Pin。
 - 有 Share 且某位 Member 被 Pin：大窗是这位 Member，Share 留在 `#strip`。点底部的人换大窗、点底部的 Share 格或点「演讲」回 Share 大窗；`演讲` 在共享期间把 `session.pinned` 置为 `'share'`，不会改去钉正在说话的人。共享声音挂在会议屏下的独立隐藏 `<audio>` 上，不随 Tile 搬动而摘下。
-- 共享期间的单击规则由 `nextPinForClick` 给出：Share 已经在大窗时单击它保持 `'share'` 不变（不跳回网格，给双击放大留稳定画面），Share 在底条或网格时单击把它提回大窗；其余窗格保持原来的 Pin/取消 Pin 规则。底条里 Share 格宽度是普通小窗的两倍（400px 对 200px，高度按 16:9），`renderLayout` 判断底条是否滚动时用 `layout.js` 的 `STRIP_TILE_W`/`SHARE_STRIP_TILE_W`，CSS 里的像素宽度由单测钉住。
+- 共享期间的单击规则由 `nextPinForClick` 给出：Share 已经在大窗时单击它保持 `'share'` 不变（不跳回网格，给双击放大留稳定画面），Share 在底条或网格时单击把它提回大窗；其余窗格保持原来的 Pin/取消 Pin 规则。底条里 Share 格宽度是普通小窗的两倍（400px 对 200px），高度与普通小窗相同（112px，上下边对齐），画面在宽格内按比例缩放居中；`renderLayout` 判断底条是否滚动时用 `layout.js` 的 `STRIP_TILE_W`/`SHARE_STRIP_TILE_W`，CSS 里的像素宽度与高度由单测钉住。
 - 有 Share 且点了「网格」：Share 与其他人一起进等大 `16:9` 网格，不跨列、不单独放大，格内画面用 `object-fit: contain` 按比例留白。点 Share 格或「演讲」回 Share 大窗。
 - 有 Share 时即使可见格只有 2 个（包括只有自己且正在共享）：`planView` 不置 `pip`，走大窗 + 底条，`#view-seg` 保持可见可用；点 Tile 走普通 Pin 规则而不是两人交换，网格里点 Share 格能回到 Share 大窗。
 - 共享结束：`planView` 在没有 Share 的 3 格及以上回到普通网格，在两人房回到原来的 PiP 并把 `#view-seg` 重新隐藏；共享期间被 Pin 的 Member 离开时，没有 Pinned Member 了，大窗回到 Share。

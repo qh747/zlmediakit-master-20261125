@@ -604,6 +604,34 @@ test('the strip Share tile is twice as wide as an ordinary strip tile', () => {
     'the Share strip tile must be twice as wide as an ordinary strip tile');
 });
 
+test('the strip Share tile is the same height as an ordinary strip tile', () => {
+  // 底条里的 Share 格只把宽度加倍，高度与普通小窗一致：挤到底条时它的上下两边与同排
+  // 的摄像头小窗对齐，不再上下探出。
+  // The strip's Share tile doubles only its width and keeps the same height as an ordinary
+  // strip tile: squeezed into the strip, its top and bottom edges align with the camera
+  // tiles in the same row instead of sticking out above and below them.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+
+  const base = Array.from(
+    css.matchAll(/(?:^|\n)\.strip\s*>\s*\.tile\s*\{([^}]*)\}/g))
+    .find(m => /(?:^|[\s;])height:/.test(m[1]));
+  assert.ok(base, 'the CSS must size ordinary strip tiles');
+  const baseHeight = base[1].match(/(?:^|[\s;])height:\s*([0-9]+)px/);
+  assert.ok(baseHeight, 'the ordinary strip tile rule must carry a height');
+  assert.strictEqual(Number(baseHeight[1]), 112,
+    'ordinary strip tiles keep their 16:9 height of 112px');
+
+  const share = css.match(/(?:^|\n)\.strip\s*>\s*\.tile\.share-tile\s*\{([^}]*)\}/);
+  assert.ok(share, 'the CSS must size the Share strip tile');
+  const shareHeight = share[1].match(/(?:^|[\s;])height:\s*([0-9]+)px/);
+  assert.ok(shareHeight, 'the Share strip tile rule must carry a height');
+  assert.strictEqual(Number(shareHeight[1]), Number(baseHeight[1]),
+    'the Share strip tile height must match an ordinary strip tile so their edges align');
+});
+
 test('fullscreen share rules are split per vendor pseudo-class', () => {
   // 各前缀各写一条规则：把不认识的伪类放进同一选择器列表会让整条规则被丢弃，
   // 所以标准与 webkit 前缀不能合在一条里，moz 与 ms 两组也要补齐。

@@ -574,11 +574,12 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   min-height: 0;
 }
 
-/* 底部那一行小窗：普通窗格固定 200×112（16:9），Share 格宽一倍到 400×225，
-   一行排不下就横向滚动，不把小窗拉宽。
+/* 底部那一行小窗：普通窗格固定 200×112（16:9），Share 格宽一倍到 400×112，高度与
+   普通窗格一致，上下两边对齐；一行排不下就横向滚动，不把小窗拉宽。
    The row of small tiles along the bottom: ordinary tiles stay 200x112 (16:9) and the
-   Share tile is twice as wide at 400x225; when they do not fit in one row the row
-   scrolls and a small tile is never stretched. */
+   Share tile is twice as wide at 400x112 with the same height as the ordinary tiles so
+   their top and bottom edges align; when they do not fit in one row the row scrolls and
+   a small tile is never stretched. */
 .strip {
   flex: 0 0 auto;
   display: flex;
@@ -598,15 +599,18 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   height: 112px;
 }
 
-/* 底条里的 Share 格加宽一倍：普通小窗宽 200px，Share 占 400px，按 16:9 相应变高，
-   演示被挤到底条时画面仍然看得见。其他小窗尺寸不变。 */
+/* 底条里的 Share 格加宽一倍：普通小窗宽 200px，Share 占 400px，高度仍与普通小窗相同，
+   挤到底条时上下两边对齐，画面在宽格里按比例缩放居中。加宽让共享格一眼可辨，也给比
+   16:9 更宽的画面多留些地方。其他小窗尺寸不变。 */
 /* The strip's Share tile is twice as wide as an ordinary small window: 200px versus
-   400px, with the height following 16:9 so the demo stays readable when squeezed into
-   the strip. Other small windows keep their size. */
+   400px, keeping the ordinary height so the top and bottom edges align when squeezed into
+   the strip while the picture scales proportionally inside the wider frame. The extra
+   width keeps the Share tile recognizable at a glance and gives pictures wider than 16:9
+   more room. Other small windows keep their size. */
 .strip > .tile.share-tile {
   flex: 0 0 400px;
   width: 400px;
-  height: 225px;
+  height: 112px;
 }
 
 .stage > .tile.pip-float {
@@ -695,10 +699,10 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   min-width: 0;
 }
 
-/* 底部小窗里的占位头像要比网格里的小：普通小窗只有 200×112、Share 格 400×225，
-   72px 的头像圈会溢出去。
+/* 底部小窗里的占位头像要比网格里的小：小窗只有 112px 高（普通 200×112，Share 格
+   400×112），72px 的头像圈会溢出去。
    The placeholder avatar in the row of small tiles has to be smaller than the one in the
-   grid: ordinary tiles are 200x112 and the Share tile is 400x225, so a 72px avatar
+   grid: the tiles are only 112px tall (ordinary 200x112, Share 400x112), so a 72px avatar
    circle would overflow. */
 .strip > .tile .tile-placeholder {
   width: 40px;
