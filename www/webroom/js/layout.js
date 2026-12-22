@@ -81,6 +81,21 @@
   var PIP_W = 300;
   var PIP_H = 169;
 
+  /*
+   * 底条小窗宽度。**定义在这里**，渲染层按它们判断底条是否放得下、要不要出滚动条
+   * 与图钉；CSS 的 .strip > .tile 和 .strip > .tile.share-tile 里另有一份像素宽度。
+   * Share 在底条里比其他小窗宽一倍，演示被挤到底条时仍看得清轮廓；两份拷贝由单测
+   * 钉在一起。
+   *
+   * Strip tile widths. **Defined here**; the renderer uses them to decide whether the strip
+   * fits or needs scrolling and pin buttons. The CSS rules for .strip > .tile and
+   * .strip > .tile.share-tile carry another copy in pixels. Share is twice as wide as the
+   * other strip tiles so the demo stays legible while squeezed into the strip; a unit test
+   * pins the two copies together.
+   */
+  var STRIP_TILE_W = 200;
+  var SHARE_STRIP_TILE_W = 400;
+
   /* 行数由人数与列数推出，向上取整：5 人排 3 列得 2 行，末行两个窗格留一个空位。
      Rows follow from count and columns, rounded up: 5 people in 3 columns is 2 rows with
      one empty slot on the last row. */
@@ -366,17 +381,21 @@
   }
 
   /*
-   * 点一格的 Pin 结果。共享期间一律按普通 Pin 规则：点已在大窗的那格取消回网格，点别的
-   * 格把那格换上大窗。两人无共享的角落小窗没有网格可回，点哪格就把大窗换成谁，保留今天
-   * 的交换行为。
+   * 点一格的 Pin 结果。共享期间 Share 有自己的单击规则：Share 已经在大窗时再点它
+   * 不变（不跳回网格），让双击放大前画面不会先闪一次布局；Share 在底条或网格里时
+   * 单击把它提回大窗。点别的格与两人无共享时保持原规则：点已在大窗的那格取消回
+   * 网格（两人无共享时换成另一格），点别的格把那格换上大窗。
    *
-   * The pin after clicking a tile. During a share the normal pin rule always applies:
-   * clicking the tile already on stage unpins back to the grid, and clicking another tile
-   * puts it on stage. In a two-person room without a share there is no grid to return to,
-   * so clicking either tile swaps who is on stage, preserving today's behaviour.
+   * The pin after clicking a tile. During a share Share has its own click rule: clicking
+   * Share while it is already on stage changes nothing (no jump back to the grid), so a
+   * double-click zoom does not flash the layout first; clicking Share in the strip or grid
+   * promotes it to the stage. Other tiles and the two-person no-share room keep the old
+   * rules: clicking the tile on stage unpins to the grid (in a two-person room it swaps to
+   * the other tile), and clicking another tile puts that one on stage.
    */
   function nextPinForClick(visibleIDs, pinnedID, clickedID, shareActive) {
     var ids = visibleIDs || [];
+    if (shareActive && clickedID === 'share' && ids.indexOf('share') >= 0) return 'share';
     if (!shareActive && ids.length === 2) {
       var current = pinnedID;
       if (!current || ids.indexOf(current) < 0) {
@@ -420,6 +439,8 @@
     TILE_GAP: TILE_GAP,
     PIP_W: PIP_W,
     PIP_H: PIP_H,
+    STRIP_TILE_W: STRIP_TILE_W,
+    SHARE_STRIP_TILE_W: SHARE_STRIP_TILE_W,
     rowsFor: rowsFor,
     gridFor: gridFor,
     nextPinned: nextPinned,
