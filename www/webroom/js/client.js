@@ -1198,6 +1198,14 @@
     }
   }
 
+  /* 进入网页全屏并立刻重排：全屏菜单的「网页全屏」选项与真全屏失败兜底共用这条路。 */
+  /* Enters page fullscreen and relayouts at once: the menu's 网页全屏 option and the
+     real-fullscreen fallback share this path. */
+  function enterSharePageFullscreen() {
+    enterShareZoom();
+    renderLayout();
+  }
+
   /* 收到一条 datachannel 文本。解析与筛选在 WebRoomChat.parseIncoming（纯函数、有单测），
      这里只负责进列表与未读状态。
      One datachannel text arrives. Parsing and filtering live in WebRoomChat.parseIncoming (pure,
@@ -3558,14 +3566,12 @@
       fullscreenSelect.value = '';
       fullscreenSelect.addEventListener('change', function () {
         var mode = fullscreenSelect.value;
-        /* 选完清空选中值：全屏态是暂态，菜单里不标「当前项」。 */
-        /* Clear the selection after a pick: fullscreen states are transient, so the
-           menu marks no current item. */
+        /* 选完清回空值，下次打开菜单不标当前项。 */
+        /* Reset to empty after a pick so the next open marks no current item. */
         fullscreenSelect.value = '';
         if (!session || !effectiveShareOwner()) return;
         if (mode === 'page') {
-          enterShareZoom();
-          renderLayout();
+          enterSharePageFullscreen();
           return;
         }
         if (mode === 'browser') {
@@ -3727,11 +3733,11 @@
     }
   }
 
-  /* 共享画面悬浮层。有 Share 时对所有观看者都显示：放大/退出全屏按钮人人都能用；
+  /* 共享画面悬浮层。有 Share 时对所有观看者都显示：全屏菜单/退出全屏按钮人人都能用；
      共享者本人和 Host 另有「停止共享」，Host 另见「录制共享」/「停止录制」。 */
-  /* The share overlay. While a Share is active every viewer gets it: the zoom/exit button
-     is for everyone; the sharer and the Host also get 「停止共享」, and the Host gets the
-     record control. */
+  /* The share overlay. While a Share is active every viewer gets it: the fullscreen menu /
+     exit-fullscreen button is for everyone; the sharer and the Host also get 「停止共享」,
+     and the Host gets the record control. */
   function paintShareRecordButton(recording) {
     if (!session || !session.shareTile || !session.shareTile.recordButton) return;
     var button = session.shareTile.recordButton;
@@ -3947,9 +3953,9 @@
       tile.fullscreenButton.hidden = false;
       paintShareFullscreenButton();
     }
-    /* 普通观看者也有可用控件（放大），所以有共享时悬浮层始终存在。 */
-    /* A plain viewer has a usable control too (zoom), so the overlay exists whenever a
-       share does. */
+    /* 普通观看者也有可用控件（全屏），所以有共享时悬浮层始终存在。 */
+    /* A plain viewer has a usable control too (fullscreen), so the overlay exists whenever
+       a share does. */
     actions.hidden = false;
   }
 
@@ -5794,9 +5800,9 @@
     var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner(),
       !!session.shareZoom);
     session.pinned = plan.pinned;
-    /* 共享放大模式隐藏侧栏（含右上角标签），只留窗格区；顶栏、底栏与窗格本身不动。 */
-    /* Share zoom hides the right column (and its top-right tab) and leaves the tile area;
-       the top bar, dock and tiles stay as they are. */
+    /* 网页全屏隐藏侧栏（含右上角标签）与顶栏底栏，窗格区去掉预留留白、共享画面铺满视口。 */
+    /* Page fullscreen hides the right column (and its top-right tab), the top bar and the
+       dock; the tile area drops its reserved padding so the share fills the viewport. */
     meetingScreen.classList.toggle('share-zoom', !!plan.zoom);
 
     webroomLog('info', 'layout', {
@@ -7083,8 +7089,9 @@
    */
   btnViewGrid.addEventListener('click', function () {
     if (!session) return;
-    /* 放大模式里点视图切换先退出放大，再执行所点的视图。 */
-    /* Clicking a view switch while zoomed leaves zoom first, then applies the chosen view. */
+    /* 网页全屏里点视图切换先退出网页全屏，再执行所点的视图。 */
+    /* Clicking a view switch while in page fullscreen leaves it first, then applies the
+       chosen view. */
     exitShareZoom();
     session.pinned = null;
     renderLayout();
@@ -7227,8 +7234,9 @@
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
     if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail, .share-overlay')) return;
-    /* 共享放大期间窗格点击不改 Pin：退出放大要恢复原来的视图。 */
-    /* Tile clicks do not edit the pin during share zoom: leaving zoom restores that view. */
+    /* 网页全屏期间窗格点击不改 Pin：退出网页全屏要恢复原来的视图。 */
+    /* Tile clicks do not edit the pin during page fullscreen: leaving it restores that
+       view. */
     if (session.shareZoom) return;
 
     var pin = event.target.closest('[data-pin]');
@@ -7447,8 +7455,7 @@
     },
     log: webroomLog,
     fallbackToPageZoom: function () {
-      enterShareZoom();
-      renderLayout();
+      enterSharePageFullscreen();
     },
     paintButton: paintShareFullscreenButton,
     relayoutAfterFullscreenExit: function () {

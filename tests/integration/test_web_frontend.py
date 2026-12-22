@@ -6420,15 +6420,21 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
     fallback = await page.evaluate("""() => {
       const v = window.__webroomTestView();
       const s = window.__webroomTestShare();
+      const tile = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
       return {
         stageIDs: v.stageIDs, pinned: v.pinned, zoom: v.shareZoom,
         shareZoom: s.zoom, fullscreen: s.fullscreen,
         button: s.overlay.fullscreenText, pressed: s.overlay.fullscreenPressed,
+        topDisplay: getComputedStyle(document.querySelector('.meeting-top')).display,
+        dockDisplay: getComputedStyle(document.querySelector('.meeting-dock')).display,
+        fillsViewport: Math.abs(tile.width - window.innerWidth) <= 1 &&
+          Math.abs(tile.height - window.innerHeight) <= 1,
       };
     }""")
     assert fallback == {
         "stageIDs": ["share"], "pinned": "share", "zoom": True, "shareZoom": True,
         "fullscreen": False, "button": "退出全屏", "pressed": "true",
+        "topDisplay": "none", "dockDisplay": "none", "fillsViewport": True,
     }, fallback
 
     await page.hover('.tile[data-mid="share"]')
@@ -6664,9 +6670,16 @@ async def test_share_fullscreen_menu_offers_page_and_browser(page, stack):
       zoom: window.__webroomTestShare().zoom,
       classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
       topDisplay: getComputedStyle(document.querySelector('.meeting-top')).display,
+      dockDisplay: getComputedStyle(document.querySelector('.meeting-dock')).display,
+      fillsViewport: (() => {
+        const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+        return Math.abs(r.width - window.innerWidth) <= 1 &&
+          Math.abs(r.height - window.innerHeight) <= 1;
+      })(),
     })""")
     assert fallback == {
         "requests": 1, "zoom": True, "classOn": True, "topDisplay": "none",
+        "dockDisplay": "none", "fillsViewport": True,
     }, fallback
     await page.keyboard.press("Escape")
     await page.wait_for_function(
@@ -7116,7 +7129,9 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
             s.zoom === true && s.fullscreen === false &&
             s.overlay.fullscreenText === '退出全屏' &&
             s.overlay.fullscreenPressed === 'true' &&
-            document.getElementById('meeting-screen').classList.contains('share-zoom');
+            document.getElementById('meeting-screen').classList.contains('share-zoom') &&
+            getComputedStyle(document.querySelector('.meeting-top')).display === 'none' &&
+            getComputedStyle(document.querySelector('.meeting-dock')).display === 'none';
         }""", timeout=5000)
 
     # 同一按钮退出网页全屏，回到初始状态。
@@ -7146,7 +7161,9 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
           const s = window.__webroomTestShare();
           return f.requests.length === 2 && f.requests[1].vendor === false &&
             s.zoom === true && s.fullscreen === false &&
-            s.overlay.fullscreenText === '退出全屏';
+            s.overlay.fullscreenText === '退出全屏' &&
+            getComputedStyle(document.querySelector('.meeting-top')).display === 'none' &&
+            getComputedStyle(document.querySelector('.meeting-dock')).display === 'none';
         }""", timeout=5000)
     await page.hover('.tile[data-mid="share"]')
     await page.click("#share-overlay-fullscreen")
@@ -7506,7 +7523,7 @@ async def test_share_touch_real_order_and_click_suppression(page, stack):
           flush=True)
 
 
-async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
+async def test_share_page_fullscreen_toggle_layout_and_exit(page, stack):
     """网页全屏：共享画面铺满整个页面视口，隐藏顶栏、底栏、侧栏与底部小窗；同一按钮
     或 Esc 退出，共享结束/换人退出，退出后恢复之前的侧栏与 Pin。
 
@@ -7586,6 +7603,14 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
         tileHeight: tile.height,
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
+        toastDisplay: (function () {
+          const toast = document.getElementById('meeting-toast');
+          const wasHidden = toast.hidden;
+          toast.hidden = false;
+          const d = getComputedStyle(toast).display;
+          toast.hidden = wasHidden;
+          return d;
+        })(),
         stripHidden: strip.hidden,
         zoom: share.zoom,
         buttonText: share.overlay.fullscreenText,
@@ -7609,6 +7634,7 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert zoomed["stagePadding"] == "0px" and zoomed["canvasPaddingBottom"] == "0px", zoomed
     assert abs(zoomed["tileWidth"] - zoomed["viewportWidth"]) <= 1, zoomed
     assert abs(zoomed["tileHeight"] - zoomed["viewportHeight"]) <= 1, zoomed
+    assert zoomed["toastDisplay"] != "none", zoomed
     assert zoomed["buttonText"] == "退出全屏" and zoomed["buttonAria"] == "退出全屏", zoomed
     assert zoomed["buttonPressed"] == "true", zoomed
     assert zoomed["buttonHaspopup"] is None, zoomed
@@ -10336,7 +10362,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_share_zoom_bounds_follow_contain_picture_and_reclamp,
                         test_share_touch_pinch_drag_and_double_tap,
                         test_share_touch_real_order_and_click_suppression,
-                        test_share_zoom_mode_toggle_layout_and_exit,
+                        test_share_page_fullscreen_toggle_layout_and_exit,
 
                         test_share_overlay_self_host_hover_focus_and_stop,
                         test_share_overlay_narrow_window_keeps_stop_entry,
