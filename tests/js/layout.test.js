@@ -604,6 +604,27 @@ test('the strip Share tile is twice as wide as an ordinary strip tile', () => {
     'the Share strip tile must be twice as wide as an ordinary strip tile');
 });
 
+test('fullscreen share rules are split per vendor pseudo-class', () => {
+  // 各前缀各写一条规则：把不认识的伪类放进同一选择器列表会让整条规则被丢弃，
+  // 所以标准与 webkit 前缀不能合在一条里，moz 与 ms 两组也要补齐。
+  // One rule per prefix: an unrecognised pseudo-class in a selector list drops the
+  // whole rule, so the standard and webkit-prefixed rules must stand alone and the
+  // moz and ms prefixes need their own rules too.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+  const pseudos = [':fullscreen', ':-webkit-full-screen', ':-moz-full-screen', ':-ms-fullscreen'];
+  for (const pseudo of pseudos) {
+    const escaped = pseudo.replace(/[-:]/g, '\\$&');
+    const rule = css.match(new RegExp(
+      `(?:^|\\n)\\.tile\\.share-tile${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(rule, `the CSS must carry a standalone .tile.share-tile${pseudo} rule`);
+    assert.ok(/(?:^|[;\s])width:\s*100vw/.test(rule[1]),
+      `the .tile.share-tile${pseudo} rule must fill the screen`);
+  }
+});
+
 /* ---------------- 常量 ---------------- */
 
 test('the local preview identity is distinct from every seat id', () => {

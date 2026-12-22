@@ -8,7 +8,7 @@
 - **采集只限帧率**：`getDisplayMedia` 的视频约束只保留 15fps 上限（`ideal` 与 `max`），不再请求宽高。浏览器对屏幕采集的宽高约束只做等比降采样、绝不上采样，留着它会让守规矩的浏览器在采集端就把原画压掉；「采集超出 1080p」的告警随之删除。共享轨仍设 `contentHint = 'detail'`，并保持至少 5fps。
 - **发送端契约**：共享 sender 保持 `degradationPreference = 'maintain-resolution'`、`maxFramerate = 15` 与档位码率上限。有分辨率上限的档位写 `scaleResolutionDownTo = { maxWidth, maxHeight }`，并为不支持绝对上限的浏览器保留按实际采集尺寸计算的 `scaleResolutionDownBy` 回退。原画没有分辨率上限，必须显式删掉旧档留在参数里的 `scaleResolutionDownTo`（不能只是不赋值，否则 `getParameters()` 里的旧封顶会随 `setParameters` 原样写回），`scaleResolutionDownBy` 恒为 1。
 - **切档规则不变**：选档只写共享 sender 的编码参数，不重开采集、不重新协商会议连接；写入失败回退档位与菜单选中项并提示「切换到 <档位> 失败，已保留原画质」，提示里的档名跟随新档位。每路共享从超清开始。带宽不足时保持分辨率、由浏览器掉帧保清晰，不另做码率自适应。
-- **范围**：不改媒体面与配置文件，服务端仍不分配共享清晰度档位；会议连接仍按 [ADR 0001](0001-single-transport-webroom.md) 一次协商，Layout 与 Share Slot 仍按 [ADR 0005](0005-contiguous-mid-layout.md) 和 [ADR 0015](0015-webroom-screen-share.md) 的规则，共享仍是按需短命第二连接。
+- **范围**：不改媒体面与配置文件，服务端仍不分配共享画质档位；会议连接仍按 [ADR 0001](0001-single-transport-webroom.md) 一次协商，Layout 与 Share Slot 仍按 [ADR 0005](0005-contiguous-mid-layout.md) 和 [ADR 0015](0015-webroom-screen-share.md) 的规则，共享仍是按需短命第二连接。
 
 ## Considered Options
 
