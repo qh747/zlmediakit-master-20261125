@@ -3,14 +3,14 @@
  *
  * 纯函数（contain 画面尺寸、平移钳制、倍率夹紧、全屏前缀选择）不碰页面会话，
  * Node 能直接 require。运行时要读写共享格上的倍率与平移，并请求浏览器全屏；
- * 页内放大兜底、侧栏和悬浮层按钮仍由 client.js 处理，通过 attach 传入回调。
+ * 网页全屏兜底、侧栏和悬浮层按钮仍由 client.js 处理，通过 attach 传入回调。
  *
  * Share viewer: real fullscreen, zoom/pan and touch gestures.
  *
  * Pure helpers (contained picture size, pan clamp, scale clamp, fullscreen prefix
  * selection) do not touch the page session, so Node can require them. Runtime code
  * reads and writes scale and pan on the share tile and asks the browser for
- * fullscreen; in-page zoom fallback, the sidebar and overlay buttons stay in
+ * fullscreen; page fullscreen fallback, the sidebar and overlay buttons stay in
  * client.js and arrive through attach callbacks.
  */
 (function (root, factory) {
@@ -243,9 +243,9 @@
     if (!tile || !tile.element) return;
     var method = requestMethod(tile.element);
     if (!method || fullscreenDisabled()) {
-      /* 没有可用的全屏入口或浏览器明确说全屏被禁用：退回既有网页内放大。 */
+      /* 没有可用的全屏入口或浏览器明确说全屏被禁用：退回网页全屏。 */
       /* No usable fullscreen entry or the browser says fullscreen is disabled: fall back
-         to the existing in-page zoom. */
+         to page fullscreen. */
       fallbackToPageZoom();
       return;
     }
@@ -267,9 +267,9 @@
       cleanup();
       if (tileOf() !== tile) return;
       /* 旧前缀接口没有 Promise 时靠 fullscreenerror（及厂商前缀事件）告知失败：
-         和拒绝、同步抛错一样退回网页内放大兜底。 */
+         和拒绝、同步抛错一样退回网页全屏兜底。 */
       /* Legacy prefixed APIs without a Promise report failure through fullscreenerror
-         (and the prefixed events): fall back to in-page zoom like a rejection or a
+         (and the prefixed events): fall back to page fullscreen like a rejection or a
          synchronous throw does. */
       log('warn', 'share fullscreen error event', {});
       fallbackToPageZoom();
@@ -319,9 +319,9 @@
         cleanup();
         if (tileOf() !== tile) return;
         log('warn', 'share fullscreen rejected', { message: err && err.message });
-        /* 浏览器拒绝（例如嵌在 iframe 里没有 allowfullscreen）：退回网页内放大兜底。 */
+        /* 浏览器拒绝（例如嵌在 iframe 里没有 allowfullscreen）：退回网页全屏兜底。 */
         /* The browser refused (for example an iframe without allowfullscreen): fall back
-           to in-page zoom. */
+           to page fullscreen. */
         fallbackToPageZoom();
       });
     } else {

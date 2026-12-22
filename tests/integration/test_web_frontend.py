@@ -1330,6 +1330,26 @@ async def show_remote_share(page, owner="alice", seat_id="101",
         }""", timeout=5000)
 
 
+async def pick_share_fullscreen_mode(page, mode):
+    """在共享悬浮层点「全屏」按钮打开两选项菜单并选一种模式。
+
+    菜单第一项是网页全屏（mode='page'），第二项是真全屏（mode='browser'）。
+
+    Open the two-option fullscreen menu from the share overlay button and pick a mode:
+    'page' picks the first item (网页全屏), 'browser' picks the second (全屏).
+    """
+    assert mode in ("page", "browser"), mode
+    await page.hover('.tile[data-mid="share"]')
+    await page.wait_for_function(
+        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
+        timeout=3000)
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function(
+        "() => !document.getElementById('menu-pop').hidden", timeout=3000)
+    index = 1 if mode == "page" else 2
+    await page.click("#menu-pop .menu-opt:nth-child(%d)" % index)
+
+
 SHARE_TRANSFORM_READER_JS = """() => {
   window.__readShareTransform = function () {
     const tile = document.querySelector('.tile[data-mid="share"]');
@@ -4931,10 +4951,10 @@ async def test_share_local_preview_badges_and_track_ended(page, stack):
     assert state["objectFit"] == "contain", state
     assert state["label"] == "你的屏幕", state
     assert state["hintHidden"] is True, state
-    # 停/录/静音/分辨率/全屏五个按钮，加画质菜单的隐藏 select。
-    # Five buttons (stop, record, mute, resolution, fullscreen) plus the tier
-    # menu's hidden select.
-    assert state["controls"] == 6, state
+    # 停/录/静音/分辨率/全屏五个按钮，加画质菜单与全屏菜单的隐藏 select。
+    # Five buttons (stop, record, mute, resolution, fullscreen) plus the hidden
+    # selects of the quality menu and the fullscreen menu.
+    assert state["controls"] == 7, state
     assert state["overlay"]["hidden"] is False, state
     assert state["overlay"]["opacity"] == "0", state
     assert state["overlay"]["stopHidden"] is False and state["overlay"]["recordHidden"] is False, state
@@ -6303,12 +6323,12 @@ async def test_share_bad_offer_ends_only_this_attempt(page, stack):
     print("ok a bad share offer ends only this attempt and the meeting continues", flush=True)
 
 async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, stack):
-    """「全屏」按钮先请求浏览器真全屏，拒绝或不可用时退回网页内放大。
+    """「全屏」按钮先弹两选项菜单（网页全屏 / 全屏）；选「全屏」请求浏览器真全屏，拒绝或不可用时退回网页全屏。
 
-    The fullscreen button requests real browser fullscreen on the share tile (with
-    vendor-prefix fallbacks and capability guards), tracks button text/aria from the
-    real fullscreen state, and falls back to the existing in-page zoom when the
-    browser refuses or the API is unavailable.
+    The fullscreen button opens a two-option menu (网页全屏 / 全屏); picking 全屏 requests
+    real browser fullscreen on the share tile (with vendor-prefix fallbacks and capability
+    guards), tracks button text/aria from the real fullscreen state, and falls back to
+    page fullscreen when the browser refuses or the API is unavailable.
     """
     await install_fake_fullscreen(page)
     user = USER_ID + "-fs"
@@ -6321,14 +6341,33 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
     assert before["overlay"]["fullscreenPressed"] == "false", before
     assert before["fullscreen"] is False, before
 
-    # 点全屏：请求落在共享画面格子上，按钮文案与 aria 跟着真全屏切换。
-    # Click fullscreen: the request lands on the share tile, and button text/aria follow
-    # the real fullscreen state.
+    # 点全屏按钮弹出两选项菜单「网页全屏 / 全屏」，不标当前项；选「全屏」发出真全屏
+    # 请求并落在共享画面格子上，按钮文案与 aria 跟着真全屏切换。
+    # Clicking the fullscreen button opens the two-option menu 网页全屏 / 全屏 with no
+    # current item marked; picking 全屏 sends the real-fullscreen request to the share
+    # tile, and button text/aria follow the real fullscreen state.
     await page.hover('.tile[data-mid="share"]')
     await page.wait_for_function(
         "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
         timeout=3000)
     await page.click("#share-overlay-fullscreen")
+    menu = await page.evaluate("""() => ({
+      popHidden: document.getElementById('menu-pop').hidden,
+      items: Array.from(document.querySelectorAll('#menu-pop .menu-opt')).map(
+        b => ({ text: b.textContent, on: b.classList.contains('on') })),
+      options: Array.from(document.querySelectorAll('#select-share-fullscreen option')).map(
+        o => ({ value: o.value, text: o.textContent })),
+    })""")
+    assert menu["popHidden"] is False, menu
+    assert menu["items"] == [
+        {"text": "网页全屏", "on": False},
+        {"text": "全屏", "on": False},
+    ], menu
+    assert menu["options"] == [
+        {"value": "page", "text": "网页全屏"},
+        {"value": "browser", "text": "全屏"},
+    ], menu
+    await page.click("#menu-pop .menu-opt:nth-child(2)")
     await page.wait_for_function(
         """() => {
           const s = window.__webroomTestShare();
@@ -6367,11 +6406,10 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
             s.overlay.fullscreenPressed === 'false';
         }""", timeout=5000)
 
-    # 请求被拒：自动退回网页内放大模式，画面仍铺满舞台。
-    # The request is refused: fall back to the in-page zoom mode, still filling the stage.
+    # 请求被拒：自动退回网页全屏，画面仍铺满舞台。
+    # The request is refused: fall back to page fullscreen, still filling the stage.
     await page.evaluate("() => { window.__fakeFullscreen.mode = 'reject'; }")
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         """() => {
           const s = window.__webroomTestShare();
@@ -6402,11 +6440,10 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
             !document.getElementById('meeting-screen').classList.contains('share-zoom');
         }""", timeout=5000)
 
-    # 能力开关为 false：同样退回网页内放大，不调用 Fullscreen API。
-    # The capability flag is false: same in-page fallback and no Fullscreen API call.
+    # 能力开关为 false：同样退回网页全屏，不调用 Fullscreen API。
+    # The capability flag is false: same page-fullscreen fallback and no Fullscreen API call.
     await page.evaluate("() => { window.__fakeFullscreen.enabled = false; }")
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         """() => {
           const s = window.__webroomTestShare();
@@ -6430,8 +6467,7 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
       f.el = null;
       f.vendorEl = null;
     }""")
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         """() => {
           const s = window.__webroomTestShare();
@@ -6462,9 +6498,9 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
     vendor_exit = await page.evaluate("() => window.__fakeFullscreen.exits[1].vendor")
     assert vendor_exit is True, vendor_exit
 
-    # 浏览器原生 Esc 退出真全屏时只派发 fullscreenchange：按钮随之复位，不误入页内放大。
+    # 浏览器原生 Esc 退出真全屏时只派发 fullscreenchange：按钮随之复位，不误入网页全屏。
     # Native Esc exits real fullscreen with only a fullscreenchange event: the button resets
-    # and the in-page zoom stays untouched.
+    # and page fullscreen stays untouched.
     await page.evaluate("""() => {
       const f = window.__fakeFullscreen;
       Element.prototype.requestFullscreen = f.api.requestFullscreen;
@@ -6472,8 +6508,7 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
       f.el = null;
       f.vendorEl = null;
     }""")
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         "() => window.__webroomTestShare().fullscreen === true", timeout=5000)
     await page.evaluate("""() => {
@@ -6490,14 +6525,163 @@ async def test_share_fullscreen_requests_tile_and_falls_back_when_refused(page, 
           flush=True)
 
 
+async def test_share_fullscreen_menu_offers_page_and_browser(page, stack):
+    """「全屏」按钮弹两选项菜单：网页全屏铺满视口并隐藏顶栏底栏，Esc 退出；「全屏」照旧请求共享格真全屏；没有 Fullscreen API 时「全屏」退回网页全屏。
+
+    The fullscreen button opens a two-option menu: page fullscreen fills the viewport with
+    the top bar and dock hidden and exits on Esc; 全屏 still requests real fullscreen on
+    the share tile; without any fullscreen API 全屏 falls back to page fullscreen.
+    """
+    await install_fake_fullscreen(page)
+    user = USER_ID + "-fs-menu"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-share-fs-menu")
+    await await_first_layout(page)
+    await show_remote_share(page, "alice")
+
+    idle = await page.evaluate("""() => {
+      const btn = document.getElementById('share-overlay-fullscreen');
+      return {
+        text: btn.textContent.trim(),
+        haspopup: btn.getAttribute('aria-haspopup'),
+        requests: window.__fakeFullscreen.requests.length,
+      };
+    }""")
+    assert idle == {"text": "全屏", "haspopup": "listbox", "requests": 0}, idle
+
+    # 选「网页全屏」：共享格铺满视口，顶栏底栏隐藏，窗格区不再给它们留边距。
+    # Pick 网页全屏: the share tile fills the viewport, the top bar and dock hide, and
+    # the tile area stops reserving padding for them.
+    await pick_share_fullscreen_mode(page, "page")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === true", timeout=5000)
+    page_state = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const tile = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+      const btn = document.getElementById('share-overlay-fullscreen');
+      return {
+        zoom: s.zoom,
+        fullscreen: s.fullscreen,
+        classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+        topDisplay: getComputedStyle(document.querySelector('.meeting-top')).display,
+        dockDisplay: getComputedStyle(document.querySelector('.meeting-dock')).display,
+        stagePadding: getComputedStyle(document.querySelector('.meeting-stage')).padding,
+        canvasPaddingBottom:
+          getComputedStyle(document.querySelector('.meeting-canvas')).paddingBottom,
+        width: tile.width,
+        height: tile.height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        text: s.overlay.fullscreenText,
+        pressed: s.overlay.fullscreenPressed,
+        haspopup: btn.getAttribute('aria-haspopup'),
+        requests: window.__fakeFullscreen.requests.length,
+      };
+    }""")
+    assert page_state["zoom"] is True and page_state["fullscreen"] is False, page_state
+    assert page_state["classOn"] is True, page_state
+    assert page_state["topDisplay"] == "none" and page_state["dockDisplay"] == "none", page_state
+    assert page_state["stagePadding"] == "0px", page_state
+    assert page_state["canvasPaddingBottom"] == "0px", page_state
+    assert abs(page_state["width"] - page_state["viewportWidth"]) <= 1, page_state
+    assert abs(page_state["height"] - page_state["viewportHeight"]) <= 1, page_state
+    assert page_state["text"] == "退出全屏" and page_state["pressed"] == "true", page_state
+    assert page_state["haspopup"] is None, page_state
+    assert page_state["requests"] == 0, page_state
+
+    # Esc 退出网页全屏，顶栏底栏恢复，按钮回到菜单入口。
+    # Esc leaves page fullscreen, the top bar and dock come back, and the button becomes
+    # a menu entry again.
+    await page.keyboard.press("Escape")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === false", timeout=5000)
+    back = await page.evaluate("""() => {
+      const s = window.__webroomTestShare();
+      const btn = document.getElementById('share-overlay-fullscreen');
+      return {
+        zoom: s.zoom,
+        classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+        topDisplay: getComputedStyle(document.querySelector('.meeting-top')).display,
+        dockDisplay: getComputedStyle(document.querySelector('.meeting-dock')).display,
+        text: s.overlay.fullscreenText,
+        haspopup: btn.getAttribute('aria-haspopup'),
+      };
+    }""")
+    assert back["zoom"] is False and back["classOn"] is False, back
+    assert back["topDisplay"] != "none" and back["dockDisplay"] != "none", back
+    assert back["text"] == "全屏" and back["haspopup"] == "listbox", back
+
+    # 选「全屏」：请求落在共享画面格子上，和从前一样；真全屏中再点同一按钮直接退出，
+    # 不弹菜单。
+    # Pick 全屏: the request lands on the share tile as before; clicking the same button
+    # while in real fullscreen exits directly without opening the menu.
+    await pick_share_fullscreen_mode(page, "browser")
+    await page.wait_for_function(
+        """() => {
+          const s = window.__webroomTestShare();
+          return window.__fakeFullscreen.requests.length === 1 && s.fullscreen === true;
+        }""", timeout=5000)
+    entered = await page.evaluate("""() => ({
+      onTile: window.__fakeFullscreen.requests[0].element ===
+        document.querySelector('.tile[data-mid="share"]'),
+      zoom: window.__webroomTestShare().zoom,
+      text: window.__webroomTestShare().overlay.fullscreenText,
+      haspopup: document.getElementById('share-overlay-fullscreen')
+        .getAttribute('aria-haspopup'),
+    })""")
+    assert entered == {"onTile": True, "zoom": False, "text": "退出全屏", "haspopup": None}, \
+        entered
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function(
+        "() => window.__webroomTestShare().fullscreen === false", timeout=5000)
+    left = await page.evaluate("""() => ({
+      popHidden: document.getElementById('menu-pop').hidden,
+      zoom: window.__webroomTestShare().zoom,
+      text: window.__webroomTestShare().overlay.fullscreenText,
+    })""")
+    assert left == {"popHidden": True, "zoom": False, "text": "全屏"}, left
+
+    # 没有任何 Fullscreen API 时选「全屏」：不报错、不请求，自动退回网页全屏。
+    # With no Fullscreen API at all, picking 全屏 neither throws nor requests; it falls
+    # back to page fullscreen.
+    await page.evaluate("""() => {
+      const f = window.__fakeFullscreen;
+      Element.prototype.requestFullscreen = undefined;
+      Element.prototype.webkitRequestFullscreen = undefined;
+      Element.prototype.webkitRequestFullScreen = undefined;
+      Element.prototype.mozRequestFullScreen = undefined;
+      Element.prototype.msRequestFullscreen = undefined;
+      document.exitFullscreen = undefined;
+      document.webkitExitFullscreen = undefined;
+      f.el = null;
+      f.vendorEl = null;
+    }""")
+    await pick_share_fullscreen_mode(page, "browser")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === true", timeout=5000)
+    fallback = await page.evaluate("""() => ({
+      requests: window.__fakeFullscreen.requests.length,
+      zoom: window.__webroomTestShare().zoom,
+      classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
+      topDisplay: getComputedStyle(document.querySelector('.meeting-top')).display,
+    })""")
+    assert fallback == {
+        "requests": 1, "zoom": True, "classOn": True, "topDisplay": "none",
+    }, fallback
+    await page.keyboard.press("Escape")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === false", timeout=5000)
+    print("ok fullscreen menu offers page fullscreen and real fullscreen", flush=True)
+
+
 async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     """观看端共享画面双击/滚轮缩放、拖拽有界平移，换布局与放大保持，换人/结束复位。
 
     Viewer-side share zoom/pan: double-click zooms 4x at the click point and again resets;
     the wheel zooms continuously at the pointer between 1x and 8x; dragging pans within
     bounds and swallows the follow-up click; the transform survives layout switches,
-    in-page zoom and real fullscreen; changing sharer, ending the share or starting a new
-    one resets it.
+    page fullscreen and real fullscreen; changing sharer, ending the share or starting a
+    new one resets it.
     """
     await install_fake_fullscreen(page)
     user = USER_ID + "-zoom-pan"
@@ -6620,14 +6804,17 @@ async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     assert abs(moved["shareWidth"] - 400) <= 1.0, moved
 
     # 在底条里拖拽 Share：平移超过阈值、不带平滑过渡，而且随后的点击被吃掉，
-    # Pinned 不被这次拖拽改成 Share。
+    # Pinned 不被这次拖拽改成 Share。底条里的 Share 格只有 112px 高，居中的悬浮层
+    # 盖住了正中心，所以从格子左侧 20% 处起拖。
     # Dragging Share in the strip pans past the threshold without easing, and the
-    # follow-up click is swallowed so the drag does not change the pin to Share.
+    # follow-up click is swallowed so the drag does not change the pin to Share. The
+    # strip's Share tile is only 112px tall and the centered hover overlay covers its
+    # exact middle, so the drag starts 20% in from the left edge.
     tile_box = await page.evaluate("""() => {
       const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
       return { left: r.left, top: r.top, width: r.width, height: r.height };
     }""")
-    sx = tile_box["left"] + tile_box["width"] / 2
+    sx = tile_box["left"] + tile_box["width"] * 0.2
     sy = tile_box["top"] + tile_box["height"] / 2
     await page.mouse.move(sx, sy)
     await page.mouse.down()
@@ -6656,14 +6843,10 @@ async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     assert bounded["tx"] < -pan_bounds["maxX"] + 5 and bounded["ty"] < -pan_bounds["maxY"] + 5, \
         "dragging to the far corner should reach the pan bound: %r" % (bounded,)
 
-    # 进出真全屏与页内放大保持缩放平移。
-    # Entering/leaving real fullscreen and in-page zoom keeps the zoom and pan.
+    # 进出真全屏与网页全屏保持缩放平移。
+    # Entering/leaving real fullscreen and page fullscreen keeps the zoom and pan.
     before_fullscreen = await page.evaluate("() => window.__readShareTransform()")
-    await page.hover('.tile[data-mid="share"]')
-    await page.wait_for_function(
-        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
-        timeout=3000)
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         "() => window.__webroomTestShare().fullscreen === true", timeout=5000)
     during_fullscreen = await page.evaluate("() => window.__readShareTransform()")
@@ -6674,8 +6857,7 @@ async def test_share_zoom_pan_persists_across_layout_and_resets(page, stack):
     await page.wait_for_function(
         "() => window.__webroomTestShare().fullscreen === false", timeout=5000)
     await page.evaluate("() => { window.__fakeFullscreen.mode = 'reject'; }")
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         "() => window.__webroomTestShare().zoom === true", timeout=5000)
     during_page_zoom = await page.evaluate("() => window.__readShareTransform()")
@@ -6818,8 +7000,14 @@ async def test_share_touch_pinch_drag_and_double_tap(page, stack):
     assert await page.evaluate("() => window.__webroomTestClickTile('101')") is True
     await page.wait_for_function(
         "() => window.__webroomTestView().stageIDs[0] === '101'", timeout=5000)
+    # 2 倍下 16:9 画面在 400×112 的底条里仍比格子窄，横向边界为 0：进入底条后横向
+    # 平移被重新钳到 0，纵向 15px 仍在边界内保留。
+    # At 2x the 16:9 picture stays narrower than the 400x112 strip box, so the horizontal
+    # bound is zero: entering the strip re-clamps the horizontal pan to 0 while the 15px
+    # vertical pan stays inside its bound.
     in_strip = await page.evaluate("() => window.__readShareTransform()")
-    assert abs(in_strip["scale"] - 2) < 0.01 and abs(in_strip["tx"] - 60) <= 1, in_strip
+    assert abs(in_strip["scale"] - 2) < 0.01, in_strip
+    assert abs(in_strip["tx"]) <= 1 and abs(in_strip["ty"] - 15) <= 1, in_strip
     strip_box = await page.evaluate("""() => {
       const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
       return { left: r.left, top: r.top, width: r.width, height: r.height };
@@ -6835,7 +7023,7 @@ async def test_share_touch_pinch_drag_and_double_tap(page, stack):
       document.querySelector('.tile[data-mid="share"]').click();
     }""", {"x": tx0, "y": ty0})
     after_drag_click = await page.evaluate("() => window.__readShareTransform()")
-    assert abs(after_drag_click["tx"] - 80) <= 1 and abs(after_drag_click["ty"] - 25) <= 1, \
+    assert abs(after_drag_click["tx"]) <= 1 and abs(after_drag_click["ty"] - 25) <= 1, \
         after_drag_click
     assert after_drag_click["pinned"] == "101" and after_drag_click["stageIDs"] == ["101"], \
         "touch drag must swallow the following click: %r" % (after_drag_click,)
@@ -6891,14 +7079,14 @@ async def test_share_touch_pinch_drag_and_double_tap(page, stack):
 
 
 async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
-    """旧接口异步 fullscreenerror 回退页内放大；真全屏期间重排不把共享节点移出全屏。
+    """旧接口异步 fullscreenerror 回退网页全屏；真全屏期间重排不把共享节点移出全屏。
 
-    无 Promise 的标准与厂商前缀全屏请求靠 fullscreenerror 事件告知失败，同样退回页内
-    放大。真全屏期间 resize、seat_update 与重排保持共享格在位并挂载；假 Fullscreen API
+    无 Promise 的标准与厂商前缀全屏请求靠 fullscreenerror 事件告知失败，同样退回网页
+    全屏。真全屏期间 resize、seat_update 与重排保持共享格在位并挂载；假 Fullscreen API
     在节点被移出或重新挂载时会退出全屏，所以任何退出都会被这条用例抓住。
 
     Promise-less prefixed and standard fullscreen requests that fail with the fullscreenerror
-    event fall back to in-page zoom. While real fullscreen is active, resize, seat_update
+    event fall back to page fullscreen. While real fullscreen is active, resize, seat_update
     and re-layout keep the share tile in place and mounted; the fake Fullscreen API exits
     when the fullscreen element is removed or re-appended, so an exit would be caught here.
     """
@@ -6908,9 +7096,9 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
     await await_first_layout(page)
     await show_remote_share(page, "alice")
 
-    # 只有厂商前缀接口、没有 Promise：异步派发 webkitfullscreenerror 也要退回页内放大。
+    # 只有厂商前缀接口、没有 Promise：异步派发 webkitfullscreenerror 也要退回网页全屏。
     # Vendor-prefixed request without a Promise: an async webkitfullscreenerror falls back
-    # to in-page zoom too.
+    # to page fullscreen too.
     await page.evaluate("""() => {
       const f = window.__fakeFullscreen;
       Element.prototype.requestFullscreen = undefined;
@@ -6919,11 +7107,7 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
       f.el = null;
       f.vendorEl = null;
     }""")
-    await page.hover('.tile[data-mid="share"]')
-    await page.wait_for_function(
-        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
-        timeout=3000)
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         """() => {
           const f = window.__fakeFullscreen;
@@ -6935,8 +7119,8 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
             document.getElementById('meeting-screen').classList.contains('share-zoom');
         }""", timeout=5000)
 
-    # 同一按钮退出页内放大，回到初始状态。
-    # The same button leaves in-page zoom and returns to the initial state.
+    # 同一按钮退出网页全屏，回到初始状态。
+    # The same button leaves page fullscreen and returns to the initial state.
     await page.hover('.tile[data-mid="share"]')
     await page.click("#share-overlay-fullscreen")
     await page.wait_for_function(
@@ -6948,15 +7132,14 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
 
     # 标准无 Promise 接口派发标准 fullscreenerror 同样回退。
     # A promise-less standard request dispatching the standard fullscreenerror also falls
-    # back to in-page zoom.
+    # back to page fullscreen.
     await page.evaluate("""() => {
       const f = window.__fakeFullscreen;
       Element.prototype.requestFullscreen = f.api.requestFullscreen;
       document.exitFullscreen = f.api.exitFullscreen;
       f.mode = 'error-event';
     }""")
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         """() => {
           const f = window.__fakeFullscreen;
@@ -6992,8 +7175,7 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
     })""")
     await page.wait_for_function(
         "() => window.__webroomTestView().stripIDs.includes('102')", timeout=5000)
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "browser")
     await page.wait_for_function(
         """() => {
           const f = window.__fakeFullscreen;
@@ -7325,12 +7507,15 @@ async def test_share_touch_real_order_and_click_suppression(page, stack):
 
 
 async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
-    """Assertion: the share zoom button enlarges the share in-page, hides the column and
-    strip, keeps the top bar and dock, toggles on the same button, exits on Esc/view
-    switches/share end and restores the previous sidebar and pinned view."""
-    # 这个用例专门钉网页内放大兜底模式的既有规则：把真全屏能力拿掉，点按钮必走兜底。
-    # This case pins the existing in-page fallback rules: without any fullscreen API the
-    # button must fall back to the in-page mode.
+    """网页全屏：共享画面铺满整个页面视口，隐藏顶栏、底栏、侧栏与底部小窗；同一按钮
+    或 Esc 退出，共享结束/换人退出，退出后恢复之前的侧栏与 Pin。
+
+    Page fullscreen: the share fills the whole page viewport with the top bar, dock,
+    sidebar and strip hidden; the same button or Esc exits, share end/switch exits, and
+    leaving restores the previous sidebar and pinned view."""
+    # 这个用例专门钉网页全屏规则：把真全屏能力拿掉，从菜单选「网页全屏」铺满整个视口。
+    # This case pins the page fullscreen rules: without any fullscreen API the menu's
+    # 网页全屏 option fills the whole viewport.
     await page.add_init_script("""
       (() => {
         Element.prototype.requestFullscreen = undefined;
@@ -7363,6 +7548,9 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert viewer["overlay"]["fullscreenText"] == "全屏", viewer
     assert viewer["overlay"]["fullscreenAria"] == "全屏", viewer
     assert viewer["overlay"]["fullscreenLabel"] == "全屏", viewer
+    idle_haspopup = await page.evaluate(
+        "() => document.getElementById('share-overlay-fullscreen').getAttribute('aria-haspopup')")
+    assert idle_haspopup == "listbox", idle_haspopup
 
     # 先把本地窗格钉上，退出放大后要回到这个视图，而不是共享大窗。
     assert await page.evaluate("() => window.__webroomTestClickTile('local')") is True
@@ -7370,11 +7558,7 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
         "() => window.__webroomTestView().stageIDs.length === 1 && window.__webroomTestView().stageIDs[0] === 'local'",
         timeout=5000)
 
-    await page.hover('.tile[data-mid="share"]')
-    await page.wait_for_function(
-        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
-        timeout=3000)
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "page")
     await page.wait_for_function(
         "() => window.__webroomTestView().shareZoom === true && window.__webroomTestView().stageIDs[0] === 'share'",
         timeout=5000)
@@ -7387,6 +7571,7 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
       const top = document.querySelector('.meeting-top');
       const dock = document.querySelector('.meeting-dock');
       const strip = document.getElementById('strip');
+      const tile = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
       return {
         view: v,
         classOn: document.getElementById('meeting-screen').classList.contains('share-zoom'),
@@ -7394,11 +7579,20 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
         handleDisplay: getComputedStyle(handle).display,
         topDisplay: getComputedStyle(top).display,
         dockDisplay: getComputedStyle(dock).display,
+        stagePadding: getComputedStyle(document.querySelector('.meeting-stage')).padding,
+        canvasPaddingBottom:
+          getComputedStyle(document.querySelector('.meeting-canvas')).paddingBottom,
+        tileWidth: tile.width,
+        tileHeight: tile.height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
         stripHidden: strip.hidden,
         zoom: share.zoom,
         buttonText: share.overlay.fullscreenText,
         buttonAria: share.overlay.fullscreenAria,
         buttonPressed: share.overlay.fullscreenPressed,
+        buttonHaspopup:
+          document.getElementById('share-overlay-fullscreen').getAttribute('aria-haspopup'),
         controls: document.querySelector('.tile[data-mid="share"]')
           .querySelectorAll('button, input, select').length,
       };
@@ -7411,15 +7605,19 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert zoomed["classOn"] is True, zoomed
     assert zoomed["sidebarDisplay"] == "none" and zoomed["handleDisplay"] == "none", zoomed
     assert zoomed["stripHidden"] is True, zoomed
-    assert zoomed["topDisplay"] != "none" and zoomed["dockDisplay"] != "none", zoomed
+    assert zoomed["topDisplay"] == "none" and zoomed["dockDisplay"] == "none", zoomed
+    assert zoomed["stagePadding"] == "0px" and zoomed["canvasPaddingBottom"] == "0px", zoomed
+    assert abs(zoomed["tileWidth"] - zoomed["viewportWidth"]) <= 1, zoomed
+    assert abs(zoomed["tileHeight"] - zoomed["viewportHeight"]) <= 1, zoomed
     assert zoomed["buttonText"] == "退出全屏" and zoomed["buttonAria"] == "退出全屏", zoomed
     assert zoomed["buttonPressed"] == "true", zoomed
-    # 停/录/静音/分辨率/全屏五个按钮，加画质菜单的隐藏 select；观看者只见全屏，
-    # 其余 hidden 但仍在清单里。
-    # Five buttons (stop, record, mute, resolution, fullscreen) plus the tier
-    # menu's hidden select; a viewer sees only fullscreen, the rest stay hidden
-    # but remain in the inventory.
-    assert zoomed["controls"] == 6, zoomed
+    assert zoomed["buttonHaspopup"] is None, zoomed
+    # 停/录/静音/分辨率/全屏五个按钮，加画质菜单与全屏菜单的隐藏 select；观看者只见
+    # 全屏，其余 hidden 但仍在清单里。
+    # Five buttons (stop, record, mute, resolution, fullscreen) plus the hidden selects
+    # of the quality menu and the fullscreen menu; a viewer sees only fullscreen, the
+    # rest stay hidden but remain in the inventory.
+    assert zoomed["controls"] == 7, zoomed
 
     # 放大期间点击窗格不改写保存的 Pin。
     # A tile click during zoom does not edit the saved pin.
@@ -7443,8 +7641,12 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
         stripHidden: document.getElementById('strip').hidden,
         handleHidden: handle.hidden,
         handleDisplay: getComputedStyle(handle).display,
+        topDisplay: getComputedStyle(document.querySelector('.meeting-top')).display,
+        dockDisplay: getComputedStyle(document.querySelector('.meeting-dock')).display,
         buttonText: share.overlay.fullscreenText,
         buttonPressed: share.overlay.fullscreenPressed,
+        buttonHaspopup:
+          document.getElementById('share-overlay-fullscreen').getAttribute('aria-haspopup'),
       };
     }""")
     assert restored["view"]["pinned"] == "local", restored
@@ -7452,7 +7654,9 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert restored["view"]["shareZoom"] is False and restored["classOn"] is False, restored
     assert restored["stripHidden"] is False, restored
     assert restored["handleHidden"] is False and restored["handleDisplay"] != "none", restored
+    assert restored["topDisplay"] != "none" and restored["dockDisplay"] != "none", restored
     assert restored["buttonText"] == "全屏" and restored["buttonPressed"] == "false", restored
+    assert restored["buttonHaspopup"] == "listbox", restored
 
     # 展开的侧栏进入放大时一起隐藏；放大期间藏起来的聊天不能吞掉未读，Esc 退出后
     # 原样恢复展开与聊天页签。
@@ -7461,11 +7665,7 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     await open_sidebar(page)
     await page.click("#tab-chat")
     assert (await chat_state(page))["tab"] == "chat"
-    await page.hover('.tile[data-mid="share"]')
-    await page.wait_for_function(
-        "() => getComputedStyle(document.getElementById('share-overlay')).opacity === '1'",
-        timeout=3000)
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "page")
     await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
     hidden = await page.evaluate(
         "() => getComputedStyle(document.getElementById('sidebar')).display")
@@ -7496,31 +7696,8 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     await page.wait_for_function(
         "() => document.getElementById('sidebar').classList.contains('collapsed')")
 
-    # 放大期间点顶部「网格」先退出放大再切到网格。
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
-    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
-    await page.click("#btn-view-grid")
-    await page.wait_for_function(
-        "() => window.__webroomTestView().shareZoom === false && window.__webroomTestView().gridHidden === false",
-        timeout=5000)
-    grid_back = await page.evaluate("() => window.__webroomTestView()")
-    assert grid_back["pinned"] is None and grid_back["shareZoom"] is False, grid_back
-
-    # 放大期间点顶部「演讲」先退出放大，再按共享期间的规则把 Share 放上大窗。
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
-    await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
-    await page.click("#btn-view-focus")
-    await page.wait_for_function(
-        "() => window.__webroomTestView().shareZoom === false && window.__webroomTestView().stageIDs[0] === 'share'",
-        timeout=5000)
-    focus_back = await page.evaluate("() => window.__webroomTestView()")
-    assert focus_back["pinned"] == "share", focus_back
-
     # 共享者换成别人时自动退出放大。
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "page")
     await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
     await page.evaluate("""() => window.__webroomTestSeatUpdate({
       seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
@@ -7538,8 +7715,7 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     assert switched["zoom"] is False and switched["classOn"] is False, switched
 
     # 共享结束自动退出放大并清掉样式类。
-    await page.hover('.tile[data-mid="share"]')
-    await page.click("#share-overlay-fullscreen")
+    await pick_share_fullscreen_mode(page, "page")
     await page.wait_for_function("() => window.__webroomTestView().shareZoom === true")
     await page.evaluate("""u => window.__webroomTestSeatUpdate({
       seats: [{ seat_id: '101', user_id: 'alice', resolved: true }],
@@ -7557,7 +7733,7 @@ async def test_share_zoom_mode_toggle_layout_and_exit(page, stack):
     })""")
     assert ended["zoom"] is False and ended["classOn"] is False, ended
     assert ended["handleDisplay"] != "none", ended
-    print("ok share zoom enlarges in-page, restores the view and exits on Esc/grid/share end",
+    print("ok page fullscreen fills the viewport, restores the view and exits on Esc/share end",
           flush=True)
 
 
@@ -9035,10 +9211,10 @@ async def share_case(media_binary, signaling_binary, headless):
                       };
                     }""")
                     assert viewer["label"] == "alice-sc的屏幕", viewer
-                    # 停/录/静音/分辨率/全屏五个按钮加画质菜单的隐藏 select。
+                    # 停/录/静音/分辨率/全屏五个按钮加画质菜单与全屏菜单的隐藏 select。
                     # Five buttons (stop, record, mute, resolution, fullscreen)
-                    # plus the tier menu's hidden select.
-                    assert viewer["controls"] == 6, viewer
+                    # plus the hidden selects of the quality menu and the fullscreen menu.
+                    assert viewer["controls"] == 7, viewer
                     assert viewer["overlay"]["hidden"] is False, viewer
                     assert viewer["overlay"]["stopHidden"] is True, viewer
                     assert viewer["overlay"]["recordHidden"] is True, viewer
@@ -10154,6 +10330,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_share_bad_offer_ends_only_this_attempt,
 
                         test_share_fullscreen_requests_tile_and_falls_back_when_refused,
+                        test_share_fullscreen_menu_offers_page_and_browser,
                         test_share_fullscreen_relayout_and_error_event_fallback,
                         test_share_zoom_pan_persists_across_layout_and_resets,
                         test_share_zoom_bounds_follow_contain_picture_and_reclamp,

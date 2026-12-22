@@ -1032,11 +1032,17 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 }
 .sidebar-handle .dot[hidden] { display: none; }
 
-/* 共享画面网页内放大时，侧栏和右上角打开标签一起隐藏；退出放大后原样恢复。 */
-/* In the in-page share zoom mode both the column and the top-right tab hide; leaving zoom
-   brings them back as they were. */
+/* 共享画面网页全屏时，侧栏、右上角打开标签、顶栏和底栏一起隐藏，窗格区同时去掉外围
+   留白和给悬浮底栏预留的底部空间，共享画面铺满整个页面视口。退出后原样恢复。 */
+/* In page fullscreen the column, the top-right tab, the top bar and the dock all hide,
+   and the tile area drops its outer padding and the space it reserves for the floating
+   dock, so the share picture fills the whole page viewport. Leaving restores them. */
 .meeting-screen.share-zoom .sidebar,
 .meeting-screen.share-zoom .sidebar-handle { display: none !important; }
+.meeting-screen.share-zoom .meeting-top,
+.meeting-screen.share-zoom .meeting-dock { display: none !important; }
+.meeting-screen.share-zoom .meeting-stage { padding: 0; }
+.meeting-screen.share-zoom .meeting-canvas { padding-bottom: 0; }
 
 @media (max-width: 900px) {
   .sidebar-handle { display: inline-flex; align-items: center; justify-content: center; }

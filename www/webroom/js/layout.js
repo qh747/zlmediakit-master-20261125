@@ -315,16 +315,18 @@
    * pinnedID 沿用渲染层的约定：null 是网格，'share' 是 Share 大窗，其余是座位号或
    * 'local'。两人无共享又没点过时默认对方上大窗，这个默认不写回 pinned。
    *
-   * shareZoom 是网页内放大模式：只要共享还在就由 Share 占满舞台、底部小窗隐藏，且不改
-   * 写 pinnedID，退出放大后按原来的 Pin 恢复。没有共享时这个标志不生效。
+   * shareZoom 是网页全屏模式：只要共享还在就由 Share 占满舞台、底部小窗隐藏（顶栏与
+   * 底栏由页面样式一并隐藏），且不改写 pinnedID，退出网页全屏后按原来的 Pin 恢复。没有
+   * 共享时这个标志不生效。
    *
    * pinnedID keeps the renderer's convention: null is the grid, 'share' is the Share stage,
    * anything else is a seat id or 'local'. With two people and no share, an untouched pin
    * defaults to the other person on stage, and that default is not written back as pinned.
    *
-   * shareZoom is the in-page enlarged mode: while a share is active Share takes the stage
-   * and the strip is hidden, without overwriting pinnedID so leaving zoom restores the
-   * previous pin. The flag has no effect without a share.
+   * shareZoom is the page fullscreen mode: while a share is active Share takes the stage
+   * and the strip is hidden (page styles hide the top bar and dock too), without
+   * overwriting pinnedID so leaving page fullscreen restores the previous pin. The flag
+   * has no effect without a share.
    */
   function planView(visibleIDs, pinnedID, shareActive, shareZoom) {
     var ids = visibleIDs || [];

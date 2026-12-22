@@ -1167,13 +1167,13 @@
     if (session && session.seatsReady) renderLayout();
   }
 
-  /* 共享网页内放大会隐藏整列侧栏：进入前记下侧栏展开状态与选中的页签，并把聊天页签
-     退回参会者，免得看不见的聊天被当成已读吞掉未读；退出时原样恢复，聊天重新可见后
-     未读按正常的打开规则消费。 */
-  /* In-page share zoom hides the whole column: remember its expanded state and selected
-     pane first and move the chat tab back to participants so a hidden chat cannot swallow
-     unread messages. Leaving zoom restores both; a chat that becomes visible again consumes
-     unread under the normal open rule. */
+  /* 共享画面进入网页全屏会隐藏整列侧栏：进入前记下侧栏展开状态与选中的页签，并把聊天
+     页签退回参会者，免得看不见的聊天被当成已读吞掉未读；退出时原样恢复，聊天重新可见
+     后未读按正常的打开规则消费。 */
+  /* Page fullscreen for the share hides the whole column: remember its expanded state and
+     selected pane first and move the chat tab back to participants so a hidden chat cannot
+     swallow unread messages. Leaving it restores both; a chat that becomes visible again
+     consumes unread under the normal open rule. */
   function enterShareZoom() {
     if (!session || session.shareZoom || !effectiveShareOwner()) return;
     session.shareZoomReturn = { open: sidebarOpen, tab: chatState.tab };
@@ -3352,10 +3352,10 @@
   }
 
   /* 共享画面的真全屏、缩放平移和触屏手势在 share-view.js。这里只创建格子、
-     接悬浮层按钮，并在页内放大与重排时调用那一份。 */
+     接悬浮层按钮，并在网页全屏与重排时调用那一份。 */
   /* Real fullscreen, zoom/pan and touch gestures for the share picture live in
      share-view.js. This file only creates the tile, wires overlay buttons, and
-     calls that module for in-page zoom and relayout. */
+     calls that module for page fullscreen and relayout. */
 
   function ensureShareElements() {
     if (!session) return;
@@ -3512,11 +3512,16 @@
       });
       actions.appendChild(resolutionSelect);
 
-      /* 放大按钮先请求浏览器真全屏（全屏对象是共享画面所在的格子，悬浮按钮也在里面），
-         被拒或不可用时退回网页内放大；页内放大中再点同一按钮退出页内模式。 */
-      /* The enlarge button first asks for real browser fullscreen on the share tile
-         itself (the hover controls live inside it); a refusal or missing API falls back
-         to in-page zoom, and clicking it again while in-page zoomed leaves that mode. */
+      /* 全屏按钮常态点开两选项菜单（网页全屏 / 全屏），复用底栏设备菜单的 openMenu：
+         网页全屏把共享画面铺满整个页面视口；真全屏请求浏览器 Fullscreen API（全屏对象
+         是共享画面所在的格子，悬浮按钮也在里面），被拒或不可用时自动退回网页全屏。已在
+         任一全屏态时再点同一按钮直接退出。 */
+      /* The fullscreen button opens a two-option menu when idle (网页全屏 / 全屏), reusing
+         the dock device menus' openMenu: page fullscreen fills the whole page viewport;
+         real fullscreen asks the browser's Fullscreen API on the share tile itself (the
+         hover controls live inside it), and a refusal or missing API falls back to page
+         fullscreen. While already in either fullscreen state the same button exits
+         directly. */
       var fullscreenButton = document.createElement('button');
       fullscreenButton.type = 'button';
       fullscreenButton.id = 'share-overlay-fullscreen';
@@ -3534,9 +3539,40 @@
           renderLayout();
           return;
         }
-        WebRoomShareView.requestFullscreen();
+        openMenu(fullscreenButton, fullscreenSelect);
       });
       actions.appendChild(fullscreenButton);
+
+      var fullscreenSelect = document.createElement('select');
+      fullscreenSelect.id = 'select-share-fullscreen';
+      fullscreenSelect.hidden = true;
+      [['page', '网页全屏'], ['browser', '全屏']].forEach(function (item) {
+        var option = document.createElement('option');
+        option.value = item[0];
+        option.textContent = item[1];
+        fullscreenSelect.appendChild(option);
+      });
+      /* 初始不选中任何一项：全屏态是暂态，菜单不标「当前项」，两选项都清楚可见。 */
+      /* Start with nothing selected: fullscreen states are transient, so the menu marks
+         no current item and both options read the same. */
+      fullscreenSelect.value = '';
+      fullscreenSelect.addEventListener('change', function () {
+        var mode = fullscreenSelect.value;
+        /* 选完清空选中值：全屏态是暂态，菜单里不标「当前项」。 */
+        /* Clear the selection after a pick: fullscreen states are transient, so the
+           menu marks no current item. */
+        fullscreenSelect.value = '';
+        if (!session || !effectiveShareOwner()) return;
+        if (mode === 'page') {
+          enterShareZoom();
+          renderLayout();
+          return;
+        }
+        if (mode === 'browser') {
+          WebRoomShareView.requestFullscreen();
+        }
+      });
+      actions.appendChild(fullscreenSelect);
       element.appendChild(actions);
 
       grid.appendChild(element);
@@ -3545,7 +3581,7 @@
         actions: actions, stopButton: stopButton, recordButton: recordButton,
         muteButton: muteButton,
         resolutionButton: resolutionButton, resolutionSelect: resolutionSelect,
-        fullscreenButton: fullscreenButton,
+        fullscreenButton: fullscreenButton, fullscreenSelect: fullscreenSelect,
         videoStream: null,
         zoomScale: 1, zoomX: 0, zoomY: 0,
         zoomDrag: null, zoomPinch: null, zoomLastTap: null, zoomSuppressTimer: null
@@ -3716,9 +3752,11 @@
     button.removeAttribute('title');
   }
 
-  /* 共享放大按钮的图标与文字跟着真实全屏或页内放大走；同一按钮负责进入与退出。 */
-  /* The zoom button's icon and words follow real fullscreen or in-page zoom; the same
-     button enters and exits. */
+  /* 共享全屏按钮的图标与文字跟着真全屏或网页全屏走；已在任一全屏态时同一按钮直接退出，
+     常态则是打开两选项菜单的入口。 */
+  /* The share fullscreen button's icon and words follow real fullscreen or page
+     fullscreen; in either state the same button exits directly, while idle it is the entry
+     to the two-option menu. */
   function paintShareFullscreenButton() {
     if (!session || !session.shareTile || !session.shareTile.fullscreenButton) return;
     var button = session.shareTile.fullscreenButton;
@@ -3729,6 +3767,8 @@
     button.setAttribute('aria-label', text);
     button.title = text;
     button.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
+    if (zoomed) button.removeAttribute('aria-haspopup');
+    else button.setAttribute('aria-haspopup', 'listbox');
   }
 
   /* 共享声音的轮询间隔：包计数隔两三秒比一次，就够分辨「还在收包」与「停在
@@ -7103,11 +7143,11 @@
   });
 
 
-  /* Esc 退出共享放大模式；只认页内放大状态，不拦截其它按键。真全屏由浏览器原生
+  /* Esc 退出网页全屏；只认网页全屏状态，不拦截其它按键。真全屏由浏览器原生
      Esc 退出，这里不碰它。 */
-  /* Esc leaves the in-page share zoom mode; it only acts while in-page zoomed and
-     touches no other keys. Real fullscreen is left to the browser's native Esc and this
-     handler does not touch it. */
+  /* Esc leaves page fullscreen; it only acts while in page fullscreen and touches no
+     other keys. Real fullscreen is left to the browser's native Esc and this handler does
+     not touch it. */
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape' || !session || !session.shareZoom) return;
     event.preventDefault();
@@ -7398,9 +7438,9 @@
     try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }
   });
 
-  /* 观看端全屏与缩放模块要读当前共享格，失败时退回页内放大，退出全屏后再重排。 */
-  /* The share viewer module reads the current share tile, falls back to in-page
-     zoom on failure, and asks for a relayout after leaving fullscreen. */
+  /* 观看端全屏与缩放模块要读当前共享格，失败时退回网页全屏，退出全屏后再重排。 */
+  /* The share viewer module reads the current share tile, falls back to page
+     fullscreen on failure, and asks for a relayout after leaving fullscreen. */
   WebRoomShareView.attach({
     getTile: function () {
       return session && session.shareTile ? session.shareTile : null;
