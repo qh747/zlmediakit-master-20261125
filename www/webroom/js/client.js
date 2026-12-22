@@ -85,11 +85,20 @@
     }
     return SHARE_TIERS[0];
   }
-  /* 共享画面缩放平移：双击在点击处步进 4 倍、再双击复位，滚轮 1~8 倍连续缩放，
-     拖拽有界平移，触屏双指捏合按距离比例缩放、单指拖动。参数照 Nextcloud Talk。 */
-  /* Share zoom/pan: double-click steps to 4x at the click point and again resets, the
-     wheel zooms continuously from 1x to 8x, dragging pans within bounds, and touch
-     pinches by distance ratio with one-finger drag. Parameters follow Nextcloud Talk. */
+
+  /* 档位有没有分辨率上限只看 width/height 是否都给；原画两栏为空即无上限。 */
+  /* Whether a tier caps resolution comes from width and height both being present;
+     原画 leaves both empty and therefore has no cap. */
+  function shareTierHasResolutionCap(tier) {
+    return !!(tier && tier.width && tier.height);
+  }
+  /* 共享画面缩放平移：双击在点击处步进 4 倍或复位、上限 8 倍、有界平移这三条
+     照 Nextcloud Talk；滚轮灵敏度、双击 tap 的时间/距离阈值与拖拽阈值是这里
+     选定的手势参数。 */
+  /* Share zoom/pan: the click-point 4x double-click step/reset, the 8x cap and
+     bounded panning follow Nextcloud Talk; the wheel sensitivity, double-tap
+     time/distance thresholds and the drag threshold are gesture parameters chosen
+     here. */
   var SHARE_ZOOM_MIN = 1;
   var SHARE_ZOOM_MAX = 8;
   var SHARE_ZOOM_DOUBLE_CLICK_SCALE = 4;
@@ -97,7 +106,12 @@
   var SHARE_ZOOM_DRAG_THRESHOLD = 5;
   var SHARE_ZOOM_DOUBLE_TAP_MS = 350;
   var SHARE_ZOOM_DOUBLE_TAP_DISTANCE = 30;
-  var SHARE_CLICK_SUPPRESS_MS = 600;
+  /* 触屏双击 tap 由页面自己识别；浏览器随后仍可能补发兼容鼠标的 dblclick，
+     这段时间内忽略它，保证一次双 tap 只切换一次。 */
+  /* A touch double tap is recognised by the page itself; browsers may still emit a
+     compatibility mouse dblclick right after it, so ignore that for this window and
+     let one double tap toggle exactly once. */
+  var SHARE_TOUCH_MOUSE_GUARD_MS = 700;
 
   /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
   /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
@@ -2370,7 +2384,6 @@
       shareResolved: !!session.shareResolved,
       shareZoom: !!session.shareZoom,
       fullscreen: isShareFullscreen(),
-      fullscreenElement: !!shareFullscreenElement(),
       shareOwner: effectiveShareOwner(),
       recordingCapsule: (function () {
         var text = document.querySelector('.tile-recording .badge-text');
@@ -3362,58 +3375,110 @@
   /* ---------------- 共享画面真全屏 ---------------- */
   /* ---------------- Real fullscreen for the share tile ---------------- */
 
-  /* 浏览器真全屏的页面状态与请求/退出入口。标准接口优先，随后逐级回退到各厂商前缀：
-     旧 Safari 的 webkitRequestFullScreen 与较新的 webkitRequestFullscreen 都认。
-     Real-fullscreen document state and request/exit entry points. The standard API wins,
-     then each vendor prefix in turn: both the old Safari webkitRequestFullScreen and the
-     newer webkitRequestFullscreen are recognised. */
+  /* 浏览器真全屏的供应商前缀表：状态读取、请求/退出方法、能力开关与两类事件名都从
+     这一张表派生，标准接口排在最前，随后 webkit / moz / ms。 */
+  /* Vendor-prefixed fullscreen surfaces in one table: state reads, request/exit
+     methods, the capability flag and both event families all derive from it; the
+     standard API comes first, then webkit / moz / ms. */
+  var SHARE_FULLSCREEN_VENDORS = [
+    {
+      elements: ['fullscreenElement'],
+      request: ['requestFullscreen'],
+      exit: ['exitFullscreen'],
+      enabled: 'fullscreenEnabled',
+      change: 'fullscreenchange',
+      error: 'fullscreenerror'
+    },
+    {
+      elements: ['webkitFullscreenElement', 'webkitCurrentFullScreenElement'],
+      request: ['webkitRequestFullscreen', 'webkitRequestFullScreen'],
+      exit: ['webkitExitFullscreen', 'webkitCancelFullScreen'],
+      enabled: 'webkitFullscreenEnabled',
+      change: 'webkitfullscreenchange',
+      error: 'webkitfullscreenerror'
+    },
+    {
+      elements: ['mozFullScreenElement'],
+      request: ['mozRequestFullScreen'],
+      exit: ['mozCancelFullScreen'],
+      enabled: 'mozFullScreenEnabled',
+      change: 'mozfullscreenchange',
+      error: 'mozfullscreenerror'
+    },
+    {
+      elements: ['msFullscreenElement'],
+      request: ['msRequestFullscreen'],
+      exit: ['msExitFullscreen'],
+      enabled: 'msFullscreenEnabled',
+      change: 'MSFullscreenChange',
+      error: 'MSFullscreenError'
+    }
+  ];
+  var SHARE_FULLSCREEN_CHANGE_EVENTS = SHARE_FULLSCREEN_VENDORS.map(function (vendor) {
+    return vendor.change;
+  });
+  var SHARE_FULLSCREEN_ERROR_EVENTS = SHARE_FULLSCREEN_VENDORS.map(function (vendor) {
+    return vendor.error;
+  });
+
+  function shareFullscreenVendorWithElement() {
+    for (var i = 0; i < SHARE_FULLSCREEN_VENDORS.length; i++) {
+      var names = SHARE_FULLSCREEN_VENDORS[i].elements;
+      for (var j = 0; j < names.length; j++) {
+        if (document[names[j]]) return SHARE_FULLSCREEN_VENDORS[i];
+      }
+    }
+    return null;
+  }
+
   function shareFullscreenElement() {
-    return document.fullscreenElement ||
-      document.webkitFullscreenElement ||
-      document.webkitCurrentFullScreenElement ||
-      document.mozFullScreenElement ||
-      document.msFullscreenElement || null;
+    var vendor = shareFullscreenVendorWithElement();
+    if (!vendor) return null;
+    for (var i = 0; i < vendor.elements.length; i++) {
+      if (document[vendor.elements[i]]) return document[vendor.elements[i]];
+    }
+    return null;
+  }
+
+  function shareFullscreenFirstMethod(target, names) {
+    for (var i = 0; i < names.length; i++) {
+      if (typeof target[names[i]] === 'function') return names[i];
+    }
+    return '';
   }
 
   function shareFullscreenRequestMethod(element) {
     if (!element) return '';
-    if (typeof element.requestFullscreen === 'function') return 'requestFullscreen';
-    if (typeof element.webkitRequestFullscreen === 'function') return 'webkitRequestFullscreen';
-    if (typeof element.webkitRequestFullScreen === 'function') return 'webkitRequestFullScreen';
-    if (typeof element.mozRequestFullScreen === 'function') return 'mozRequestFullScreen';
-    if (typeof element.msRequestFullscreen === 'function') return 'msRequestFullscreen';
+    for (var i = 0; i < SHARE_FULLSCREEN_VENDORS.length; i++) {
+      var method = shareFullscreenFirstMethod(element, SHARE_FULLSCREEN_VENDORS[i].request);
+      if (method) return method;
+    }
     return '';
   }
 
   function shareFullscreenExitMethod() {
-    /* 从当前全屏元素来自哪个前缀决定退出入口：浏览器里标准 document.exitFullscreen 一直
-       存在，若只认它，旧前缀进入的全屏就退不出来。 */
-    /* Pick the exit entry from the prefix that supplied the active fullscreen element:
-       the standard document.exitFullscreen always exists in modern browsers, and only
-       looking at it would leave a prefixed fullscreen unable to exit. */
-    if (document.webkitFullscreenElement || document.webkitCurrentFullScreenElement) {
-      if (typeof document.webkitExitFullscreen === 'function') return 'webkitExitFullscreen';
-      if (typeof document.webkitCancelFullScreen === 'function') return 'webkitCancelFullScreen';
+    /* 现代浏览器通常有标准 document.exitFullscreen，但旧 Safari 等只用前缀接口，
+       没有标准方法；按当前全屏元素来自哪组接口选退出入口，再逐组兜底。 */
+    /* Modern browsers usually expose the standard document.exitFullscreen, but older
+       Safari and similar only ship a prefixed API; pick the exit entry from the group
+       that supplied the active fullscreen element, then fall back group by group. */
+    var active = shareFullscreenVendorWithElement();
+    if (active) {
+      var method = shareFullscreenFirstMethod(document, active.exit);
+      if (method) return method;
     }
-    if (document.mozFullScreenElement && typeof document.mozCancelFullScreen === 'function') {
-      return 'mozCancelFullScreen';
+    for (var i = 0; i < SHARE_FULLSCREEN_VENDORS.length; i++) {
+      var fallback = shareFullscreenFirstMethod(document, SHARE_FULLSCREEN_VENDORS[i].exit);
+      if (fallback) return fallback;
     }
-    if (document.msFullscreenElement && typeof document.msExitFullscreen === 'function') {
-      return 'msExitFullscreen';
-    }
-    if (typeof document.exitFullscreen === 'function') return 'exitFullscreen';
-    if (typeof document.webkitExitFullscreen === 'function') return 'webkitExitFullscreen';
-    if (typeof document.webkitCancelFullScreen === 'function') return 'webkitCancelFullScreen';
-    if (typeof document.mozCancelFullScreen === 'function') return 'mozCancelFullScreen';
-    if (typeof document.msExitFullscreen === 'function') return 'msExitFullscreen';
     return '';
   }
 
   function shareFullscreenDisabled() {
-    return document.fullscreenEnabled === false ||
-      document.webkitFullscreenEnabled === false ||
-      document.mozFullScreenEnabled === false ||
-      document.msFullscreenEnabled === false;
+    for (var i = 0; i < SHARE_FULLSCREEN_VENDORS.length; i++) {
+      if (document[SHARE_FULLSCREEN_VENDORS[i].enabled] === false) return true;
+    }
+    return false;
   }
 
   function isShareFullscreen() {
@@ -3435,6 +3500,8 @@
     }
   }
 
+  var shareFullscreenPendingCleanup = null;
+
   function requestShareFullscreen() {
     if (!session || !session.shareTile || !session.shareTile.element) return;
     var tile = session.shareTile;
@@ -3447,20 +3514,75 @@
       renderLayout();
       return;
     }
+    if (shareFullscreenPendingCleanup) shareFullscreenPendingCleanup();
+    var finished = false;
+    function cleanup() {
+      SHARE_FULLSCREEN_ERROR_EVENTS.forEach(function (type) {
+        document.removeEventListener(type, onError);
+      });
+      SHARE_FULLSCREEN_CHANGE_EVENTS.forEach(function (type) {
+        document.removeEventListener(type, onFullscreenChange);
+      });
+      if (shareFullscreenPendingCleanup === cleanup) shareFullscreenPendingCleanup = null;
+    }
+    function fail() {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (!session || session.shareTile !== tile) return;
+      /* 旧前缀接口没有 Promise 时靠 fullscreenerror（及厂商前缀事件）告知失败：
+         和拒绝、同步抛错一样退回网页内放大兜底。 */
+      /* Legacy prefixed APIs without a Promise report failure through fullscreenerror
+         (and the prefixed events): fall back to in-page zoom like a rejection or a
+         synchronous throw does. */
+      webroomLog('warn', 'share fullscreen error event', {});
+      enterShareZoom();
+      renderLayout();
+    }
+    function onError() {
+      fail();
+    }
+    function onFullscreenChange() {
+      if (finished) return;
+      if (!session || session.shareTile !== tile) {
+        finished = true;
+        cleanup();
+        return;
+      }
+      if (isShareFullscreen()) {
+        finished = true;
+        cleanup();
+      }
+    }
+    SHARE_FULLSCREEN_ERROR_EVENTS.forEach(function (type) {
+      document.addEventListener(type, onError);
+    });
+    SHARE_FULLSCREEN_CHANGE_EVENTS.forEach(function (type) {
+      document.addEventListener(type, onFullscreenChange);
+    });
+    shareFullscreenPendingCleanup = cleanup;
     var result;
     try {
       result = tile.element[method]();
     } catch (err) {
       webroomLog('warn', 'share fullscreen request failed', { message: err && err.message });
+      finished = true;
+      cleanup();
       enterShareZoom();
       renderLayout();
       return;
     }
     if (result && typeof result.then === 'function') {
       result.then(function () {
+        if (finished) return;
+        finished = true;
+        cleanup();
         if (!session || session.shareTile !== tile) return;
         paintShareFullscreenButton();
       }, function (err) {
+        if (finished) return;
+        finished = true;
+        cleanup();
         if (!session || session.shareTile !== tile) return;
         webroomLog('warn', 'share fullscreen rejected', { message: err && err.message });
         /* 浏览器拒绝（例如嵌在 iframe 里没有 allowfullscreen）：退回网页内放大兜底。 */
@@ -3470,6 +3592,10 @@
         renderLayout();
       });
     } else {
+      if (isShareFullscreen()) {
+        finished = true;
+        cleanup();
+      }
       paintShareFullscreenButton();
     }
   }
@@ -3478,20 +3604,41 @@
   /* ---------------- Share zoom and pan ---------------- */
 
   /* 缩放状态是「倍率 + 相对中心的平移像素」，以 CSS transform 落在共享 video 节点上。
-     平移边界为放大后溢出的那一半：画面始终盖满格子，不会被拖到看不见。 */
+     平移边界按 object-fit: contain 后实际画面尺寸与元素盒算：画面内容不会被拖到
+     完全离开可视区；非 16:9 内容有留白，边界比元素盒窄。 */
   /* Zoom state is "scale plus translation in pixels from the centre", applied as a CSS
-     transform on the share video node. The pan bounds are half the overflow at the current
-     scale, so the picture always covers the tile and can never be dragged out of sight. */
+     transform on the share video node. Pan bounds use the actual picture size after
+     object-fit: contain and the element box: picture content can never be dragged
+     completely out of view, and non-16:9 content's letterboxing narrows the bounds
+     relative to the element box. */
+  function sharePictureSize(video, width, height) {
+    var contentWidth = width;
+    var contentHeight = height;
+    if (video && video.videoWidth > 0 && video.videoHeight > 0 && width > 0 && height > 0) {
+      var videoAspect = video.videoWidth / video.videoHeight;
+      if (videoAspect > width / height) {
+        contentWidth = width;
+        contentHeight = width / videoAspect;
+      } else {
+        contentHeight = height;
+        contentWidth = height * videoAspect;
+      }
+    }
+    return { width: contentWidth, height: contentHeight };
+  }
+
   function clampSharePan(tile, scale, x, y) {
-    var width = tile.video ? (tile.video.clientWidth || 0) : 0;
-    var height = tile.video ? (tile.video.clientHeight || 0) : 0;
+    var video = tile.video;
+    var width = video ? (video.clientWidth || 0) : 0;
+    var height = video ? (video.clientHeight || 0) : 0;
     if ((!width || !height) && tile.element) {
       var rect = tile.element.getBoundingClientRect();
       width = rect.width;
       height = rect.height;
     }
-    var maxX = Math.max(0, (scale - 1) * width / 2);
-    var maxY = Math.max(0, (scale - 1) * height / 2);
+    var content = sharePictureSize(video, width, height);
+    var maxX = Math.max(0, (scale * content.width - width) / 2);
+    var maxY = Math.max(0, (scale * content.height - height) / 2);
     return {
       x: Math.max(-maxX, Math.min(maxX, x)),
       y: Math.max(-maxY, Math.min(maxY, y))
@@ -3504,13 +3651,15 @@
     var video = tile.video;
     if (!video) return;
     var scale = tile.zoomScale || 1;
-    var x = tile.zoomX || 0;
-    var y = tile.zoomY || 0;
+    var clamped = clampSharePan(tile, scale, tile.zoomX || 0, tile.zoomY || 0);
+    tile.zoomX = clamped.x;
+    tile.zoomY = clamped.y;
     if (video.classList) video.classList.toggle('share-zoom-ease', !!eased);
-    if (scale === 1 && x === 0 && y === 0) {
+    if (scale === 1 && clamped.x === 0 && clamped.y === 0) {
       video.style.transform = 'none';
     } else {
-      video.style.transform = 'translate(' + x + 'px, ' + y + 'px) scale(' + scale + ')';
+      video.style.transform = 'translate(' + clamped.x + 'px, ' +
+        clamped.y + 'px) scale(' + scale + ')';
     }
   }
 
@@ -3531,11 +3680,15 @@
     applyShareZoomTransform(false);
   }
 
+  function clampShareZoomScale(scale) {
+    return Math.max(SHARE_ZOOM_MIN, Math.min(SHARE_ZOOM_MAX, scale));
+  }
+
   function zoomShareAt(clientX, clientY, nextScale, eased) {
     if (!session || !session.shareTile) return;
     var tile = session.shareTile;
     var scale = tile.zoomScale || 1;
-    var target = Math.max(SHARE_ZOOM_MIN, Math.min(SHARE_ZOOM_MAX, nextScale));
+    var target = clampShareZoomScale(nextScale);
     if (target <= SHARE_ZOOM_MIN) {
       tile.zoomScale = 1;
       tile.zoomX = 0;
@@ -3582,10 +3735,12 @@
   }
 
   /* 拖拽超过阈值后的点击必须被吃掉，否则底条里的 Share 会被这次拖拽顺带提回大窗。
-     跟 PiP 拖动共用 dataset.dragged 的约定，另加一个短闹钟清掉没人消费的标记。 */
+     标记除了被下一次点击消费，还在下一轮任务清掉：触屏拖动已经被 preventDefault 时
+     浏览器通常不会再合成 click，标记不能留到之后的独立 tap 把那次点击吞掉。 */
   /* A click after a drag past the threshold has to be swallowed, or dragging Share in
-     the strip would incidentally promote it. Shares the dataset.dragged convention with
-     pip dragging, plus a short timer clears a flag nobody consumed. */
+     the strip would incidentally promote it. Besides being consumed by the next click,
+     the flag clears on the next task: a preventDefault-ed touch drag usually synthesizes
+     no click, and a stale flag must not swallow a later independent tap. */
   function suppressFollowingTileClick(element) {
     if (!element) return;
     element.dataset.dragged = '1';
@@ -3593,10 +3748,9 @@
     var tile = session.shareTile;
     if (tile.zoomSuppressTimer) clearTimeout(tile.zoomSuppressTimer);
     tile.zoomSuppressTimer = setTimeout(function () {
-      if (!session || session.shareTile !== tile) return;
       tile.zoomSuppressTimer = null;
       if (element.dataset.dragged === '1') delete element.dataset.dragged;
-    }, SHARE_CLICK_SUPPRESS_MS);
+    }, 0);
   }
 
   function touchDistance(a, b) {
@@ -3612,7 +3766,27 @@
     };
   }
 
+  /* 拖拽的阈值与平移换算在这里统一处理，指针拖拽和单指触摸拖拽共用一份。 */
+  /* The drag threshold and pan update live here once, shared by pointer drags and
+     one-finger touch drags. */
+  function advanceShareDrag(drag, clientX, clientY) {
+    var dx = clientX - drag.x0;
+    var dy = clientY - drag.y0;
+    if (drag.lastX !== undefined) {
+      drag.lastX = clientX;
+      drag.lastY = clientY;
+    }
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) > SHARE_ZOOM_DRAG_THRESHOLD) {
+      drag.moved = true;
+    }
+    if (!drag.moved) return false;
+    setSharePan(drag.tx0 + dx, drag.ty0 + dy, false);
+    return true;
+  }
+
   function wireShareZoomGestures(tile, element) {
+    var lastTouchDoubleTapAt = 0;
+
     function gestureAllowed(event) {
       if (!session || !session.shareTile || session.shareTile !== tile) return false;
       /* 手势起点落在悬浮层上的一律忽略：点停止、画质、录制、静音不触发缩放。 */
@@ -3625,6 +3799,10 @@
 
     element.addEventListener('dblclick', function (event) {
       if (!gestureAllowed(event)) return;
+      /* 触屏双 tap 已由 touchend 处理，忽略随后可能合成的鼠标 dblclick。 */
+      /* Touch double taps are handled at touchend; ignore the compatibility mouse
+         dblclick a browser may synthesize afterwards. */
+      if (Date.now() - lastTouchDoubleTapAt < SHARE_TOUCH_MOUSE_GUARD_MS) return;
       event.preventDefault();
       toggleShareZoomAt(event.clientX, event.clientY);
     });
@@ -3634,8 +3812,7 @@
       event.preventDefault();
       var scale = tile.zoomScale || 1;
       var factor = Math.exp(-event.deltaY * SHARE_ZOOM_WHEEL_SENSITIVITY);
-      var target = scale * factor;
-      var clamped = Math.max(SHARE_ZOOM_MIN, Math.min(SHARE_ZOOM_MAX, target));
+      var clamped = clampShareZoomScale(scale * factor);
       zoomShareAt(event.clientX, event.clientY, clamped, false);
     }, { passive: false });
 
@@ -3645,6 +3822,7 @@
       if (event.button !== undefined && event.button !== 0) return;
       if ((tile.zoomScale || 1) <= SHARE_ZOOM_MIN) return;
       tile.zoomDrag = {
+        source: 'pointer',
         pointerId: event.pointerId,
         x0: event.clientX,
         y0: event.clientY,
@@ -3670,8 +3848,8 @@
       tile.zoomPinch = {
         dist: dist,
         scale: scale,
-        qx: (mid.x - tx) / scale,
-        qy: (mid.y - ty) / scale,
+        anchorX: (mid.x - tx) / scale,
+        anchorY: (mid.y - ty) / scale,
         moved: false
       };
       tile.zoomDrag = null;
@@ -3690,6 +3868,7 @@
         var touch = touches[0];
         tile.zoomPinch = null;
         tile.zoomDrag = {
+          source: 'touch',
           touchId: touch.identifier,
           x0: touch.clientX,
           y0: touch.clientY,
@@ -3710,12 +3889,12 @@
         var a = touches[0];
         var b = touches[1];
         var dist = touchDistance(a, b);
-        var nextScale = Math.max(SHARE_ZOOM_MIN, Math.min(SHARE_ZOOM_MAX,
-          tile.zoomPinch.scale * (dist / tile.zoomPinch.dist)));
+        var nextScale = clampShareZoomScale(
+          tile.zoomPinch.scale * (dist / tile.zoomPinch.dist));
         var rect = element.getBoundingClientRect();
         var mid = touchMidpoint(a, b, rect);
-        var nx = mid.x - tile.zoomPinch.qx * nextScale;
-        var ny = mid.y - tile.zoomPinch.qy * nextScale;
+        var nx = mid.x - tile.zoomPinch.anchorX * nextScale;
+        var ny = mid.y - tile.zoomPinch.anchorY * nextScale;
         if (nextScale <= SHARE_ZOOM_MIN) {
           nextScale = 1;
           nx = 0;
@@ -3729,7 +3908,7 @@
         applyShareZoomTransform(false);
         return;
       }
-      if (!tile.zoomDrag || touches.length < 1) return;
+      if (!tile.zoomDrag || tile.zoomDrag.source !== 'touch' || touches.length < 1) return;
       var touch = null;
       for (var i = 0; i < touches.length; i++) {
         if (touches[i].identifier === tile.zoomDrag.touchId) {
@@ -3738,17 +3917,8 @@
         }
       }
       if (!touch) touch = touches[0];
-      var dx = touch.clientX - tile.zoomDrag.x0;
-      var dy = touch.clientY - tile.zoomDrag.y0;
-      tile.zoomDrag.lastX = touch.clientX;
-      tile.zoomDrag.lastY = touch.clientY;
-      if (!tile.zoomDrag.moved &&
-          Math.abs(dx) + Math.abs(dy) > SHARE_ZOOM_DRAG_THRESHOLD) {
-        tile.zoomDrag.moved = true;
-      }
-      if (tile.zoomDrag.moved) {
+      if (advanceShareDrag(tile.zoomDrag, touch.clientX, touch.clientY)) {
         if (event.cancelable) event.preventDefault();
-        setSharePan(tile.zoomDrag.tx0 + dx, tile.zoomDrag.ty0 + dy, false);
       }
     }, { passive: false });
 
@@ -3767,6 +3937,7 @@
         if (touches.length === 1) {
           var remaining = touches[0];
           tile.zoomDrag = {
+            source: 'touch',
             touchId: remaining.identifier,
             x0: remaining.clientX,
             y0: remaining.clientY,
@@ -3780,7 +3951,7 @@
         tile.zoomLastTap = null;
         return;
       }
-      if (!tile.zoomDrag) return;
+      if (!tile.zoomDrag || tile.zoomDrag.source !== 'touch') return;
       if (touches.length > 0) return;
       var drag = tile.zoomDrag;
       tile.zoomDrag = null;
@@ -3798,6 +3969,7 @@
       if (last && now - last.time <= SHARE_ZOOM_DOUBLE_TAP_MS &&
           Math.abs(x - last.x) + Math.abs(y - last.y) <= SHARE_ZOOM_DOUBLE_TAP_DISTANCE) {
         tile.zoomLastTap = null;
+        lastTouchDoubleTapAt = now;
         toggleShareZoomAt(x, y);
         return;
       }
@@ -4593,7 +4765,7 @@
      before the first frame, so this ratio is only the fallback for browsers without
      the absolute cap. */
   function shareScaleFactor(tier) {
-    if (!tier || !tier.width || !tier.height) return 1;
+    if (!shareTierHasResolutionCap(tier)) return 1;
     if (!session || !session.shareVideoTrack ||
         typeof session.shareVideoTrack.getSettings !== 'function') return 1;
     var settings;
@@ -4642,7 +4814,7 @@
     var encoding = params.encodings[0];
     try {
       params.degradationPreference = 'maintain-resolution';
-      if (tier.width && tier.height) {
+      if (shareTierHasResolutionCap(tier)) {
         encoding.scaleResolutionDownTo = {
           maxWidth: tier.width,
           maxHeight: tier.height
@@ -6151,6 +6323,18 @@
     btnSidebarOpen.style.top = top + 'px';
   }
 
+  /* 只清掉容器里除 keep 之外的孩子：真全屏元素一旦被移出或重新挂载就会退出全屏。 */
+  /* Remove every child except keep: removing or re-appending a fullscreen element exits
+     fullscreen. */
+  function removeChildrenExcept(container, keep) {
+    var child = container.firstChild;
+    while (child) {
+      var next = child.nextSibling;
+      if (child !== keep) container.removeChild(child);
+      child = next;
+    }
+  }
+
   function renderLayout() {
     if (!session) return;
 
@@ -6169,6 +6353,13 @@
        seat snapshots, share-ready flips, and local preview start/end all converge here, so
        the view never reads stale nodes. */
     syncShareVisuals();
+    /* 真全屏期间的共享格不能被移出 DOM 或重新挂载（浏览器会立刻退全屏）：
+       重排跳过它，等退出全屏的事件再按当前视图排一次。 */
+    /* The share tile in real fullscreen must not be removed or re-appended (the browser
+       exits fullscreen immediately): a relayout skips it and leaves the placement until
+       the exit event re-runs the layout. */
+    var fullscreenShare = (isShareFullscreen() && session.shareTile)
+      ? session.shareTile.element : null;
 
     var tiles = visibleTiles();
     var byID = Object.create(null);
@@ -6214,7 +6405,9 @@
     });
 
     if (plan.grid) {
-      stageView.hidden = true;
+      var fullscreenInStageView = !!(fullscreenShare && stageView.contains(fullscreenShare));
+      stageView.hidden = !fullscreenInStageView;
+      if (fullscreenShare && strip.contains(fullscreenShare)) strip.hidden = false;
       grid.hidden = false;
       /* 网格里按 order 重排一次：pin 期间搬走的元素要回到网格，原位置已经在它后面了。
          每次都按 order 重排而不是「插回记下的下标」，因为下标会随增删失效。
@@ -6223,24 +6416,29 @@
          "insert back at the recorded index", because recorded indices go stale.
          appendChild 对已在 grid 里的元素是移动，不是复制。 */
       /* appendChild on an element already in the grid moves it, never copies it. */
-      order.forEach(function (id) { grid.appendChild(byID[id]); });
+      order.forEach(function (id) {
+        if (byID[id] === fullscreenShare) return;
+        grid.appendChild(byID[id]);
+      });
       relayoutGrid();
       renderViewSwitch(plan);
       renderSidebar();
       positionSidebarHandle();
+      applyShareZoomTransform(false);
       return;
     }
 
     /* pin 状态：网格让位给主舞台 + 胶片条。网格里的元素先全部摘出去，避免同一个
-       <video> 同时存在于两处。
+       <video> 同时存在于两处。全屏中的共享格留在原父节点里，不摘也不重新挂。
        Pinned: the grid yields to the stage plus strip. Every element leaves the grid first so
-       one <video> is never in two places at once. */
-    grid.hidden = true;
+       one <video> is never in two places at once. A fullscreen share tile stays in its
+       current parent: it is neither removed nor re-appended. */
+    grid.hidden = !(fullscreenShare && grid.contains(fullscreenShare));
     stageView.hidden = false;
 
-    stage.textContent = '';
-    strip.textContent = '';
-    stage.appendChild(byID[plan.stage]);
+    removeChildrenExcept(stage, fullscreenShare);
+    removeChildrenExcept(strip, fullscreenShare);
+    if (byID[plan.stage] !== fullscreenShare) stage.appendChild(byID[plan.stage]);
 
     /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。有共享时把 plan.pip 置假：
        Share 不落两人小窗，大窗加底条。 */
@@ -6267,18 +6465,24 @@
         pip.style.right = 'auto';
         pip.style.bottom = 'auto';
       }
-      strip.hidden = true;
+      strip.hidden = !(fullscreenShare && strip.contains(fullscreenShare));
       renderViewSwitch(plan);
       renderSidebar();
       positionSidebarHandle();
+      applyShareZoomTransform(false);
       return;
     }
 
-    strip.hidden = !!plan.zoom;
+    strip.hidden = !!plan.zoom && !(fullscreenShare && strip.contains(fullscreenShare));
     var stripIDs = WebRoomLayout.orderStrip(plan.strip, session.frontPins);
-    stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
-    /* 小窗固定 200px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
-       Small windows stay 200px. They center when they fit; past that the row scrolls and
+    stripIDs.forEach(function (id) {
+      if (byID[id] === fullscreenShare) return;
+      strip.appendChild(byID[id]);
+    });
+    /* 底条小窗：普通 200px，Share 格 400px（16:9 下 400×225）。放得下就居中；
+       放不下出滚动条，并给每个小窗一个图钉。
+       Small strip windows: ordinary ones stay 200px and the Share tile is 400px
+       (400x225 at 16:9). They center when they fit; past that the row scrolls and
        each small window grows a pin. */
     if (!plan.zoom) {
       var need = 0;
@@ -6305,6 +6509,7 @@
     renderViewSwitch(plan);
     renderSidebar();
     positionSidebarHandle();
+    applyShareZoomTransform(false);
   }
 
   /*
@@ -7217,23 +7422,16 @@
 
   document.addEventListener('pointermove', function (event) {
     var drag = activeShareZoomDrag();
-    if (!drag) return;
+    if (!drag || drag.source !== 'pointer') return;
     if (drag.pointerId !== undefined && event.pointerId !== undefined &&
         event.pointerId !== drag.pointerId) return;
-    var dx = event.clientX - drag.x0;
-    var dy = event.clientY - drag.y0;
-    if (!drag.moved &&
-        Math.abs(dx) + Math.abs(dy) > SHARE_ZOOM_DRAG_THRESHOLD) {
-      drag.moved = true;
-    }
-    if (!drag.moved) return;
-    setSharePan(drag.tx0 + dx, drag.ty0 + dy, false);
-    if (event.cancelable) event.preventDefault();
+    if (advanceShareDrag(drag, event.clientX, event.clientY) &&
+        event.cancelable) event.preventDefault();
   });
 
   function endShareZoomDrag(event, canceled) {
     var drag = activeShareZoomDrag();
-    if (!drag) return;
+    if (!drag || drag.source !== 'pointer') return;
     if (event && drag.pointerId !== undefined && event.pointerId !== undefined &&
         drag.pointerId !== event.pointerId) return;
     if (drag.moved && !canceled) suppressFollowingTileClick(drag.element);
@@ -7568,16 +7766,24 @@
     sendChat();
   });
 
-  /* 共享画面全屏状态变化（含厂商前缀事件）只重画按钮文案与 aria，不改布局。 */
-  /* Fullscreen state changes (including vendor-prefixed events) only repaint the button
-     text and aria; the layout is untouched. */
-  ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']
-    .forEach(function (type) {
-      document.addEventListener(type, function () {
-        if (!session) return;
-        paintShareFullscreenButton();
-      });
+  /* 真全屏状态变化（含厂商前缀事件）重画按钮、按新尺寸重钳平移；退出后把全屏期间
+     不搬动的共享节点按当前视图重新排一次。 */
+  /* Real-fullscreen state changes (including vendor-prefixed events) repaint the button
+     and re-clamp pan to the new size; after leaving fullscreen, schedule one relayout so
+     the share tile held in place during fullscreen lands in the current view. */
+  SHARE_FULLSCREEN_CHANGE_EVENTS.forEach(function (type) {
+    document.addEventListener(type, function () {
+      if (!session) return;
+      paintShareFullscreenButton();
+      if (session.shareTile) applyShareZoomTransform(false);
+      if (!isShareFullscreen()) {
+        setTimeout(function () {
+          if (!session || !session.seatsReady) return;
+          renderLayout();
+        }, 0);
+      }
     });
+  });
 
   /* Esc 退出共享放大模式；只认页内放大状态，不拦截其它按键。真全屏由浏览器原生
      Esc 退出，这里不碰它。 */

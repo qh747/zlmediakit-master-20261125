@@ -574,9 +574,11 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   min-height: 0;
 }
 
-/* 底部那一行小窗：固定 200×112（16:9），一行排不下就横向滚动，不把小窗拉宽。
-   The row of small tiles along the bottom: a fixed 200x112 (16:9). When they do not fit
-   in one row the row scrolls; a small tile is never stretched. */
+/* 底部那一行小窗：普通窗格固定 200×112（16:9），Share 格宽一倍到 400×225，
+   一行排不下就横向滚动，不把小窗拉宽。
+   The row of small tiles along the bottom: ordinary tiles stay 200x112 (16:9) and the
+   Share tile is twice as wide at 400x225; when they do not fit in one row the row
+   scrolls and a small tile is never stretched. */
 .strip {
   flex: 0 0 auto;
   display: flex;
@@ -693,10 +695,11 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   min-width: 0;
 }
 
-/* 底部小窗里的占位头像要比网格里的小：那一行的小窗只有 200×112，72px 的头像圈
-   会溢出去。
+/* 底部小窗里的占位头像要比网格里的小：普通小窗只有 200×112、Share 格 400×225，
+   72px 的头像圈会溢出去。
    The placeholder avatar in the row of small tiles has to be smaller than the one in the
-   grid: those tiles are only 200x112, and a 72px avatar circle would overflow. */
+   grid: ordinary tiles are 200x112 and the Share tile is 400x225, so a 72px avatar
+   circle would overflow. */
 .strip > .tile .tile-placeholder {
   width: 40px;
   height: 40px;
@@ -1493,11 +1496,36 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   transition: transform 160ms cubic-bezier(.2, .8, .3, 1);
 }
 
-/* 共享格进入浏览器真全屏时铺满屏幕，画面仍按比例留白；悬浮层仍在格子里可用。 */
-/* When the share tile enters real browser fullscreen it fills the screen, the picture
-   still fits inside and the hover overlay stays usable inside the tile. */
-.tile.share-tile:fullscreen,
+/* 共享格进入浏览器真全屏时铺满屏幕，画面仍按比例留白；悬浮层仍在格子里可用。
+   各前缀各写一条规则：把不认识的伪类放进同一选择器列表会让整条规则被丢弃。
+   When the share tile enters real browser fullscreen it fills the screen, the picture
+   still fits inside and the hover overlay stays usable inside the tile. One rule per
+   prefix: an unrecognised pseudo-class in a selector list drops the whole rule. */
+.tile.share-tile:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
+}
+
 .tile.share-tile:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
+}
+
+.tile.share-tile:-moz-full-screen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
+}
+
+.tile.share-tile:-ms-fullscreen {
   width: 100vw;
   height: 100vh;
   border: 0;
