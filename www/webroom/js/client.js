@@ -49,39 +49,30 @@
      Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
-  /* 屏幕共享采集约束：整屏 4K 收成 1080p / 15fps，先降像素再让编码器跟得上。
-     上限宽高与上限帧率只在 SHARE_VIDEO_CONSTRAINTS 里写一份，其余地方读它的 max。
-     以后若实测可用上行仍卡在约 200 kbps，按计划改用 720p 回退档（改这一处并相应调低
-     SHARE_VIDEO_MAX_BITRATE）。 */
-  /* Share capture constraints: squash a 4K screen to 1080p / 15fps. The max size and
-     frame rate live only in SHARE_VIDEO_CONSTRAINTS; the rest reads its max values.
-     If a measured uplink still sits near 200 kbps, switch this object to the planned
-     720p fallback and lower SHARE_VIDEO_MAX_BITRATE accordingly. */
+  /* 屏幕共享采集约束：只限帧率 15fps，不请求宽高上限。浏览器对屏幕采集的宽高约束
+     只做等比降采样、绝不上采样，留着它会让守规矩的浏览器在采集端就把原画压掉；
+     分辨率封顶交给发送端的编码参数。 */
+  /* Share capture constraints: cap the frame rate at 15fps only and request no width
+     or height. Browsers only downscale screen-capture size constraints and never
+     upscale, so keeping them would let a compliant browser shrink 原画 at capture
+     time; the resolution cap belongs to the sender's encoding parameters. */
   var SHARE_VIDEO_CONSTRAINTS = {
-    width: { ideal: 1920, max: 1920 },
-    height: { ideal: 1080, max: 1080 },
     frameRate: { ideal: 15, max: 15 }
   };
-  var SHARE_VIDEO_MAX_WIDTH = SHARE_VIDEO_CONSTRAINTS.width.max;
-  var SHARE_VIDEO_MAX_HEIGHT = SHARE_VIDEO_CONSTRAINTS.height.max;
   var SHARE_VIDEO_MAX_FRAMERATE = SHARE_VIDEO_CONSTRAINTS.frameRate.max;
   var SHARE_VIDEO_MIN_FRAMERATE = 5;
-  var SHARE_VIDEO_MAX_BITRATE = 2500000;
-  /* 共享画质三档，沿用摄像机的档位词汇。数值是发送端编码的绝对上限与码率：
-     采集约束不动（浏览器对 getDisplayMedia 的宽高约束不可靠），降档只发生在
-     编码前。超清档就是既有行为，另两档等比收窄并相应降码率。共享者从悬浮层
-     选档，每路共享从超清起。 */
-  /* The three share quality tiers, on the camera tiers' vocabulary. The numbers
-     are the sending side's absolute cap and bitrate: the capture constraints
-     stay put (browsers are unreliable with getDisplayMedia width/height caps),
-     so a lower tier only shrinks what is encoded. The top tier is the existing
-     behavior; the other two narrow proportionally with lower bitrates. The
-     sharer picks from the hover overlay and every share starts at the top. */
+  /* 共享画质三档：高清、超清、原画。数值是发送端编码的绝对上限与码率；采集只限
+     帧率、不再请求宽高，所以原画能把整块屏幕按原生分辨率发出去。原画没有分辨率
+     上限，等比回退倍数为 1；共享者从悬浮层选档，每路共享默认从超清起。 */
+  /* The three share quality tiers: 高清, 超清, 原画. The numbers are the sender's
+     absolute cap and bitrate; capture only caps the frame rate and no longer
+     requests a size, so 原画 can send the whole screen at its native resolution.
+     原画 has no resolution cap and its relative fallback is always 1; the sharer
+     picks from the hover overlay and every share starts at 超清. */
   var SHARE_TIERS = [
-    { id: '480', width: 854, height: 480, maxBitrate: 600000, label: '标清 480p' },
-    { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清 720p' },
-    { id: '1080', width: SHARE_VIDEO_MAX_WIDTH, height: SHARE_VIDEO_MAX_HEIGHT,
-      maxBitrate: SHARE_VIDEO_MAX_BITRATE, label: '超清 1080p' }
+    { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清' },
+    { id: '1080', width: 1920, height: 1080, maxBitrate: 2500000, label: '超清' },
+    { id: 'original', width: null, height: null, maxBitrate: 6000000, label: '原画' }
   ];
   var DEFAULT_SHARE_TIER = '1080';
 
@@ -89,12 +80,11 @@
     for (var i = 0; i < SHARE_TIERS.length; i++) {
       if (SHARE_TIERS[i].id === id) return SHARE_TIERS[i];
     }
-    return SHARE_TIERS[SHARE_TIERS.length - 1];
+    for (var j = 0; j < SHARE_TIERS.length; j++) {
+      if (SHARE_TIERS[j].id === DEFAULT_SHARE_TIER) return SHARE_TIERS[j];
+    }
+    return SHARE_TIERS[0];
   }
-  /* 「明显高于」1080p 才告警：留 5% 余量，避免浏览器取整差几像素就刷日志。 */
-  /* Warn only when clearly above 1080p: 5% slack keeps rounding from spamming. */
-  var SHARE_CAPTURE_WARN_RATIO = 1.05;
-
   /* 共享画面缩放平移：双击在点击处步进 4 倍、再双击复位，滚轮 1~8 倍连续缩放，
      拖拽有界平移，触屏双指捏合按距离比例缩放、单指拖动。参数照 Nextcloud Talk。 */
   /* Share zoom/pan: double-click steps to 4x at the click point and again resets, the
@@ -4554,10 +4544,14 @@
   }
 
   /* 请求屏幕捕获：先带声音与浏览器开关项，被浏览器拒绝请求形状时退回纯画面；
-     用户取消选择器（NotAllowedError / AbortError）静默返回 null。 */
+     用户取消选择器（NotAllowedError / AbortError）静默返回 null。视频约束只限
+     帧率，不请求宽高：屏幕采集的宽高约束只会等比降采样、绝不上采样，留着它会把
+     原画在采集端就压小。 */
   /* Requests screen capture with sound and the browser options first, falling back to
      video-only when the browser rejects the shape; a cancelled picker (NotAllowedError or
-     AbortError) returns null silently. */
+     AbortError) returns null silently. The video constraint caps only the frame rate and
+     requests no size: screen-capture size constraints only downscale and never upscale,
+     so keeping them would shrink 原画 at capture time. */
   async function requestDisplayStream() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       var unsupported = new Error('getDisplayMedia is unavailable');
@@ -4567,14 +4561,6 @@
     function constraints(audio) {
       return {
         video: {
-          width: {
-            ideal: SHARE_VIDEO_CONSTRAINTS.width.ideal,
-            max: SHARE_VIDEO_CONSTRAINTS.width.max
-          },
-          height: {
-            ideal: SHARE_VIDEO_CONSTRAINTS.height.ideal,
-            max: SHARE_VIDEO_CONSTRAINTS.height.max
-          },
           frameRate: {
             ideal: SHARE_VIDEO_CONSTRAINTS.frameRate.ideal,
             max: SHARE_VIDEO_CONSTRAINTS.frameRate.max
@@ -4599,16 +4585,15 @@
     }
   }
 
-  /* 按实际捕获尺寸算需要缩小的倍数，缩到当前档位的上限；Chrome 可能忽略
-     getDisplayMedia 的宽高约束，编码前用 sender 的 scaleResolutionDownBy 等比缩。
-     getSettings() 在首帧到达前可能只报约束尺寸，所以这个倍数只作为不支持绝对
-     上限的浏览器回退。 */
-  /* Scale factor from the actual capture size down to the current tier's cap;
-     Chrome may ignore the getDisplayMedia width/height caps, so the sender scales
-     down before encoding. Before the first frame getSettings() can report the
-     requested size, so this ratio is only the fallback for browsers without the
-     absolute cap. */
+  /* 按实际捕获尺寸算需要缩小的倍数，缩到当前档位的上限；原画没有上限，恒为 1。
+     getSettings() 在首帧到达前可能只报当前尺寸，所以这个倍数只作为不支持绝对上限
+     的浏览器回退。 */
+  /* Scale factor from the actual capture size down to the current tier's cap; an
+     uncapped tier (原画) always yields 1. getSettings() can report the current size
+     before the first frame, so this ratio is only the fallback for browsers without
+     the absolute cap. */
   function shareScaleFactor(tier) {
+    if (!tier || !tier.width || !tier.height) return 1;
     if (!session || !session.shareVideoTrack ||
         typeof session.shareVideoTrack.getSettings !== 'function') return 1;
     var settings;
@@ -4623,23 +4608,25 @@
   }
 
   /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。宽高与码率跟
-     当前档位走：绝对上限让编码输出不依赖首帧前 getSettings() 返回的采集尺寸，
-     不支持它的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动调用点
-     （建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；encodings
-     尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
+     当前档位走：有上限的档位写绝对上限，让编码输出不依赖首帧前 getSettings()
+     返回的采集尺寸；原画没有分辨率上限，要显式删掉旧封顶并把等比回退倍数设为 1。
+     不支持绝对上限的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动
+     调用点（建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；
+     encodings 尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
      null 表示 encodings 还没生成（交给 answer 后的重试），写成与否一律是
      promise——false 就是这次没写成，选档路径据此回退。 */
-  /* Tune only the share sender, never the meeting camera sender. The cap and
-     the bitrate follow the current tier: the absolute limit keeps the encoded
-     size independent of the capture size getSettings() reports before the first
-     frame, and browsers without it ignore that member and still use the
-     scaleResolutionDownBy ratio fallback. The automatic call sites (after the
-     sender is built and after share_answer lands) log failures to the console
-     only and never end the share; when encodings are not populated yet, the
-     tune waits for the post-answer retry. The return value serves the tier
-     picker only: null means the encodings are not there yet (the post-answer
-     retry owns it); every real attempt resolves to a promise — false means it
-     did not land, and the tier picker rolls back on that. */
+  /* Tune only the share sender, never the meeting camera sender. The cap and the
+     bitrate follow the current tier: a capped tier writes the absolute limit so
+     the encoded size does not depend on the capture size getSettings() reports
+     before the first frame; 原画 has no resolution cap, so it explicitly deletes
+     the old cap and sets the relative fallback to 1. Browsers without the absolute
+     cap ignore that member and still use the scaleResolutionDownBy ratio fallback.
+     The automatic call sites (after the sender is built and after share_answer
+     lands) log failures to the console only and never end the share; when
+     encodings are not populated yet, the tune waits for the post-answer retry. The
+     return value serves the tier picker only: null means the encodings are not
+     there yet (the post-answer retry owns it); every real attempt resolves to a
+     promise — false means it did not land, and the tier picker rolls back on that. */
   function tuneShareSender(sender) {
     if (!sender || typeof sender.getParameters !== 'function' ||
         typeof sender.setParameters !== 'function') return null;
@@ -4652,15 +4639,25 @@
     }
     if (!params || !params.encodings || !params.encodings.length) return null;
     var tier = shareTierById(session.shareTier);
+    var encoding = params.encodings[0];
     try {
       params.degradationPreference = 'maintain-resolution';
-      params.encodings[0].scaleResolutionDownTo = {
-        maxWidth: tier.width,
-        maxHeight: tier.height
-      };
-      params.encodings[0].scaleResolutionDownBy = shareScaleFactor(tier);
-      params.encodings[0].maxBitrate = tier.maxBitrate;
-      params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
+      if (tier.width && tier.height) {
+        encoding.scaleResolutionDownTo = {
+          maxWidth: tier.width,
+          maxHeight: tier.height
+        };
+      } else {
+        /* 原画不设分辨率封顶：删掉上一档留在参数里的绝对上限，不能只是不赋值，
+           否则 setParameters 会把旧上限原样带回去。 */
+        /* 原画 has no resolution cap: delete the absolute cap a previous tier left
+           in the parameters; merely skipping the assignment would send the old cap
+           back through setParameters. */
+        delete encoding.scaleResolutionDownTo;
+      }
+      encoding.scaleResolutionDownBy = shareScaleFactor(tier);
+      encoding.maxBitrate = tier.maxBitrate;
+      encoding.maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
       var pending = sender.setParameters(params);
       if (pending && pending.then) {
         return pending.then(function () { return true; }, function (err) {
@@ -4792,15 +4789,6 @@
         webroomLog('warn', 'share frame-rate constraint failed', { message: err && err.message });
       }
     }
-    if (typeof videoTrack.getSettings === 'function') {
-      var captured = videoTrack.getSettings();
-      if (captured && ((captured.width && captured.width > SHARE_VIDEO_MAX_WIDTH * SHARE_CAPTURE_WARN_RATIO) ||
-          (captured.height && captured.height > SHARE_VIDEO_MAX_HEIGHT * SHARE_CAPTURE_WARN_RATIO))) {
-        webroomLog('warn', 'share capture exceeds 1080p', {
-          width: captured.width, height: captured.height
-        });
-      }
-    }
 
     session.shareStream = stream;
     session.shareVideoTrack = videoTrack;
@@ -4810,8 +4798,8 @@
     session.shareStopPending = false;
     session.shareResolved = false;
     /* 每路共享从超清起：上一路选过的档位不带到下一路。 */
-    /* Every share starts at the top tier: a tier picked on an earlier share is
-       not carried over. */
+    /* Every share starts at 超清 (the default tier): a tier picked on an earlier
+       share is not carried over. */
     session.shareTier = DEFAULT_SHARE_TIER;
     session.shareTxn = null;
     session.pinned = 'share';
