@@ -15,7 +15,7 @@
 - `js/speech.js` 用本地 RMS 判断谁在说话，挂在 `window.WebRoomSpeech`。它不推动舞台。
 - `js/devices.js` 记住设备并生成 `getUserMedia` 约束，挂在 `window.WebRoomDevices`。
 - `js/quality.js` 把丢包分成档，挂在 `window.WebRoomQuality`。
-- `js/share-view.js` 负责共享画面的真全屏、缩放平移和触屏手势，挂在 `window.WebRoomShareView`。纯函数（contain 画面尺寸、平移钳制、倍率夹紧、全屏前缀选择）可在 Node 单测；运行时读写共享格上的倍率与平移，并请求浏览器全屏。
+- `js/share-view.js` 负责共享画面的真全屏、缩放平移和触屏手势，挂在 `window.WebRoomShareView`。纯函数（contain 画面尺寸、平移钳制、倍率夹紧、滚轮 `deltaMode` 归一、全屏前缀选择）可在 Node 单测；运行时读写共享格上的倍率与平移，并请求浏览器全屏。
 - `js/client.js` 碰 WebSocket、`getUserMedia`、`getDisplayMedia`、`RTCPeerConnection` 和会议页其余 DOM。共享用第二条短命 `RTCPeerConnection`，会议连接只有一条。共享格、悬浮层按钮和网页全屏仍由它创建；真全屏失败时它接手网页全屏兜底。
 - `assets/logo.png` 与 `assets/logo.ico` 是标记和 favicon。
 

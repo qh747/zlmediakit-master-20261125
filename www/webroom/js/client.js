@@ -153,17 +153,18 @@
   var btnCamDevice = document.getElementById('btn-cam-device');
   var btnTier = document.getElementById('btn-tier');
   var menuPop = document.getElementById('menu-pop');
-  /* 菜单浮层平时挂在会议屏下；从共享格内按钮打开时临时搬进共享格，真全屏才显示，
-     关闭时搬回这里。 */
+  /* 菜单浮层平时挂在会议屏下；从共享格内按钮打开时临时搬进共享格，真全屏时它才在
+     全屏元素内部、不会被 top layer 盖住，关闭时搬回这里。 */
   /* The menu popover normally lives on the meeting screen; when opened from a button
-     inside the share tile it temporarily moves into the tile so real fullscreen shows
-     it, and comes back here on close. */
+     inside the share tile it temporarily moves into the tile so real fullscreen keeps it
+     inside the fullscreen element instead of behind the top layer, and comes back here
+     on close. */
   var menuPopHome = menuPop.parentNode;
-  /* 画质菜单在真全屏期间临时挂进共享格，菜单里的点击、滚轮和指针事件不能再冒泡
-     到共享格的窗格点击与缩放手势。 */
-  /* While the quality menu is temporarily inside the share tile during real fullscreen,
-     its clicks, wheels and pointer events must not bubble into the tile's click and zoom
-     gestures. */
+  /* 画质菜单临时挂进共享格时（含真全屏期间），菜单里的点击、滚轮和指针/触摸事件
+     不能冒泡到共享格的窗格点击与缩放手势。 */
+  /* While the quality menu is temporarily inside the share tile (including during real
+     fullscreen), its clicks, wheels and pointer/touch events must not bubble into the
+     tile's click and zoom gestures. */
   ['click', 'dblclick', 'pointerdown', 'touchstart', 'touchmove', 'touchend', 'touchcancel',
     'wheel'].forEach(function (type) {
     menuPop.addEventListener(type, function (event) { event.stopPropagation(); });
@@ -3657,11 +3658,12 @@
       if (session.shareAudio.parentNode) session.shareAudio.parentNode.removeChild(session.shareAudio);
       session.shareAudio = null;
     }
-    /* 共享画质菜单挂在会议屏上，节点拆掉后若还开着会浮在原坐标。底栏菜单的
+    /* 共享画质菜单临时挂在共享格或会议屏上，节点拆掉后若还开着会浮在原坐标。底栏菜单的
        打开按钮不在共享节点里，这次拆除不动它。 */
-    /* The share quality menu lives on the meeting screen, so if it stays open
-       after the nodes leave it floats at the old coordinates. Dock menu opener
-       buttons are not inside the share node, so this teardown leaves them alone. */
+    /* The share quality menu temporarily lives in the share tile or on the meeting
+       screen, so if it stays open after the nodes leave it floats at the old coordinates.
+       Dock menu opener buttons are not inside the share node, so this teardown leaves them
+       alone. */
     if (shareOpenedMenu) closeMenu();
   }
 
@@ -7487,11 +7489,7 @@
       /* 退出真全屏时把临时挂进共享格的画质菜单关掉，浮层搬回会议屏。 */
       /* Leaving real fullscreen closes a quality menu temporarily moved into the share
          tile, moving the popover back to the meeting screen. */
-      var shareTile = session && session.shareTile;
-      if (menuOpener && shareTile && shareTile.element &&
-          shareTile.element.contains(menuOpener)) {
-        closeMenu();
-      }
+      if (menuPop.parentNode !== menuPopHome) closeMenu();
       if (!session || !session.seatsReady) return;
       renderLayout();
     }
