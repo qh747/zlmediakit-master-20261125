@@ -603,10 +603,14 @@ test('the strip Share tile is the same size as an ordinary strip tile', () => {
 
   assert.strictEqual(layout.SHARE_STRIP_TILE_W, undefined,
     'the Share strip tile must not keep a separate width constant');
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
   const shareOverrides = Array.from(
-    css.matchAll(/(?:^|\n)\.strip\s*>\s*\.tile\.share-tile\s*\{([^}]*)\}/g));
+    withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g))
+    .filter(m => /\.strip(?![\w-])/.test(m[1]) &&
+      /\.share-tile(?![\w-])/.test(m[1]));
   shareOverrides.forEach(m => {
-    assert.ok(!/(?:^|[\s;])(width|height|flex)\s*:/.test(m[1]),
+    assert.ok(
+      !/(?:^|[\s;])(width|height|flex|flex-basis|min-width|max-width|aspect-ratio)\s*:/.test(m[2]),
       'the Share strip tile must not override the ordinary strip tile size');
   });
 });
