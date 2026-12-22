@@ -430,8 +430,10 @@ test('grid counts Share as an equal tile and clicking it returns to the Share st
   assert.strictEqual(layout.nextPinForClick(solo, null, 'local', true), 'local');
   assert.strictEqual(layout.nextPinForClick(solo, null, 'share', true), 'share');
   assert.strictEqual(layout.nextPinForClick(solo, 'local', 'share', true), 'share');
-  assert.strictEqual(layout.nextPinForClick(solo, 'share', 'share', true), null,
-    'clicking the stage unpins back to the grid');
+  assert.strictEqual(layout.nextPinForClick(solo, 'share', 'share', true), 'share',
+    'clicking Share while it is already on stage keeps it there for double-click zoom');
+  assert.strictEqual(layout.nextPinForClick(solo, 'local', 'local', true), null,
+    'clicking the pinned Member still unpins them to the grid');
 
   // 两人无共享时点哪格换谁上大窗的既有行为保持不动。
   // The existing two-person toggle without a share stays unchanged.
@@ -439,6 +441,24 @@ test('grid counts Share as an equal tile and clicking it returns to the Share st
   assert.strictEqual(layout.nextPinForClick(two, null, 'alice', false), 'local');
   assert.strictEqual(layout.nextPinForClick(two, null, 'local', false), 'local');
   assert.strictEqual(layout.nextPinForClick(two, 'local', 'alice', false), 'alice');
+});
+
+test('clicking the Share tile keeps Share on stage and promotes it from everywhere else', () => {
+  // Share 已经在大窗时单击不改 Pinned（不跳网格），为双击放大留出稳定画面；Share 在底条
+  // 或网格时单击把它提回大窗。其它窗格的点击规则不变。
+  // With Share already on stage a click leaves the pin alone so double-click zoom has a
+  // stable picture; Share in the strip or grid is promoted to the stage on one click. Other
+  // tiles keep their click rules.
+  const ids = ['local', 'alice', 'share'];
+  assert.strictEqual(layout.nextPinForClick(ids, 'share', 'share', true), 'share');
+  assert.strictEqual(layout.nextPinForClick(ids, 'alice', 'share', true), 'share');
+  assert.strictEqual(layout.nextPinForClick(ids, null, 'share', true), 'share');
+
+  assert.strictEqual(layout.nextPinForClick(ids, 'share', 'alice', true), 'alice',
+    'clicking a member still puts that member on stage');
+  assert.strictEqual(layout.nextPinForClick(ids, 'alice', 'alice', true), null,
+    'clicking the pinned member still unpins back to the grid');
+  assert.strictEqual(layout.nextPinForClick(ids, 'alice', 'local', true), 'local');
 });
 
 test('zooming a share stages it without disturbing the saved pin', () => {
@@ -552,6 +572,68 @@ test('the CSS pip size matches the constants', () => {
   assert.ok(height, 'the pip rule must carry a height');
   assert.strictEqual(Number(height[1]), layout.PIP_H,
     'the CSS pip height and layout.js disagree');
+});
+
+test('the strip Share tile is the same size as an ordinary strip tile', () => {
+  // 底条里 Share 格与普通摄像头小窗同尺寸（200×112），没有单独的加宽覆写；CSS 与
+  // layout.js 只留一份尺寸，底条滚动计算也只用这一个宽度。
+  // The strip's Share tile matches an ordinary camera strip tile (200x112) with no separate
+  // wider override; CSS and layout.js keep one size and the strip scroll arithmetic uses
+  // that single width.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+
+  const base = Array.from(
+    css.matchAll(/(?:^|\n)\.strip\s*>\s*\.tile\s*\{([^}]*)\}/g))
+    .find(m => /(?:^|[\s;])width:/.test(m[1]));
+  assert.ok(base, 'the CSS must size ordinary strip tiles');
+  const baseWidth = base[1].match(/(?:^|[\s;])width:\s*([0-9]+)px/);
+  assert.ok(baseWidth, 'the ordinary strip tile rule must carry a width');
+  assert.strictEqual(Number(baseWidth[1]), layout.STRIP_TILE_W,
+    'the CSS strip tile width and layout.js disagree');
+  assert.strictEqual(layout.STRIP_TILE_W, 200,
+    'ordinary strip tiles stay 200px wide');
+
+  const baseHeight = base[1].match(/(?:^|[\s;])height:\s*([0-9]+)px/);
+  assert.ok(baseHeight, 'the ordinary strip tile rule must carry a height');
+  assert.strictEqual(Number(baseHeight[1]), 112,
+    'ordinary strip tiles keep their 16:9 height of 112px');
+
+  assert.strictEqual(layout.SHARE_STRIP_TILE_W, undefined,
+    'the Share strip tile must not keep a separate width constant');
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const shareOverrides = Array.from(
+    withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g))
+    .filter(m => /\.strip(?![\w-])/.test(m[1]) &&
+      /\.share-tile(?![\w-])/.test(m[1]));
+  shareOverrides.forEach(m => {
+    assert.ok(
+      !/(?:^|[\s;])(width|height|flex|flex-basis|min-width|max-width|aspect-ratio)\s*:/.test(m[2]),
+      'the Share strip tile must not override the ordinary strip tile size');
+  });
+});
+
+test('fullscreen share rules are split per vendor pseudo-class', () => {
+  // 各前缀各写一条规则：把不认识的伪类放进同一选择器列表会让整条规则被丢弃，
+  // 所以标准与 webkit 前缀不能合在一条里，moz 与 ms 两组也要补齐。
+  // One rule per prefix: an unrecognised pseudo-class in a selector list drops the
+  // whole rule, so the standard and webkit-prefixed rules must stand alone and the
+  // moz and ms prefixes need their own rules too.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+  const pseudos = [':fullscreen', ':-webkit-full-screen', ':-moz-full-screen', ':-ms-fullscreen'];
+  for (const pseudo of pseudos) {
+    const escaped = pseudo.replace(/[-:]/g, '\\$&');
+    const rule = css.match(new RegExp(
+      `(?:^|\\n)\\.tile\\.share-tile${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(rule, `the CSS must carry a standalone .tile.share-tile${pseudo} rule`);
+    assert.ok(/(?:^|[;\s])width:\s*100vw/.test(rule[1]),
+      `the .tile.share-tile${pseudo} rule must fill the screen`);
+  }
 });
 
 /* ---------------- 常量 ---------------- */

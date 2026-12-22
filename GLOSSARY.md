@@ -166,6 +166,18 @@ _Avoid_: 右栏, 右侧栏
 The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.
 _Avoid_: pin, 置顶, 焦点
 
+**网页全屏（Page Fullscreen）**:
+The page-level fullscreen state of the **Share**: the picture fills the browser viewport with the top bar, the **Sidebar**, the **Tile** strip and the dock hidden, without calling the browser's Fullscreen API. Esc, the overlay exit button, share end or a sharer change leaves it; a refused **真全屏** request lands here instead.
+_Avoid_: 页内放大, 网页内放大
+
+**真全屏（True Fullscreen）**:
+The browser's Fullscreen API applied to the **Share** **Tile** itself. The browser's native Esc leaves it; a refused request falls back to **网页全屏**.
+_Avoid_: 浏览器全屏, 原生全屏
+
+**共享画质档（Share Quality Tier）**:
+The sending-side encoding tier a sharer picks in the hover overlay: **高清** (cap 1280×720, up to 1.2Mbps), **超清** (cap 1920×1080, up to 2.5Mbps, the default for every share), and **原画** (no resolution cap, up to 6Mbps). Menu labels are descriptive words with no resolution numbers; **原画** clears any absolute resolution cap left by the previous tier. Switching a tier only writes the share sender's encoding parameters — never reopens capture or renegotiates the meeting connection — and rolls back with a notice on failure.
+_Avoid_: 共享分辨率, 清晰度档位
+
 **已加入时长**:
 The wall-clock time since this **Member**'s own `join_accept`, when the meeting screen appears, shown in the top bar as `hh:mm` floored to whole minutes with unbounded hours. Purely local display: it starts over on every rejoin and is not a property of the **Room**.
 _Avoid_: 会议时长, 房间时长

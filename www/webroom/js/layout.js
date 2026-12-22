@@ -81,6 +81,18 @@
   var PIP_W = 300;
   var PIP_H = 169;
 
+  /*
+   * 底条小窗宽度。**定义在这里**，渲染层按它判断底条是否放得下、要不要出滚动条
+   * 与图钉；CSS 的 .strip > .tile 里另有一份像素宽度。Share 格与普通小窗同尺寸，
+   * 没有单独宽度；两份拷贝由单测钉在一起。
+   *
+   * Strip tile width. **Defined here**; the renderer uses it to decide whether the strip
+   * fits or needs scrolling and pin buttons. The CSS rule for .strip > .tile carries
+   * another copy in pixels. The Share tile uses the same size as an ordinary strip tile
+   * and has no width of its own; a unit test pins the two copies together.
+   */
+  var STRIP_TILE_W = 200;
+
   /* 行数由人数与列数推出，向上取整：5 人排 3 列得 2 行，末行两个窗格留一个空位。
      Rows follow from count and columns, rounded up: 5 people in 3 columns is 2 rows with
      one empty slot on the last row. */
@@ -300,16 +312,18 @@
    * pinnedID 沿用渲染层的约定：null 是网格，'share' 是 Share 大窗，其余是座位号或
    * 'local'。两人无共享又没点过时默认对方上大窗，这个默认不写回 pinned。
    *
-   * shareZoom 是网页内放大模式：只要共享还在就由 Share 占满舞台、底部小窗隐藏，且不改
-   * 写 pinnedID，退出放大后按原来的 Pin 恢复。没有共享时这个标志不生效。
+   * shareZoom 是网页全屏模式：只要共享还在就由 Share 占满舞台、底部小窗隐藏（顶栏与
+   * 底栏由页面样式一并隐藏），且不改写 pinnedID，退出网页全屏后按原来的 Pin 恢复。没有
+   * 共享时这个标志不生效。
    *
    * pinnedID keeps the renderer's convention: null is the grid, 'share' is the Share stage,
    * anything else is a seat id or 'local'. With two people and no share, an untouched pin
    * defaults to the other person on stage, and that default is not written back as pinned.
    *
-   * shareZoom is the in-page enlarged mode: while a share is active Share takes the stage
-   * and the strip is hidden, without overwriting pinnedID so leaving zoom restores the
-   * previous pin. The flag has no effect without a share.
+   * shareZoom is the page fullscreen mode: while a share is active Share takes the stage
+   * and the strip is hidden (page styles hide the top bar and dock too), without
+   * overwriting pinnedID so leaving page fullscreen restores the previous pin. The flag
+   * has no effect without a share.
    */
   function planView(visibleIDs, pinnedID, shareActive, shareZoom) {
     var ids = visibleIDs || [];
@@ -366,17 +380,21 @@
   }
 
   /*
-   * 点一格的 Pin 结果。共享期间一律按普通 Pin 规则：点已在大窗的那格取消回网格，点别的
-   * 格把那格换上大窗。两人无共享的角落小窗没有网格可回，点哪格就把大窗换成谁，保留今天
-   * 的交换行为。
+   * 点一格的 Pin 结果。共享期间 Share 有自己的单击规则：Share 已经在大窗时再点它
+   * 不变（不跳回网格），让双击放大前画面不会先闪一次布局；Share 在底条或网格里时
+   * 单击把它提回大窗。点别的格与两人无共享时保持原规则：点已在大窗的那格取消回
+   * 网格（两人无共享时换成另一格），点别的格把那格换上大窗。
    *
-   * The pin after clicking a tile. During a share the normal pin rule always applies:
-   * clicking the tile already on stage unpins back to the grid, and clicking another tile
-   * puts it on stage. In a two-person room without a share there is no grid to return to,
-   * so clicking either tile swaps who is on stage, preserving today's behaviour.
+   * The pin after clicking a tile. During a share Share has its own click rule: clicking
+   * Share while it is already on stage changes nothing (no jump back to the grid), so a
+   * double-click zoom does not flash the layout first; clicking Share in the strip or grid
+   * promotes it to the stage. Other tiles and the two-person no-share room keep the old
+   * rules: clicking the tile on stage unpins to the grid (in a two-person room it swaps to
+   * the other tile), and clicking another tile puts that one on stage.
    */
   function nextPinForClick(visibleIDs, pinnedID, clickedID, shareActive) {
     var ids = visibleIDs || [];
+    if (shareActive && clickedID === 'share' && ids.indexOf('share') >= 0) return 'share';
     if (!shareActive && ids.length === 2) {
       var current = pinnedID;
       if (!current || ids.indexOf(current) < 0) {
@@ -420,6 +438,7 @@
     TILE_GAP: TILE_GAP,
     PIP_W: PIP_W,
     PIP_H: PIP_H,
+    STRIP_TILE_W: STRIP_TILE_W,
     rowsFor: rowsFor,
     gridFor: gridFor,
     nextPinned: nextPinned,

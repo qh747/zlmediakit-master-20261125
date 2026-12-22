@@ -574,9 +574,11 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   min-height: 0;
 }
 
-/* 底部那一行小窗：固定 200×112（16:9），一行排不下就横向滚动，不把小窗拉宽。
-   The row of small tiles along the bottom: a fixed 200x112 (16:9). When they do not fit
-   in one row the row scrolls; a small tile is never stretched. */
+/* 底部那一行小窗：所有窗格（包括 Share 格）固定 200×112（16:9）；一行排不下就横向
+   滚动，不把小窗拉宽。
+   The row of small tiles along the bottom: every tile, Share included, stays 200x112
+   (16:9); when they do not fit in one row the row scrolls and a small tile is never
+   stretched. */
 .strip {
   flex: 0 0 auto;
   display: flex;
@@ -682,10 +684,10 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   min-width: 0;
 }
 
-/* 底部小窗里的占位头像要比网格里的小：那一行的小窗只有 200×112，72px 的头像圈
+/* 底部小窗里的占位头像要比网格里的小：小窗只有 112px 高（200×112），72px 的头像圈
    会溢出去。
    The placeholder avatar in the row of small tiles has to be smaller than the one in the
-   grid: those tiles are only 200x112, and a 72px avatar circle would overflow. */
+   grid: the tiles are only 112px tall (200x112), so a 72px avatar circle would overflow. */
 .strip > .tile .tile-placeholder {
   width: 40px;
   height: 40px;
@@ -1014,11 +1016,17 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 }
 .sidebar-handle .dot[hidden] { display: none; }
 
-/* 共享画面网页内放大时，侧栏和右上角打开标签一起隐藏；退出放大后原样恢复。 */
-/* In the in-page share zoom mode both the column and the top-right tab hide; leaving zoom
-   brings them back as they were. */
+/* 共享画面网页全屏时，侧栏、右上角打开标签、顶栏和底栏一起隐藏，窗格区同时去掉外围
+   留白和给悬浮底栏预留的底部空间，共享画面铺满整个页面视口。退出后原样恢复。 */
+/* In page fullscreen the column, the top-right tab, the top bar and the dock all hide,
+   and the tile area drops its outer padding and the space it reserves for the floating
+   dock, so the share picture fills the whole page viewport. Leaving restores them. */
 .meeting-screen.share-zoom .sidebar,
 .meeting-screen.share-zoom .sidebar-handle { display: none !important; }
+.meeting-screen.share-zoom .meeting-top,
+.meeting-screen.share-zoom .meeting-dock { display: none !important; }
+.meeting-screen.share-zoom .meeting-stage { padding: 0; }
+.meeting-screen.share-zoom .meeting-canvas { padding-bottom: 0; }
 
 @media (max-width: 900px) {
   .sidebar-handle { display: inline-flex; align-items: center; justify-content: center; }
@@ -1468,6 +1476,55 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   object-fit: contain;
   background: #05070b;
   transform: none;
+  /* 共享画面上的缩放/平移由页面自己解释触屏手势，浏览器不要抢去滚动或页面缩放。 */
+  /* Zoom/pan gestures on the share picture are interpreted by the page; the browser
+     must not take touch gestures for scrolling or page zoom. */
+  touch-action: none;
+}
+
+/* 共享画面缩放平移由页面在 video 上改 transform。双击步进/复位带平滑过渡；滚轮、捏合
+   与拖拽走 class 关掉过渡，跟手不拖沓。 */
+/* Share zoom/pan writes the transform on the video. Double-click step/reset eases; wheel,
+   pinch and drag drop the class so they follow the gesture with no delay. */
+.tile.share-tile video.share-zoom-ease {
+  transition: transform 160ms cubic-bezier(.2, .8, .3, 1);
+}
+
+/* 共享格进入浏览器真全屏时铺满屏幕，画面仍按比例留白；悬浮层仍在格子里可用。
+   各前缀各写一条规则：把不认识的伪类放进同一选择器列表会让整条规则被丢弃。
+   When the share tile enters real browser fullscreen it fills the screen, the picture
+   still fits inside and the hover overlay stays usable inside the tile. One rule per
+   prefix: an unrecognised pseudo-class in a selector list drops the whole rule. */
+.tile.share-tile:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
+}
+
+.tile.share-tile:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
+}
+
+.tile.share-tile:-moz-full-screen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
+}
+
+.tile.share-tile:-ms-fullscreen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
 }
 
 .share-tile .share-label {

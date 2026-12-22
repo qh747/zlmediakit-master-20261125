@@ -49,39 +49,30 @@
      Either phase tells the user, instead of leaving the button on "connecting…". */
   var CONNECT_TIMEOUT_MS = 10000;
 
-  /* 屏幕共享采集约束：整屏 4K 收成 1080p / 15fps，先降像素再让编码器跟得上。
-     上限宽高与上限帧率只在 SHARE_VIDEO_CONSTRAINTS 里写一份，其余地方读它的 max。
-     以后若实测可用上行仍卡在约 200 kbps，按计划改用 720p 回退档（改这一处并相应调低
-     SHARE_VIDEO_MAX_BITRATE）。 */
-  /* Share capture constraints: squash a 4K screen to 1080p / 15fps. The max size and
-     frame rate live only in SHARE_VIDEO_CONSTRAINTS; the rest reads its max values.
-     If a measured uplink still sits near 200 kbps, switch this object to the planned
-     720p fallback and lower SHARE_VIDEO_MAX_BITRATE accordingly. */
+  /* 屏幕共享采集约束：只限帧率 15fps，不请求宽高上限。浏览器对屏幕采集的宽高约束
+     只做等比降采样、绝不上采样，留着它会让守规矩的浏览器在采集端就把原画压掉；
+     分辨率封顶交给发送端的编码参数。 */
+  /* Share capture constraints: cap the frame rate at 15fps only and request no width
+     or height. Browsers only downscale screen-capture size constraints and never
+     upscale, so keeping them would let a compliant browser shrink 原画 at capture
+     time; the resolution cap belongs to the sender's encoding parameters. */
   var SHARE_VIDEO_CONSTRAINTS = {
-    width: { ideal: 1920, max: 1920 },
-    height: { ideal: 1080, max: 1080 },
     frameRate: { ideal: 15, max: 15 }
   };
-  var SHARE_VIDEO_MAX_WIDTH = SHARE_VIDEO_CONSTRAINTS.width.max;
-  var SHARE_VIDEO_MAX_HEIGHT = SHARE_VIDEO_CONSTRAINTS.height.max;
   var SHARE_VIDEO_MAX_FRAMERATE = SHARE_VIDEO_CONSTRAINTS.frameRate.max;
   var SHARE_VIDEO_MIN_FRAMERATE = 5;
-  var SHARE_VIDEO_MAX_BITRATE = 2500000;
-  /* 共享画质三档，沿用摄像机的档位词汇。数值是发送端编码的绝对上限与码率：
-     采集约束不动（浏览器对 getDisplayMedia 的宽高约束不可靠），降档只发生在
-     编码前。超清档就是既有行为，另两档等比收窄并相应降码率。共享者从悬浮层
-     选档，每路共享从超清起。 */
-  /* The three share quality tiers, on the camera tiers' vocabulary. The numbers
-     are the sending side's absolute cap and bitrate: the capture constraints
-     stay put (browsers are unreliable with getDisplayMedia width/height caps),
-     so a lower tier only shrinks what is encoded. The top tier is the existing
-     behavior; the other two narrow proportionally with lower bitrates. The
-     sharer picks from the hover overlay and every share starts at the top. */
+  /* 共享画质三档：高清、超清、原画。数值是发送端编码的绝对上限与码率；采集只限
+     帧率、不再请求宽高，所以原画能把整块屏幕按原生分辨率发出去。原画没有分辨率
+     上限，等比回退倍数为 1；共享者从悬浮层选档，每路共享默认从超清起。 */
+  /* The three share quality tiers: 高清, 超清, 原画. The numbers are the sender's
+     absolute cap and bitrate; capture only caps the frame rate and no longer
+     requests a size, so 原画 can send the whole screen at its native resolution.
+     原画 has no resolution cap and its relative fallback is always 1; the sharer
+     picks from the hover overlay and every share starts at 超清. */
   var SHARE_TIERS = [
-    { id: '480', width: 854, height: 480, maxBitrate: 600000, label: '标清 480p' },
-    { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清 720p' },
-    { id: '1080', width: SHARE_VIDEO_MAX_WIDTH, height: SHARE_VIDEO_MAX_HEIGHT,
-      maxBitrate: SHARE_VIDEO_MAX_BITRATE, label: '超清 1080p' }
+    { id: '720', width: 1280, height: 720, maxBitrate: 1200000, label: '高清' },
+    { id: '1080', width: 1920, height: 1080, maxBitrate: 2500000, label: '超清' },
+    { id: 'original', width: null, height: null, maxBitrate: 6000000, label: '原画' }
   ];
   var DEFAULT_SHARE_TIER = '1080';
 
@@ -89,12 +80,18 @@
     for (var i = 0; i < SHARE_TIERS.length; i++) {
       if (SHARE_TIERS[i].id === id) return SHARE_TIERS[i];
     }
-    return SHARE_TIERS[SHARE_TIERS.length - 1];
+    for (var j = 0; j < SHARE_TIERS.length; j++) {
+      if (SHARE_TIERS[j].id === DEFAULT_SHARE_TIER) return SHARE_TIERS[j];
+    }
+    return SHARE_TIERS[0];
   }
-  /* 「明显高于」1080p 才告警：留 5% 余量，避免浏览器取整差几像素就刷日志。 */
-  /* Warn only when clearly above 1080p: 5% slack keeps rounding from spamming. */
-  var SHARE_CAPTURE_WARN_RATIO = 1.05;
 
+  /* 档位有没有分辨率上限只看 width/height 是否都给；原画两栏为空即无上限。 */
+  /* Whether a tier caps resolution comes from width and height both being present;
+     原画 leaves both empty and therefore has no cap. */
+  function shareTierHasResolutionCap(tier) {
+    return !!(tier && tier.width && tier.height);
+  }
   /* 会中提示的自动消失时间。切档失败和禁麦说明共用这一条，5 秒够读完，再久会盖住画面。 */
   /* How long the one in-meeting notice stays. Tier failures and Host-mute share it:
      5 seconds is enough to read, and longer would cover the picture. */
@@ -156,6 +153,22 @@
   var btnCamDevice = document.getElementById('btn-cam-device');
   var btnTier = document.getElementById('btn-tier');
   var menuPop = document.getElementById('menu-pop');
+  /* 菜单浮层平时挂在会议屏下；从共享格内按钮打开时临时搬进共享格，真全屏时它才在
+     全屏元素内部、不会被 top layer 盖住，关闭时搬回这里。 */
+  /* The menu popover normally lives on the meeting screen; when opened from a button
+     inside the share tile it temporarily moves into the tile so real fullscreen keeps it
+     inside the fullscreen element instead of behind the top layer, and comes back here
+     on close. */
+  var menuPopHome = menuPop.parentNode;
+  /* 画质菜单临时挂进共享格时（含真全屏期间），菜单里的点击、滚轮和指针/触摸事件
+     不能冒泡到共享格的窗格点击与缩放手势。 */
+  /* While the quality menu is temporarily inside the share tile (including during real
+     fullscreen), its clicks, wheels and pointer/touch events must not bubble into the
+     tile's click and zoom gestures. */
+  ['click', 'dblclick', 'pointerdown', 'touchstart', 'touchmove', 'touchend', 'touchcancel',
+    'wheel'].forEach(function (type) {
+    menuPop.addEventListener(type, function (event) { event.stopPropagation(); });
+  });
   var selectTier = document.getElementById('select-tier');
   var selectMic = document.getElementById('select-mic');
   var selectCam = document.getElementById('select-cam');
@@ -1170,13 +1183,13 @@
     if (session && session.seatsReady) renderLayout();
   }
 
-  /* 共享网页内放大会隐藏整列侧栏：进入前记下侧栏展开状态与选中的页签，并把聊天页签
-     退回参会者，免得看不见的聊天被当成已读吞掉未读；退出时原样恢复，聊天重新可见后
-     未读按正常的打开规则消费。 */
-  /* In-page share zoom hides the whole column: remember its expanded state and selected
-     pane first and move the chat tab back to participants so a hidden chat cannot swallow
-     unread messages. Leaving zoom restores both; a chat that becomes visible again consumes
-     unread under the normal open rule. */
+  /* 共享画面进入网页全屏会隐藏整列侧栏：进入前记下侧栏展开状态与选中的页签，并把聊天
+     页签退回参会者，免得看不见的聊天被当成已读吞掉未读；退出时原样恢复，聊天重新可见
+     后未读按正常的打开规则消费。 */
+  /* Page fullscreen for the share hides the whole column: remember its expanded state and
+     selected pane first and move the chat tab back to participants so a hidden chat cannot
+     swallow unread messages. Leaving it restores both; a chat that becomes visible again
+     consumes unread under the normal open rule. */
   function enterShareZoom() {
     if (!session || session.shareZoom || !effectiveShareOwner()) return;
     session.shareZoomReturn = { open: sidebarOpen, tab: chatState.tab };
@@ -1199,6 +1212,14 @@
       chatState = WebRoomChat.selectTab(chatState, 'chat');
       renderChatState();
     }
+  }
+
+  /* 进入网页全屏并立刻重排：全屏菜单的「网页全屏」选项与真全屏失败兜底共用这条路。 */
+  /* Enters page fullscreen and relayouts at once: the menu's 网页全屏 option and the
+     real-fullscreen fallback share this path. */
+  function enterSharePageFullscreen() {
+    enterShareZoom();
+    renderLayout();
   }
 
   /* 收到一条 datachannel 文本。解析与筛选在 WebRoomChat.parseIncoming（纯函数、有单测），
@@ -2365,6 +2386,7 @@
       shareUserID: session.shareUserID || '',
       shareResolved: !!session.shareResolved,
       shareZoom: !!session.shareZoom,
+      fullscreen: WebRoomShareView.isFullscreen(),
       shareOwner: effectiveShareOwner(),
       recordingCapsule: (function () {
         var text = document.querySelector('.tile-recording .badge-text');
@@ -2467,6 +2489,10 @@
       tileHint: session.shareTile ? session.shareTile.hint.textContent : '',
       inTiles: !!(session.shareTile && session.tiles && session.tiles.share),
       zoom: !!session.shareZoom,
+      fullscreen: WebRoomShareView.isFullscreen(),
+      zoomScale: session.shareTile ? (session.shareTile.zoomScale || 1) : 1,
+      zoomX: session.shareTile ? (session.shareTile.zoomX || 0) : 0,
+      zoomY: session.shareTile ? (session.shareTile.zoomY || 0) : 0,
       overlay: (function () {
         var tile = session.shareTile;
         if (!tile || !tile.actions) return null;
@@ -3349,6 +3375,12 @@
     return svg.replace('<svg ', '<svg class="icon" ');
   }
 
+  /* 共享画面的真全屏、缩放平移和触屏手势在 share-view.js。这里只创建格子、
+     接悬浮层按钮，并在网页全屏与重排时调用那一份。 */
+  /* Real fullscreen, zoom/pan and touch gestures for the share picture live in
+     share-view.js. This file only creates the tile, wires overlay buttons, and
+     calls that module for page fullscreen and relayout. */
+
   function ensureShareElements() {
     if (!session) return;
     if (!session.shareAudio) {
@@ -3504,10 +3536,16 @@
       });
       actions.appendChild(resolutionSelect);
 
-      /* 放大/退出放大是网页内模式：同一个按钮切换，普通观看者也能用，只在共享画面
-         悬浮或焦点进入时出现。 */
-      /* The in-page zoom toggle: one button switches enter/exit and every viewer gets it,
-         shown only while the shared picture is hovered or holds focus. */
+      /* 全屏按钮常态点开两选项菜单（网页全屏 / 全屏），复用底栏设备菜单的 openMenu：
+         网页全屏把共享画面铺满整个页面视口；真全屏请求浏览器 Fullscreen API（全屏对象
+         是共享画面所在的格子，悬浮按钮也在里面），被拒或不可用时自动退回网页全屏。已在
+         任一全屏态时再点同一按钮直接退出。 */
+      /* The fullscreen button opens a two-option menu when idle (网页全屏 / 全屏), reusing
+         the dock device menus' openMenu: page fullscreen fills the whole page viewport;
+         real fullscreen asks the browser's Fullscreen API on the share tile itself (the
+         hover controls live inside it), and a refusal or missing API falls back to page
+         fullscreen. While already in either fullscreen state the same button exits
+         directly. */
       var fullscreenButton = document.createElement('button');
       fullscreenButton.type = 'button';
       fullscreenButton.id = 'share-overlay-fullscreen';
@@ -3516,11 +3554,47 @@
         event.preventDefault();
         event.stopPropagation();
         if (!session || !effectiveShareOwner()) return;
-        if (session.shareZoom) exitShareZoom();
-        else enterShareZoom();
-        renderLayout();
+        if (WebRoomShareView.isFullscreen()) {
+          WebRoomShareView.exitFullscreenIfOwned();
+          return;
+        }
+        if (session.shareZoom) {
+          exitShareZoom();
+          renderLayout();
+          return;
+        }
+        openMenu(fullscreenButton, fullscreenSelect);
       });
       actions.appendChild(fullscreenButton);
+
+      var fullscreenSelect = document.createElement('select');
+      fullscreenSelect.id = 'select-share-fullscreen';
+      fullscreenSelect.hidden = true;
+      [['page', '网页全屏'], ['browser', '全屏']].forEach(function (item) {
+        var option = document.createElement('option');
+        option.value = item[0];
+        option.textContent = item[1];
+        fullscreenSelect.appendChild(option);
+      });
+      /* 初始不选中任何一项：全屏态是暂态，菜单不标「当前项」，两选项都清楚可见。 */
+      /* Start with nothing selected: fullscreen states are transient, so the menu marks
+         no current item and both options read the same. */
+      fullscreenSelect.value = '';
+      fullscreenSelect.addEventListener('change', function () {
+        var mode = fullscreenSelect.value;
+        /* 选完清回空值，下次打开菜单不标当前项。 */
+        /* Reset to empty after a pick so the next open marks no current item. */
+        fullscreenSelect.value = '';
+        if (!session || !effectiveShareOwner()) return;
+        if (mode === 'page') {
+          enterSharePageFullscreen();
+          return;
+        }
+        if (mode === 'browser') {
+          WebRoomShareView.requestFullscreen();
+        }
+      });
+      actions.appendChild(fullscreenSelect);
       element.appendChild(actions);
 
       grid.appendChild(element);
@@ -3529,9 +3603,12 @@
         actions: actions, stopButton: stopButton, recordButton: recordButton,
         muteButton: muteButton,
         resolutionButton: resolutionButton, resolutionSelect: resolutionSelect,
-        fullscreenButton: fullscreenButton,
-        videoStream: null
+        fullscreenButton: fullscreenButton, fullscreenSelect: fullscreenSelect,
+        videoStream: null,
+        zoomScale: 1, zoomX: 0, zoomY: 0,
+        zoomDrag: null, zoomPinch: null, zoomLastTap: null, zoomSuppressTimer: null
       };
+      WebRoomShareView.wireGestures(session.shareTile, element);
     }
   }
 
@@ -3569,6 +3646,7 @@
        miss the original quality menu. */
     var shareOpenedMenu = !!(menuOpener && session.shareTile && session.shareTile.element
       && session.shareTile.element.contains(menuOpener));
+    WebRoomShareView.exitFullscreenIfOwned();
     detachShareTileMedia();
     if (session.shareTile) {
       if (session.shareTile.element && session.shareTile.element.parentNode) {
@@ -3580,11 +3658,12 @@
       if (session.shareAudio.parentNode) session.shareAudio.parentNode.removeChild(session.shareAudio);
       session.shareAudio = null;
     }
-    /* 共享画质菜单挂在会议屏上，节点拆掉后若还开着会浮在原坐标。底栏菜单的
+    /* 共享画质菜单临时挂在共享格或会议屏上，节点拆掉后若还开着会浮在原坐标。底栏菜单的
        打开按钮不在共享节点里，这次拆除不动它。 */
-    /* The share quality menu lives on the meeting screen, so if it stays open
-       after the nodes leave it floats at the old coordinates. Dock menu opener
-       buttons are not inside the share node, so this teardown leaves them alone. */
+    /* The share quality menu temporarily lives in the share tile or on the meeting
+       screen, so if it stays open after the nodes leave it floats at the old coordinates.
+       Dock menu opener buttons are not inside the share node, so this teardown leaves them
+       alone. */
     if (shareOpenedMenu) closeMenu();
   }
 
@@ -3671,11 +3750,11 @@
     }
   }
 
-  /* 共享画面悬浮层。有 Share 时对所有观看者都显示：放大/退出全屏按钮人人都能用；
+  /* 共享画面悬浮层。有 Share 时对所有观看者都显示：全屏菜单/退出全屏按钮人人都能用；
      共享者本人和 Host 另有「停止共享」，Host 另见「录制共享」/「停止录制」。 */
-  /* The share overlay. While a Share is active every viewer gets it: the zoom/exit button
-     is for everyone; the sharer and the Host also get 「停止共享」, and the Host gets the
-     record control. */
+  /* The share overlay. While a Share is active every viewer gets it: the fullscreen menu /
+     exit-fullscreen button is for everyone; the sharer and the Host also get 「停止共享」,
+     and the Host gets the record control. */
   function paintShareRecordButton(recording) {
     if (!session || !session.shareTile || !session.shareTile.recordButton) return;
     var button = session.shareTile.recordButton;
@@ -3696,19 +3775,23 @@
     button.removeAttribute('title');
   }
 
-  /* 共享放大按钮的图标与文字跟着 session.shareZoom 走；同一按钮负责进入与退出。 */
-  /* The zoom button's icon and words follow session.shareZoom; the same button enters and
-     exits. */
+  /* 共享全屏按钮的图标与文字跟着真全屏或网页全屏走；已在任一全屏态时同一按钮直接退出，
+     常态则是打开两选项菜单的入口。 */
+  /* The share fullscreen button's icon and words follow real fullscreen or page
+     fullscreen; in either state the same button exits directly, while idle it is the entry
+     to the two-option menu. */
   function paintShareFullscreenButton() {
     if (!session || !session.shareTile || !session.shareTile.fullscreenButton) return;
     var button = session.shareTile.fullscreenButton;
-    var zoomed = !!session.shareZoom;
+    var zoomed = WebRoomShareView.isFullscreen() || !!session.shareZoom;
     var text = zoomed ? '退出全屏' : '全屏';
     button.innerHTML = withIconClass(zoomed ? UI_ICONS.fullscreenExit : UI_ICONS.fullscreen) +
       '<span class="rail-text share-overlay-fullscreen-text">' + text + '</span>';
     button.setAttribute('aria-label', text);
     button.title = text;
     button.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
+    if (zoomed) button.removeAttribute('aria-haspopup');
+    else button.setAttribute('aria-haspopup', 'listbox');
   }
 
   /* 共享声音的轮询间隔：包计数隔两三秒比一次，就够分辨「还在收包」与「停在
@@ -3887,9 +3970,9 @@
       tile.fullscreenButton.hidden = false;
       paintShareFullscreenButton();
     }
-    /* 普通观看者也有可用控件（放大），所以有共享时悬浮层始终存在。 */
-    /* A plain viewer has a usable control too (zoom), so the overlay exists whenever a
-       share does. */
+    /* 普通观看者也有可用控件（全屏），所以有共享时悬浮层始终存在。 */
+    /* A plain viewer has a usable control too (fullscreen), so the overlay exists whenever
+       a share does. */
     actions.hidden = false;
   }
 
@@ -3942,6 +4025,14 @@
       session.shareAudioMuted = false;
       session.shareAudioMutedFor = owner || '';
       session.shareHasAudio = false;
+    }
+    /* 换共享者或共享结束都退出真全屏、复位缩放；共用共享者自己的快照（重挂流）不动。 */
+    /* Changing sharer or ending the share leaves real fullscreen and resets zoom; a
+       snapshot of the same sharer (stream re-attach) leaves both alone. */
+    if ((owner || '') !== session.shareZoomFor) {
+      session.shareZoomFor = owner || '';
+      WebRoomShareView.exitFullscreenIfOwned();
+      WebRoomShareView.resetZoom();
     }
     if (!owner) {
       stopShareAudioPolling();
@@ -4061,10 +4152,14 @@
   }
 
   /* 请求屏幕捕获：先带声音与浏览器开关项，被浏览器拒绝请求形状时退回纯画面；
-     用户取消选择器（NotAllowedError / AbortError）静默返回 null。 */
+     用户取消选择器（NotAllowedError / AbortError）静默返回 null。视频约束只限
+     帧率，不请求宽高：屏幕采集的宽高约束只会等比降采样、绝不上采样，留着它会把
+     原画在采集端就压小。 */
   /* Requests screen capture with sound and the browser options first, falling back to
      video-only when the browser rejects the shape; a cancelled picker (NotAllowedError or
-     AbortError) returns null silently. */
+     AbortError) returns null silently. The video constraint caps only the frame rate and
+     requests no size: screen-capture size constraints only downscale and never upscale,
+     so keeping them would shrink 原画 at capture time. */
   async function requestDisplayStream() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       var unsupported = new Error('getDisplayMedia is unavailable');
@@ -4074,14 +4169,6 @@
     function constraints(audio) {
       return {
         video: {
-          width: {
-            ideal: SHARE_VIDEO_CONSTRAINTS.width.ideal,
-            max: SHARE_VIDEO_CONSTRAINTS.width.max
-          },
-          height: {
-            ideal: SHARE_VIDEO_CONSTRAINTS.height.ideal,
-            max: SHARE_VIDEO_CONSTRAINTS.height.max
-          },
           frameRate: {
             ideal: SHARE_VIDEO_CONSTRAINTS.frameRate.ideal,
             max: SHARE_VIDEO_CONSTRAINTS.frameRate.max
@@ -4106,16 +4193,15 @@
     }
   }
 
-  /* 按实际捕获尺寸算需要缩小的倍数，缩到当前档位的上限；Chrome 可能忽略
-     getDisplayMedia 的宽高约束，编码前用 sender 的 scaleResolutionDownBy 等比缩。
-     getSettings() 在首帧到达前可能只报约束尺寸，所以这个倍数只作为不支持绝对
-     上限的浏览器回退。 */
-  /* Scale factor from the actual capture size down to the current tier's cap;
-     Chrome may ignore the getDisplayMedia width/height caps, so the sender scales
-     down before encoding. Before the first frame getSettings() can report the
-     requested size, so this ratio is only the fallback for browsers without the
-     absolute cap. */
+  /* 按实际捕获尺寸算需要缩小的倍数，缩到当前档位的上限；原画没有上限，恒为 1。
+     getSettings() 在首帧到达前可能只报当前尺寸，所以这个倍数只作为不支持绝对上限
+     的浏览器回退。 */
+  /* Scale factor from the actual capture size down to the current tier's cap; an
+     uncapped tier (原画) always yields 1. getSettings() can report the current size
+     before the first frame, so this ratio is only the fallback for browsers without
+     the absolute cap. */
   function shareScaleFactor(tier) {
+    if (!shareTierHasResolutionCap(tier)) return 1;
     if (!session || !session.shareVideoTrack ||
         typeof session.shareVideoTrack.getSettings !== 'function') return 1;
     var settings;
@@ -4130,23 +4216,25 @@
   }
 
   /* 共享 sender 单独设编码参数，不碰会议主连接上的摄像头 sender。宽高与码率跟
-     当前档位走：绝对上限让编码输出不依赖首帧前 getSettings() 返回的采集尺寸，
-     不支持它的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动调用点
-     （建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；encodings
-     尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
+     当前档位走：有上限的档位写绝对上限，让编码输出不依赖首帧前 getSettings()
+     返回的采集尺寸；原画没有分辨率上限，要显式删掉旧封顶并把等比回退倍数设为 1。
+     不支持绝对上限的浏览器忽略该项，仍用 scaleResolutionDownBy 等比回退。自动
+     调用点（建 sender 后与 share_answer 应用后）失败只记控制台，不结束共享；
+     encodings 尚未生成时留到 share_answer 应用成功后再试一次。返回值只给选档路径用：
      null 表示 encodings 还没生成（交给 answer 后的重试），写成与否一律是
      promise——false 就是这次没写成，选档路径据此回退。 */
-  /* Tune only the share sender, never the meeting camera sender. The cap and
-     the bitrate follow the current tier: the absolute limit keeps the encoded
-     size independent of the capture size getSettings() reports before the first
-     frame, and browsers without it ignore that member and still use the
-     scaleResolutionDownBy ratio fallback. The automatic call sites (after the
-     sender is built and after share_answer lands) log failures to the console
-     only and never end the share; when encodings are not populated yet, the
-     tune waits for the post-answer retry. The return value serves the tier
-     picker only: null means the encodings are not there yet (the post-answer
-     retry owns it); every real attempt resolves to a promise — false means it
-     did not land, and the tier picker rolls back on that. */
+  /* Tune only the share sender, never the meeting camera sender. The cap and the
+     bitrate follow the current tier: a capped tier writes the absolute limit so
+     the encoded size does not depend on the capture size getSettings() reports
+     before the first frame; 原画 has no resolution cap, so it explicitly deletes
+     the old cap and sets the relative fallback to 1. Browsers without the absolute
+     cap ignore that member and still use the scaleResolutionDownBy ratio fallback.
+     The automatic call sites (after the sender is built and after share_answer
+     lands) log failures to the console only and never end the share; when
+     encodings are not populated yet, the tune waits for the post-answer retry. The
+     return value serves the tier picker only: null means the encodings are not
+     there yet (the post-answer retry owns it); every real attempt resolves to a
+     promise — false means it did not land, and the tier picker rolls back on that. */
   function tuneShareSender(sender) {
     if (!sender || typeof sender.getParameters !== 'function' ||
         typeof sender.setParameters !== 'function') return null;
@@ -4159,15 +4247,25 @@
     }
     if (!params || !params.encodings || !params.encodings.length) return null;
     var tier = shareTierById(session.shareTier);
+    var encoding = params.encodings[0];
     try {
       params.degradationPreference = 'maintain-resolution';
-      params.encodings[0].scaleResolutionDownTo = {
-        maxWidth: tier.width,
-        maxHeight: tier.height
-      };
-      params.encodings[0].scaleResolutionDownBy = shareScaleFactor(tier);
-      params.encodings[0].maxBitrate = tier.maxBitrate;
-      params.encodings[0].maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
+      if (shareTierHasResolutionCap(tier)) {
+        encoding.scaleResolutionDownTo = {
+          maxWidth: tier.width,
+          maxHeight: tier.height
+        };
+      } else {
+        /* 原画不设分辨率封顶：删掉上一档留在参数里的绝对上限，不能只是不赋值，
+           否则 setParameters 会把旧上限原样带回去。 */
+        /* 原画 has no resolution cap: delete the absolute cap a previous tier left
+           in the parameters; merely skipping the assignment would send the old cap
+           back through setParameters. */
+        delete encoding.scaleResolutionDownTo;
+      }
+      encoding.scaleResolutionDownBy = shareScaleFactor(tier);
+      encoding.maxBitrate = tier.maxBitrate;
+      encoding.maxFramerate = SHARE_VIDEO_MAX_FRAMERATE;
       var pending = sender.setParameters(params);
       if (pending && pending.then) {
         return pending.then(function () { return true; }, function (err) {
@@ -4299,15 +4397,6 @@
         webroomLog('warn', 'share frame-rate constraint failed', { message: err && err.message });
       }
     }
-    if (typeof videoTrack.getSettings === 'function') {
-      var captured = videoTrack.getSettings();
-      if (captured && ((captured.width && captured.width > SHARE_VIDEO_MAX_WIDTH * SHARE_CAPTURE_WARN_RATIO) ||
-          (captured.height && captured.height > SHARE_VIDEO_MAX_HEIGHT * SHARE_CAPTURE_WARN_RATIO))) {
-        webroomLog('warn', 'share capture exceeds 1080p', {
-          width: captured.width, height: captured.height
-        });
-      }
-    }
 
     session.shareStream = stream;
     session.shareVideoTrack = videoTrack;
@@ -4317,14 +4406,17 @@
     session.shareStopPending = false;
     session.shareResolved = false;
     /* 每路共享从超清起：上一路选过的档位不带到下一路。 */
-    /* Every share starts at the top tier: a tier picked on an earlier share is
-       not carried over. */
+    /* Every share starts at 超清 (the default tier): a tier picked on an earlier
+       share is not carried over. */
     session.shareTier = DEFAULT_SHARE_TIER;
     session.shareTxn = null;
     session.pinned = 'share';
     session.frontPins = [];
     session.shareZoom = false;
     session.shareZoomReturn = null;
+    /* 新共享总从 1 倍开始，不继承上一路留在节点上的缩放平移。 */
+    /* A new share always starts at 1x and never inherits zoom/pan left on the node. */
+    WebRoomShareView.resetZoom();
     session.shareViewOwner = session.userID || '';
 
     videoTrack.onended = function () {
@@ -5667,6 +5759,18 @@
     btnSidebarOpen.style.top = top + 'px';
   }
 
+  /* 只清掉容器里除 keep 之外的孩子：真全屏元素一旦被移出或重新挂载就会退出全屏。 */
+  /* Remove every child except keep: removing or re-appending a fullscreen element exits
+     fullscreen. */
+  function removeChildrenExcept(container, keep) {
+    var child = container.firstChild;
+    while (child) {
+      var next = child.nextSibling;
+      if (child !== keep) container.removeChild(child);
+      child = next;
+    }
+  }
+
   function renderLayout() {
     if (!session) return;
 
@@ -5685,6 +5789,13 @@
        seat snapshots, share-ready flips, and local preview start/end all converge here, so
        the view never reads stale nodes. */
     syncShareVisuals();
+    /* 真全屏期间的共享格不能被移出 DOM 或重新挂载（浏览器会立刻退全屏）：
+       重排跳过它，等退出全屏的事件再按当前视图排一次。 */
+    /* The share tile in real fullscreen must not be removed or re-appended (the browser
+       exits fullscreen immediately): a relayout skips it and leaves the placement until
+       the exit event re-runs the layout. */
+    var fullscreenShare = (WebRoomShareView.isFullscreen() && session.shareTile)
+      ? session.shareTile.element : null;
 
     var tiles = visibleTiles();
     var byID = Object.create(null);
@@ -5706,9 +5817,9 @@
     var plan = WebRoomLayout.planView(order, session.pinned, !!effectiveShareOwner(),
       !!session.shareZoom);
     session.pinned = plan.pinned;
-    /* 共享放大模式隐藏侧栏（含右上角标签），只留窗格区；顶栏、底栏与窗格本身不动。 */
-    /* Share zoom hides the right column (and its top-right tab) and leaves the tile area;
-       the top bar, dock and tiles stay as they are. */
+    /* 网页全屏隐藏侧栏（含右上角标签）与顶栏底栏，窗格区去掉预留留白、共享画面铺满视口。 */
+    /* Page fullscreen hides the right column (and its top-right tab), the top bar and the
+       dock; the tile area drops its reserved padding so the share fills the viewport. */
     meetingScreen.classList.toggle('share-zoom', !!plan.zoom);
 
     webroomLog('info', 'layout', {
@@ -5730,7 +5841,9 @@
     });
 
     if (plan.grid) {
-      stageView.hidden = true;
+      var fullscreenInStageView = !!(fullscreenShare && stageView.contains(fullscreenShare));
+      stageView.hidden = !fullscreenInStageView;
+      if (fullscreenShare && strip.contains(fullscreenShare)) strip.hidden = false;
       grid.hidden = false;
       /* 网格里按 order 重排一次：pin 期间搬走的元素要回到网格，原位置已经在它后面了。
          每次都按 order 重排而不是「插回记下的下标」，因为下标会随增删失效。
@@ -5739,24 +5852,29 @@
          "insert back at the recorded index", because recorded indices go stale.
          appendChild 对已在 grid 里的元素是移动，不是复制。 */
       /* appendChild on an element already in the grid moves it, never copies it. */
-      order.forEach(function (id) { grid.appendChild(byID[id]); });
+      order.forEach(function (id) {
+        if (byID[id] === fullscreenShare) return;
+        grid.appendChild(byID[id]);
+      });
       relayoutGrid();
       renderViewSwitch(plan);
       renderSidebar();
       positionSidebarHandle();
+      WebRoomShareView.applyTransform(false);
       return;
     }
 
     /* pin 状态：网格让位给主舞台 + 胶片条。网格里的元素先全部摘出去，避免同一个
-       <video> 同时存在于两处。
+       <video> 同时存在于两处。全屏中的共享格留在原父节点里，不摘也不重新挂。
        Pinned: the grid yields to the stage plus strip. Every element leaves the grid first so
-       one <video> is never in two places at once. */
-    grid.hidden = true;
+       one <video> is never in two places at once. A fullscreen share tile stays in its
+       current parent: it is neither removed nor re-appended. */
+    grid.hidden = !(fullscreenShare && grid.contains(fullscreenShare));
     stageView.hidden = false;
 
-    stage.textContent = '';
-    strip.textContent = '';
-    stage.appendChild(byID[plan.stage]);
+    removeChildrenExcept(stage, fullscreenShare);
+    removeChildrenExcept(strip, fullscreenShare);
+    if (byID[plan.stage] !== fullscreenShare) stage.appendChild(byID[plan.stage]);
 
     /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。有共享时把 plan.pip 置假：
        Share 不落两人小窗，大窗加底条。 */
@@ -5783,21 +5901,30 @@
         pip.style.right = 'auto';
         pip.style.bottom = 'auto';
       }
-      strip.hidden = true;
+      strip.hidden = !(fullscreenShare && strip.contains(fullscreenShare));
       renderViewSwitch(plan);
       renderSidebar();
       positionSidebarHandle();
+      WebRoomShareView.applyTransform(false);
       return;
     }
 
-    strip.hidden = !!plan.zoom;
+    strip.hidden = !!plan.zoom && !(fullscreenShare && strip.contains(fullscreenShare));
     var stripIDs = WebRoomLayout.orderStrip(plan.strip, session.frontPins);
-    stripIDs.forEach(function (id) { strip.appendChild(byID[id]); });
-    /* 小窗固定 200px。放得下就居中；放不下出滚动条，并给每个小窗一个图钉。
-       Small windows stay 200px. They center when they fit; past that the row scrolls and
-       each small window grows a pin. */
+    stripIDs.forEach(function (id) {
+      if (byID[id] === fullscreenShare) return;
+      strip.appendChild(byID[id]);
+    });
+    /* 底条小窗统一 200px 宽，Share 格与普通小窗同尺寸。放得下就居中；放不下出滚动条，
+       并给每个小窗一个图钉。
+       Small strip windows all stay 200px wide, Share included. They center when they
+       fit; past that the row scrolls and each small window grows a pin. */
     if (!plan.zoom) {
-      var need = stripIDs.length * 200 + Math.max(0, stripIDs.length - 1) * 8;
+      var need = 0;
+      stripIDs.forEach(function (id, index) {
+        if (index > 0) need += 8;
+        need += WebRoomLayout.STRIP_TILE_W;
+      });
       var scrolling = need > strip.clientWidth + 1;
       strip.classList.toggle('is-scroll', scrolling);
       if (scrolling) {
@@ -5815,6 +5942,7 @@
     renderViewSwitch(plan);
     renderSidebar();
     positionSidebarHandle();
+    WebRoomShareView.applyTransform(false);
   }
 
   /*
@@ -6070,7 +6198,7 @@
                    resets it, the tier picker reads and writes it, and
                    tuneShareSender lands the encoding parameters from it. */
                 shareTier: DEFAULT_SHARE_TIER,
-                shareZoom: false, shareZoomReturn: null,
+                shareZoom: false, shareZoomReturn: null, shareZoomFor: '',
                 remoteStreams: Object.create(null),
                 /* 窗格以 seat_id 为键：座位可以换人，mid 不变，但 mid 不承载座位身份。 */
                 /* Tiles are keyed by seat_id: a Seat changes occupants while its mids
@@ -6715,6 +6843,7 @@
     pipDrag = null;
   });
 
+
   /* ---------------- 侧栏拖宽 ---------------- */
 
   /*
@@ -6837,6 +6966,7 @@
   function closeMenu() {
     menuPop.hidden = true;
     menuPop.textContent = '';
+    if (menuPop.parentNode !== menuPopHome) menuPopHome.appendChild(menuPop);
     if (menuOpener) {
       menuOpener.setAttribute('aria-expanded', 'false');
       menuOpener = null;
@@ -6859,6 +6989,15 @@
       });
       menuPop.appendChild(item);
     });
+    /* 共享格内按钮打开的画质菜单挂进共享格：真全屏只渲染全屏元素及其后代，
+       留在会议屏的菜单会被 top layer 盖住。 */
+    /* A quality menu opened from a button inside the share tile is attached to the
+       tile: real fullscreen renders only the fullscreen element and its descendants, so
+       a menu left on the meeting screen would sit behind the top layer. */
+    var shareTile = session && session.shareTile;
+    if (shareTile && shareTile.element && shareTile.element.contains(button)) {
+      shareTile.element.appendChild(menuPop);
+    }
     menuPop.hidden = false;
     menuOpener = button;
     button.setAttribute('aria-expanded', 'true');
@@ -6974,8 +7113,9 @@
    */
   btnViewGrid.addEventListener('click', function () {
     if (!session) return;
-    /* 放大模式里点视图切换先退出放大，再执行所点的视图。 */
-    /* Clicking a view switch while zoomed leaves zoom first, then applies the chosen view. */
+    /* 网页全屏里点视图切换先退出网页全屏，再执行所点的视图。 */
+    /* Clicking a view switch while in page fullscreen leaves it first, then applies the
+       chosen view. */
     exitShareZoom();
     session.pinned = null;
     renderLayout();
@@ -7033,8 +7173,12 @@
     sendChat();
   });
 
-  /* Esc 退出共享放大模式；只认放大状态，不拦截其它按键。 */
-  /* Esc leaves the share zoom mode; it only acts while zoomed and touches no other keys. */
+
+  /* Esc 退出网页全屏；只认网页全屏状态，不拦截其它按键。真全屏由浏览器原生
+     Esc 退出，这里不碰它。 */
+  /* Esc leaves page fullscreen; it only acts while in page fullscreen and touches no
+     other keys. Real fullscreen is left to the browser's native Esc and this handler does
+     not touch it. */
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape' || !session || !session.shareZoom) return;
     event.preventDefault();
@@ -7114,8 +7258,9 @@
        row of the participants list looks enough like a tile that, left out, clicking a row
        would pin that person to the big window. */
     if (event.target.closest('.meeting-top, .meeting-dock, .meeting-toast, .sidebar, .menu-pop, .tile-rail, .share-overlay')) return;
-    /* 共享放大期间窗格点击不改 Pin：退出放大要恢复原来的视图。 */
-    /* Tile clicks do not edit the pin during share zoom: leaving zoom restores that view. */
+    /* 网页全屏期间窗格点击不改 Pin：退出网页全屏要恢复原来的视图。 */
+    /* Tile clicks do not edit the pin during page fullscreen: leaving it restores that
+       view. */
     if (session.shareZoom) return;
 
     var pin = event.target.closest('[data-pin]');
@@ -7148,12 +7293,16 @@
     if (visible.length === 1) return;
     var visibleIDs = visible.map(function (t) { return t.id; });
     /* 两人无共享时点哪格换谁上大窗，共享期间按普通 Pin 规则（点 Share 格回到 Share 大窗），
-       规则由 layout.js 的 nextPinForClick 统一给出。 */
+       规则由 layout.js 的 nextPinForClick 统一给出。结果不变时不重排，避免双击的第一下
+       把 Share 节点搬动导致浏览器吞掉 dblclick。 */
     /* Two people without a share toggle who is on stage; during a share the normal pin rule
        applies (clicking the Share tile returns to the Share stage). layout.js's
-       nextPinForClick owns the rule. */
-    session.pinned = WebRoomLayout.nextPinForClick(
+       nextPinForClick owns the rule. An unchanged result skips relayout so the first click
+       of a double-click does not move the Share node and make the browser drop dblclick. */
+    var nextPinned = WebRoomLayout.nextPinForClick(
       visibleIDs, session.pinned, id, !!effectiveShareOwner());
+    if (nextPinned === session.pinned) return;
+    session.pinned = nextPinned;
     renderLayout();
   });
 
@@ -7319,6 +7468,28 @@
     if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN || !session.joined) return;
     if (session.recordingUserID && isSessionHost()) return;
     try { session.ws.send(JSON.stringify({ method: 'leave' })); } catch (e) { /* 无法再发 */ }
+  });
+
+  /* 观看端全屏与缩放模块要读当前共享格，失败时退回网页全屏，退出全屏后再重排。 */
+  /* The share viewer module reads the current share tile, falls back to page
+     fullscreen on failure, and asks for a relayout after leaving fullscreen. */
+  WebRoomShareView.attach({
+    getTile: function () {
+      return session && session.shareTile ? session.shareTile : null;
+    },
+    log: webroomLog,
+    fallbackToPageZoom: function () {
+      enterSharePageFullscreen();
+    },
+    paintButton: paintShareFullscreenButton,
+    relayoutAfterFullscreenExit: function () {
+      /* 退出真全屏时把临时挂进共享格的画质菜单关掉，浮层搬回会议屏。 */
+      /* Leaving real fullscreen closes a quality menu temporarily moved into the share
+         tile, moving the popover back to the meeting screen. */
+      if (menuPop.parentNode !== menuPopHome) closeMenu();
+      if (!session || !session.seatsReady) return;
+      renderLayout();
+    }
   });
 
   revalidate();

@@ -19,6 +19,7 @@
 - [ADR 0013](../../adr/0013-webroom-hook-secret.md)。分机 hook 用 hook secret。回环免检。密钥为空时仍只认回环。
 - [ADR 0014](../../adr/0014-webroom-names.md)。类、插件键、页面文档、信令进程各用各的名字。
 - [ADR 0015](../../adr/0015-webroom-screen-share.md)。屏幕共享按需再建一条短命第二传输；会议连接不重协商。单共享槽、Layout 尾部 Share Slot、整表保留 `share` 行、`.share` 流名与窄回滚。
+- [ADR 0016](../../adr/0016-webroom-share-quality-tiers.md)。共享画质三档「高清 / 超清 / 原画」；原画不设分辨率封顶，采集只限帧率，推翻整屏 4K 收成 1080p 的旧取舍。
 
 术语表是仓库根目录的 [GLOSSARY.md](../../../GLOSSARY.md)。
 
@@ -27,7 +28,7 @@
 - 媒体面传输是 `webrtc/WebRtcRoomPeer.h` 与 `webrtc/WebRtcRoomPeer.cpp`。插件注册在 `webrtc/WebRtcTransport.cpp` 的 `room_plugin`。
 - HTTP 路由在 `server/WebApi.cpp`。`on_room_join` 的 HTTP hook 在 `server/WebHook.cpp`。
 - 信令模块根是 `golang/signaling/`。线协议在 `internal/protocol`。Layout 在 `internal/layout`。房间与共享状态在 `internal/room`（`room.go`、`seat.go`、`share.go`）。HTTP 客户端在 `internal/media`。事务在 `internal/server`（含 `share_tx.go`）。
-- 会议页在 `www/webroom/`。入口脚本是 `js/client.js`。
+- 会议页在 `www/webroom/`。入口脚本是 `js/client.js`；共享画面的真全屏与缩放平移在 `js/share-view.js`。
 - 配置模板是 `conf/config.ini` 和 `golang/signaling/conf/sigConf.ini`。
 
 ## 外部标准
