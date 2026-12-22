@@ -430,8 +430,10 @@ test('grid counts Share as an equal tile and clicking it returns to the Share st
   assert.strictEqual(layout.nextPinForClick(solo, null, 'local', true), 'local');
   assert.strictEqual(layout.nextPinForClick(solo, null, 'share', true), 'share');
   assert.strictEqual(layout.nextPinForClick(solo, 'local', 'share', true), 'share');
-  assert.strictEqual(layout.nextPinForClick(solo, 'share', 'share', true), null,
-    'clicking the stage unpins back to the grid');
+  assert.strictEqual(layout.nextPinForClick(solo, 'share', 'share', true), 'share',
+    'clicking Share while it is already on stage keeps it there for double-click zoom');
+  assert.strictEqual(layout.nextPinForClick(solo, 'local', 'local', true), null,
+    'clicking the pinned Member still unpins them to the grid');
 
   // 两人无共享时点哪格换谁上大窗的既有行为保持不动。
   // The existing two-person toggle without a share stays unchanged.
@@ -439,6 +441,24 @@ test('grid counts Share as an equal tile and clicking it returns to the Share st
   assert.strictEqual(layout.nextPinForClick(two, null, 'alice', false), 'local');
   assert.strictEqual(layout.nextPinForClick(two, null, 'local', false), 'local');
   assert.strictEqual(layout.nextPinForClick(two, 'local', 'alice', false), 'alice');
+});
+
+test('clicking the Share tile keeps Share on stage and promotes it from everywhere else', () => {
+  // Share 已经在大窗时单击不改 Pinned（不跳网格），为双击放大留出稳定画面；Share 在底条
+  // 或网格时单击把它提回大窗。其它窗格的点击规则不变。
+  // With Share already on stage a click leaves the pin alone so double-click zoom has a
+  // stable picture; Share in the strip or grid is promoted to the stage on one click. Other
+  // tiles keep their click rules.
+  const ids = ['local', 'alice', 'share'];
+  assert.strictEqual(layout.nextPinForClick(ids, 'share', 'share', true), 'share');
+  assert.strictEqual(layout.nextPinForClick(ids, 'alice', 'share', true), 'share');
+  assert.strictEqual(layout.nextPinForClick(ids, null, 'share', true), 'share');
+
+  assert.strictEqual(layout.nextPinForClick(ids, 'share', 'alice', true), 'alice',
+    'clicking a member still puts that member on stage');
+  assert.strictEqual(layout.nextPinForClick(ids, 'alice', 'alice', true), null,
+    'clicking the pinned member still unpins back to the grid');
+  assert.strictEqual(layout.nextPinForClick(ids, 'alice', 'local', true), 'local');
 });
 
 test('zooming a share stages it without disturbing the saved pin', () => {
@@ -552,6 +572,36 @@ test('the CSS pip size matches the constants', () => {
   assert.ok(height, 'the pip rule must carry a height');
   assert.strictEqual(Number(height[1]), layout.PIP_H,
     'the CSS pip height and layout.js disagree');
+});
+
+test('the strip Share tile is twice as wide as an ordinary strip tile', () => {
+  // 底条里 Share 格宽度是普通小窗的两倍（200 → 400），其余小窗尺寸不变；CSS 与
+  // layout.js 的常量各有一份，这里把两边钉住，顺便锁住底条滚动计算用的宽度。
+  // The strip's Share tile is twice an ordinary strip tile (200 → 400) and the other
+  // strip tiles keep their size. CSS and the layout.js constants carry one copy each;
+  // this pins both together and locks the widths the strip scroll arithmetic uses.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+
+  const base = Array.from(
+    css.matchAll(/(?:^|\n)\.strip\s*>\s*\.tile\s*\{([^}]*)\}/g))
+    .find(m => /(?:^|[\s;])width:/.test(m[1]));
+  assert.ok(base, 'the CSS must size ordinary strip tiles');
+  const baseWidth = base[1].match(/(?:^|[\s;])width:\s*([0-9]+)px/);
+  assert.ok(baseWidth, 'the ordinary strip tile rule must carry a width');
+  assert.strictEqual(Number(baseWidth[1]), layout.STRIP_TILE_W,
+    'the CSS strip tile width and layout.js disagree');
+
+  const share = css.match(/(?:^|\n)\.strip\s*>\s*\.tile\.share-tile\s*\{([^}]*)\}/);
+  assert.ok(share, 'the CSS must size the Share strip tile');
+  const shareWidth = share[1].match(/(?:^|[\s;])width:\s*([0-9]+)px/);
+  assert.ok(shareWidth, 'the Share strip tile rule must carry a width');
+  assert.strictEqual(Number(shareWidth[1]), layout.SHARE_STRIP_TILE_W,
+    'the CSS Share strip tile width and layout.js disagree');
+  assert.strictEqual(layout.SHARE_STRIP_TILE_W, layout.STRIP_TILE_W * 2,
+    'the Share strip tile must be twice as wide as an ordinary strip tile');
 });
 
 /* ---------------- 常量 ---------------- */

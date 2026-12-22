@@ -596,6 +596,17 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   height: 112px;
 }
 
+/* 底条里的 Share 格加宽一倍：普通小窗宽 200px，Share 占 400px，按 16:9 相应变高，
+   演示被挤到底条时画面仍然看得见。其他小窗尺寸不变。 */
+/* The strip's Share tile is twice as wide as an ordinary small window: 200px versus
+   400px, with the height following 16:9 so the demo stays readable when squeezed into
+   the strip. Other small windows keep their size. */
+.strip > .tile.share-tile {
+  flex: 0 0 400px;
+  width: 400px;
+  height: 225px;
+}
+
 .stage > .tile.pip-float {
   position: absolute;
   right: 16px;
@@ -1468,6 +1479,30 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   object-fit: contain;
   background: #05070b;
   transform: none;
+  /* 共享画面上的缩放/平移由页面自己解释触屏手势，浏览器不要抢去滚动或页面缩放。 */
+  /* Zoom/pan gestures on the share picture are interpreted by the page; the browser
+     must not take touch gestures for scrolling or page zoom. */
+  touch-action: none;
+}
+
+/* 共享画面缩放平移由页面在 video 上改 transform。双击步进/复位带平滑过渡；滚轮、捏合
+   与拖拽走 class 关掉过渡，跟手不拖沓。 */
+/* Share zoom/pan writes the transform on the video. Double-click step/reset eases; wheel,
+   pinch and drag drop the class so they follow the gesture with no delay. */
+.tile.share-tile video.share-zoom-ease {
+  transition: transform 160ms cubic-bezier(.2, .8, .3, 1);
+}
+
+/* 共享格进入浏览器真全屏时铺满屏幕，画面仍按比例留白；悬浮层仍在格子里可用。 */
+/* When the share tile enters real browser fullscreen it fills the screen, the picture
+   still fits inside and the hover overlay stays usable inside the tile. */
+.tile.share-tile:fullscreen,
+.tile.share-tile:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #05070b;
 }
 
 .share-tile .share-label {
