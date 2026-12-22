@@ -45,6 +45,8 @@ ZLM_webroom_BINARY="$PWD/release/linux/Release/MediaServer" \
 for f in tests/js/*.test.js; do node "$f"; done
 ```
 
+`tests/js/share-view.test.js` 锁共享画面观看端的纯函数：16:9 画面铺满格子、竖屏与更宽画面按 contain 留白、画面尺寸未知时按格子盒计算、1 倍不能平移、4 倍铺满画面的平移上限是溢出的一半、竖屏画面按实际宽度钳制、倍率夹在 1 到 8、全屏请求优先标准接口再走 webkit 前缀、退出跟当前全屏元素所属的那组接口走。
+
 `tests/js/layout.test.js` 锁网格几何、Pin 点击和共享期间的视图结果：有 Share 且没有 Pinned Member 时大窗是 Share；有 Share 时只有两格也不收成两人小窗且切换按钮保持可见可用（含 solo + Share）；网格把 Share 算进等大 16:9 窗格、点 Share 格或「演讲」回 Share；共享开始、换人或结束清掉旧 Pin 且不恢复共享前的 Pin；没有共享的两人房仍保持角落小窗和隐藏的切换按钮；放大模式（`planView` 第四参数 `shareZoom`）在有共享时把 Share 放上舞台并隐藏底条、保留原 `pinned`，无共享标志不生效，退出后按原 Pin 恢复。共享期间的单击规则：Share 已在大窗时单击保持 `'share'` 不跳网格，Share 在底条或网格时单击把它提回 `'share'` 大窗，其余窗格点击规则不变；并钉住底条 Share 格宽度 400px 是普通小窗 200px 的两倍（`layout.js` 常量与 CSS 规则一致）。布局单测还直接读 `style.css` 钉住共享格四组全屏前缀规则（标准、webkit、moz、ms）各自独立成条、不混写在同一选择器列表里。
 
 ## Python

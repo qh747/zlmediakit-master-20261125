@@ -28,7 +28,7 @@
 - 媒体面传输是 `webrtc/WebRtcRoomPeer.h` 与 `webrtc/WebRtcRoomPeer.cpp`。插件注册在 `webrtc/WebRtcTransport.cpp` 的 `room_plugin`。
 - HTTP 路由在 `server/WebApi.cpp`。`on_room_join` 的 HTTP hook 在 `server/WebHook.cpp`。
 - 信令模块根是 `golang/signaling/`。线协议在 `internal/protocol`。Layout 在 `internal/layout`。房间与共享状态在 `internal/room`（`room.go`、`seat.go`、`share.go`）。HTTP 客户端在 `internal/media`。事务在 `internal/server`（含 `share_tx.go`）。
-- 会议页在 `www/webroom/`。入口脚本是 `js/client.js`。
+- 会议页在 `www/webroom/`。入口脚本是 `js/client.js`；共享画面的真全屏与缩放平移在 `js/share-view.js`。
 - 配置模板是 `conf/config.ini` 和 `golang/signaling/conf/sigConf.ini`。
 
 ## 外部标准
