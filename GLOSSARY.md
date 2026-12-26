@@ -154,8 +154,12 @@ _Avoid_: 关掉
 The **Host** turns a **Member**'s microphone or camera off (`host_mute`), including the Host acting on themselves from the local Tile rail. Either side can lift it: the target re-opens from their own dock, or the Host cancels with a restore (`host_unmute`) which re-opens the tracks for them. Distinct from **关掉**, which is the dock path and does not install silent/black uplink tracks.
 _Avoid_: 禁用, 关掉
 
+**Big window**:
+The on-screen area of the speaker view that holds one **Tile**, the **Pinned** Member's or the **Share**, above the row of small Tiles. In a two-person room there is no row: the other Tile floats over it.
+_Avoid_: 主舞台, 舞台, stage, 大窗格
+
 **Tile**:
-The on-screen cell that stands for one **Seat** (or for the local preview). It is a view, not a stream: the same Seat can be moved between the grid, the big window and the row of small ones without anything being rebuilt.
+The on-screen cell that stands for one **Seat** (or for the local preview). It is a view, not a stream: the same Seat can be moved between the grid, the **Big window** and the row of small ones without anything being rebuilt.
 _Avoid_: 磁贴
 
 **Sidebar**:
@@ -163,7 +167,7 @@ The column on the right of the meeting screen, holding the participants list and
 _Avoid_: 右栏, 右侧栏
 
 **Pinned**:
-The **Member** whose Tile is shown in the big window. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.
+The **Member** whose Tile is shown in the **Big window**. Purely local UI state: it is never signalled and does not survive leaving the room. It is what decides between the grid and the speaker view — one state, not a mode of its own. When the big window shows a **Share**, there may be no **Pinned** **Member**.
 _Avoid_: pin, 置顶, 焦点
 
 **网页全屏（Page Fullscreen）**:

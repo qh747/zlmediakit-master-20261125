@@ -3529,6 +3529,438 @@ async def test_pinning_keeps_the_same_element_and_stream(page, stack):
     print("ok pinning moves the tile and keeps its stream", flush=True)
 
 
+async def test_stage_tile_shrinks_to_the_picture_and_survives_resize(page, stack):
+    """钉住一位成员后，大窗盒子按画面自身的宽高比收缩、水平垂直居中，窗口 resize 后仍成立。
+
+    远端座位挂上 720×1280 的竖屏画面流后钉住：1280×720 的视口下大窗盒子是 246×438，
+    与画面 videoWidth/videoHeight 的偏差不超过 1px，左右留白相等、上下留白相等，右上角
+    侧栏标签的顶边跟着大窗顶边。窗口缩到 960×600 后比例仍成立（178×318）。再钉住本地
+    预览（1280×720 假摄像头），大窗回到 16:9（565×318）。
+
+    After pinning a member whose seat carries a 720x1280 portrait stream, the
+    big-window box is 246x438 at a 1280x720 viewport — within 1px of the
+    picture's videoWidth/videoHeight, centred with equal side gaps and equal
+    top/bottom gaps, and the collapsed-column tab's top edge follows the box's
+    top edge. A 960x600 resize keeps the ratio (178x318). Pinning the local
+    preview (the 1280x720 fake camera) gives the 16:9 box (565x318).
+    """
+    user = USER_ID + "-fit"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-fit")
+    await await_first_layout(page)
+    seat = await page.evaluate("() => window.__webroomTestFirstDownlinkSeat()")
+
+    # 真实下行座位才有 video mid，才能挂上画面流；再伪造一个座位凑够 3 人出大窗加底条。
+    # Only the real downlink seat has a video mid to attach a stream to; one
+    # fabricated seat brings the head count to three for the stage plus strip.
+    await page.evaluate("""(seat) => {
+      window.__webroomTestDisconnect();
+      window.__webroomTestSeatUpdate([
+        { seat_id: seat, user_id: 'phone', resolved: true },
+        { seat_id: '901', user_id: 'other', resolved: false },
+      ]);
+    }""", seat)
+    await page.wait_for_function(
+        "() => document.querySelectorAll('.tile[data-seat-id]').length >= 2", timeout=5000)
+    await page.evaluate("""(seat) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 720; canvas.height = 1280;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 720, 1280);
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seat),
+        canvas.captureStream(5));
+    }""", seat)
+    await page.wait_for_function("""(seat) => {
+      const v = document.querySelector('.tile[data-seat-id="' + seat + '"] video');
+      return !!(v && v.videoWidth === 720 && v.videoHeight === 1280);
+    }""", arg=seat, timeout=5000)
+
+    assert await page.evaluate("s => window.__webroomTestClickTile(s)", seat) is True
+    await page.wait_for_function(
+        "s => window.__webroomTestView().stageIDs[0] === s", arg=seat, timeout=5000)
+
+    fit = await page.evaluate("""() => {
+      const stageEl = document.getElementById('stage');
+      const tile = document.querySelector('#stage .tile:not(.pip-float)');
+      const s = stageEl.getBoundingClientRect();
+      const t = tile.getBoundingClientRect();
+      const handle = document.getElementById('btn-sidebar-open').getBoundingClientRect();
+      const v = tile.querySelector('video');
+      return {
+        w: t.width, h: t.height,
+        leftGap: t.left - s.left, rightGap: s.right - t.right,
+        topGap: t.top - s.top, bottomGap: s.bottom - t.bottom,
+        handleTop: handle.top, tileTop: t.top,
+        videoW: v ? v.videoWidth : 0, videoH: v ? v.videoHeight : 0,
+      };
+    }""")
+    assert fit["videoW"] == 720 and fit["videoH"] == 1280, fit
+    assert abs(fit["w"] - fit["h"] * fit["videoW"] / fit["videoH"]) <= 1, fit
+    assert abs(fit["w"] - 246) <= 1 and abs(fit["h"] - 438) <= 1, fit
+    assert abs(fit["leftGap"] - fit["rightGap"]) <= 1, fit
+    assert abs(fit["topGap"] - fit["bottomGap"]) <= 1, fit
+    assert abs(fit["handleTop"] - fit["tileTop"]) <= 1, fit
+
+    # 窗口 resize 后重排按新可用区域收缩，比例仍与画面一致。
+    # After a window resize the relayout shrinks into the new area and the ratio
+    # still matches the picture.
+    await page.set_viewport_size({"width": 960, "height": 600})
+    await page.wait_for_function("""() => {
+      const t = document.querySelector('#stage .tile:not(.pip-float)').getBoundingClientRect();
+      return Math.abs(t.width - 178) <= 1 && Math.abs(t.height - 318) <= 1;
+    }""", timeout=5000)
+    small = await page.evaluate("""() => {
+      const tile = document.querySelector('#stage .tile:not(.pip-float)');
+      const t = tile.getBoundingClientRect();
+      const v = tile.querySelector('video');
+      return { w: t.width, h: t.height, videoW: v.videoWidth, videoH: v.videoHeight };
+    }""")
+    assert small["videoW"] == 720 and small["videoH"] == 1280, small
+    assert abs(small["w"] - small["h"] * small["videoW"] / small["videoH"]) <= 1, small
+
+    # 换钉本地预览：1280×720 的假摄像头是 16:9 源，大窗回到 16:9 盒子。
+    # Pin the local preview instead: the 1280x720 fake camera is a 16:9 source,
+    # so the big window goes back to a 16:9 box.
+    await page.wait_for_function(
+        """() => {
+          const v = document.querySelector('.tile[data-mid="local"] video');
+          return !!(v && v.videoWidth === 1280 && v.videoHeight === 720);
+        }""", timeout=5000)
+    assert await page.evaluate("() => window.__webroomTestClickTile('local')") is True
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs[0] === 'local'", timeout=5000)
+    local_fit = await page.evaluate("""() => {
+      const tile = document.querySelector('#stage .tile:not(.pip-float)');
+      const t = tile.getBoundingClientRect();
+      const v = tile.querySelector('video');
+      return { w: t.width, h: t.height, videoW: v.videoWidth, videoH: v.videoHeight };
+    }""")
+    assert local_fit["videoW"] == 1280 and local_fit["videoH"] == 720, local_fit
+    assert abs(local_fit["w"] - local_fit["h"] * local_fit["videoW"] / local_fit["videoH"]) <= 1, \
+        local_fit
+    assert abs(local_fit["w"] - 565) <= 1 and abs(local_fit["h"] - 318) <= 1, local_fit
+    print("ok the stage tile shrinks to the picture and survives a resize", flush=True)
+
+
+async def test_pip_corner_anchors_to_the_picture(page, stack):
+    """两人房角落小窗的默认位贴大窗画面的右下角，放不下时退回舞台角，拖过之后记忆压过默认位。
+
+    对方座位挂上 canvas 流造的画面：第一帧之前先贴 16:9 占位盒；16:9（1280×720）下
+    小窗右、下缘距画面边缘各 16px（±1px）且完全落在画面上，离舞台角还很远。换成竖屏
+    720×1280 后画面盒收窄到装不下小窗，小窗退回舞台右下角——右、下缘距舞台各 16px，
+    且身上没有内联定位（两种状态不叠加，CSS 的舞台角停靠原样生效）。真实鼠标把小窗
+    拖离舞台角后，喂同一份座位快照走一次真实重排：小窗按记忆的比例停在拖过的位置，
+    不再用默认位。
+
+    The two-person corner pip's default spot hugs the big picture's bottom-right,
+    falls back to the stage corner when the picture cannot hold it, and a dragged
+    position always beats the default. The peer's seat carries a canvas-stream
+    picture: before the first frame the pip anchors to the 16:9 placeholder box;
+    at 16:9 (1280x720) the pip's right and bottom edges sit 16px (+/-1px) from the
+    picture's edges and the pip lies fully on the picture, far from the stage
+    corner. A portrait 720x1280 picture narrows the box below the fit threshold
+    and the pip returns to the stage's bottom-right corner — 16px from the stage's
+    edges with no inline positioning left on it (the two states never stack; the
+    CSS stage-corner dock applies as is). After a real-mouse drag off the corner,
+    one seat-snapshot relayout puts the pip back where it was dragged: the
+    remembered position wins over the default.
+    """
+    user = USER_ID + "-pip"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-pip")
+    await await_view_rendered(page)
+    seat = await page.evaluate("() => window.__webroomTestFirstDownlinkSeat()")
+
+    # 断开信令并伪造对方：真实下行座位才有 video mid，canvas 画面才有落点。
+    # Disconnect the socket and fabricate the peer: only a real downlink seat
+    # has a video mid for the canvas picture to land on.
+    await page.evaluate("""(seat) => {
+      window.__webroomTestDisconnect();
+      window.__webroomTestSeatUpdate([
+        { seat_id: seat, user_id: 'dave', resolved: true },
+      ]);
+    }""", seat)
+    # stageIDs 出现两格说明两人 pip 视图已经排完（重排是同步的，量几何不会量到半途）。
+    # Two entries in stageIDs mean the two-person pip view has finished laying
+    # out (the relayout is synchronous, so geometry is never measured mid-way).
+    await page.wait_for_function("""(s) => {
+      const v = window.__webroomTestView();
+      return !!(v && v.stageIDs.length === 2 && v.stageIDs[0] === s &&
+        document.querySelectorAll('#stage .tile.pip-float').length === 1);
+    }""", arg=seat, timeout=5000)
+
+    measure = """() => {
+      const stageEl = document.getElementById('stage');
+      const big = document.querySelector('#stage .tile:not(.pip-float)');
+      const pip = document.querySelector('#stage .tile.pip-float');
+      const s = stageEl.getBoundingClientRect();
+      const b = big.getBoundingClientRect();
+      const p = pip.getBoundingClientRect();
+      return {
+        bigW: b.width, bigH: b.height,
+        pictureRight: b.right - p.right, pictureBottom: b.bottom - p.bottom,
+        stageRight: s.right - p.right, stageBottom: s.bottom - p.bottom,
+        onPicture: p.left >= b.left - 0.5 && p.top >= b.top - 0.5 &&
+                    p.right <= b.right + 0.5 && p.bottom <= b.bottom + 0.5,
+        pipLeft: pip.style.left, pipTop: pip.style.top,
+        pipRight: pip.style.right, pipBottom: pip.style.bottom,
+        left: p.left - s.left, top: p.top - s.top,
+      };
+    }"""
+
+    # 第一帧之前画面未知，大窗按 16:9 占位盒摆（两人房舞台 1256×558 下是 992×558），
+    # 小窗放得下就贴占位盒。
+    # Before the first frame the picture is unknown, so the big window lays out
+    # its 16:9 placeholder box (992x558 on the 1256x558 two-person stage) and
+    # the pip anchors to that box when it fits.
+    placeholder = await page.evaluate(measure)
+    assert abs(placeholder["bigW"] - 992) <= 1 and abs(placeholder["bigH"] - 558) <= 1, \
+        placeholder
+    assert abs(placeholder["pictureRight"] - 16) <= 1, placeholder
+    assert abs(placeholder["pictureBottom"] - 16) <= 1, placeholder
+
+    # 16:9 画面：小窗贴画面右下角，右、下各内缩 16px，整个小窗落在画面上、离舞台角
+    # 还有一百多像素——默认位跟着画面走，不是跟着舞台走。
+    # A 16:9 picture: the pip hugs the picture's bottom-right corner inset 16px
+    # on the right and the bottom, sits fully on the picture, and stays a hundred
+    # plus pixels off the stage corner — the default follows the picture, not
+    # the stage.
+    await page.evaluate("""(seat) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280; canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 1280, 720);
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seat),
+        canvas.captureStream(5));
+    }""", seat)
+    await page.wait_for_function("""(seat) => {
+      const v = document.querySelector('.tile[data-seat-id="' + seat + '"] video');
+      return !!(v && v.videoWidth === 1280 && v.videoHeight === 720);
+    }""", arg=seat, timeout=5000)
+
+    anchored = await page.evaluate(measure)
+    assert abs(anchored["pictureRight"] - 16) <= 1, anchored
+    assert abs(anchored["pictureBottom"] - 16) <= 1, anchored
+    assert anchored["onPicture"], anchored
+    # 16:9 画面盒与舞台同高（两者下缘重合），区分贴画面与贴舞台的是横向：小窗离
+    # 舞台右缘还有一百多像素。
+    # The 16:9 box is as tall as the stage (their bottom edges meet), so the
+    # horizontal side is what tells the picture anchor from the stage corner:
+    # the pip stays a hundred plus pixels off the stage's right edge.
+    assert anchored["stageRight"] > 100, anchored
+    # 贴画面态写内联 left/top、把 right/bottom 置 auto（与拖动路径同一套）。
+    # The anchored state writes inline left/top and pushes right/bottom to
+    # auto (the same pair the drag path writes).
+    assert anchored["pipLeft"] != "" and anchored["pipRight"] == "auto", anchored
+    assert anchored["pipBottom"] == "auto", anchored
+
+    # 竖屏画面：画面盒收窄到装不下小窗加两侧 16px 边距，退回舞台右下角。
+    # A portrait picture: the box narrows below the pip-plus-inset threshold,
+    # and the pip returns to the stage's bottom-right corner.
+    await page.evaluate("""(seat) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 720; canvas.height = 1280;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#a37'; ctx.fillRect(0, 0, 720, 1280);
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seat),
+        canvas.captureStream(5));
+    }""", seat)
+    await page.wait_for_function("""(seat) => {
+      const v = document.querySelector('.tile[data-seat-id="' + seat + '"] video');
+      return !!(v && v.videoWidth === 720 && v.videoHeight === 1280);
+    }""", arg=seat, timeout=5000)
+
+    cornered = await page.evaluate(measure)
+    assert cornered["bigW"] < 332, cornered
+    assert abs(cornered["stageRight"] - 16) <= 1, cornered
+    assert abs(cornered["stageBottom"] - 16) <= 1, cornered
+    # 退回态不写内联定位：两种状态不叠加，CSS 的舞台角停靠原样生效。
+    # The fallback writes no inline positioning: the two states never stack and
+    # the CSS stage-corner dock applies as is.
+    assert cornered["pipLeft"] == "" and cornered["pipTop"] == "", cornered
+    assert cornered["pipRight"] == "" and cornered["pipBottom"] == "", cornered
+
+    # 真实鼠标把小窗拖离舞台角（角上小窗在 1256×558 的舞台左 940、上 373，拖到
+    # 760×223），走真实的 pointer 拖动路径。
+    # Drag the pip off the stage corner with the real mouse (the cornered pip
+    # sits at left 940 / top 373 on the 1256x558 stage and lands at 760x223),
+    # through the real pointer drag path.
+    start = await page.evaluate("""() => {
+      const pip = document.querySelector('#stage .tile.pip-float');
+      const p = pip.getBoundingClientRect();
+      return { x: p.left + 24, y: p.top + 24 };
+    }""")
+    await page.mouse.move(start["x"], start["y"])
+    await page.mouse.down()
+    await page.mouse.move(start["x"] - 180, start["y"] - 150, steps=10)
+    await page.mouse.up()
+    await page.wait_for_timeout(120)
+    dragged = await page.evaluate(measure)
+    assert abs(dragged["left"] - 760) <= 2, dragged
+    assert abs(dragged["top"] - 223) <= 2, dragged
+
+    # 喂同一份座位快照走一次真实重排：默认位不再生效，小窗按记忆的比例回到拖过的
+    # 位置，既不在贴画面的位置、也不在舞台角。
+    # Feed the same seat snapshot through one real relayout: the default no
+    # longer applies, and the pip returns to the dragged spot by remembered
+    # proportion — neither the picture anchor nor the stage corner.
+    await page.evaluate("""(seat) => {
+      window.__webroomTestSeatUpdate([
+        { seat_id: seat, user_id: 'dave', resolved: true },
+      ]);
+    }""", seat)
+    await page.wait_for_timeout(120)
+    remembered = await page.evaluate(measure)
+    assert abs(remembered["left"] - dragged["left"]) <= 1, remembered
+    assert abs(remembered["top"] - dragged["top"]) <= 1, remembered
+    assert remembered["stageRight"] > 100, remembered
+    print("ok the corner pip anchors to the picture and a drag wins", flush=True)
+
+
+async def test_portrait_picture_shows_whole_in_grid_and_strip(page, stack):
+    """竖屏画面在窗格里完整显示：网格里如此，窗格搬进底条后仍然如此；横屏画面照旧填满窗格。
+
+    假摄像头是横屏的，竖屏流用 720×1280 的 canvas 画出来，注入给唯一那个真实座位当
+    下行画面；伪造的第二个座位只为凑够三个可见窗格，钉它上大窗就把竖屏那格挤进底条，
+    画面流本身不动。
+
+    A portrait picture is shown whole in its tile, in the grid and again in the strip
+    after the tile moves, while landscape tiles keep filling theirs. The fake camera is
+    landscape, so the portrait stream is drawn on a 720x1280 canvas and injected as the
+    downlink for the one real Seat; the fabricated second Seat only exists so three
+    tiles are visible, and pinning it is what sends the portrait tile to the strip
+    without touching its stream.
+    """
+    await join_as(page, stack, USER_ID + "-portrait")
+
+    # 这个用例只测渲染，不测信令：断开 WebSocket 之后服务端不会再推真实的 seat_update
+    # 把伪造的座位表覆盖掉（与占位翻转那条用例同一个理由）。
+    # Rendering only, not signaling: closing the WebSocket stops the server from pushing
+    # real seat_updates over the fabricated table (the same reason as the
+    # placeholder-flip case).
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
+
+    setup = await page.evaluate("""async () => {
+      /* 座位号不能写死：Layout 里只有「除本人外」的座位。从 Layout 取一个真实存在的
+         下行座位，它才有 video mid，注入的流才挂得上窗格。
+         The seat number must not be hard-coded: a Layout only carries Seats other than
+         the recipient's own. Take a real downlink Seat from the Layout — only it has a
+         video mid, so only its tile can take the injected stream. */
+      const seatID = window.__webroomTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      window.__portraitSeat = seatID;
+      /* 伪造的第三格只为凑够 3 个可见窗格：点它上大窗后，竖屏那格才进得了底条。
+         伪造座位没有 mid，挂不上流，一直停在占位。
+         The fabricated third tile only exists to make three visible tiles: pinning it
+         is what sends the portrait tile to the strip. A fabricated seat has no mid, so
+         it stays on its placeholder. */
+      window.__webroomTestSeatUpdate([
+        { seat_id: seatID, user_id: 'phone', resolved: true },
+        { seat_id: '901', user_id: 'other', resolved: false },
+      ]);
+      for (let i = 0; i < 100; i++) {
+        if (document.querySelectorAll('.tile[data-seat-id]').length >= 2) break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      if (document.querySelectorAll('.tile[data-seat-id]').length < 2) {
+        return { error: 'tiles never appeared for the fabricated table' };
+      }
+      return { seatID: seatID };
+    }""")
+    assert setup.get("error") is None, "test setup failed: %r" % (setup,)
+
+    # 第一帧之前不判定：还没有画面时窗格不带竖屏标记，object-fit 仍是 cover。
+    # No verdict before the first frame: with no picture yet the tile carries no
+    # portrait mark and object-fit stays cover.
+    before = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-seat-id="' + window.__portraitSeat + '"]');
+      const video = tile ? tile.querySelector('video') : null;
+      return {
+        marked: !!(tile && tile.classList.contains('portrait')),
+        fit: video ? getComputedStyle(video).objectFit : null,
+      };
+    }""")
+    assert before["marked"] is False and before["fit"] == "cover", \
+        "before the first frame the tile must keep cover, got %r" % (before,)
+
+    # 720×1280 的 canvas 流当作该座位的下行画面。静止画布也送得出首帧。
+    # A 720x1280 canvas stream stands in for that Seat's downlink picture. A static
+    # canvas still delivers its first frame.
+    mid = await page.evaluate("""() => {
+      const mid = window.__webroomTestSeatVideoMid(window.__portraitSeat);
+      if (mid === null) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = 720; canvas.height = 1280;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 720, 1280);
+      window.__webroomTestRemoteStream(mid, canvas.captureStream(5));
+      return mid;
+    }""")
+    assert mid is not None, "the Layout must map seat %r to a video mid" % (setup["seatID"],)
+
+    # 等画面尺寸就位并且窗格打上竖屏标记——不依赖具体事件，只看可观察状态。
+    # Wait for the picture size and the portrait mark, observing state rather than
+    # any particular event.
+    await page.wait_for_function("""() => {
+      const tile = document.querySelector('.tile[data-seat-id="' + window.__portraitSeat + '"]');
+      const video = tile ? tile.querySelector('video') : null;
+      return !!(tile && video && video.videoWidth === 720 && video.videoHeight === 1280
+        && tile.classList.contains('portrait'));
+    }""", timeout=5000)
+
+    # 网格里：竖屏画面 contain 完整显示，留边是窗格自己的底色；横屏的本地预览仍 cover。
+    # In the grid: the portrait picture shows whole with contain and letterbox bars on
+    # the tile's own colour; the landscape local preview keeps cover.
+    grid = await page.evaluate("""() => {
+      const portrait = document.querySelector('.tile[data-seat-id="' + window.__portraitSeat + '"] video');
+      const local = document.querySelector('.tile[data-mid="local"] video');
+      return {
+        portraitFit: getComputedStyle(portrait).objectFit,
+        portraitBackground: getComputedStyle(portrait).backgroundColor,
+        localFit: getComputedStyle(local).objectFit,
+      };
+    }""")
+    assert grid["portraitFit"] == "contain", \
+        "a portrait tile in the grid must use contain, got %r" % (grid,)
+    assert grid["portraitBackground"] == "rgb(23, 28, 38)", \
+        "the letterbox must sit on the tile's own dark background #171c26, got %r" % (grid,)
+    assert grid["localFit"] == "cover", \
+        "the landscape local preview must keep cover, got %r" % (grid,)
+
+    # 点伪造的第三格上大窗：竖屏窗格搬进底条，同一条规则不变。
+    # Pin the fabricated third tile: the portrait tile moves into the strip and the one
+    # rule must not change.
+    await page.evaluate("() => window.__webroomTestClickTile('901')")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs[0] === '901'", timeout=5000)
+    strip = await page.evaluate("""() => {
+      const tile = document.querySelector('#strip .tile[data-seat-id="' + window.__portraitSeat + '"]');
+      const local = document.querySelector('#strip .tile[data-mid="local"]');
+      return {
+        inStrip: !!tile,
+        portraitFit: tile ? getComputedStyle(tile.querySelector('video')).objectFit : null,
+        localFit: local ? getComputedStyle(local.querySelector('video')).objectFit : null,
+      };
+    }""")
+    assert strip["inStrip"] is True, \
+        "the portrait tile must have moved to the strip, got %r" % (strip,)
+    assert strip["portraitFit"] == "contain", \
+        "a portrait tile in the strip must keep contain, got %r" % (strip,)
+    assert strip["localFit"] == "cover", \
+        "the landscape local preview must keep cover in the strip, got %r" % (strip,)
+
+    # 再点大窗取消 pin 回网格，规则仍不变。
+    # Click the stage tile again to unpin back to the grid; the rule still holds.
+    await page.evaluate("() => window.__webroomTestClickTile('901')")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === null", timeout=5000)
+    back = await page.evaluate(
+        "() => getComputedStyle(document.querySelector("
+        "'.tile[data-seat-id=\"' + window.__portraitSeat + '\"] video')).objectFit")
+    assert back == "contain", \
+        "back in the grid the portrait tile must still use contain, got %r" % (back,)
+
+    print("ok portrait pictures show whole in the grid and the strip", flush=True)
+
+
 async def chat_state(page):
     """The chat panel as the page currently presents it."""
     return await page.evaluate("() => window.__webroomTestChat()")
@@ -7289,14 +7721,16 @@ async def test_share_fullscreen_relayout_and_error_event_fallback(page, stack):
 async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack):
     """平移边界按 object-fit: contain 后的实际画面尺寸算，布局与窗口尺寸变化后重钳。
 
-    平移边界跟着 object-fit: contain 后的实际画面尺寸走（竖屏画面比 16:9 窗格窄），
-    已有平移在共享缩进底条或窗口缩放时重新钳制；计算样式里的 transform 与状态一致，
-    画面不会离开可视区。
+    大窗已按画面自身比例收缩：竖屏共享的大窗盒子就是竖屏比例，contain 之后画面恰好
+    填满盒子，4 倍的横向边界不再是 0。已有平移在共享缩进底条或窗口缩放时重新钳制；
+    计算样式里的 transform 与状态一致，画面不会离开可视区。
 
-    Pan bounds follow the actual picture size after object-fit: contain (a vertical
-    picture is narrower than its 16:9 tile), and an existing pan is re-clamped when the
-    share shrinks into the strip or the window resizes; the transform matrix agrees with
-    the stored state and the picture never leaves the visible area.
+    The big window already shrinks to the picture's own ratio: a portrait
+    share's stage box is portrait itself, the contained picture fills the box,
+    and the 4x horizontal bound is no longer zero. An existing pan is
+    re-clamped when the share shrinks into the strip or the window resizes; the
+    transform matrix agrees with the stored state and the picture never leaves
+    the visible area.
     """
     user = USER_ID + "-share-bounds"
     await join_as(page, stack, user, room_id=ROOM_ID + "-share-bounds")
@@ -7310,19 +7744,24 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
         }""", timeout=5000)
 
     start = await page.evaluate("() => window.__readShareTransform()")
+    # 大窗收缩成画面自身比例：竖屏共享的盒子是 246×438，不再是有留白的宽盒子。
+    # The big window shrinks to the picture's own ratio: a portrait share's box
+    # is 246x438, no longer a wide box with letterboxing.
+    assert abs(start["width"] - 246) <= 1 and abs(start["height"] - 438) <= 1, start
     cx = start["left"] + start["width"] / 2
     cy = start["top"] + start["height"] / 2
     await page.mouse.dblclick(cx, cy)
     await page.wait_for_function(
         "() => Math.abs(window.__readShareTransform().scale - 4) < 0.01", timeout=5000)
     stage_bounds = await page.evaluate("() => window.__readShareBounds()")
-    assert stage_bounds["contentWidth"] < stage_bounds["width"] - 10, stage_bounds
+    # contain 之后画面恰好填满盒子的宽度，不再有 10px 以上的横向留白。
+    # After contain the picture fills the box's width; there is no longer a
+    # 10px-plus horizontal letterbox.
+    assert stage_bounds["contentWidth"] >= stage_bounds["width"] - 1, stage_bounds
 
-    # 拖到最远：边界按实际竖屏画面算，而不是按 16:9 元素盒算；竖屏画面更窄，
-    # 横向边界为 0（只能居中），旧算法会允许大幅负平移。
-    # Drag to the far corner: the bound follows the actual vertical picture rather than
-    # the 16:9 element box; the narrower vertical picture has a zero horizontal bound
-    # (centred only), where the old formula allowed a large negative pan.
+    # 拖到窗口角点：4 倍的横向边界约 ±366px，一次拖拽正好到达。
+    # Drag to the window corner: the 4x horizontal bound is about ±366px, and
+    # one drag reaches it.
     await page.mouse.move(cx, cy)
     await page.mouse.down()
     await page.mouse.move(2, 2, steps=4)
@@ -7334,13 +7773,16 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     assert abs(dragged["ty"] - dragged["zoomY"]) < 0.5, dragged
     assert abs(dragged["zoomX"]) <= stage_bounds["maxX"] + 1.5, (dragged, stage_bounds)
     assert abs(dragged["zoomY"]) <= stage_bounds["maxY"] + 1.5, (dragged, stage_bounds)
-    assert abs(dragged["zoomX"]) <= 1.5, (dragged, stage_bounds)
+    assert abs(dragged["zoomX"] + stage_bounds["maxX"]) <= 3, (dragged, stage_bounds)
 
-    # 换成 16:9 共享画面：从右下角往左上拖到边角，再缩进 200×112 底条，旧平移量
-    # 必须被重新钳进更小的新边界，画面不会完全出可视区。
-    # Switch to a 16:9 share picture: drag from the bottom-right corner to the top-left
-    # corner, then shrink into the 200x112 strip; the old pan must be re-clamped to the
-    # smaller new bounds so the picture cannot leave the visible area.
+    # 换成 16:9 共享画面：盒子跟着收缩成 778×438；从右下角往左上拖到窗口角点，
+    # 平移真实移动且停在新边界内（新边界约 ±1164px，一次拖拽走不完），随后缩进
+    # 200×112 底条时旧平移量必须被重新钳进更小的边界，画面不会完全出可视区。
+    # Switch to a 16:9 share picture: the box shrinks along to 778x438; drag from
+    # the bottom-right corner to the window corner — the pan really moves and
+    # stays inside the new (about ±1164px, more than one drag can cover) bounds —
+    # then shrink into the 200x112 strip so the old pan is re-clamped to the
+    # smaller bounds and the picture cannot leave the visible area.
     await page.evaluate("""() => {
       const mids = window.__webroomTestLayout().layout.mids.filter(m => m.kind === 'share');
       const videoMid = (mids.find(m => m.type === 'video') || {}).mid;
@@ -7356,6 +7798,10 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
           const video = document.querySelector('.tile[data-mid="share"] video');
           return !!(video && video.videoWidth === 320 && video.videoHeight === 180);
         }""", timeout=5000)
+    await page.wait_for_function("""() => {
+      const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+      return Math.abs(r.width - 778) <= 1 && Math.abs(r.height - 438) <= 1;
+    }""", timeout=5000)
     wide_stage_box = await page.evaluate("""() => {
       const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
       return { left: r.left, top: r.top, width: r.width, height: r.height };
@@ -7370,8 +7816,10 @@ async def test_share_zoom_bounds_follow_contain_picture_and_reclamp(page, stack)
     wide_stage = await page.evaluate("() => window.__readShareBounds()")
     dragged_wide = await page.evaluate("() => window.__readShareTransform()")
     assert wide_stage["maxX"] > 100, wide_stage
-    assert abs(dragged_wide["zoomX"] + wide_stage["maxX"]) <= 3, (dragged_wide, wide_stage)
-    assert abs(dragged_wide["zoomY"] + wide_stage["maxY"]) <= 3, (dragged_wide, wide_stage)
+    assert dragged_wide["zoomX"] < -100 and dragged_wide["zoomY"] < -100, \
+        "the drag must actually pan the shrunk stage box: %r" % (dragged_wide,)
+    assert abs(dragged_wide["zoomX"]) <= wide_stage["maxX"] + 1.5, (dragged_wide, wide_stage)
+    assert abs(dragged_wide["zoomY"]) <= wide_stage["maxY"] + 1.5, (dragged_wide, wide_stage)
 
     # 把成员钉上大窗：Share 缩进 200×112 底条，旧平移量被重新钳进新边界。
     # Pin a member: Share shrinks into the 200x112 strip and the old pan is re-clamped to
@@ -7787,6 +8235,88 @@ async def test_share_page_fullscreen_toggle_layout_and_exit(page, stack):
     assert ended["handleDisplay"] != "none", ended
     print("ok page fullscreen fills the viewport, restores the view and exits on Esc/share end",
           flush=True)
+
+
+async def test_share_fullscreen_fill_and_target_survive_the_stage_shrink(page, stack):
+    """大窗收缩之后，网页全屏仍铺满视口，真全屏请求仍落在共享格上。
+
+    共享大窗已按 16:9 画面收缩成 778×438（1280×720 视口）时进网页全屏：收缩尺寸不得
+    被带进去，共享格铺满整个视口；退出后收缩恢复。真全屏的请求对象仍是共享格，退出后
+    收缩同样恢复。
+
+    With the share stage shrunk to the picture's ratio (778x438 at 1280x720),
+    entering page fullscreen must not carry the shrink in: the share tile fills
+    the whole viewport, and leaving restores the shrink. The true-fullscreen
+    request still targets the share tile, and leaving restores the shrink too.
+    """
+    await install_fake_fullscreen(page)
+    user = USER_ID + "-fs-fill"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-fs-fill")
+    await await_first_layout(page)
+    await show_remote_share(page, "alice", video_width=320, video_height=180)
+    await page.wait_for_function(
+        """() => {
+          const v = document.querySelector('.tile[data-mid="share"] video');
+          return !!(v && v.videoWidth === 320 && v.videoHeight === 180);
+        }""", timeout=5000)
+
+    # 大窗先按 16:9 画面收缩成 778×438，后续两种全屏都要在这个前提下量。
+    # The stage first shrinks to the 16:9 picture into 778x438; both fullscreen
+    # modes are measured against that starting point.
+    await page.wait_for_function("""() => {
+      const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+      return Math.abs(r.width - 778) <= 1 && Math.abs(r.height - 438) <= 1;
+    }""", timeout=5000)
+
+    # 网页全屏：共享格铺满整个视口，收缩尺寸没有跟进来。
+    # Page fullscreen: the share tile fills the whole viewport; the shrink did
+    # not carry in.
+    await pick_share_fullscreen_mode(page, "page")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().shareZoom === true", timeout=5000)
+    zoomed = await page.evaluate("""() => {
+      const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+      return { w: r.width, h: r.height, vw: window.innerWidth, vh: window.innerHeight };
+    }""")
+    assert abs(zoomed["w"] - zoomed["vw"]) <= 1, zoomed
+    assert abs(zoomed["h"] - zoomed["vh"]) <= 1, zoomed
+
+    # 退出网页全屏：收缩尺寸恢复。
+    # Leaving page fullscreen restores the shrink.
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("""() => {
+      const v = window.__webroomTestView();
+      const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+      return v.shareZoom === false &&
+        Math.abs(r.width - 778) <= 1 && Math.abs(r.height - 438) <= 1;
+    }""", timeout=5000)
+
+    # 真全屏：请求对象仍是共享格；退出后收缩恢复。
+    # True fullscreen: the request still targets the share tile; leaving
+    # restores the shrink.
+    await pick_share_fullscreen_mode(page, "browser")
+    await page.wait_for_function(
+        "() => window.__webroomTestShare().fullscreen === true", timeout=5000)
+    entered = await page.evaluate("""() => {
+      const f = window.__fakeFullscreen;
+      return {
+        requestOnTile: f.requests.length === 1 &&
+          f.requests[0].element === document.querySelector('.tile[data-mid="share"]'),
+        vendor: f.requests[0].vendor,
+      };
+    }""")
+    assert entered["requestOnTile"] is True, entered
+    assert entered["vendor"] is False, entered
+    await page.hover('.tile[data-mid="share"]')
+    await page.click("#share-overlay-fullscreen")
+    await page.wait_for_function("""() => {
+      const s = window.__webroomTestShare();
+      const r = document.querySelector('.tile[data-mid="share"]').getBoundingClientRect();
+      return s.fullscreen === false &&
+        Math.abs(r.width - 778) <= 1 && Math.abs(r.height - 438) <= 1;
+    }""", timeout=5000)
+    print("ok fullscreen fill and target survive the stage shrink", flush=True)
 
 
 async def test_share_overlay_self_host_hover_focus_and_stop(page, stack):
@@ -10457,6 +10987,9 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_a_departured_pin_leaves_no_stale_state,
                         test_pin_survives_a_resize_without_collapsing,
                         test_pinning_keeps_the_same_element_and_stream,
+                        test_stage_tile_shrinks_to_the_picture_and_survives_resize,
+                        test_pip_corner_anchors_to_the_picture,
+                        test_portrait_picture_shows_whole_in_grid_and_strip,
                         test_chat_panel_starts_closed_and_opens_on_click,
                         test_message_while_closed_sets_dot_and_title_prefix,
                         test_opening_the_panel_clears_the_dot_and_prefix,
@@ -10497,6 +11030,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_share_touch_pinch_drag_and_double_tap,
                         test_share_touch_real_order_and_click_suppression,
                         test_share_page_fullscreen_toggle_layout_and_exit,
+                        test_share_fullscreen_fill_and_target_survive_the_stage_shrink,
 
                         test_share_overlay_self_host_hover_focus_and_stop,
                         test_share_overlay_narrow_window_keeps_stop_entry,
