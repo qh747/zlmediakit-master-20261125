@@ -80,7 +80,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 本地预览是 `.tile.mirrored`，`data-mid="local"`，`<video>` 始终 `muted`。名字后缀是「（本地预览）」。
 
-竖屏画面（高大于宽）在窗格里完整显示。`syncTileOrientation` 读 `<video>` 的 `videoWidth` / `videoHeight`，高大于宽时在 Tile 上打 `portrait` 标记，CSS 据此把画面换成 `object-fit: contain`：窗格仍是 16:9，整幅画面站在正中，左右留边用的是窗格自己的深色底（与窗格背景同一个 `--tile` 值，留边与窗格浑然一体）。不带标记的窗格保持 `object-fit: cover` 填满：4:3 这类横屏画面照旧；第一帧之前两个尺寸都是 0、比较为假，同样不判定。网格、底部小窗行、两人小窗与本地预览用同一条规则，窗格搬到哪里都一样；共享格本来就用 `contain`，不经过这条路径。固有尺寸变化时重算：远端 `<video>` 建一次用到底，`watchVideoOrientation` 出生时挂的 `resize` 与 `loadedmetadata` 监听跟随一生；本地预览每次重绘都换新元素，监听在 `renderLocalTile` 里每次重挂；换流与座位换人时事件不保证派发（清空 `srcObject` 就不派发 `resize`），`paintTile` 与换人分支再按当前尺寸直接算一次。`www/webroom/js/client.js` 的 `syncTileOrientation`
+竖屏画面（高大于宽）在窗格里完整显示。`syncTileOrientation` 读 `<video>` 的 `videoWidth` / `videoHeight`，高大于宽时在 Tile 上打 `portrait` 标记，CSS 据此把画面换成 `object-fit: contain`：窗格仍是 16:9，整幅画面站在正中，左右留边用的是窗格自己的深色底（与窗格背景同一个 `--tile` 值，留边与窗格浑然一体）。不带标记的窗格保持 `object-fit: cover` 填满：4:3 这类横屏画面照旧；第一帧之前两个尺寸都是 0、比较为假，同样不判定。网格、底部小窗行、两人小窗与本地预览用同一条规则，窗格搬到哪里都一样；共享格本来就用 `contain`，不经过这条路径。固有尺寸变化时重算：远端 `<video>` 建一次用到底，`watchTileVideoSize` 出生时挂的 `resize` 与 `loadedmetadata` 监听跟随一生；本地预览每次重绘都换新元素，监听在 `renderLocalTile` 里每次重挂；换流与座位换人时事件不保证派发（清空 `srcObject` 就不派发 `resize`），`paintTile` 与换人分支再按当前尺寸直接算一次。`www/webroom/js/client.js` 的 `syncTileOrientation`
 
 信号格来自 `quality.js`。远端按 `mid` 对 `inbound-rtp`，不按 m-line 下标。本地格读 `RTCRtpSender.getStats()`。不足 20 个包保持「连接未知」，不标成差；`packetsLost` 缺失退 `fractionLost` 比例，比例也缺就「连接未知」，不把字段缺失当零丢包画良好。
 

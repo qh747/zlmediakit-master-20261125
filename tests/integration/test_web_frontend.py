@@ -3642,13 +3642,18 @@ async def test_stage_tile_shrinks_to_the_picture_and_survives_resize(page, stack
 
 
 async def test_portrait_picture_shows_whole_in_grid_and_strip(page, stack):
-    """Assertion: a portrait picture is shown whole in its tile, in the grid and again in
-    the strip after the tile moves, while landscape tiles keep filling theirs.
+    """竖屏画面在窗格里完整显示：网格里如此，窗格搬进底条后仍然如此；横屏画面照旧填满窗格。
 
-    The fake camera is landscape, so the portrait stream is drawn on a 720x1280 canvas
-    and injected as the downlink for the one real Seat. The fabricated second Seat only
-    exists so three tiles are visible; pinning it is what sends the portrait tile to the
-    strip without touching its stream.
+    假摄像头是横屏的，竖屏流用 720×1280 的 canvas 画出来，注入给唯一那个真实座位当
+    下行画面；伪造的第二个座位只为凑够三个可见窗格，钉它上大窗就把竖屏那格挤进底条，
+    画面流本身不动。
+
+    A portrait picture is shown whole in its tile, in the grid and again in the strip
+    after the tile moves, while landscape tiles keep filling theirs. The fake camera is
+    landscape, so the portrait stream is drawn on a 720x1280 canvas and injected as the
+    downlink for the one real Seat; the fabricated second Seat only exists so three
+    tiles are visible, and pinning it is what sends the portrait tile to the strip
+    without touching its stream.
     """
     await join_as(page, stack, USER_ID + "-portrait")
 

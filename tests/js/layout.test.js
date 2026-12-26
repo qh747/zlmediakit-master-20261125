@@ -744,10 +744,13 @@ test('every stage fit keeps the picture ratio and stays inside the area', () => 
 
 test('the stage tile rule reads the sizes the renderer writes', () => {
   // 大窗尺寸由渲染层写成两个自定义属性，CSS 只在 .stage > .tile 这一条里消费：
-  // 名字两边写岔了，大窗就静默退回撑满，极难排查，这里把两边钉在一起。
+  // 名字写岔了大窗就静默退回撑满，极难排查。这里直接读 CSS，钉住消费这一边；
+  // 渲染层写属性的那一侧要整页跑起来才看得见，浏览器用例盖住它。
   // The stage size is written by the renderer as two custom properties and
-  // consumed only by the .stage > .tile rule: names that disagree on one side
-  // silently fall back to filling the stage, so the two are pinned together.
+  // consumed only by the .stage > .tile rule: a name that disagrees makes the
+  // big window silently fall back to filling the stage, which is hard to spot.
+  // This reads the CSS and pins the consuming side; the renderer's writing
+  // side only shows with the whole page running, and the browser cases cover it.
   const fs = require('node:fs');
   const path = require('node:path');
   const css = fs.readFileSync(
@@ -764,12 +767,14 @@ test('the stage tile rule reads the sizes the renderer writes', () => {
 test('a portrait tile shows the whole picture', () => {
   // 竖屏画面在窗格里完整显示：Tile 上的朝向标记把 video 的 object-fit 从 cover 换成 contain，
   // 不带标记的窗格保持 cover。标记类名在 client.js 与 CSS 两处各有一份，迟早对不上——
-  // 对不上就是竖屏照旧被裁成中间一条——所以这里直接读那份 CSS 把两边钉住。
+  // 对不上就是竖屏照旧被裁成中间一条。这里直接读那份 CSS，钉住 CSS 这一份；
+  // client.js 里打标记的那一侧要整页跑起来才看得见，浏览器用例盖住它。
   // A picture taller than wide is shown whole: the orientation mark on the tile switches
   // the video's object-fit from cover to contain, and an unmarked tile keeps cover. The
   // mark's class name exists in client.js and in the CSS, and the two copies drift
-  // eventually — drift puts portrait pictures back to a cropped middle strip — so this
-  // reads that CSS and pins the two sides together.
+  // eventually — drift puts portrait pictures back to a cropped middle strip. This
+  // reads the CSS and pins that one copy; the client.js side that toggles the mark
+  // only shows with the whole page running, and the browser cases cover it.
   const fs = require('node:fs');
   const path = require('node:path');
   const css = fs.readFileSync(
