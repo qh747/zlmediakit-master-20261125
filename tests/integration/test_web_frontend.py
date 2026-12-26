@@ -3529,6 +3529,147 @@ async def test_pinning_keeps_the_same_element_and_stream(page, stack):
     print("ok pinning moves the tile and keeps its stream", flush=True)
 
 
+async def test_portrait_picture_shows_whole_in_grid_and_strip(page, stack):
+    """Assertion: a portrait picture is shown whole in its tile, in the grid and again in
+    the strip after the tile moves, while landscape tiles keep filling theirs.
+
+    The fake camera is landscape, so the portrait stream is drawn on a 720x1280 canvas
+    and injected as the downlink for the one real Seat. The fabricated second Seat only
+    exists so three tiles are visible; pinning it is what sends the portrait tile to the
+    strip without touching its stream.
+    """
+    await join_as(page, stack, USER_ID + "-portrait")
+
+    # 这个用例只测渲染，不测信令：断开 WebSocket 之后服务端不会再推真实的 seat_update
+    # 把伪造的座位表覆盖掉（与占位翻转那条用例同一个理由）。
+    # Rendering only, not signaling: closing the WebSocket stops the server from pushing
+    # real seat_updates over the fabricated table (the same reason as the
+    # placeholder-flip case).
+    await page.evaluate("() => { if (window.__webroomTestDisconnect) window.__webroomTestDisconnect(); }")
+
+    setup = await page.evaluate("""async () => {
+      /* 座位号不能写死：Layout 里只有「除本人外」的座位。从 Layout 取一个真实存在的
+         下行座位，它才有 video mid，注入的流才挂得上窗格。
+         The seat number must not be hard-coded: a Layout only carries Seats other than
+         the recipient's own. Take a real downlink Seat from the Layout — only it has a
+         video mid, so only its tile can take the injected stream. */
+      const seatID = window.__webroomTestFirstDownlinkSeat();
+      if (seatID === null) return { error: 'no downlink seat in Layout' };
+      window.__portraitSeat = seatID;
+      /* 伪造的第三格只为凑够 3 个可见窗格：点它上大窗后，竖屏那格才进得了底条。
+         伪造座位没有 mid，挂不上流，一直停在占位。
+         The fabricated third tile only exists to make three visible tiles: pinning it
+         is what sends the portrait tile to the strip. A fabricated seat has no mid, so
+         it stays on its placeholder. */
+      window.__webroomTestSeatUpdate([
+        { seat_id: seatID, user_id: 'phone', resolved: true },
+        { seat_id: '901', user_id: 'other', resolved: false },
+      ]);
+      for (let i = 0; i < 100; i++) {
+        if (document.querySelectorAll('.tile[data-seat-id]').length >= 2) break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      if (document.querySelectorAll('.tile[data-seat-id]').length < 2) {
+        return { error: 'tiles never appeared for the fabricated table' };
+      }
+      return { seatID: seatID };
+    }""")
+    assert setup.get("error") is None, "test setup failed: %r" % (setup,)
+
+    # 第一帧之前不判定：还没有画面时窗格不带竖屏标记，object-fit 仍是 cover。
+    # No verdict before the first frame: with no picture yet the tile carries no
+    # portrait mark and object-fit stays cover.
+    before = await page.evaluate("""() => {
+      const tile = document.querySelector('.tile[data-seat-id="' + window.__portraitSeat + '"]');
+      const video = tile ? tile.querySelector('video') : null;
+      return {
+        marked: !!(tile && tile.classList.contains('portrait')),
+        fit: video ? getComputedStyle(video).objectFit : null,
+      };
+    }""")
+    assert before["marked"] is False and before["fit"] == "cover", \
+        "before the first frame the tile must keep cover, got %r" % (before,)
+
+    # 720×1280 的 canvas 流当作该座位的下行画面。静止画布也送得出首帧。
+    # A 720x1280 canvas stream stands in for that Seat's downlink picture. A static
+    # canvas still delivers its first frame.
+    mid = await page.evaluate("""() => {
+      const mid = window.__webroomTestSeatVideoMid(window.__portraitSeat);
+      if (mid === null) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = 720; canvas.height = 1280;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 720, 1280);
+      window.__webroomTestRemoteStream(mid, canvas.captureStream(5));
+      return mid;
+    }""")
+    assert mid is not None, "the Layout must map seat %r to a video mid" % (setup["seatID"],)
+
+    # 等画面尺寸就位并且窗格打上竖屏标记——不依赖具体事件，只看可观察状态。
+    # Wait for the picture size and the portrait mark, observing state rather than
+    # any particular event.
+    await page.wait_for_function("""() => {
+      const tile = document.querySelector('.tile[data-seat-id="' + window.__portraitSeat + '"]');
+      const video = tile ? tile.querySelector('video') : null;
+      return !!(tile && video && video.videoWidth === 720 && video.videoHeight === 1280
+        && tile.classList.contains('portrait'));
+    }""", timeout=5000)
+
+    # 网格里：竖屏画面 contain 完整显示，留边是窗格自己的底色；横屏的本地预览仍 cover。
+    # In the grid: the portrait picture shows whole with contain and letterbox bars on
+    # the tile's own colour; the landscape local preview keeps cover.
+    grid = await page.evaluate("""() => {
+      const portrait = document.querySelector('.tile[data-seat-id="' + window.__portraitSeat + '"] video');
+      const local = document.querySelector('.tile[data-mid="local"] video');
+      return {
+        portraitFit: getComputedStyle(portrait).objectFit,
+        portraitBackground: getComputedStyle(portrait).backgroundColor,
+        localFit: getComputedStyle(local).objectFit,
+      };
+    }""")
+    assert grid["portraitFit"] == "contain", \
+        "a portrait tile in the grid must use contain, got %r" % (grid,)
+    assert grid["portraitBackground"] == "rgb(23, 28, 38)", \
+        "the letterbox must sit on the tile's own dark background #171c26, got %r" % (grid,)
+    assert grid["localFit"] == "cover", \
+        "the landscape local preview must keep cover, got %r" % (grid,)
+
+    # 点伪造的第三格上大窗：竖屏窗格搬进底条，同一条规则不变。
+    # Pin the fabricated third tile: the portrait tile moves into the strip and the one
+    # rule must not change.
+    await page.evaluate("() => window.__webroomTestClickTile('901')")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().stageIDs[0] === '901'", timeout=5000)
+    strip = await page.evaluate("""() => {
+      const tile = document.querySelector('#strip .tile[data-seat-id="' + window.__portraitSeat + '"]');
+      const local = document.querySelector('#strip .tile[data-mid="local"]');
+      return {
+        inStrip: !!tile,
+        portraitFit: tile ? getComputedStyle(tile.querySelector('video')).objectFit : null,
+        localFit: local ? getComputedStyle(local.querySelector('video')).objectFit : null,
+      };
+    }""")
+    assert strip["inStrip"] is True, \
+        "the portrait tile must have moved to the strip, got %r" % (strip,)
+    assert strip["portraitFit"] == "contain", \
+        "a portrait tile in the strip must keep contain, got %r" % (strip,)
+    assert strip["localFit"] == "cover", \
+        "the landscape local preview must keep cover in the strip, got %r" % (strip,)
+
+    # 再点大窗取消 pin 回网格，规则仍不变。
+    # Click the stage tile again to unpin back to the grid; the rule still holds.
+    await page.evaluate("() => window.__webroomTestClickTile('901')")
+    await page.wait_for_function(
+        "() => window.__webroomTestView().pinned === null", timeout=5000)
+    back = await page.evaluate(
+        "() => getComputedStyle(document.querySelector("
+        "'.tile[data-seat-id=\"' + window.__portraitSeat + '\"] video')).objectFit")
+    assert back == "contain", \
+        "back in the grid the portrait tile must still use contain, got %r" % (back,)
+
+    print("ok portrait pictures show whole in the grid and the strip", flush=True)
+
+
 async def chat_state(page):
     """The chat panel as the page currently presents it."""
     return await page.evaluate("() => window.__webroomTestChat()")
@@ -10457,6 +10598,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_a_departured_pin_leaves_no_stale_state,
                         test_pin_survives_a_resize_without_collapsing,
                         test_pinning_keeps_the_same_element_and_stream,
+                        test_portrait_picture_shows_whole_in_grid_and_strip,
                         test_chat_panel_starts_closed_and_opens_on_click,
                         test_message_while_closed_sets_dot_and_title_prefix,
                         test_opening_the_panel_clears_the_dot_and_prefix,

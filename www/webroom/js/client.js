@@ -4606,6 +4606,10 @@
     if (session.camOn && session.localStream) video.srcObject = session.localStream;
     video.hidden = !session.camOn;
     tile.appendChild(video);
+    /* 本地窗格每次重绘都换新元素，朝向监听也要跟着每次重挂。
+       The local tile gets a fresh element on every redraw, so the orientation listeners
+       must be re-attached each time too. */
+    watchVideoOrientation(video, tile);
 
     var placeholder = document.createElement('div');
     placeholder.className = 'tile-placeholder';
@@ -5059,6 +5063,33 @@
      Two inputs decide it: whether the occupant has not published (resolved) and whether
      there is a video track to show. The first means "this person has not arrived", the
      second "there is a picture to look at". */
+  /* 读 <video> 的固有尺寸，在窗格上打朝向标记：高大于宽（竖屏画面）打上 portrait，
+     CSS 据此把画面换成 contain 完整显示。第一帧之前两个都是 0，比较为假，标记不落，
+     窗格保持原样（cover）。共享格不经过这里，它本来就用 contain。
+     Reads the video's intrinsic size and toggles the orientation mark on the tile:
+     taller than wide (a portrait picture) puts the portrait mark on, and the CSS then
+     shows the whole picture with contain. Before the first frame both read 0, the
+     comparison is false, no mark goes on and the tile keeps cover. The share tile does
+     not pass through here; it already uses contain. */
+  function syncTileOrientation(video, element) {
+    element.classList.toggle('portrait', video.videoHeight > video.videoWidth);
+  }
+
+  /* 给新出生的 <video> 挂朝向监听。固有尺寸要等首帧之后才有，之后还会再变（对方切换
+     前后摄像头）；resize 在每次固有尺寸变化时触发，loadedmetadata 兜住第一帧。远端
+     窗格建一次用到底，挂一次就够；本地预览每次重绘都换新元素，renderLocalTile 里
+     要跟着每次重挂。
+     Hangs the orientation listeners on a newborn video. The intrinsic size exists only
+     after the first frame and can change later (the far end switching cameras); resize
+     fires on every intrinsic-size change and loadedmetadata catches the first frame. A
+     remote tile is built once and lives forever, so once is enough; the local preview
+     gets a fresh element on every redraw, so renderLocalTile must re-attach each time. */
+  function watchVideoOrientation(video, element) {
+    var sync = function () { syncTileOrientation(video, element); };
+    video.addEventListener('resize', sync);
+    video.addEventListener('loadedmetadata', sync);
+  }
+
   function paintTile(tile, resolved) {
     /* 有没有可播的视频轨，只看 srcObject——不要把 resolved 算进显隐。
        resolved 会在入会/换源时短暂变假（seat_update 与 stream_changed 的缝），
@@ -5087,6 +5118,13 @@
 
     tile.video.hidden = !showPicture;
     tile.placeholder.hidden = showPicture;
+    /* 换流不一定派发事件（藏着的视频浏览器不保证继续解码出帧），所以每次画窗格时按
+       当前的 videoWidth / videoHeight 再算一次朝向；0×0 时比较为假，标记自动去掉。
+       A stream swap does not necessarily fire an event (a hidden video is not guaranteed
+       to keep decoding), so every paint recomputes the orientation from the current
+       videoWidth / videoHeight; at 0x0 the comparison is false and the mark drops off
+       on its own. */
+    syncTileOrientation(tile.video, tile.element);
 
     /* 有画面就尝试播放。autoplay 被策略拒绝时不该退回占位：占位表达的是「这个人还没有
        画面」，而 play() 失败仅仅是「浏览器没自动播」。把两者混为一谈会让画面永远不出现，
@@ -5266,6 +5304,12 @@
              frame. */
           tile.video.srcObject = null;
           tile.video.hidden = true;
+          /* 清空 srcObject 不派发 resize，朝向标记在这里显式清掉，免得窗格带着上一个
+             人的竖屏标记去等下一帧。
+             Clearing srcObject fires no resize, so the orientation mark is dropped here
+             explicitly; otherwise the tile would carry the previous occupant's portrait
+             mark while waiting for the next picture. */
+          syncTileOrientation(tile.video, tile.element);
           /* 只含视频轨的容器也要清：新占用者是另一颗视频轨，沿用旧容器会把上一个
              人的画面留在里面。
              The video-only container is cleared too: the new occupant is another video track,
@@ -5463,6 +5507,12 @@
     video.playsInline = true;
     video.hidden = true;
     element.appendChild(video);
+    /* 朝向监听跟元素同寿命：这个 video 建一次用到底，窗格在网格、大窗、底条之间搬动
+       不换节点，监听跨所有摆放位置一直活着。
+       The orientation listeners live as long as the element: this video is built once,
+       and moving the tile between the grid, the big window and the strip never swaps
+       the node, so the listeners survive every move. */
+    watchVideoOrientation(video, element);
 
     /* 远端的**声音**必须靠一个 audio 元素播放，不能靠上面那个 video 元素：那个元素的
        srcObject 只挂视频轨（见 attachStreamToSeat）。元素本身隐藏，但它仍然出声——
