@@ -545,15 +545,18 @@ test('the CSS fallbacks match the constants', () => {
 test('the CSS pip size matches the constants', () => {
   // 画中画小窗的尺寸在 layout.js 里定义（首定位的钳位按它算舞台内的边界），CSS 里
   // 另有一份（.stage > .tile.pip-float 的 width 与 height），窗格真正显示成多大由
-  // 那份说了算。两份拷贝迟早对不上：对不上就是钳位留出的边界与窗格实际尺寸差一截，
-  // 小窗贴角时要么留一道缝、要么探出舞台。所以这里直接读那份 CSS 把两边钉住。
-  // 拖动路径不走这两个常量——它量窗格的实际尺寸，没有第二份拷贝。
+  // 那份说了算。小窗贴画面时右、下的内缩 16px 同样两份：CSS 的 right/bottom 是
+  // 舞台角的停靠，layout.js 的内缩常量是贴画面的默认位与放不下的判定，对不上就是
+  // 小窗离画面忽远忽近、或贴画面时探出画面一截。所以这里直接读那份 CSS 把尺寸与
+  // 内缩都钉在一起。拖动路径不走这些常量——它量窗格的实际尺寸，没有第二份拷贝。
   // The floating pip's size is defined in layout.js (the first placement clamps against
   // it to stay inside the stage); the CSS carries a second copy (the width and height of
   // .stage > .tile.pip-float), and that copy decides how big the tile actually renders.
-  // Two copies drift apart eventually: drift leaves the clamp a few pixels off the tile's
-  // real size, so a pip docked to the corner either leaves a gap or pokes past the stage.
-  // So this reads that CSS and pins the two sides together. The drag path does not read
+  // The 16px right/bottom inset is likewise in two places: the CSS's right/bottom docks
+  // the pip on the stage corner, and layout.js's inset constant drives both the
+  // picture-anchored default and the fits-or-not test, so drift would put the pip at an
+  // odd distance from the picture or poke it past the picture's edge. So this reads that
+  // CSS and pins the size and the inset together. The drag path does not read
   // these constants — it measures the tile, so it has no second copy.
   const fs = require('node:fs');
   const path = require('node:path');
@@ -572,6 +575,16 @@ test('the CSS pip size matches the constants', () => {
   assert.ok(height, 'the pip rule must carry a height');
   assert.strictEqual(Number(height[1]), layout.PIP_H,
     'the CSS pip height and layout.js disagree');
+
+  const right = rule[1].match(/(?:^|[\s;])right:\s*([0-9]+)px/);
+  assert.ok(right, 'the pip rule must carry a right inset');
+  assert.strictEqual(Number(right[1]), layout.PIP_INSET,
+    'the CSS pip right inset and layout.js disagree');
+
+  const bottom = rule[1].match(/(?:^|[\s;])bottom:\s*([0-9]+)px/);
+  assert.ok(bottom, 'the pip rule must carry a bottom inset');
+  assert.strictEqual(Number(bottom[1]), layout.PIP_INSET,
+    'the CSS pip bottom inset and layout.js disagree');
 });
 
 test('the strip Share tile is the same size as an ordinary strip tile', () => {
@@ -789,6 +802,59 @@ test('a portrait tile shows the whole picture', () => {
   assert.ok(portrait, 'the CSS must carry a portrait rule for the tile video');
   assert.ok(/(?:^|[\s;])object-fit:\s*contain/.test(portrait[1]),
     'a portrait tile uses contain');
+});
+
+/* ---------------- 两人房角落小窗的默认位 ---------------- */
+/* ---------------- The two-person corner pip's default spot ---------------- */
+
+test('the pip anchors to a 16:9 picture that fits it', () => {
+  // 16:9 画面盒 778×438 居中在舞台里：小窗默认贴画面右下角，右、下各内缩 16px，
+  // 左、上至少还各留 16px 画面，整个小窗落在画面上而不是页面底色上。
+  // A 16:9 picture box of 778x438 centred in its stage: the pip's default spot
+  // hugs the picture's bottom-right corner inset 16px on the right and the
+  // bottom, keeps at least 16px of picture to its left and above, and sits
+  // fully on the picture instead of the page background.
+  const anchor = layout.pipAnchorFor(1256, 438, 239, 0, 778, 438);
+  assert.ok(anchor, 'a picture that fits the pip anchors it');
+  assert.strictEqual(anchor.x, 701);
+  assert.strictEqual(anchor.y, 253);
+});
+
+test('a portrait picture too narrow for the pip returns to the stage corner', () => {
+  // 竖屏画面盒只有 246 宽：装不下小窗再加两侧各 16px 边距，退回舞台右下角。返回
+  // null，调用方不写内联定位，CSS 里的舞台角停靠原样生效。
+  // A portrait picture box only 246 wide cannot hold the pip with a 16px margin
+  // on each side, so the pip returns to the stage's bottom-right corner. The
+  // null return tells the caller to write no inline position, and the CSS
+  // stage-corner dock applies as is.
+  assert.strictEqual(layout.pipAnchorFor(1256, 438, 505, 0, 246, 438), null);
+});
+
+test('the pip anchor threshold has no middle ground', () => {
+  // 恰好 332×201 的画面盒装得下小窗（300 加两侧各 16、169 加上下各 16），贴画面；
+  // 宽或高任一差 1px 都退回舞台角，没有中间态。
+  // A picture box of exactly 332x201 fits the pip (300 plus 16 on each side,
+  // 169 plus 16 above and below) and anchors it; one pixel short in either
+  // direction returns to the stage corner, with nothing in between.
+  const anchor = layout.pipAnchorFor(1256, 558, 200, 100, 332, 201);
+  assert.ok(anchor, 'a 332x201 picture box anchors the pip');
+  assert.strictEqual(anchor.x, 216);
+  assert.strictEqual(anchor.y, 116);
+  assert.strictEqual(layout.pipAnchorFor(1256, 558, 200, 100, 331, 201), null,
+    'a box one pixel too narrow falls back');
+  assert.strictEqual(layout.pipAnchorFor(1256, 558, 200, 100, 332, 200), null,
+    'a box one pixel too short falls back');
+});
+
+test('an unmeasured picture or stage returns to the stage corner', () => {
+  // 画面盒还没量出来（宽或高为零）就没有可贴的东西：退回舞台角。舞台本身没量出来
+  // 也一样，与网格几何的零尺寸兜底同一条规矩。
+  // With the picture box unmeasured (a zero width or height) there is nothing
+  // to anchor to: the stage corner. An unmeasured stage is the same, the same
+  // rule as the grid geometry's zero-size fallback.
+  assert.strictEqual(layout.pipAnchorFor(1256, 558, 0, 0, 0, 0), null);
+  assert.strictEqual(layout.pipAnchorFor(1256, 558, 132, 0, 0, 558), null);
+  assert.strictEqual(layout.pipAnchorFor(0, 0, 0, 0, 778, 438), null);
 });
 
 /* ---------------- 常量 ---------------- */

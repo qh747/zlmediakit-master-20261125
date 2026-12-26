@@ -82,6 +82,21 @@
   var PIP_H = 169;
 
   /*
+   * 小窗贴画面时的内缩边距。未拖过的小窗默认贴在大窗画面的右下角，右、下各缩进
+   * 这个数；画面盒装不下小窗（宽或高任一不足小窗加四周边距）就退回舞台右下角。
+   * CSS 里舞台角那份停靠（.stage > .tile.pip-float 的 right/bottom）用的是同一个
+   * 数，两份拷贝由单测钉在一起。
+   *
+   * The pip's inset when it anchors to the picture. An untouched pip defaults to
+   * the big window's bottom-right corner, inset by this much on the right and the
+   * bottom; a picture box that cannot hold the pip with this margin all round
+   * sends it back to the stage's bottom-right corner. The CSS's stage-corner dock
+   * (the right/bottom of .stage > .tile.pip-float) uses the same number, and a
+   * unit test pins the two copies together.
+   */
+  var PIP_INSET = 16;
+
+  /*
    * 底条小窗宽度。**定义在这里**，渲染层按它判断底条是否放得下、要不要出滚动条
    * 与图钉；CSS 的 .strip > .tile 里另有一份像素宽度。Share 格与普通小窗同尺寸，
    * 没有单独宽度；两份拷贝由单测钉在一起。
@@ -273,6 +288,44 @@
     return {
       width: Math.max(1, Math.floor(width)),
       height: Math.max(1, Math.floor(height)),
+    };
+  }
+
+  /*
+   * 两人房角落小窗的默认位：贴大窗画面，还是退回舞台右下角。输入是舞台的宽高与
+   * 画面盒在舞台坐标系里的左、上、宽、高，输出小窗左上角的舞台坐标；画面盒装不下
+   * 小窗或还没量出来时返回 null，调用方不写内联定位，小窗停在 CSS 锚好的舞台角。
+   *
+   * 判定一条、无中间态：画面盒宽 ≥ 小窗宽加两侧边距、高 ≥ 小窗高加上下边距才贴，
+   * 任一方向差一像素都退回。阈值全部由上面的小窗尺寸与内缩常量算出，没有另写死
+   * 的数字。返回的坐标让小窗四边都压在画面内，右、下恰好内缩一个边距。拖过的位置
+   * 不走这条：那是按舞台比例记的，永远压过默认位。
+   *
+   * The two-person corner pip's default spot: anchored to the big window's
+   * picture, or back to the stage's bottom-right corner. In: the stage's width
+   * and height plus the picture box's left, top, width and height in stage
+   * coordinates. Out: the pip's top-left corner in stage coordinates; null
+   * when the box cannot hold the pip or has not been measured — the caller then
+   * writes no inline position and the pip stays docked to the stage corner by
+   * the CSS.
+   *
+   * One test, no middle ground: the box anchors the pip only when its width is
+   * the pip's width plus the side margins and its height the pip's height plus
+   * the top and bottom margins; a single pixel short on either axis returns to
+   * the corner. The thresholds come from the pip size and inset constants
+   * above, with no number restated. The returned coordinates keep every edge
+   * of the pip on the picture, with exactly one inset of clearance on the right
+   * and the bottom. A dragged position never passes through here: it is
+   * remembered proportionally to the stage and always wins over the default.
+   */
+  function pipAnchorFor(stageWidth, stageHeight, boxLeft, boxTop, boxWidth, boxHeight) {
+    if (!(stageWidth > 0) || !(stageHeight > 0)) return null;
+    if (!(boxWidth > 0) || !(boxHeight > 0)) return null;
+    if (boxWidth < PIP_W + PIP_INSET * 2) return null;
+    if (boxHeight < PIP_H + PIP_INSET * 2) return null;
+    return {
+      x: boxLeft + boxWidth - PIP_W - PIP_INSET,
+      y: boxTop + boxHeight - PIP_H - PIP_INSET,
     };
   }
 
@@ -505,10 +558,12 @@
     TILE_GAP: TILE_GAP,
     PIP_W: PIP_W,
     PIP_H: PIP_H,
+    PIP_INSET: PIP_INSET,
     STRIP_TILE_W: STRIP_TILE_W,
     rowsFor: rowsFor,
     gridFor: gridFor,
     stageFitFor: stageFitFor,
+    pipAnchorFor: pipAnchorFor,
     nextPinned: nextPinned,
     viewFor: viewFor,
     pinnedOnShareChange: pinnedOnShareChange,

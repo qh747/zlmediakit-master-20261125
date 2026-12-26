@@ -3641,6 +3641,180 @@ async def test_stage_tile_shrinks_to_the_picture_and_survives_resize(page, stack
     print("ok the stage tile shrinks to the picture and survives a resize", flush=True)
 
 
+async def test_pip_corner_anchors_to_the_picture(page, stack):
+    """两人房角落小窗的默认位贴大窗画面的右下角，放不下时退回舞台角，拖过之后记忆压过默认位。
+
+    对方座位挂上 canvas 流造的画面：第一帧之前先贴 16:9 占位盒；16:9（1280×720）下
+    小窗右、下缘距画面边缘各 16px（±1px）且完全落在画面上，离舞台角还很远。换成竖屏
+    720×1280 后画面盒收窄到装不下小窗，小窗退回舞台右下角——右、下缘距舞台各 16px，
+    且身上没有内联定位（两种状态不叠加，CSS 的舞台角停靠原样生效）。真实鼠标把小窗
+    拖离舞台角后，喂同一份座位快照走一次真实重排：小窗按记忆的比例停在拖过的位置，
+    不再用默认位。
+
+    The two-person corner pip's default spot hugs the big picture's bottom-right,
+    falls back to the stage corner when the picture cannot hold it, and a dragged
+    position always beats the default. The peer's seat carries a canvas-stream
+    picture: before the first frame the pip anchors to the 16:9 placeholder box;
+    at 16:9 (1280x720) the pip's right and bottom edges sit 16px (+/-1px) from the
+    picture's edges and the pip lies fully on the picture, far from the stage
+    corner. A portrait 720x1280 picture narrows the box below the fit threshold
+    and the pip returns to the stage's bottom-right corner — 16px from the stage's
+    edges with no inline positioning left on it (the two states never stack; the
+    CSS stage-corner dock applies as is). After a real-mouse drag off the corner,
+    one seat-snapshot relayout puts the pip back where it was dragged: the
+    remembered position wins over the default.
+    """
+    user = USER_ID + "-pip"
+    await join_as(page, stack, user, room_id=ROOM_ID + "-pip")
+    await await_view_rendered(page)
+    seat = await page.evaluate("() => window.__webroomTestFirstDownlinkSeat()")
+
+    # 断开信令并伪造对方：真实下行座位才有 video mid，canvas 画面才有落点。
+    # Disconnect the socket and fabricate the peer: only a real downlink seat
+    # has a video mid for the canvas picture to land on.
+    await page.evaluate("""(seat) => {
+      window.__webroomTestDisconnect();
+      window.__webroomTestSeatUpdate([
+        { seat_id: seat, user_id: 'dave', resolved: true },
+      ]);
+    }""", seat)
+    # stageIDs 出现两格说明两人 pip 视图已经排完（重排是同步的，量几何不会量到半途）。
+    # Two entries in stageIDs mean the two-person pip view has finished laying
+    # out (the relayout is synchronous, so geometry is never measured mid-way).
+    await page.wait_for_function("""(s) => {
+      const v = window.__webroomTestView();
+      return !!(v && v.stageIDs.length === 2 && v.stageIDs[0] === s &&
+        document.querySelectorAll('#stage .tile.pip-float').length === 1);
+    }""", arg=seat, timeout=5000)
+
+    measure = """() => {
+      const stageEl = document.getElementById('stage');
+      const big = document.querySelector('#stage .tile:not(.pip-float)');
+      const pip = document.querySelector('#stage .tile.pip-float');
+      const s = stageEl.getBoundingClientRect();
+      const b = big.getBoundingClientRect();
+      const p = pip.getBoundingClientRect();
+      return {
+        bigW: b.width, bigH: b.height,
+        pictureRight: b.right - p.right, pictureBottom: b.bottom - p.bottom,
+        stageRight: s.right - p.right, stageBottom: s.bottom - p.bottom,
+        onPicture: p.left >= b.left - 0.5 && p.top >= b.top - 0.5 &&
+                    p.right <= b.right + 0.5 && p.bottom <= b.bottom + 0.5,
+        pipLeft: pip.style.left, pipTop: pip.style.top,
+        pipRight: pip.style.right, pipBottom: pip.style.bottom,
+        left: p.left - s.left, top: p.top - s.top,
+      };
+    }"""
+
+    # 第一帧之前画面未知，大窗按 16:9 占位盒摆（两人房舞台 1256×558 下是 992×558），
+    # 小窗放得下就贴占位盒。
+    # Before the first frame the picture is unknown, so the big window lays out
+    # its 16:9 placeholder box (992x558 on the 1256x558 two-person stage) and
+    # the pip anchors to that box when it fits.
+    placeholder = await page.evaluate(measure)
+    assert abs(placeholder["bigW"] - 992) <= 1 and abs(placeholder["bigH"] - 558) <= 1, \
+        placeholder
+    assert abs(placeholder["pictureRight"] - 16) <= 1, placeholder
+    assert abs(placeholder["pictureBottom"] - 16) <= 1, placeholder
+
+    # 16:9 画面：小窗贴画面右下角，右、下各内缩 16px，整个小窗落在画面上、离舞台角
+    # 还有一百多像素——默认位跟着画面走，不是跟着舞台走。
+    # A 16:9 picture: the pip hugs the picture's bottom-right corner inset 16px
+    # on the right and the bottom, sits fully on the picture, and stays a hundred
+    # plus pixels off the stage corner — the default follows the picture, not
+    # the stage.
+    await page.evaluate("""(seat) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280; canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#3a7'; ctx.fillRect(0, 0, 1280, 720);
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seat),
+        canvas.captureStream(5));
+    }""", seat)
+    await page.wait_for_function("""(seat) => {
+      const v = document.querySelector('.tile[data-seat-id="' + seat + '"] video');
+      return !!(v && v.videoWidth === 1280 && v.videoHeight === 720);
+    }""", arg=seat, timeout=5000)
+
+    anchored = await page.evaluate(measure)
+    assert abs(anchored["pictureRight"] - 16) <= 1, anchored
+    assert abs(anchored["pictureBottom"] - 16) <= 1, anchored
+    assert anchored["onPicture"], anchored
+    # 16:9 画面盒与舞台同高（两者下缘重合），区分贴画面与贴舞台的是横向：小窗离
+    # 舞台右缘还有一百多像素。
+    # The 16:9 box is as tall as the stage (their bottom edges meet), so the
+    # horizontal side is what tells the picture anchor from the stage corner:
+    # the pip stays a hundred plus pixels off the stage's right edge.
+    assert anchored["stageRight"] > 100, anchored
+    # 贴画面态写内联 left/top、把 right/bottom 置 auto（与拖动路径同一套）。
+    # The anchored state writes inline left/top and pushes right/bottom to
+    # auto (the same pair the drag path writes).
+    assert anchored["pipLeft"] != "" and anchored["pipRight"] == "auto", anchored
+    assert anchored["pipBottom"] == "auto", anchored
+
+    # 竖屏画面：画面盒收窄到装不下小窗加两侧 16px 边距，退回舞台右下角。
+    # A portrait picture: the box narrows below the pip-plus-inset threshold,
+    # and the pip returns to the stage's bottom-right corner.
+    await page.evaluate("""(seat) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 720; canvas.height = 1280;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#a37'; ctx.fillRect(0, 0, 720, 1280);
+      window.__webroomTestRemoteStream(window.__webroomTestSeatVideoMid(seat),
+        canvas.captureStream(5));
+    }""", seat)
+    await page.wait_for_function("""(seat) => {
+      const v = document.querySelector('.tile[data-seat-id="' + seat + '"] video');
+      return !!(v && v.videoWidth === 720 && v.videoHeight === 1280);
+    }""", arg=seat, timeout=5000)
+
+    cornered = await page.evaluate(measure)
+    assert cornered["bigW"] < 332, cornered
+    assert abs(cornered["stageRight"] - 16) <= 1, cornered
+    assert abs(cornered["stageBottom"] - 16) <= 1, cornered
+    # 退回态不写内联定位：两种状态不叠加，CSS 的舞台角停靠原样生效。
+    # The fallback writes no inline positioning: the two states never stack and
+    # the CSS stage-corner dock applies as is.
+    assert cornered["pipLeft"] == "" and cornered["pipTop"] == "", cornered
+    assert cornered["pipRight"] == "" and cornered["pipBottom"] == "", cornered
+
+    # 真实鼠标把小窗拖离舞台角（角上小窗在 1256×558 的舞台左 940、上 373，拖到
+    # 760×223），走真实的 pointer 拖动路径。
+    # Drag the pip off the stage corner with the real mouse (the cornered pip
+    # sits at left 940 / top 373 on the 1256x558 stage and lands at 760x223),
+    # through the real pointer drag path.
+    start = await page.evaluate("""() => {
+      const pip = document.querySelector('#stage .tile.pip-float');
+      const p = pip.getBoundingClientRect();
+      return { x: p.left + 24, y: p.top + 24 };
+    }""")
+    await page.mouse.move(start["x"], start["y"])
+    await page.mouse.down()
+    await page.mouse.move(start["x"] - 180, start["y"] - 150, steps=10)
+    await page.mouse.up()
+    await page.wait_for_timeout(120)
+    dragged = await page.evaluate(measure)
+    assert abs(dragged["left"] - 760) <= 2, dragged
+    assert abs(dragged["top"] - 223) <= 2, dragged
+
+    # 喂同一份座位快照走一次真实重排：默认位不再生效，小窗按记忆的比例回到拖过的
+    # 位置，既不在贴画面的位置、也不在舞台角。
+    # Feed the same seat snapshot through one real relayout: the default no
+    # longer applies, and the pip returns to the dragged spot by remembered
+    # proportion — neither the picture anchor nor the stage corner.
+    await page.evaluate("""(seat) => {
+      window.__webroomTestSeatUpdate([
+        { seat_id: seat, user_id: 'dave', resolved: true },
+      ]);
+    }""", seat)
+    await page.wait_for_timeout(120)
+    remembered = await page.evaluate(measure)
+    assert abs(remembered["left"] - dragged["left"]) <= 1, remembered
+    assert abs(remembered["top"] - dragged["top"]) <= 1, remembered
+    assert remembered["stageRight"] > 100, remembered
+    print("ok the corner pip anchors to the picture and a drag wins", flush=True)
+
+
 async def test_portrait_picture_shows_whole_in_grid_and_strip(page, stack):
     """竖屏画面在窗格里完整显示：网格里如此，窗格搬进底条后仍然如此；横屏画面照旧填满窗格。
 
@@ -10814,6 +10988,7 @@ async def run(media_binary, signaling_binary, headless, only=""):
                         test_pin_survives_a_resize_without_collapsing,
                         test_pinning_keeps_the_same_element_and_stream,
                         test_stage_tile_shrinks_to_the_picture_and_survives_resize,
+                        test_pip_corner_anchors_to_the_picture,
                         test_portrait_picture_shows_whole_in_grid_and_strip,
                         test_chat_panel_starts_closed_and_opens_on_click,
                         test_message_while_closed_sets_dot_and_title_prefix,

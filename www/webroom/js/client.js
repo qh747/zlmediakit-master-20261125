@@ -6001,11 +6001,14 @@
     removeChildrenExcept(strip, fullscreenShare);
     if (byID[plan.stage] !== fullscreenShare) stage.appendChild(byID[plan.stage]);
 
-    /* 两人：小窗叠在大窗右下角（或拖过的位置），不画底条。有共享时把 plan.pip 置假：
-       Share 不落两人小窗，大窗加底条。 */
-    /* Two people: the small window sits on the stage's bottom-right (or wherever it was
-       dragged). There is no strip. With a share plan.pip is false: Share never uses the
-       two-person pip and the stage keeps the strip. */
+    /* 两人：小窗默认贴大窗画面的右下角——画面盒子装不下小窗或还没量出来时退回舞台
+       右下角；拖过的位置按舞台比例恢复，永远压过默认位。不画底条。有共享时把
+       plan.pip 置假：Share 不落两人小窗，大窗加底条。 */
+    /* Two people: the pip defaults to the big picture's bottom-right corner — back to
+       the stage's bottom-right when the picture box cannot hold it or has not been
+       measured; a dragged position returns proportionally to the stage and always wins
+       over the default. There is no strip. With a share plan.pip is false: Share never
+       uses the two-person pip and the stage keeps the strip. */
     if (plan.pip) {
       var pip = byID[plan.strip[0]];
       pip.classList.add('pip-float');
@@ -6027,11 +6030,37 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = !(fullscreenShare && strip.contains(fullscreenShare));
-      /* 两人房的大窗同样按画面比例收缩；角落小窗有自己的规则，不经过这里。 */
-      /* The two-person stage tile shrinks to its picture too; the corner pip
-         has its own rule and never passes through here. */
+      /* 两人房的大窗同样按画面比例收缩。小窗自己的尺寸不经过这里，但它的默认位要贴
+         收缩后的画面盒子，所以先收缩、后摆小窗。 */
+      /* The two-person stage tile shrinks to its picture too. The pip's own size
+         never passes through here, but its default spot anchors to the fitted
+         picture box, so the shrink comes first and the pip's placement second. */
       if (!plan.zoom && byID[plan.stage] !== fullscreenShare) {
         fitStageTile(byID[plan.stage]);
+      }
+      /* 未拖过的小窗摆默认位：量收缩后的大窗盒子，交给 layout 模块的纯函数判「贴
+         画面」还是「退回舞台角」。两种停靠态不叠加——贴画面写内联 left/top 并把
+         right/bottom 置 auto（与上面拖动记忆的写法同一套），退回则什么都不写，
+         CSS 里的舞台角停靠原样生效。拖过的位置在上面已经摆好，这里不再动它。 */
+      /* An untouched pip takes its default spot: measure the fitted big-window box
+         and let the layout module's pure function decide "anchor to the picture"
+         or "back to the stage corner". The two docked states never stack —
+         anchoring writes inline left/top and pushes right/bottom to auto (the
+         same pair the remembered-drag placement above writes), and the fallback
+         writes nothing so the CSS stage-corner dock applies as is. A dragged
+         position was placed above and is left alone here. */
+      if (!session.pip) {
+        var stageRect = stage.getBoundingClientRect();
+        var bigRect = byID[plan.stage].getBoundingClientRect();
+        var anchor = WebRoomLayout.pipAnchorFor(stageRect.width, stageRect.height,
+          bigRect.left - stageRect.left, bigRect.top - stageRect.top,
+          bigRect.width, bigRect.height);
+        if (anchor) {
+          pip.style.left = anchor.x + 'px';
+          pip.style.top = anchor.y + 'px';
+          pip.style.right = 'auto';
+          pip.style.bottom = 'auto';
+        }
       }
       renderViewSwitch(plan);
       renderSidebar();
