@@ -761,6 +761,31 @@ test('the stage tile rule reads the sizes the renderer writes', () => {
     'the stage tile rule must read --webroom-stage-h');
 });
 
+test('a portrait tile shows the whole picture', () => {
+  // 竖屏画面在窗格里完整显示：Tile 上的朝向标记把 video 的 object-fit 从 cover 换成 contain，
+  // 不带标记的窗格保持 cover。标记类名在 client.js 与 CSS 两处各有一份，迟早对不上——
+  // 对不上就是竖屏照旧被裁成中间一条——所以这里直接读那份 CSS 把两边钉住。
+  // A picture taller than wide is shown whole: the orientation mark on the tile switches
+  // the video's object-fit from cover to contain, and an unmarked tile keeps cover. The
+  // mark's class name exists in client.js and in the CSS, and the two copies drift
+  // eventually — drift puts portrait pictures back to a cropped middle strip — so this
+  // reads that CSS and pins the two sides together.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+
+  const base = css.match(/(?:^|\n)\.tile video\s*\{([^}]*)\}/);
+  assert.ok(base, 'the CSS must style the tile video');
+  assert.ok(/(?:^|[\s;])object-fit:\s*cover/.test(base[1]),
+    'an ordinary tile keeps cover');
+
+  const portrait = css.match(/(?:^|\n)\.tile\.portrait video\s*\{([^}]*)\}/);
+  assert.ok(portrait, 'the CSS must carry a portrait rule for the tile video');
+  assert.ok(/(?:^|[\s;])object-fit:\s*contain/.test(portrait[1]),
+    'a portrait tile uses contain');
+});
+
 /* ---------------- 常量 ---------------- */
 
 test('the local preview identity is distinct from every seat id', () => {

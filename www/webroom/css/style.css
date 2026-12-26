@@ -1290,6 +1290,21 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
 
 .tile.mirrored video { transform: scaleX(-1); }
 
+/* 竖屏画面（高大于宽）在窗格里完整显示：cover 会把它放大成只剩中间一条。朝向标记
+   portrait 由 client.js 打在 Tile 上（读 video 的 videoWidth / videoHeight），窗格在
+   网格、底部小窗行、两人小窗还是本地预览都由这同一条规则管。留边不用 video 默认的
+   深色，改用窗格自己的底色，contain 之后左右空出的两条与窗格浑然一体。
+   A portrait picture (taller than wide) is shown whole inside the tile: cover would blow
+   it up until only a middle strip remains. The portrait orientation mark is toggled on the
+   tile by client.js (it reads the video's videoWidth / videoHeight), and this one rule
+   holds wherever the tile sits — grid, strip, two-person pip or local preview. The
+   letterbox sides do not use the video's default dark colour but the tile's own
+   background, so the two bars contain leaves on the sides blend into the tile. */
+.tile.portrait video {
+  object-fit: contain;
+  background: var(--tile, #171c26);
+}
+
 .tile-placeholder {
   width: 72px;
   height: 72px;
