@@ -566,12 +566,24 @@ html[data-labels="off"] .tile-recording { padding: 4px 6px; }
   display: flex;
 }
 
-/* 大窗里的窗格撑满。它是 .tile，所以圆角与占位样式直接复用。
-   The tile inside the big window fills it. Being a .tile, it reuses the rounding and
-   the placeholder styles as they are. */
+/* 大窗里的窗格按画面自身的宽高比收缩，水平垂直居中，不裁、不拉，空出来的两侧是
+   页面底色。渲染层把算好的尺寸写进两个自定义属性，这里读；属性没写（重排前的一瞬、
+   网页全屏——共享要铺满整个视口）就退回撑满舞台。两人角落小窗的规则特异度更高，
+   盖过这里的宽高；真全屏的共享格走全屏规则，浏览器自己的全屏样式带 !important，
+   这里的声明压不过它，也不需要压过。
+   The tile inside the big window shrinks to the picture's own ratio and centers on
+   both axes — no crop, no stretch, the freed sides showing the page background.
+   The renderer writes the computed size into two custom properties and this rule
+   reads them; unwritten (the instant before a relayout, or page fullscreen, where
+   the share must fill the whole viewport) the tile falls back to filling the stage.
+   The two-person corner pip's rule is more specific and keeps its own size; the
+   fullscreen share tile answers to the fullscreen rules, and the browser's own
+   fullscreen style carries !important, so nothing here can or needs to beat it. */
 .stage > .tile {
-  flex: 1;
-  min-height: 0;
+  flex: none;
+  width: var(--webroom-stage-w, 100%);
+  height: var(--webroom-stage-h, 100%);
+  margin: auto;
 }
 
 /* 底部那一行小窗：所有窗格（包括 Share 格）固定 200×112（16:9）；一行排不下就横向

@@ -636,6 +636,131 @@ test('fullscreen share rules are split per vendor pseudo-class', () => {
   }
 });
 
+/* ---------------- 大窗按画面比例收缩 ---------------- */
+/* ---------------- The stage tile shrinks to the picture ---------------- */
+
+test('the big window shrinks a 16:9 picture inside a wide stage', () => {
+  // 1280×720 的视口、侧栏收起时大窗可用区域是 1256×438：16:9 画面按高度收缩成
+  // 778×438，两侧各留 239px 页面底色，画面完整不裁切。
+  // With the viewport at 1280x720 and the column collapsed the stage area is
+  // 1256x438: a 16:9 picture shrinks by height into 778x438, leaving 239px of
+  // page background on each side, and the picture stays whole.
+  const fit = layout.stageFitFor(1256, 438, 1280, 720);
+  assert.strictEqual(fit.width, 778);
+  assert.strictEqual(fit.height, 438);
+});
+
+test('the big window shrinks a portrait picture into a narrow column', () => {
+  // 竖屏画面高大于宽：按高度收缩成 246×438 的窄条站在正中，整幅画面可见，
+  // 不再被裁成中间一条。
+  // A portrait picture is taller than wide: it shrinks by height into a narrow
+  // 246x438 column standing in the middle, the whole picture visible instead of
+  // a cropped strip.
+  const fit = layout.stageFitFor(1256, 438, 720, 1280);
+  assert.strictEqual(fit.width, 246);
+  assert.strictEqual(fit.height, 438);
+});
+
+test('the big window shrinks a 16:10 picture', () => {
+  // 非 16:9 的横屏同样按画面自身比例收缩：1280×800 的画面在大窗里是 700×438。
+  // A non-16:9 landscape picture shrinks by its own ratio too: a 1280x800
+  // picture becomes 700x438 on the stage.
+  const fit = layout.stageFitFor(1256, 438, 1280, 800);
+  assert.strictEqual(fit.width, 700);
+  assert.strictEqual(fit.height, 438);
+});
+
+test('the big window falls back to 16:9 before the picture size is known', () => {
+  // 画面尺寸未知（第一帧还没到，或摄像头关着、窗格里只剩占位首字母）时按 16:9 摆，
+  // 拿到真实尺寸后再调整。任何一边为零都算未知。
+  // With the picture size unknown (the first frame has not arrived, or the
+  // camera is off and only the placeholder initials are left) the box is 16:9;
+  // the real size adjusts it once it arrives. A zero on either side is unknown.
+  for (const [pw, ph] of [[0, 0], [1280, 0], [0, 720]]) {
+    const fit = layout.stageFitFor(1256, 438, pw, ph);
+    assert.strictEqual(fit.width, 778, `picture ${pw}x${ph}`);
+    assert.strictEqual(fit.height, 438, `picture ${pw}x${ph}`);
+  }
+});
+
+test('an unmeasured stage still yields legal values', () => {
+  // 可用区域还没量出来（宽或高为零）也不能抛：与网格几何的零尺寸兜底同一条规矩，
+  // 给出合法的零值；渲染层看到非正数就不写尺寸，窗格退回撑满舞台的兜底规则。
+  // An area that has not been measured yet (zero width or height) must not
+  // throw either: the same rule as the grid geometry's zero-size fallback gives
+  // legal zeros, and the renderer, seeing a non-positive number, writes no
+  // size so the tile falls back to filling the stage.
+  const fit = layout.stageFitFor(0, 0, 1280, 720);
+  assert.ok(Number.isFinite(fit.width) && Number.isFinite(fit.height));
+  assert.strictEqual(fit.width, 0);
+  assert.strictEqual(fit.height, 0);
+  const half = layout.stageFitFor(0, 438, 1280, 720);
+  assert.strictEqual(half.width, 0);
+  assert.strictEqual(half.height, 0);
+});
+
+test('a stage that matches the picture ratio is filled exactly', () => {
+  // 区域与画面恰好等比：收缩结果就是区域本身，不多留一像素。
+  // When the area matches the picture's ratio exactly the fit is the area
+  // itself, without a pixel of slack.
+  const fit = layout.stageFitFor(800, 450, 1280, 720);
+  assert.strictEqual(fit.width, 800);
+  assert.strictEqual(fit.height, 450);
+});
+
+test('a stage narrower than the picture caps the width', () => {
+  // 舞台比画面更「瘦」时反过来按宽度收缩：400 宽的舞台给 16:9 画面 400×225，
+  // 两个方向都居中。
+  // When the stage is narrower than the picture's ratio the fit caps the width
+  // instead: a 400-wide stage gives a 16:9 picture 400x225. Both axes center.
+  const fit = layout.stageFitFor(400, 300, 1280, 720);
+  assert.strictEqual(fit.width, 400);
+  assert.strictEqual(fit.height, 225);
+});
+
+test('every stage fit keeps the picture ratio and stays inside the area', () => {
+  // 性质：任何画面与任何可用区域下，盒子不超出区域、永远可见，且比例与画面一致
+  // （取整最多让画面推算的高差 1px）。极端细长的画面也保住一个正数盒子。
+  // Property: for any picture and any area the box stays inside the area, stays
+  // visible, and keeps the picture's ratio (rounding may cost at most 1px on
+  // the height the width implies). A pathologically thin picture still gets a
+  // positive box.
+  for (const [aw, ah, pw, ph] of [
+    [1256, 438, 1280, 720], [1256, 438, 720, 1280], [1256, 438, 1280, 800],
+    [936, 318, 1280, 720], [616, 198, 1280, 720], [400, 900, 720, 1280],
+    [1896, 798, 1280, 720], [800, 450, 1280, 720], [240, 500, 720, 1280],
+    [1256, 438, 10000, 1],
+  ]) {
+    const fit = layout.stageFitFor(aw, ah, pw, ph);
+    assert.ok(fit.width > 0 && fit.height > 0,
+      `${aw}x${ah} for ${pw}x${ph}: ${fit.width}x${fit.height} is not visible`);
+    assert.ok(fit.width <= aw && fit.height <= ah,
+      `${aw}x${ah} for ${pw}x${ph}: ${fit.width}x${fit.height} exceeds the area`);
+    const impliedHeight = fit.width * ph / pw;
+    assert.ok(Math.abs(impliedHeight - fit.height) <= 1,
+      `${aw}x${ah} for ${pw}x${ph}: the ratio drifts past 1px`);
+  }
+});
+
+test('the stage tile rule reads the sizes the renderer writes', () => {
+  // 大窗尺寸由渲染层写成两个自定义属性，CSS 只在 .stage > .tile 这一条里消费：
+  // 名字两边写岔了，大窗就静默退回撑满，极难排查，这里把两边钉在一起。
+  // The stage size is written by the renderer as two custom properties and
+  // consumed only by the .stage > .tile rule: names that disagree on one side
+  // silently fall back to filling the stage, so the two are pinned together.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'www', 'webroom', 'css', 'style.css'), 'utf8');
+
+  const rule = css.match(/(?:^|\n)\.stage\s*>\s*\.tile\s*\{([^}]*)\}/);
+  assert.ok(rule, 'the CSS must size the stage tile');
+  assert.ok(/var\(--webroom-stage-w,/.test(rule[1]),
+    'the stage tile rule must read --webroom-stage-w');
+  assert.ok(/var\(--webroom-stage-h,/.test(rule[1]),
+    'the stage tile rule must read --webroom-stage-h');
+});
+
 /* ---------------- 常量 ---------------- */
 
 test('the local preview identity is distinct from every seat id', () => {
