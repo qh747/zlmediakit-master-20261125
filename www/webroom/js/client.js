@@ -1481,6 +1481,12 @@
       var tile = session.tiles[seatID];
       paintTile(tile, tile.element.dataset.resolved === 'true');
     });
+    /* 画面显隐翻过之后大窗的收缩尺寸要跟着变：关摄像头回 16:9，开回来按画面尺寸。
+       这条路径没有别的重排收尾，这里补一次。 */
+    /* After a picture's visibility flips the stage fit must follow: camera off
+       goes back to 16:9, camera back on follows the picture's size. No other
+       relayout ends this path, so one runs here. */
+    renderLayout();
   }
 
   /*
@@ -3409,6 +3415,7 @@
          and remote sound uses the separate hidden audio element. */
       video.muted = true;
       element.appendChild(video);
+      watchTileVideoSize(video);
 
       var hint = document.createElement('span');
       hint.className = 'tile-hint share-hint';
@@ -4606,6 +4613,10 @@
     if (session.camOn && session.localStream) video.srcObject = session.localStream;
     video.hidden = !session.camOn;
     tile.appendChild(video);
+    /* 本地预览每次重绘都换新元素，尺寸监听跟着新元素重新挂。 */
+    /* The local preview replaces its element on every repaint, so the size
+       listener is re-attached to the new element each time. */
+    watchTileVideoSize(video);
 
     var placeholder = document.createElement('div');
     placeholder.className = 'tile-placeholder';
@@ -5463,6 +5474,7 @@
     video.playsInline = true;
     video.hidden = true;
     element.appendChild(video);
+    watchTileVideoSize(video);
 
     /* 远端的**声音**必须靠一个 audio 元素播放，不能靠上面那个 video 元素：那个元素的
        srcObject 只挂视频轨（见 attachStreamToSeat）。元素本身隐藏，但它仍然出声——
@@ -5771,6 +5783,75 @@
     }
   }
 
+  /*
+   * 大窗里的那一个窗格按画面自身的宽高比收缩居中。几何由 layout.js 的纯函数算，
+   * 这里只量一次可用区域、读一次画面固有尺寸，把结果写成两个自定义属性交给 CSS。
+   *
+   * 必须在 renderLayout 里同步做完：下面的 positionSidebarHandle 量的是这个窗格的
+   * 顶边，共享平移的重钳也按这个窗格的盒子算，慢一拍它们量到的就是旧盒子。
+   *
+   * 画面固有尺寸只读「当前在放的那一帧」：video 藏着（摄像头关、共享未就绪）或尺寸
+   * 还是 0（第一帧没到）都算未知，按 16:9 摆。不记缓存——座位换人、共享换路都会把
+   * srcObject 摘掉，归零的 videoWidth 不派发 resize，缓存只会陈旧。
+   *
+   * The one tile on the stage shrinks to its picture's own ratio and centres.
+   * layout.js's pure function does the geometry; this measures the available
+   * area, reads the picture's intrinsic size once, and hands the result to the
+   * CSS as two custom properties.
+   *
+   * It has to complete synchronously inside renderLayout: positionSidebarHandle
+   * below measures this tile's top edge and the share pan re-clamps against this
+   * tile's box, so a frame late they would be measuring the old box.
+   *
+   * The intrinsic read is only "the frame playing right now": a hidden video
+   * (camera off, share not ready) or a still-zero size (no first frame yet)
+   * counts as unknown and lays out at 16:9. No cache is kept — a seat changing
+   * occupant or a share switching lanes clears srcObject, a zeroed videoWidth
+   * fires no resize, and a cache would only go stale.
+   */
+  function fitStageTile(tile) {
+    if (!tile) return;
+    var video = tile.querySelector('video');
+    var pictureWidth = 0;
+    var pictureHeight = 0;
+    if (video && !video.hidden && video.videoWidth > 0 && video.videoHeight > 0) {
+      pictureWidth = video.videoWidth;
+      pictureHeight = video.videoHeight;
+    }
+    var box = stage.getBoundingClientRect();
+    var fit = WebRoomLayout.stageFitFor(box.width, box.height, pictureWidth, pictureHeight);
+    /* 区域还没量出来时函数给零值，这里不写尺寸，窗格退回 CSS 里撑满舞台的兜底。 */
+    /* With the area unmeasured the function gives zeros; writing no size then
+       leaves the tile on the CSS fallback that fills the stage. */
+    if (!(fit.width > 0) || !(fit.height > 0)) return;
+    tile.style.setProperty('--webroom-stage-w', fit.width + 'px');
+    tile.style.setProperty('--webroom-stage-h', fit.height + 'px');
+  }
+
+  /*
+   * 画面固有尺寸变化时重排一次：第一帧到了、换了一条分辨率的流，大窗都要按新尺寸
+   * 收缩。resize 事件在固有尺寸变化时触发，一次加载会来两次，所以这里只做幂等的
+   * 重排，别的什么都不改。
+   *
+   * 远端与共享的 video 元素建一次用到底，监听挂在出生点就跟随一生；本地预览每次
+   * 重绘都换新元素，所以它的注册也在每次新建的地方。
+   *
+   * One relayout whenever a picture's intrinsic size changes: the first frame
+   * arriving, or a stream of another resolution, must both resize the big
+   * window. The resize event fires on intrinsic-size changes and twice per
+   * load, so all this does is the idempotent relayout and nothing else.
+   *
+   * Remote and share video elements are built once and live on, so a listener
+   * at the birth point follows them for life; the local preview replaces its
+   * element on every repaint, so its registration happens at each rebuild.
+   */
+  function watchTileVideoSize(video) {
+    if (!video) return;
+    video.addEventListener('resize', function () {
+      if (session) renderLayout();
+    });
+  }
+
   function renderLayout() {
     if (!session) return;
 
@@ -5836,6 +5917,12 @@
       byID[id].style.top = '';
       byID[id].style.right = '';
       byID[id].style.bottom = '';
+      /* 大窗的收缩尺寸每轮先清再写：网页全屏那一轮不写新值，窗格就退回撑满舞台。 */
+      /* The stage shrink is cleared first and rewritten each round: a
+         page-fullscreen round writes no new size, so the tile falls back to
+         filling the stage. */
+      byID[id].style.removeProperty('--webroom-stage-w');
+      byID[id].style.removeProperty('--webroom-stage-h');
       var oldPin = byID[id].querySelector('.tile-pin');
       if (oldPin) oldPin.remove();
     });
@@ -5902,6 +5989,12 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = !(fullscreenShare && strip.contains(fullscreenShare));
+      /* 两人房的大窗同样按画面比例收缩；角落小窗有自己的规则，不经过这里。 */
+      /* The two-person stage tile shrinks to its picture too; the corner pip
+         has its own rule and never passes through here. */
+      if (!plan.zoom && byID[plan.stage] !== fullscreenShare) {
+        fitStageTile(byID[plan.stage]);
+      }
       renderViewSwitch(plan);
       renderSidebar();
       positionSidebarHandle();
@@ -5938,6 +6031,15 @@
           byID[id].appendChild(pin);
         });
       }
+    }
+    /* 大窗窗格收缩成画面自身比例、居中。网页全屏不收缩（共享要铺满整个视口）；
+       真全屏中的共享格不写尺寸，交给全屏规则。 */
+    /* The stage tile shrinks to its picture's own ratio, centred. Page
+       fullscreen does not shrink (the share fills the whole viewport); the
+       share tile in real fullscreen gets no size and answers to the fullscreen
+       rules. */
+    if (!plan.zoom && byID[plan.stage] !== fullscreenShare) {
+      fitStageTile(byID[plan.stage]);
     }
     renderViewSwitch(plan);
     renderSidebar();
