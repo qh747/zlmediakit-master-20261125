@@ -47,7 +47,7 @@ for f in tests/js/*.test.js; do node "$f"; done
 
 `tests/js/share-view.test.js` 锁共享画面观看端的纯函数：16:9 画面铺满格子、竖屏与更宽画面按 contain 留白、画面尺寸未知时按格子盒计算、1 倍不能平移、4 倍铺满画面的平移上限是溢出的一半、竖屏画面按实际宽度钳制、倍率夹在 1 到 8、滚轮 `deltaMode` 归一（行模式每行 33px、页模式按视口高度并在无高度时兜底 800px、像素模式原样）、全屏请求优先标准接口再走 webkit 前缀、退出跟当前全屏元素所属的那组接口走。
 
-`tests/js/layout.test.js` 锁网格几何、Pin 点击和共享期间的视图结果：有 Share 且没有 Pinned Member 时大窗是 Share；有 Share 时只有两格也不收成两人小窗且切换按钮保持可见可用（含 solo + Share）；网格把 Share 算进等大 16:9 窗格、点 Share 格或「演讲」回 Share；共享开始、换人或结束清掉旧 Pin 且不恢复共享前的 Pin；没有共享的两人房仍保持角落小窗和隐藏的切换按钮；网页全屏（`planView` 第四参数 `shareZoom`）在有共享时把 Share 放上舞台并隐藏底条、保留原 `pinned`，无共享标志不生效，退出后按原 Pin 恢复。共享期间的单击规则：Share 已在大窗时单击保持 `'share'` 不跳网格，Share 在底条或网格时单击把它提回 `'share'` 大窗，其余窗格点击规则不变；并钉住底条 Share 格与普通小窗同尺寸（200×112，`layout.js` 的 `STRIP_TILE_W` 与 CSS 规则一致、没有单独的 Share 尺寸覆写）。布局单测还直接读 `style.css` 钉住共享格四组全屏前缀规则（标准、webkit、moz、ms）各自独立成条、不混写在同一选择器列表里。
+`tests/js/layout.test.js` 锁网格几何、Pin 点击和共享期间的视图结果：有 Share 且没有 Pinned Member 时大窗是 Share；有 Share 时只有两格也不收成两人小窗且切换按钮保持可见可用（含 solo + Share）；网格把 Share 算进等大 16:9 窗格、点 Share 格或「演讲」回 Share；共享开始、换人或结束清掉旧 Pin 且不恢复共享前的 Pin；没有共享的两人房仍保持角落小窗和隐藏的切换按钮；网页全屏（`planView` 第四参数 `shareZoom`）在有共享时把 Share 放上舞台并隐藏底条、保留原 `pinned`，无共享标志不生效，退出后按原 Pin 恢复。共享期间的单击规则：Share 已在大窗时单击保持 `'share'` 不跳网格，Share 在底条或网格时单击把它提回 `'share'` 大窗，其余窗格点击规则不变；并钉住底条 Share 格与普通小窗同尺寸（200×112，`layout.js` 的 `STRIP_TILE_W` 与 CSS 规则一致、没有单独的 Share 尺寸覆写）。布局单测还直接读 `style.css` 钉住共享格四组全屏前缀规则（标准、webkit、moz、ms）各自独立成条、不混写在同一选择器列表里；并钉住竖屏 Tile 的朝向规则（Tile 带竖屏标记时 `<video>` 的 `object-fit` 是 `contain`，不带标记的窗格保持 `cover`，标记类名与 client.js 那份保持一致）。
 
 ## Python
 
