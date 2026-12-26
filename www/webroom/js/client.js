@@ -1481,6 +1481,12 @@
       var tile = session.tiles[seatID];
       paintTile(tile, tile.element.dataset.resolved === 'true');
     });
+    /* 画面显隐翻过之后大窗的收缩尺寸要跟着变：关摄像头回 16:9，开回来按画面尺寸。
+       这条路径没有别的重排收尾，这里补一次。 */
+    /* After a picture's visibility flips the stage fit must follow: camera off
+       goes back to 16:9, camera back on follows the picture's size. No other
+       relayout ends this path, so one runs here. */
+    renderLayout();
   }
 
   /*
@@ -3409,6 +3415,10 @@
          and remote sound uses the separate hidden audio element. */
       video.muted = true;
       element.appendChild(video);
+      /* 共享格本来就是 contain，不打朝向标记；这里只让大窗跟着画面尺寸收缩。 */
+      /* The share tile already uses contain and takes no orientation mark; this
+         registration only lets the big window follow the picture's size. */
+      watchTileVideoSize(video, element, false);
 
       var hint = document.createElement('span');
       hint.className = 'tile-hint share-hint';
@@ -4606,10 +4616,10 @@
     if (session.camOn && session.localStream) video.srcObject = session.localStream;
     video.hidden = !session.camOn;
     tile.appendChild(video);
-    /* 本地窗格每次重绘都换新元素，朝向监听也要跟着每次重挂。
-       The local tile gets a fresh element on every redraw, so the orientation listeners
-       must be re-attached each time too. */
-    watchVideoOrientation(video, tile);
+    /* 本地窗格每次重绘都换新元素，朝向与大窗的尺寸监听都要跟着每次重挂。 */
+    /* The local tile gets a fresh element on every redraw, so the orientation
+       and stage-size listeners are re-attached each time too. */
+    watchTileVideoSize(video, tile, true);
 
     var placeholder = document.createElement('div');
     placeholder.className = 'tile-placeholder';
@@ -5075,17 +5085,31 @@
     element.classList.toggle('portrait', video.videoHeight > video.videoWidth);
   }
 
-  /* 给新出生的 <video> 挂朝向监听。固有尺寸要等首帧之后才有，之后还会再变（对方切换
-     前后摄像头）；resize 在每次固有尺寸变化时触发，loadedmetadata 兜住第一帧。远端
-     窗格建一次用到底，挂一次就够；本地预览每次重绘都换新元素，renderLocalTile 里
-     要跟着每次重挂。
-     Hangs the orientation listeners on a newborn video. The intrinsic size exists only
-     after the first frame and can change later (the far end switching cameras); resize
-     fires on every intrinsic-size change and loadedmetadata catches the first frame. A
-     remote tile is built once and lives forever, so once is enough; the local preview
-     gets a fresh element on every redraw, so renderLocalTile must re-attach each time. */
-  function watchVideoOrientation(video, element) {
-    var sync = function () { syncTileOrientation(video, element); };
+  /* 给新出生的 <video> 挂固有尺寸监听，一次注册管两件事：朝向与大窗。朝向只给座位
+     窗格与本地预览——固有尺寸高大于宽（竖屏画面）时窗格打上 portrait 标记，CSS 把
+     画面换成 contain 完整显示；共享格本来就是 contain，不打标记。大窗则是固有尺寸
+     变了（首帧到了、换了分辨率的流），主舞台上的窗格要按新尺寸收缩。resize 在每次
+     固有尺寸变化时触发、一次加载会来两次，loadedmetadata 兜住第一帧，所以两个反应
+     都必须幂等。远端与共享的 video 建一次用到底，挂一次就够；本地预览每次重绘都换
+     新元素，renderLocalTile 里要跟着每次重挂。
+     One registration on a newborn video covers both reactions to intrinsic size:
+     the orientation mark and the big window. The mark is for seat tiles and the
+     local preview only — taller than wide (a portrait picture) puts the portrait
+     mark on the tile and the CSS then shows the whole picture with contain; the
+     share tile already uses contain and never takes the mark. The big window is
+     the other reaction: an intrinsic-size change (first frame, a stream of
+     another resolution) means the stage tile must shrink to the new size.
+     resize fires on every intrinsic-size change and twice per load, and
+     loadedmetadata catches the first frame, so both reactions are idempotent.
+     Remote and share videos are built once and live on, so one registration is
+     enough; the local preview replaces its element on every redraw, so
+     renderLocalTile re-attaches each time. */
+  function watchTileVideoSize(video, element, orientation) {
+    if (!video) return;
+    var sync = function () {
+      if (orientation) syncTileOrientation(video, element);
+      if (session) renderLayout();
+    };
     video.addEventListener('resize', sync);
     video.addEventListener('loadedmetadata', sync);
   }
@@ -5507,12 +5531,12 @@
     video.playsInline = true;
     video.hidden = true;
     element.appendChild(video);
-    /* 朝向监听跟元素同寿命：这个 video 建一次用到底，窗格在网格、大窗、底条之间搬动
-       不换节点，监听跨所有摆放位置一直活着。
-       The orientation listeners live as long as the element: this video is built once,
-       and moving the tile between the grid, the big window and the strip never swaps
-       the node, so the listeners survive every move. */
-    watchVideoOrientation(video, element);
+    /* 朝向与大窗的尺寸监听跟元素同寿命：这个 video 建一次用到底，窗格在网格、大窗、
+       底条之间搬动不换节点，监听跨所有摆放位置一直活着。
+       The orientation and stage-size listeners live as long as the element: this
+       video is built once, and moving the tile between the grid, the big window
+       and the strip never swaps the node, so the listeners survive every move. */
+    watchTileVideoSize(video, element, true);
 
     /* 远端的**声音**必须靠一个 audio 元素播放，不能靠上面那个 video 元素：那个元素的
        srcObject 只挂视频轨（见 attachStreamToSeat）。元素本身隐藏，但它仍然出声——
@@ -5821,6 +5845,51 @@
     }
   }
 
+  /*
+   * 大窗里的那一个窗格按画面自身的宽高比收缩居中。几何由 layout.js 的纯函数算，
+   * 这里只量一次可用区域、读一次画面固有尺寸，把结果写成两个自定义属性交给 CSS。
+   *
+   * 必须在 renderLayout 里同步做完：下面的 positionSidebarHandle 量的是这个窗格的
+   * 顶边，共享平移的重钳也按这个窗格的盒子算，慢一拍它们量到的就是旧盒子。
+   *
+   * 画面固有尺寸只读「当前在放的那一帧」：video 藏着（摄像头关、共享未就绪）或尺寸
+   * 还是 0（第一帧没到）都算未知，按 16:9 摆。不记缓存——座位换人、共享换路都会把
+   * srcObject 摘掉，归零的 videoWidth 不派发 resize，缓存只会陈旧。
+   *
+   * The one tile on the stage shrinks to its picture's own ratio and centres.
+   * layout.js's pure function does the geometry; this measures the available
+   * area, reads the picture's intrinsic size once, and hands the result to the
+   * CSS as two custom properties.
+   *
+   * It has to complete synchronously inside renderLayout: positionSidebarHandle
+   * below measures this tile's top edge and the share pan re-clamps against this
+   * tile's box, so a frame late they would be measuring the old box.
+   *
+   * The intrinsic read is only "the frame playing right now": a hidden video
+   * (camera off, share not ready) or a still-zero size (no first frame yet)
+   * counts as unknown and lays out at 16:9. No cache is kept — a seat changing
+   * occupant or a share switching lanes clears srcObject, a zeroed videoWidth
+   * fires no resize, and a cache would only go stale.
+   */
+  function fitStageTile(tile) {
+    if (!tile) return;
+    var video = tile.querySelector('video');
+    var pictureWidth = 0;
+    var pictureHeight = 0;
+    if (video && !video.hidden && video.videoWidth > 0 && video.videoHeight > 0) {
+      pictureWidth = video.videoWidth;
+      pictureHeight = video.videoHeight;
+    }
+    var box = stage.getBoundingClientRect();
+    var fit = WebRoomLayout.stageFitFor(box.width, box.height, pictureWidth, pictureHeight);
+    /* 区域还没量出来时函数给零值，这里不写尺寸，窗格退回 CSS 里撑满舞台的兜底。 */
+    /* With the area unmeasured the function gives zeros; writing no size then
+       leaves the tile on the CSS fallback that fills the stage. */
+    if (!(fit.width > 0) || !(fit.height > 0)) return;
+    tile.style.setProperty('--webroom-stage-w', fit.width + 'px');
+    tile.style.setProperty('--webroom-stage-h', fit.height + 'px');
+  }
+
   function renderLayout() {
     if (!session) return;
 
@@ -5886,6 +5955,12 @@
       byID[id].style.top = '';
       byID[id].style.right = '';
       byID[id].style.bottom = '';
+      /* 大窗的收缩尺寸每轮先清再写：网页全屏那一轮不写新值，窗格就退回撑满舞台。 */
+      /* The stage shrink is cleared first and rewritten each round: a
+         page-fullscreen round writes no new size, so the tile falls back to
+         filling the stage. */
+      byID[id].style.removeProperty('--webroom-stage-w');
+      byID[id].style.removeProperty('--webroom-stage-h');
       var oldPin = byID[id].querySelector('.tile-pin');
       if (oldPin) oldPin.remove();
     });
@@ -5952,6 +6027,12 @@
         pip.style.bottom = 'auto';
       }
       strip.hidden = !(fullscreenShare && strip.contains(fullscreenShare));
+      /* 两人房的大窗同样按画面比例收缩；角落小窗有自己的规则，不经过这里。 */
+      /* The two-person stage tile shrinks to its picture too; the corner pip
+         has its own rule and never passes through here. */
+      if (!plan.zoom && byID[plan.stage] !== fullscreenShare) {
+        fitStageTile(byID[plan.stage]);
+      }
       renderViewSwitch(plan);
       renderSidebar();
       positionSidebarHandle();
@@ -5988,6 +6069,15 @@
           byID[id].appendChild(pin);
         });
       }
+    }
+    /* 大窗窗格收缩成画面自身比例、居中。网页全屏不收缩（共享要铺满整个视口）；
+       真全屏中的共享格不写尺寸，交给全屏规则。 */
+    /* The stage tile shrinks to its picture's own ratio, centred. Page
+       fullscreen does not shrink (the share fills the whole viewport); the
+       share tile in real fullscreen gets no size and answers to the fullscreen
+       rules. */
+    if (!plan.zoom && byID[plan.stage] !== fullscreenShare) {
+      fitStageTile(byID[plan.stage]);
     }
     renderViewSwitch(plan);
     renderSidebar();

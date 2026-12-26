@@ -210,6 +210,73 @@
   }
 
   /*
+   * 大窗（主舞台上的那一个窗格）该显示成多大。输入可用区域的宽高与画面的固有宽高，
+   * 输出窗格的像素宽高：按画面自身的宽高比在可用区域里 contain 收缩，不裁、不拉。
+   * 谁上大窗都一样——摄像头、共享、两人房角落小窗模式下的那一个大窗。
+   *
+   * 画面尺寸未知时按 16:9 摆。两种情形都算未知：第一帧还没到；摄像头关着、窗格里只剩
+   * 占位首字母。拿到真实尺寸后由渲染层重算。
+   *
+   * 可用区域还没量出来（宽或高为零）时给出合法的零值，与上面 gridFor 的零尺寸兜底
+   * 同一条规矩：渲染层看到非正数就不写尺寸，窗格退回 CSS 里撑满舞台的兜底规则。
+   *
+   * 取整往小了取：报出来的尺寸不会比可用区域大，与 gridFor 的取整方向一致。
+   *
+   * How big the one tile on the stage should be. In: the available area's size
+   * and the picture's intrinsic size. Out: the tile's pixel size — a contain fit
+   * at the picture's own ratio, never cropped, never stretched. Whoever is on
+   * the stage gets this: a camera, a Share, or the big tile of the two-person
+   * corner-pip mode.
+   *
+   * An unknown picture size means 16:9. Both count as unknown: the first frame
+   * has not arrived, or the camera is off and only the placeholder initials are
+   * left. The renderer recomputes once the real size arrives.
+   *
+   * An area that has not been measured yet (zero width or height) yields legal
+   * zeros, the same rule as gridFor's zero-size fallback above: the renderer
+   * sees a non-positive number, writes no size, and the tile falls back to the
+   * CSS rule that fills the stage.
+   *
+   * Rounding is down: the reported size never exceeds the available area, the
+   * same direction gridFor rounds.
+   */
+  function stageFitFor(areaWidth, areaHeight, pictureWidth, pictureHeight) {
+    var aspect = (pictureWidth > 0 && pictureHeight > 0)
+      ? pictureWidth / pictureHeight
+      : TILE_ASPECT;
+
+    if (!(areaWidth > 0) || !(areaHeight > 0)) {
+      return { width: 0, height: 0 };
+    }
+
+    var width;
+    var height;
+    if (areaWidth / areaHeight > aspect) {
+      /* 区域比画面更「宽」：高度是短板，按高度收缩，两侧留页面底色。 */
+      /* The area is wider than the picture: height is the short side, so the
+         fit shrinks by height and the sides show the page background. */
+      height = areaHeight;
+      width = areaHeight * aspect;
+    } else {
+      /* 区域比画面更「瘦」：宽度是短板，按宽度收缩，上下留页面底色。 */
+      /* The area is narrower than the picture: width is the short side, so the
+         fit shrinks by width and the top and bottom show the page background. */
+      width = areaWidth;
+      height = areaWidth / aspect;
+    }
+
+    /* 取整保底为 1px：极端细长的画面也保住一个看得见的盒子，零尺寸的窗格会让
+       侧栏标签与「窗格没有塌陷」这类判断失真。 */
+    /* Floor with a 1px floor: a pathologically thin picture still gets a
+       visible box, while a zero-sized tile would mislead the collapsed-column
+       tab and the "no tile collapsed" style of checks. */
+    return {
+      width: Math.max(1, Math.floor(width)),
+      height: Math.max(1, Math.floor(height)),
+    };
+  }
+
+  /*
    * pin 的映射。三种点击各自的结果都由这里算，渲染层只执行、不判断：
    *
    *   点网格里的某个窗格   → 该窗格进主舞台，其余进胶片条
@@ -441,6 +508,7 @@
     STRIP_TILE_W: STRIP_TILE_W,
     rowsFor: rowsFor,
     gridFor: gridFor,
+    stageFitFor: stageFitFor,
     nextPinned: nextPinned,
     viewFor: viewFor,
     pinnedOnShareChange: pinnedOnShareChange,

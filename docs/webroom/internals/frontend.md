@@ -10,7 +10,7 @@
 
 - `index.html` 是入会屏和会议屏的壳。
 - `css/style.css` 是全部视觉规则。
-- `js/layout.js` 算网格、Pin 和共享期间的视图结果（主舞台、底条、是否两人小窗、视图开关），挂在 `window.WebRoomLayout`。
+- `js/layout.js` 算网格、Pin、共享期间的视图结果（主舞台、底条、是否两人小窗、视图开关）和大窗按画面比例的收缩几何，挂在 `window.WebRoomLayout`。
 - `js/chat.js` 解析聊天帧和状态帧，挂在 `window.WebRoomChat`。
 - `js/speech.js` 用本地 RMS 判断谁在说话，挂在 `window.WebRoomSpeech`。它不推动舞台。
 - `js/devices.js` 记住设备并生成 `getUserMedia` 约束，挂在 `window.WebRoomDevices`。
@@ -100,7 +100,7 @@ Tile 以 `seat_id` 为键，存在 `session.tiles`。没有 `user_id` 的座位�
 
 共享画面在 `share_resolved` 为 false、或远端还没拿到视频轨、或本地还没捕获到视频轨时显示占位提示「正在接入共享…」，隐藏 video；源就绪且有视频轨才显示画面。共享画面左下角只有一行低对比标签：自己的共享写「你的屏幕」，别人的写「<共享者 user_id>的屏幕」；可执行控件只在共享画面内的 `#share-overlay` 悬浮层里出现（见下）。所有观看者（含普通观看者）的悬浮层都有全屏按钮，共享者/Host 另有停止共享与录制共享。共享者的摄像头窗格（本地预览或远端 Tile）与参会者名单行都带「共享中」徽标；共享者自己那行也带。共享者自己关/开麦克风或摄像头、切换摄像头分辨率档位时只改会议上行，Share 捕获流、共享 PC、大窗画面与观看端共享远端视频音频都不受影响，主连接不重新协商。
 
-共享画面的观看端缩放平移全在本地完成，实现在 `js/share-view.js`：`shareTile` 上存倍率（1~8 倍）与相对共享格中心的平移像素，直接写到共享 `<video>` 的 `transform: translate(x, y) scale(s)`，格子的 `overflow: hidden` 裁掉放大后溢出部分，悬浮层与标签不被缩放。鼠标双击在点击处步进 4 倍，再双击复位；滚轮先按 `deltaMode` 换算成像素（行模式每行 33px、页模式一屏高度，取不到视口高度时按 800px，像素模式原样），再以指针位置为锚在 1~8 倍连续缩放；放大后拖拽有界平移：边界按 `object-fit: contain` 后的实际画面尺寸与元素盒算（非 16:9 内容留白更窄，当前倍率下内容溢出部分的一半），画面内容不会被完全拖出可视区；窗口尺寸、布局切换、网页全屏或真全屏变化后会重新钳制已有平移量。触屏双指捏合按两指距离比例缩放且中心跟随两指中点，单指拖动平移，双击 tap 与鼠标双击同义；真实触摸事件顺序（pointer 事件夹在 touch 事件前后、浏览器再合成 click/dblclick）下双 tap 只切换一次，不叠加合成 dblclick，单 tap 仍走窗格点击规则。步进与复位给 `video` 加 `.share-zoom-ease`（160ms transform 过渡），滚轮、捏合与拖拽去掉该类即时跟手；手势起点落在 `.share-overlay` 上的一律忽略。拖拽超过 5px 后通过共享格上的 `dataset.dragged` 吃掉紧随这次手势的窗格点击（被下一次点击消费，或在下一轮任务还没被消费就清掉），不吞之后独立点击，不改 Pinned（点击委托在 `meetingScreen` 上认这个标记）。缩放平移只在换共享者、共享结束或新共享开始时复位；共享画面节点是移动复用而非重建，所以布局切换、进出网页全屏与真全屏都保持当前倍率与平移；真全屏期间重排不搬动全屏共享节点，退出后再按当前视图重排。
+共享画面的观看端缩放平移全在本地完成，实现在 `js/share-view.js`：`shareTile` 上存倍率（1~8 倍）与相对共享格中心的平移像素，直接写到共享 `<video>` 的 `transform: translate(x, y) scale(s)`，格子的 `overflow: hidden` 裁掉放大后溢出部分，悬浮层与标签不被缩放。鼠标双击在点击处步进 4 倍，再双击复位；滚轮先按 `deltaMode` 换算成像素（行模式每行 33px、页模式一屏高度，取不到视口高度时按 800px，像素模式原样），再以指针位置为锚在 1~8 倍连续缩放；放大后拖拽有界平移：边界按 `object-fit: contain` 后的实际画面尺寸与元素盒算（大窗已按画面比例收缩、画面恰好填满盒子；底条与网格的 16:9 格里非 16:9 内容留白更窄，当前倍率下内容溢出部分的一半），画面内容不会被完全拖出可视区；窗口尺寸、布局切换、网页全屏或真全屏变化后会重新钳制已有平移量。触屏双指捏合按两指距离比例缩放且中心跟随两指中点，单指拖动平移，双击 tap 与鼠标双击同义；真实触摸事件顺序（pointer 事件夹在 touch 事件前后、浏览器再合成 click/dblclick）下双 tap 只切换一次，不叠加合成 dblclick，单 tap 仍走窗格点击规则。步进与复位给 `video` 加 `.share-zoom-ease`（160ms transform 过渡），滚轮、捏合与拖拽去掉该类即时跟手；手势起点落在 `.share-overlay` 上的一律忽略。拖拽超过 5px 后通过共享格上的 `dataset.dragged` 吃掉紧随这次手势的窗格点击（被下一次点击消费，或在下一轮任务还没被消费就清掉），不吞之后独立点击，不改 Pinned（点击委托在 `meetingScreen` 上认这个标记）。缩放平移只在换共享者、共享结束或新共享开始时复位；共享画面节点是移动复用而非重建，所以布局切换、进出网页全屏与真全屏都保持当前倍率与平移；真全屏期间重排不搬动全屏共享节点，退出后再按当前视图重排。
 
 共享停止路径有：底栏按钮（发 `share_stop` 与清理本地，成功后按钮恢复「共享屏幕」，无直接应答帧）、本地捕获轨 `ended`（自动发 `share_stop`）、共享连接建立前超时（发 `share_stop` 并 toast「共享连接超时」）、共享连接 ICE 失败或断开（发 `share_stop` 并 toast「共享中断」）、Host 的停共享中继（见下）、`share_start` 失败错误帧（清理本地尝试，服务端已回滚，不再发 `share_stop`）。清理包括关闭共享 PC、摘掉 ICE 与连接状态回调、停捕获轨、清计时器、移除共享画面与隐藏 audio、清共享状态与徽标；`resetSession`、`leaveMeeting` 与 `pagehide` 同样执行本地共享清理。一次还没拿到 `share_answer` 的开始被停掉后，它迟到的 `share_start` 错误帧按 `transaction_id` 忽略，避免在停止提示上再叠一条错误。共享者显式离开、套接字断开、被同 `user_id` Takeover 顶掉，或收到 `SERVER_RESTARTED` 后连接被关闭，都会经这些路径停掉本地捕获轨与共享 PC、清掉共享节点后回入会屏，不再往断开/失效的连接发共享帧。
 
@@ -123,9 +123,11 @@ Host 停别人共享的入口在共享画面悬浮层的「停止共享」按钮
 没有共享时可见 Tile 的数量决定视图。
 
 - 1 个。清掉 `session.pinned`，永远是网格。`#view-seg` 隐藏，点击不切换。只藏名字条，静音徽标还在。
-- 2 个，且还没有点过。对方在 `#stage`，你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格，`#view-seg` 隐藏。`nextPinForClick` 保留这套两人交换行为。
+- 2 个，且还没有点过。对方在 `#stage`（按画面比例收缩居中），你在角上的 PiP。这个默认不写入 `session.pinned`。点击只交换谁大，不回到网格，`#view-seg` 隐藏。`nextPinForClick` 保留这套两人交换行为。
 - 3 个及以上，且 `pinned` 为空。网格。列数由 `WebRoomLayout.gridFor` 按容器大小计算，宽高比是 `16/9`。`www/webroom/js/layout.js` 的 `gridFor`
-- 3 个及以上，且有 Pin。被 Pin 的 Tile 独占 `#stage`，其余进 `#strip`。
+- 3 个及以上，且有 Pin。被 Pin 的 Tile 独占 `#stage`（按画面比例收缩居中），其余进 `#strip`。
+
+大窗里的 Tile 按画面自身的宽高比在可用区域里收缩、水平垂直居中，不裁、不拉，两侧空出来的地方是页面底色，不做模糊垫底。摄像头、共享、两人房角落小窗模式下的大窗都适用。画面尺寸未知时按 16:9 摆——第一帧还没到，或摄像头关着、窗格里只剩占位首字母——拿到真实尺寸后调整。网页全屏与真全屏不适用这条规则，共享仍铺满整个视口；小窗行、底栏、顶栏的位置和尺寸都不动。几何由 `layout.js` 的 `stageFitFor` 纯函数给出（Node 单测钉住），`renderLayout` 每次执行时量一次可用区域、现读一次画面固有尺寸（`<video>` 不 `hidden` 且 `videoWidth` 大于 0 才算已知），把结果写成 `.stage > .tile` 消费的两个自定义属性；画面的 `resize` 事件、`paintTile` 的显隐翻转都会触发重排，右上角侧栏标签与大窗顶边的对齐、共享平移的重钳都跟着同步生效。`www/webroom/js/client.js` 的 `renderLayout`
 
 共享期间 `visibleTiles()` 在本地预览后加入 `'share'`，共享结束移除；Share 的 `'share'` 身份不是 Member，`session.pinned = 'share'` 表示大窗显示 Share，没有 Pinned Member。
 
